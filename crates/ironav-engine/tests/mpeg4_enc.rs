@@ -90,7 +90,8 @@ fn decode_ironav(file: &Path, dir: &Path) -> Vec<Vec<u8>> {
 /// FFmpeg's decode of `file` as raw 4:2:0 planar frames.
 fn decode_ffmpeg(file: &Path, dir: &Path) -> Vec<u8> {
     let raw = dir.join("ffmpeg.yuv");
-    assert!(ffmpeg(&["-i", file.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "yuv420p", raw.to_str().unwrap()]), "ffmpeg could not decode {}", file.display());
+    // FFmpeg's C simple IDCT, which IronAV matches: by default FFmpeg on arm64 uses its NEON IDCT, which rounds differently
+    assert!(ffmpeg(&["-idct", "simple", "-i", file.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "yuv420p", raw.to_str().unwrap()]), "ffmpeg could not decode {}", file.display());
     std::fs::read(raw).unwrap()
 }
 

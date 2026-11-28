@@ -21,14 +21,16 @@ fn ffmpeg(args: &[&str]) -> bool {
     Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// FFmpeg with libaom, which these tests use as the reference (Homebrew's FFmpeg, for one, has no libaom).
 fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
+    let lists = |what: &str| Command::new("ffmpeg").args(["-hide_banner", what]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libaom-av1"));
+    lists("-encoders") && lists("-decoders")
 }
 
 macro_rules! need_ffmpeg {
     () => {
         if !ffmpeg_available() {
-            eprintln!("ffmpeg not on PATH; skipping");
+            eprintln!("ffmpeg with libaom not on PATH; skipping");
             return;
         }
     };
