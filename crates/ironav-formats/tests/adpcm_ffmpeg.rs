@@ -151,9 +151,20 @@ fn run_case(dir: &Path, c: &Case) -> (Vec<String>, bool) {
     (problems.into_iter().map(|p| format!("{}: {p}", c.name)).collect(), true)
 }
 
+/// Whether the local FFmpeg decodes 4-bit IMA WAV with the IMA step arithmetic. Before 8.1 (f11422f1a6,
+/// "improve decoding output for 4-bit ADPCM IMA WAV") it used `adpcm_ima_expand_nibble`'s multiply-and-shift
+/// approximation, whose samples differ by a little; IronAV decodes as 8.1 and later do.
+fn ffmpeg_ima_wav_exact() -> bool {
+    common::ffmpeg_at_least(8, 1)
+}
+
 fn cases() -> Vec<Case> {
+    let ima_wav = ffmpeg_ima_wav_exact();
     let mut v = Vec::new();
     let mut add = |codec: &'static str, ext: &'static str, channels: usize, rate: u32, seconds: f64, extra: &[&'static str]| {
+        if codec == "adpcm_ima_wav" && !ima_wav {
+            return;
+        }
         let name = format!("{codec}_{ext}_{channels}ch_{rate}{}", extra.join("").replace('-', "_"));
         v.push(Case { name, codec, ext, channels, rate, seconds, extra: extra.to_vec() });
     };
@@ -231,6 +242,10 @@ fn a_file_cut_in_a_block_decodes_as_ffmpeg_does() {
     let dir = scratch("cut");
     let mut failures = Vec::new();
     for codec in ["adpcm_ima_wav", "adpcm_ms"] {
+        if codec == "adpcm_ima_wav" && !ffmpeg_ima_wav_exact() {
+            eprintln!("adpcm_ima_wav: not compared, FFmpeg before 8.1 decodes it with an approximation");
+            continue;
+        }
         for channels in [1usize, 2] {
             let c = Case { name: format!("cut_{codec}_{channels}"), codec, ext: "wav", channels, rate: 22050, seconds: 0.5, extra: vec!["-block_size", "512"] };
             let Some(file) = encode(&dir, &c) else { continue };
