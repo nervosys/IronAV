@@ -389,7 +389,7 @@ fn video_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
 
 /// Queue a picture for playback or a seek preview, unless a newer seek made it stale.
 fn push_video(inner: &Inner, gen: u64, mut t: TimedFrame, order: FieldOrder) -> Result<bool> {
-    if order.is_interlaced() && t.frame.pix_fmt != PixelFormat::Rgb24 {
+    if order.is_interlaced() && !matches!(t.frame.pix_fmt, PixelFormat::Rgb24 | PixelFormat::Rgba) {
         if inner.video.lock().unwrap().gen != gen {
             return Ok(false);
         }

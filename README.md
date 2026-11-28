@@ -1288,13 +1288,14 @@ Four lossless video codecs are decoded in software, as `ffv1`, `huffyuv`, `ffvhu
 - **FFV1** (RFC 9043), versions 0, 1 and 3: the range coder with the default or a custom state transition table, both context models, and the
   Golomb-Rice coder. Version 3 slices are found from their trailers, decoded on several threads, and their CRCs are checked; key frames come from
   the first range coded bit, and the contexts carry over inter frames. YUV 4:2:0, 4:2:2, 4:4:0 and 4:4:4 at 8, 10 and 12 bits, grey, and RGB
-  (the reversible colour transform), delivered as `Gray8`, the `Yuv...` formats or `Rgb24`; an alpha plane is decoded and dropped, as IronAV has no
-  picture format with alpha. Not decoded: versions 2 and 4, Bayer, 9 and 16-bit samples, 4:1:1 and 4:1:0.
-- **HuffYUV and FFVHuff**: left, plane and median prediction; HuffYUV's 4:2:2 and RGB (24 and 32 bits, delivered as `Rgb24`), FFVHuff's 4:2:0,
-  4:4:4, 4:4:0, grey and planar RGB at 8 to 12 bits, with the Huffman tables of the frame when the stream has them. Streams before version 2 (the
+  (the reversible colour transform), delivered as `Gray8`, the `Yuv...` formats or `Rgb24`; with an alpha plane, as `Rgba` or the `Yuva...` formats (4:2:0 at 8
+  and 10 bits, 4:2:2 and 4:4:4 at 8, 10 and 12), alpha kept and compared with FFmpeg's decode. Alpha with grey, 4:4:0 or 4:2:0 at 12 bits, which
+  no pixel format here holds, is decoded and dropped. Not decoded: versions 2 and 4, Bayer, 9 and 16-bit samples, 4:1:1 and 4:1:0.
+- **HuffYUV and FFVHuff**: left, plane and median prediction; HuffYUV's 4:2:2 and RGB (24 bits as `Rgb24`, 32 bits as `Rgba` with its alpha), FFVHuff's 4:2:0,
+  4:4:4, 4:4:0, grey and planar RGB at 8 to 12 bits (4:2:0, 4:2:2 and 4:4:4 with alpha as `Yuva...`), with the Huffman tables of the frame when the stream has them. Streams before version 2 (the
   old style, with no tables) are refused.
 - **Ut Video**: ULY0, ULY2, ULY4, ULH0, ULH2, ULH4 (the ULH forms differ only in the colour matrix, which IronAV leaves to the caller), ULRG and
-  ULRA (the alpha dropped); none, left, gradient and median prediction, any number of slices, and interlaced frames.
+  ULRA (delivered as `Rgba`); none, left, gradient and median prediction, any number of slices, and interlaced frames.
 
 They are read from Matroska (`V_FFV1`, and `V_MS/VFW/FOURCC` for the others: a bitmap header, then the codec data) and AVI (the FourCCs `FFV1`,
 `HFYU`, `FFVH`, `ULY0`, `ULY2`, `ULY4`, `ULH0`, `ULH2`, `ULH4`, `ULRG` and `ULRA`; the codec data follows the bitmap header). The stream's pixel
@@ -1408,7 +1409,7 @@ Motion-JPEG can also be written into Matroska (`V_MJPEG`, `-o clip.mkv --vcodec 
 
 ## ProRes
 
-Apple ProRes (codec `prores`, in MOV) is decoded and encoded in software: 4:2:2 at 10 bits for Proxy, LT, Standard and HQ, and 4:4:4 at 12 bits for 4444 and 4444 XQ, all progressive (interlaced pictures are refused with an error). The decoder reads the quantisation matrices and skips a 4444 alpha plane. The encoder writes HQ unless `--prores-profile proxy|lt|standard|hq|4444|4444xq` (or `prores_profile` in a job) picks another; the 4444 profiles keep a 4:4:4 picture's chroma (10 or 12 bits) and other pictures are converted to 4:2:2 at 10 bits (4:4:4 at 10 bits for 4444). It uses a fixed quantiser per profile and flat matrices, and the Rust API takes any profile. Decoding is bit-exact with FFmpeg's in both directions, and HQ encodes at over 45 dB PSNR (`crates/ironav-engine/tests/prores.rs`, skipped without ffmpeg on the PATH).
+Apple ProRes (codec `prores`, in MOV) is decoded and encoded in software: 4:2:2 at 10 bits for Proxy, LT, Standard and HQ, and 4:4:4 at 12 bits for 4444 and 4444 XQ, all progressive (interlaced pictures are refused with an error). The decoder reads the quantisation matrices and decodes a 4444 alpha plane (8 or 16 bits as coded) to `yuva444p12`, byte-identical to FFmpeg. The encoder writes HQ unless `--prores-profile proxy|lt|standard|hq|4444|4444xq` (or `prores_profile` in a job) picks another; the 4444 profiles keep a 4:4:4 picture's chroma (10 or 12 bits) and other pictures are converted to 4:2:2 at 10 bits (4:4:4 at 10 bits for 4444). It uses a fixed quantiser per profile and flat matrices, and the Rust API takes any profile. Decoding is bit-exact with FFmpeg's in both directions, and HQ encodes at over 45 dB PSNR (`crates/ironav-engine/tests/prores.rs`, skipped without ffmpeg on the PATH).
 
 ## MPEG-4 Part 2 (software decoder and encoder)
 

@@ -133,10 +133,11 @@ impl Stream {
 fn low_res(v: &VideoFrame) -> LowRes {
     let (w, h) = (v.width as usize, v.height as usize);
     match v.pix_fmt {
-        PixelFormat::Rgb24 => {
+        PixelFormat::Rgb24 | PixelFormat::Rgba => {
+            let bpp = if v.pix_fmt == PixelFormat::Rgba { 4 } else { 3 };
             let p = &v.planes[0];
             LowRes::new(w / 4, h / 4, |x, y| {
-                let o = (y * w + x) * 3;
+                let o = (y * w + x) * bpp;
                 ((p[o] as i32 * 66 + p[o + 1] as i32 * 129 + p[o + 2] as i32 * 25 + 128) >> 8) + 16
             })
         }
@@ -859,8 +860,7 @@ fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observ
 
 /// A PNG of `v`, scaled to fit `max_width` when given.
 pub fn png_of(v: &VideoFrame, max_width: Option<u32>) -> Result<(u32, u32, Vec<u8>)> {
-    let (w, h, rgb) = ironav_player::rgb_frame(v, max_width, None);
-    Ok((w, h, ironav_player::to_png(w, h, &rgb)?))
+    ironav_player::png_frame(v, max_width, None)
 }
 
 /// Where a file analysis's observations go: the result list (capped), counts, thumbnails and a

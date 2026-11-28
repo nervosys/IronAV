@@ -7,11 +7,11 @@
 //!
 //! Read: HuffYUV and FFVHuff version 2 (the codec data is four bytes then the three Huffman
 //! tables, as the bitmap header of an AVI or Matroska `V_MS/VFW/FOURCC` track carries it)
-//! with YUV 4:2:2 (16 bits) and 4:2:0 (12 bits), RGB (24 bits, and 32 bits whose alpha is dropped)
+//! with YUV 4:2:2 (16 bits) and 4:2:0 (12 bits), RGB (24 bits, and 32 bits with its alpha)
 //! with the green decorrelation and the left and plane predictors, and FFVHuff version 3: grey,
 //! planar RGB and YUV 4:4:4, 4:2:2, 4:4:0 and 4:2:0 at 8, 10 and 12 bits, with or without alpha
-//! (decoded and dropped), whose tables may come with every frame. Interlaced streams (the
-//! prediction then looks two lines up) are decoded. RGB comes out as `Rgb24`.
+//! (kept as `Yuva...` where there is such a format), whose tables may come with every frame. Interlaced streams (the
+//! prediction then looks two lines up) are decoded. RGB comes out as `Rgb24`, and 32-bit RGB as `Rgba`.
 //!
 //! Not decoded: the first version of the format (no codec data, the tables fixed in the codec;
 //! "classic" HuffYUV 2.1 files), bit depths of 9 and above 12, and 4:1:1 and 4:1:0. Each is an error.
@@ -210,7 +210,8 @@ impl Params {
             return match self.bitstream_bpp {
                 12 => Ok(PixelFormat::Yuv420p),
                 16 => Ok(PixelFormat::Yuv422p),
-                24 | 32 => Ok(PixelFormat::Rgb24),
+                24 => Ok(PixelFormat::Rgb24),
+                32 => Ok(PixelFormat::Rgba),
                 b => Err(bad(format!("{b} bits per pixel"))),
             };
         }
@@ -219,7 +220,7 @@ impl Params {
         }
         let depth = self.bps as u8;
         if !self.chroma {
-            // grey (the alpha plane, if any, is dropped)
+            // grey (the alpha plane, if any, is dropped: there is no grey and alpha format)
             return if self.bps == 8 { Ok(PixelFormat::Gray8) } else { Err(unsupported(format!("grey at {} bits", self.bps))) };
         }
         if !self.yuv {
@@ -232,7 +233,9 @@ impl Params {
             (1, 1) => PixelFormat::Yuv420p,
             (h, v) => return Err(unsupported(format!("chroma subsampled by {h} and {v} bits"))),
         };
-        base.with_depth(depth).ok_or_else(|| unsupported("this bit depth"))
+        let base = base.with_depth(depth).ok_or_else(|| unsupported("this bit depth"))?;
+        // the alpha plane is kept where a format holds it (not for 4:4:0, nor 4:2:0 at 12 bits)
+        Ok(if self.alpha { base.with_alpha().unwrap_or(base) } else { base })
     }
 }
 
@@ -624,13 +627,17 @@ impl HuffYuvDecoder {
                 }
             }
         }
-        let mut rgb = vec![0u8; w * h * 3];
+        let (pix_fmt, bpp) = if alpha { (PixelFormat::Rgba, 4) } else { (PixelFormat::Rgb24, 3) };
+        let mut rgb = vec![0u8; w * h * bpp];
         for i in 0..w * h {
-            rgb[i * 3] = px[i * 4 + 2];
-            rgb[i * 3 + 1] = px[i * 4 + 1];
-            rgb[i * 3 + 2] = px[i * 4];
+            rgb[i * bpp] = px[i * 4 + 2];
+            rgb[i * bpp + 1] = px[i * 4 + 1];
+            rgb[i * bpp + 2] = px[i * 4];
+            if alpha {
+                rgb[i * bpp + 3] = px[i * 4 + 3];
+            }
         }
-        Ok(VideoFrame { width: w as u32, height: h as u32, pix_fmt: PixelFormat::Rgb24, pts: 0, planes: vec![rgb] })
+        Ok(VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: 0, planes: vec![rgb] })
     }
 }
 

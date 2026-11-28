@@ -21,7 +21,7 @@ fn fourccs_name_the_formats() {
     assert_eq!(pixel_format(*b"ULY0"), Some(PixelFormat::Yuv420p));
     assert_eq!(pixel_format(*b"ULH2"), Some(PixelFormat::Yuv422p));
     assert_eq!(pixel_format(*b"ULY4"), Some(PixelFormat::Yuv444p));
-    assert_eq!(pixel_format(*b"ULRA"), Some(PixelFormat::Rgb24));
+    assert_eq!(pixel_format(*b"ULRA"), Some(PixelFormat::Rgba));
     assert!(!is_supported_fourcc(*b"UQY2"));
     assert!(!is_supported_fourcc(*b"UMY2"));
 }

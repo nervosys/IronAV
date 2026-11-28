@@ -47,7 +47,7 @@ pub static FILTERS: &[FilterSpec] = &[
         media: MediaType::Video,
         description: "Convert video to single-plane 8-bit grayscale (luma only).",
         params: &[],
-        input_pix_fmts: &[PixelFormat::Gray8, PixelFormat::Yuv420p, PixelFormat::Yuv422p, PixelFormat::Yuv444p, PixelFormat::Rgb24],
+        input_pix_fmts: &[PixelFormat::Gray8, PixelFormat::Yuv420p, PixelFormat::Yuv422p, PixelFormat::Yuv444p, PixelFormat::Rgb24, PixelFormat::Rgba, PixelFormat::Yuva420p, PixelFormat::Yuva422p, PixelFormat::Yuva444p],
         output_pix_fmt: Some(PixelFormat::Gray8),
     },
     FilterSpec {
@@ -227,6 +227,11 @@ impl Filter for Gray {
             PixelFormat::Rgb24 => v
                 .planes[0]
                 .as_chunks::<3>().0.iter()
+                .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8)
+                .collect(),
+            PixelFormat::Rgba => v
+                .planes[0]
+                .as_chunks::<4>().0.iter()
                 .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8)
                 .collect(),
             _ => v.planes.into_iter().next().unwrap_or_default(),

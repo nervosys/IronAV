@@ -975,13 +975,15 @@ impl Sidecar {
             Some(n) if t < n + every => n + every,
             _ => t + every,
         });
-        let (w, h, rgb) = ironav_player::rgb_frame(frame, Some(width), None);
-        let (fmt, data) = match format {
-            PictureFormat::Png => match ironav_player::to_png(w, h, &rgb) {
-                Ok(png) => ("png", png),
+        let (w, h, fmt, data) = match format {
+            PictureFormat::Png => match ironav_player::png_frame(frame, Some(width), None) {
+                Ok((w, h, png)) => (w, h, "png", png),
                 Err(_) => return,
             },
-            PictureFormat::Rgb24 => ("rgb24", rgb),
+            PictureFormat::Rgb24 => {
+                let (w, h, rgb) = ironav_player::rgb_frame(frame, Some(width), None);
+                (w, h, "rgb24", rgb)
+            }
         };
         let line = json!({ "op": "video", "t": round3(t), "width": w, "height": h, "format": fmt, "data": ironav_player::base64(&data) });
         self.deliver(line.to_string());

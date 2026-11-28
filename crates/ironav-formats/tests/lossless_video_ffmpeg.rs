@@ -4,7 +4,7 @@
 //! frames must also be the source's, converted to the same format. FFV1 is checked in versions 0, 1 and 3,
 //! with the range coder (default and custom state tables, both context models) and the Golomb-Rice coder,
 //! with slices and their CRCs, with key frames and frames that carry the contexts on, in 4:2:0, 4:2:2,
-//! 4:4:4 and grey at 8, 10 and 12 bits, in RGB with and without alpha; HuffYUV with each predictor in 4:2:2
+//! 4:4:4 and grey at 8, 10 and 12 bits, in RGB with and without alpha (the alpha planes are compared too: FFmpeg's `rgba` and `yuva...` formats); HuffYUV with each predictor in 4:2:2
 //! and RGB; FFVHuff in 4:2:0, 4:2:2, 4:4:4, 10 and 12 bits, grey and planar RGB, with a table per frame;
 //! Ut Video with the predictors FFmpeg's encoder has (none, left, median; the gradient predictor is decode-only there, so it has no clip here), slices and interlacing in each of its formats. Also that the stream
 //! reports the pixel format its frames have, and that damaged data is an error, not a panic. Skipped
@@ -93,9 +93,19 @@ fn cases() -> Vec<Case> {
         case("ffv1_v3_rgb_noisy_golomb", "-c:v ffv1 -level 3 -slices 4 -coder 0", "bgr0", "rgb24", S, true, FFV1, MKV),
         case("ffv1_v1_rgb", "-c:v ffv1 -level 1 -coder 1", "bgr0", "rgb24", S, false, FFV1, MKV),
         case("ffv1_v0_rgb", "-c:v ffv1 -level 0 -coder 1", "bgr0", "rgb24", S, true, FFV1, MKV),
-        case("ffv1_v3_rgba", "-c:v ffv1 -level 3 -slices 4 -coder 1", "bgra", "rgb24", S, false, FFV1, MKV),
-        case("ffv1_v3_yuva420p", "-c:v ffv1 -level 3 -slices 4 -coder 1", "yuva420p", "yuv420p", S, false, FFV1, MKV),
-        case("ffv1_v3_yuva444p_golomb", "-c:v ffv1 -level 3 -slices 4 -coder 0", "yuva444p", "yuv444p", S, true, FFV1, MKV),
+        case("ffv1_v3_rgba", "-c:v ffv1 -level 3 -slices 4 -coder 1", "bgra", "rgba", S, false, FFV1, MKV),
+        case("ffv1_v3_rgba_noisy_golomb", "-c:v ffv1 -level 3 -slices 4 -coder 0", "bgra", "rgba", S, true, FFV1, MKV),
+        case("ffv1_v1_rgba", "-c:v ffv1 -level 1 -coder 1", "bgra", "rgba", S, false, FFV1, MKV),
+        case("ffv1_v0_rgba_noisy", "-c:v ffv1 -level 0 -coder 1", "bgra", "rgba", S, true, FFV1, MKV),
+        case("ffv1_v3_yuva420p", "-c:v ffv1 -level 3 -slices 4 -coder 1", "yuva420p", "yuva420p", S, false, FFV1, MKV),
+        case("ffv1_v3_yuva422p_noisy", "-c:v ffv1 -level 3 -slices 2 -coder 1", "yuva422p", "yuva422p", S, true, FFV1, MKV),
+        case("ffv1_v3_yuva444p_golomb", "-c:v ffv1 -level 3 -slices 4 -coder 0", "yuva444p", "yuva444p", S, true, FFV1, MKV),
+        case("ffv1_v1_yuva444p", "-c:v ffv1 -level 1 -coder 1", "yuva444p", "yuva444p", S, false, FFV1, MKV),
+        case("ffv1_v3_yuva420p10", "-c:v ffv1 -level 3 -slices 4 -coder 1", "yuva420p10le", "yuva420p10le", S, false, FFV1, MKV),
+        case("ffv1_v3_yuva422p10_noisy", "-c:v ffv1 -level 3 -coder 1", "yuva422p10le", "yuva422p10le", S, true, FFV1, MKV),
+        case("ffv1_v3_yuva444p10", "-c:v ffv1 -level 3 -slices 2 -coder 1", "yuva444p10le", "yuva444p10le", S, false, FFV1, MKV),
+        case("ffv1_v3_yuva444p12", "-c:v ffv1 -level 3 -coder 1", "yuva444p12le", "yuva444p12le", S, false, FFV1, MKV),
+        case("ffv1_v3_yuva422p12_golomb", "-c:v ffv1 -level 3 -coder 0", "yuva422p12le", "yuva422p12le", S, true, FFV1, MKV),
         // HuffYUV
         case("huffyuv_yuv422p_left", "-c:v huffyuv -pred left", "yuv422p", "yuv422p", S, false, HUFF, BOTH),
         case("huffyuv_yuv422p_plane", "-c:v huffyuv -pred plane", "yuv422p", "yuv422p", S, true, HUFF, BOTH),
@@ -103,7 +113,8 @@ fn cases() -> Vec<Case> {
         case("huffyuv_yuv422p_median_noisy", "-c:v huffyuv -pred median", "yuv422p", "yuv422p", S, true, HUFF, MKV),
         case("huffyuv_rgb24_left", "-c:v huffyuv -pred left", "rgb24", "rgb24", S, false, HUFF, BOTH),
         case("huffyuv_rgb24_plane_noisy", "-c:v huffyuv -pred plane", "rgb24", "rgb24", S, true, HUFF, MKV),
-        case("huffyuv_rgb32_left", "-c:v huffyuv -pred left", "rgb32", "rgb24", S, false, HUFF, MKV),
+        case("huffyuv_rgb32_left", "-c:v huffyuv -pred left", "rgb32", "rgba", S, false, HUFF, BOTH),
+        case("huffyuv_rgb32_plane_noisy", "-c:v huffyuv -pred plane", "rgb32", "rgba", S, true, HUFF, MKV),
         case("huffyuv_yuv422p_tall_interlaced", "-c:v huffyuv -pred plane", "yuv422p", "yuv422p", (64, 304), true, HUFF, MKV),
         case("huffyuv_yuv422p_median_tall", "-c:v huffyuv -pred median", "yuv422p", "yuv422p", (64, 304), false, HUFF, MKV),
         // FFVHuff
@@ -120,7 +131,11 @@ fn cases() -> Vec<Case> {
         case("ffvhuff_yuv444p12_plane", "-c:v ffvhuff -pred plane", "yuv444p12le", "yuv444p12le", S, false, FFVH, MKV),
         case("ffvhuff_gray", "-c:v ffvhuff -pred median", "gray", "gray", S, false, FFVH, MKV),
         case("ffvhuff_gbrp", "-c:v ffvhuff -pred left", "gbrp", "rgb24", S, false, FFVH, MKV),
-        case("ffvhuff_yuva420p", "-c:v ffvhuff -pred left", "yuva420p", "yuv420p", S, false, FFVH, MKV),
+        case("ffvhuff_yuva420p", "-c:v ffvhuff -pred left", "yuva420p", "yuva420p", S, false, FFVH, MKV),
+        case("ffvhuff_yuva444p_median", "-c:v ffvhuff -pred median", "yuva444p", "yuva444p", S, true, FFVH, MKV),
+        case("ffvhuff_yuva422p_plane", "-c:v ffvhuff -pred plane", "yuva422p", "yuva422p", S, false, FFVH, MKV),
+        case("ffvhuff_yuva444p10_left_context", "-c:v ffvhuff -pred left -context 1", "yuva444p10le", "yuva444p10le", S, false, FFVH, MKV),
+        case("ffvhuff_yuva420p10_median", "-c:v ffvhuff -pred median", "yuva420p10le", "yuva420p10le", S, true, FFVH, MKV),
         case("ffvhuff_rgb24_left", "-c:v ffvhuff -pred left", "rgb24", "rgb24", S, true, FFVH, MKV),
         case("ffvhuff_yuv420p_odd_size", "-c:v ffvhuff -pred median", "yuv420p", "yuv420p", (178, 146), false, FFVH, MKV),
         // Ut Video
@@ -132,7 +147,9 @@ fn cases() -> Vec<Case> {
         case("utvideo_yuv444p_median", "-c:v utvideo -pred median", "yuv444p", "yuv444p", S, false, UT, MKV),
         case("utvideo_gbrp_median", "-c:v utvideo -pred median", "gbrp", "rgb24", S, false, UT, BOTH),
         case("utvideo_gbrp_left_noisy", "-c:v utvideo -pred left -slices 2", "gbrp", "rgb24", S, true, UT, MKV),
-        case("utvideo_gbrap_median", "-c:v utvideo -pred median", "gbrap", "rgb24", S, false, UT, MKV),
+        case("utvideo_gbrap_median", "-c:v utvideo -pred median", "gbrap", "rgba", S, false, UT, BOTH),
+        case("utvideo_gbrap_left_noisy_slices", "-c:v utvideo -pred left -slices 3", "gbrap", "rgba", S, true, UT, MKV),
+        case("utvideo_gbrap_none", "-c:v utvideo -pred none", "gbrap", "rgba", S, true, UT, MKV),
         case("utvideo_yuv420p_interlaced_median", "-c:v utvideo -pred median -flags +ildct", "yuv420p", "yuv420p", S, false, UT, MKV),
         case("utvideo_yuv422p_interlaced_median", "-c:v utvideo -pred median -slices 2 -flags +ildct", "yuv422p", "yuv422p", S, true, UT, MKV),
         case("utvideo_yuv420p_odd_size", "-c:v utvideo -pred median -slices 3", "yuv420p", "yuv420p", (178, 146), false, UT, MKV),
@@ -146,8 +163,14 @@ fn cases() -> Vec<Case> {
 /// The lavfi source of a case.
 fn source(c: &Case) -> String {
     let base = format!("testsrc2=size={}x{}:rate=25", c.size.0, c.size.1);
-    if c.noisy {
-        format!("{base},noise=alls=40:allf=t")
+    let base = if c.noisy { format!("{base},noise=alls=40:allf=t") } else { base };
+    // a source with a real alpha channel, a pattern over the whole range (testsrc2 is opaque)
+    let depth = if c.pix.contains("12le") { 12 } else if c.pix.contains("10le") { 10 } else { 8 };
+    let a = format!("a='(128+127*sin(X/9)*cos(Y/7+T))*{}/256'", 1 << depth);
+    if c.pix.starts_with("yuva") {
+        format!("{base},format={},geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':{a}", c.pix)
+    } else if c.pix == "bgra" || c.pix == "rgb32" || c.pix == "gbrap" {
+        format!("{base},format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':{a}")
     } else {
         base
     }
@@ -199,6 +222,15 @@ fn out_format(name: &str) -> PixelFormat {
         "yuv444p12le" => PixelFormat::Yuv444p12,
         "gray" => PixelFormat::Gray8,
         "rgb24" => PixelFormat::Rgb24,
+        "rgba" => PixelFormat::Rgba,
+        "yuva420p" => PixelFormat::Yuva420p,
+        "yuva422p" => PixelFormat::Yuva422p,
+        "yuva444p" => PixelFormat::Yuva444p,
+        "yuva420p10le" => PixelFormat::Yuva420p10,
+        "yuva422p10le" => PixelFormat::Yuva422p10,
+        "yuva444p10le" => PixelFormat::Yuva444p10,
+        "yuva422p12le" => PixelFormat::Yuva422p12,
+        "yuva444p12le" => PixelFormat::Yuva444p12,
         other => panic!("{other}"),
     }
 }

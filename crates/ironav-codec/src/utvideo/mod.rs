@@ -6,7 +6,7 @@
 //! 32-bit little-endian words read most significant bit first; a plane whose code has a single
 //! symbol has no data at all. The prediction is none, left, gradient or median, the latter two
 //! restored after the symbols are read, slice by slice; interlaced streams treat each pair of lines
-//! as one. RGB is coded as G, B - G and R - G; alpha is decoded and dropped. RGB comes out as `Rgb24`.
+//! as one. RGB is coded as G, B - G and R - G, with the alpha plane as it is. RGB comes out as `Rgb24`, and ULRA as `Rgba`.
 //!
 //! The format needs the FourCC: it says the planes and their subsampling (ULY and ULH differ only in
 //! the colour matrix they imply). The codec data this decoder takes is therefore the four bytes of
@@ -66,7 +66,7 @@ impl Layout {
             b"ULY2" | b"ULH2" => (PixelFormat::Yuv422p, 3),
             b"ULY4" | b"ULH4" => (PixelFormat::Yuv444p, 3),
             b"ULRG" => (PixelFormat::Rgb24, 3),
-            b"ULRA" => (PixelFormat::Rgb24, 4),
+            b"ULRA" => (PixelFormat::Rgba, 4),
             _ => return None,
         };
         Some(Layout { fmt, planes })
@@ -447,16 +447,20 @@ impl UtVideoDecoder {
             }
             planes.push(p);
         }
-        let planes = if fmt == PixelFormat::Rgb24 {
+        let planes = if matches!(fmt, PixelFormat::Rgb24 | PixelFormat::Rgba) {
             // planes G, B, R (A): B and R were coded as differences from G
-            let mut rgb = vec![0u8; w * h * 3];
+            let bpp = if fmt == PixelFormat::Rgba { 4 } else { 3 };
+            let mut rgb = vec![0u8; w * h * bpp];
             for i in 0..w * h {
                 let g = planes[0][i];
                 let b = planes[1][i].wrapping_add(g).wrapping_sub(0x80);
                 let r = planes[2][i].wrapping_add(g).wrapping_sub(0x80);
-                rgb[i * 3] = r;
-                rgb[i * 3 + 1] = g;
-                rgb[i * 3 + 2] = b;
+                rgb[i * bpp] = r;
+                rgb[i * bpp + 1] = g;
+                rgb[i * bpp + 2] = b;
+                if bpp == 4 {
+                    rgb[i * bpp + 3] = planes[3][i];
+                }
             }
             vec![rgb]
         } else {
