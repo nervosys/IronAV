@@ -1,10 +1,13 @@
 //! The `format` video filter: convert between the supported pixel formats (gray8, yuv420p,
-//! yuv422p, yuv440p, yuv444p, rgb24, and the same YUV layouts at 10 and 12 bits).
+//! yuv422p, yuv440p, yuv444p, rgb24, and the same YUV layouts at 10 and 12 bits, and the alpha
+//! formats yuva420p/422p/444p (8, 10 and 12 bits) and rgba).
 //!
 //! Everything goes through full-resolution Y/U/V planes. Chroma is resampled with the same
 //! triangle filter as `scale`, and RGB conversion uses limited-range ("TV") BT.601 or BT.709
 //! in 8-bit fixed point. Gray8 means luma only: converting it to a colour format gives neutral
-//! chroma, and converting colour to gray8 keeps the luma.
+//! chroma, and converting colour to gray8 keeps the luma. Alpha is carried beside the colour: it
+//! is dropped when the target has none, rescaled to the target depth when it has, and opaque when
+//! the source had none.
 
 use crate::scale::resize_plane;
 use ironav_core::{Filter, Frame, PixelFormat, Result, StreamParams, VideoFrame};
@@ -56,6 +59,9 @@ fn to_yuv444(v: &VideoFrame, m: Matrix) -> [Vec<u8>; 3] {
         PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10 | PixelFormat::Yuv420p12 | PixelFormat::Yuv422p12 | PixelFormat::Yuv444p12 | PixelFormat::Yuv440p10 | PixelFormat::Yuv440p12 => {
             unreachable!("deep frames are narrowed before conversion")
         }
+        PixelFormat::Yuva420p | PixelFormat::Yuva422p | PixelFormat::Yuva444p | PixelFormat::Yuva420p10 | PixelFormat::Yuva422p10 | PixelFormat::Yuva444p10 | PixelFormat::Yuva422p12 | PixelFormat::Yuva444p12 | PixelFormat::Rgba => {
+            unreachable!("alpha is split off before conversion")
+        }
         PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
             let (cw, ch, _) = layout[1];
             [v.planes[0].clone(), resize_plane(&v.planes[1], cw, ch, w, h, 1), resize_plane(&v.planes[2], cw, ch, w, h, 1)]
@@ -84,12 +90,11 @@ fn redepth(v: VideoFrame, depth: u8) -> VideoFrame {
     let to = depth as u32;
     let pix_fmt = v.pix_fmt.with_depth(depth).expect("a planar YUV layout at 8, 10 or 12 bits");
     let get: fn(&[u8]) -> Vec<u32> = if from == 8 { |p| p.iter().map(|&b| b as u32).collect() } else { |p| p.as_chunks::<2>().0.iter().map(|w| u16::from_le_bytes([w[0], w[1]]) as u32).collect() };
-    let max = (1u32 << to) - 1;
     let planes = v
         .planes
         .iter()
         .map(|p| {
-            let samples = get(p).into_iter().map(|x| if to > from { (x << (to - from)) | (x >> (2 * from - to)) } else { ((x + (1 << (from - to) >> 1)) >> (from - to)).min(max) });
+            let samples = get(p).into_iter().map(|x| rescale(x, from, to));
             if to == 8 { samples.map(|x| x as u8).collect() } else { samples.flat_map(|x| (x as u16).to_le_bytes()).collect() }
         })
         .collect();
@@ -102,6 +107,9 @@ fn redepth(v: VideoFrame, depth: u8) -> VideoFrame {
 pub fn convert(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
     if v.pix_fmt == to {
         return v;
+    }
+    if v.pix_fmt.has_alpha() || to.has_alpha() {
+        return convert_alpha(v, to, m);
     }
     if v.pix_fmt.with_depth(to.bit_depth()) == Some(to) {
         return redepth(v, to.bit_depth());
@@ -116,6 +124,63 @@ pub fn convert(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
     convert8(v, to, m)
 }
 
+/// `x` rescaled from `from` to `to` bits: rounded going down, top bits replicated going up.
+fn rescale(x: u32, from: u32, to: u32) -> u32 {
+    if to > from {
+        (x << (to - from)) | (x >> (2 * from - to))
+    } else {
+        ((x + (1 << (from - to) >> 1)) >> (from - to)).min((1 << to) - 1)
+    }
+}
+
+/// A conversion in which the source or the target has an alpha channel: the colour is converted
+/// as a frame of its own, and the alpha (full resolution, one sample per pixel) is carried across.
+fn convert_alpha(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
+    let (w, h) = (v.width as usize, v.height as usize);
+    let from_depth = v.pix_fmt.bit_depth() as u32;
+    let to_depth = to.bit_depth() as u32;
+    let colour_fmt = v.pix_fmt.without_alpha();
+    let (planes, alpha): (Vec<Vec<u8>>, Option<Vec<u32>>) = if !v.pix_fmt.has_alpha() {
+        (v.planes, None)
+    } else if v.pix_fmt == PixelFormat::Rgba {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let mut a = Vec::with_capacity(w * h);
+        for p in v.planes[0].as_chunks::<4>().0 {
+            rgb.extend_from_slice(&p[..3]);
+            a.push(p[3] as u32);
+        }
+        (vec![rgb], Some(a))
+    } else {
+        let mut planes = v.planes;
+        let raw = planes.pop().expect("an alpha plane");
+        let a = if from_depth == 8 { raw.iter().map(|&b| b as u32).collect() } else { raw.as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x) as u32).collect() };
+        (planes, Some(a))
+    };
+    let colour = if to.has_alpha() { to.without_alpha() } else { to };
+    let mut out = convert(VideoFrame { width: v.width, height: v.height, pix_fmt: colour_fmt, pts: v.pts, planes }, colour, m);
+    if to.has_alpha() {
+        let alpha: Vec<u32> = match alpha {
+            Some(a) => a.into_iter().map(|x| rescale(x, from_depth, to_depth)).collect(),
+            None => vec![(1u32 << to_depth) - 1; w * h],
+        };
+        if to == PixelFormat::Rgba {
+            let rgb = out.planes.pop().expect("an RGB plane");
+            let mut px = Vec::with_capacity(w * h * 4);
+            for (c, a) in rgb.as_chunks::<3>().0.iter().zip(&alpha) {
+                px.extend_from_slice(c);
+                px.push(*a as u8);
+            }
+            out.planes.push(px);
+        } else if to_depth == 8 {
+            out.planes.push(alpha.into_iter().map(|x| x as u8).collect());
+        } else {
+            out.planes.push(alpha.into_iter().flat_map(|x| (x as u16).to_le_bytes()).collect());
+        }
+    }
+    out.pix_fmt = to;
+    out
+}
+
 fn convert8(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
     let (w, h) = (v.width as usize, v.height as usize);
     let [y, u, vv] = to_yuv444(&v, m);
@@ -124,6 +189,9 @@ fn convert8(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
         PixelFormat::Yuv444p => vec![y, u, vv],
         PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10 | PixelFormat::Yuv420p12 | PixelFormat::Yuv422p12 | PixelFormat::Yuv444p12 | PixelFormat::Yuv440p10 | PixelFormat::Yuv440p12 => {
             unreachable!("deep output is widened from 8-bit")
+        }
+        PixelFormat::Yuva420p | PixelFormat::Yuva422p | PixelFormat::Yuva444p | PixelFormat::Yuva420p10 | PixelFormat::Yuva422p10 | PixelFormat::Yuva444p10 | PixelFormat::Yuva422p12 | PixelFormat::Yuva444p12 | PixelFormat::Rgba => {
+            unreachable!("alpha is split off from the target")
         }
         PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
             let (cw, ch, _) = to.planes(w, h)[1];
@@ -272,5 +340,70 @@ mod tests {
         // another layout goes through 8 bits
         let c420 = convert(eight, PixelFormat::Yuv420p12, Matrix::Bt709);
         assert_eq!((c420.pix_fmt, c420.planes[1].len()), (PixelFormat::Yuv420p12, 4));
+    }
+
+    fn rgba_frame(w: u32, h: u32, f: impl Fn(usize, usize) -> [u8; 4]) -> VideoFrame {
+        let mut px = Vec::new();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                px.extend_from_slice(&f(x, y));
+            }
+        }
+        VideoFrame { width: w, height: h, pix_fmt: PixelFormat::Rgba, pts: 9, planes: vec![px] }
+    }
+
+    fn alpha_of(f: &VideoFrame) -> Vec<u8> {
+        f.planes[0].chunks(4).map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn dropping_alpha_equals_converting_the_colour_alone() {
+        let f = rgba_frame(8, 6, |x, y| [(x * 30) as u8, (y * 40) as u8, 100, (x * 31 + y) as u8]);
+        let opaque = rgb_frame(8, 6, |x, y| [(x * 30) as u8, (y * 40) as u8, 100]);
+        for to in [PixelFormat::Rgb24, PixelFormat::Yuv420p, PixelFormat::Yuv444p, PixelFormat::Gray8, PixelFormat::Yuv422p10] {
+            let a = convert(f.clone(), to, Matrix::Bt709);
+            let b = convert(opaque.clone(), to, Matrix::Bt709);
+            assert_eq!((a.pix_fmt, &a.planes), (to, &b.planes), "{to:?}");
+            assert_eq!(a.pts, 9);
+        }
+    }
+
+    #[test]
+    fn yuva_drops_to_yuv_and_keeps_the_colour_planes() {
+        let bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let f = VideoFrame { width: 4, height: 2, pix_fmt: PixelFormat::Yuva422p10, pts: 0, planes: vec![bytes(&[1, 2, 3, 4, 5, 6, 7, 8]), bytes(&[9; 4]), bytes(&[10; 4]), bytes(&[0, 100, 500, 1023, 0, 0, 7, 8])] };
+        let o = convert(f.clone(), PixelFormat::Yuv422p10, Matrix::Bt601);
+        assert_eq!(o.planes, f.planes[..3]);
+        let eight = convert(f, PixelFormat::Yuva422p, Matrix::Bt601);
+        assert_eq!(eight.planes[3], [0, 25, 125, 255, 0, 0, 2, 2]);
+        assert_eq!(convert(eight, PixelFormat::Yuv422p, Matrix::Bt601).planes.len(), 3);
+    }
+
+    #[test]
+    fn opaque_alpha_is_added_and_alpha_survives_between_alpha_formats() {
+        let f = rgb_frame(4, 2, |x, _| [x as u8 * 50, 10, 20]);
+        let r = convert(f.clone(), PixelFormat::Rgba, Matrix::Bt601);
+        assert!(alpha_of(&r).iter().all(|&a| a == 255) && r.planes[0][..3] == f.planes[0][..3]);
+        let y = convert(f, PixelFormat::Yuva444p10, Matrix::Bt601);
+        assert_eq!(y.planes.len(), 4);
+        assert!(y.planes[3].as_chunks::<2>().0.iter().all(|w| u16::from_le_bytes(*w) == 1023));
+        // RGBA with varying alpha -> YUVA 4:2:0 -> RGBA: the alpha plane is exact at 8 bits
+        let a = rgba_frame(6, 4, |x, y| [200, 100, 50, (x * 40 + y * 3) as u8]);
+        let ya = convert(a.clone(), PixelFormat::Yuva420p, Matrix::Bt709);
+        assert_eq!(ya.planes.len(), 4);
+        assert_eq!(ya.planes[3], alpha_of(&a));
+        assert_eq!(alpha_of(&convert(ya, PixelFormat::Rgba, Matrix::Bt709)), alpha_of(&a));
+    }
+
+    #[test]
+    fn every_pixel_format_converts_to_every_other_without_panicking() {
+        for from in PixelFormat::ALL {
+            let planes = from.planes(6, 4).iter().map(|&(w, h, b)| vec![77u8; w * h * b]).collect::<Vec<_>>();
+            for to in PixelFormat::ALL {
+                let o = convert(VideoFrame { width: 6, height: 4, pix_fmt: from, pts: 0, planes: planes.clone() }, to, Matrix::Bt601);
+                let want: Vec<usize> = to.planes(6, 4).iter().map(|&(w, h, b)| w * h * b).collect();
+                assert_eq!(o.planes.iter().map(Vec::len).collect::<Vec<_>>(), want, "{from:?} -> {to:?}");
+            }
+        }
     }
 }

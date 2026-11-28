@@ -165,8 +165,8 @@ impl Muxer for Y4mMuxer {
             PixelFormat::Yuv422p => "422",
             PixelFormat::Yuv444p => "444",
             PixelFormat::Gray8 => "mono",
-            PixelFormat::Rgb24 => {
-                return Err(Error::new(ErrorCode::UnsupportedFormat, "y4m cannot hold rgb24")
+            fmt @ (PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Yuva420p | PixelFormat::Yuva422p | PixelFormat::Yuva444p | PixelFormat::Yuva420p10 | PixelFormat::Yuva422p10 | PixelFormat::Yuva444p10 | PixelFormat::Yuva422p12 | PixelFormat::Yuva444p12) => {
+                return Err(Error::new(ErrorCode::UnsupportedFormat, format!("y4m cannot hold {}", fmt.name()))
                     .hint("convert to a YUV or gray format first")
                     .alternatives(["yuv420p", "yuv422p", "yuv444p", "gray8"]))
             }

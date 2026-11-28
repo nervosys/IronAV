@@ -5,8 +5,9 @@
 //! `simple_idct_template.c`, and the encoder its `proresenc_kostya.c`, so that a stream either
 //! side writes decodes the same in the other. Copyright (c) 2010-2011 Maxim Poliakovski and Elvis
 //! Presley (decoder), 2001 Michael Niedermayer (IDCT), 2011 Anatoliy Wasserman and 2012 Konstantin
-//! Shishkov (encoder); LGPL-2.1-or-later. Interlaced pictures are rejected; the alpha plane of a
-//! 4444 with alpha is skipped.
+//! Shishkov (encoder); LGPL-2.1-or-later. Interlaced pictures are rejected. The alpha plane of a
+//! picture that has one (8 or 16 bits as coded) is decoded to the depth of the colour planes, 10 or
+//! 12 bits, and comes out as the last plane of a `Yuva...` frame.
 
 mod enc;
 mod idct;
@@ -180,6 +181,52 @@ fn decode_acs(br: &mut Bits, blocks: &mut [i16]) -> Result<()> {
     Ok(())
 }
 
+/// An alpha slice plane (FFmpeg's `unpack_alpha`): `out.len()` samples of `num_bits` bits (8 or 16)
+/// coded as differences, with runs of repeats, stored at `precision` bits (10 or 12).
+fn unpack_alpha(d: &[u8], out: &mut [u16], num_bits: u32, precision: u32) {
+    let mut br = Bits { d, pos: 0 };
+    let mask = (1i32 << num_bits) - 1;
+    let store = |a: i32| -> u16 {
+        let a = a as u32;
+        (if num_bits == 16 { a >> (16 - precision) } else { (a << (precision - 8)) | (a >> (16 - precision)) }) as u16
+    };
+    let get = |br: &mut Bits, n: u32| -> i32 {
+        let v = br.show(n) as i32;
+        br.pos += n as usize;
+        v
+    };
+    let count = out.len();
+    let mut idx = 0usize;
+    let mut alpha = mask;
+    while idx < count {
+        loop {
+            let val = if br.bit() == 1 {
+                get(&mut br, num_bits)
+            } else {
+                let v = get(&mut br, if num_bits == 16 { 7 } else { 4 });
+                let m = (v + 2) >> 1;
+                if v & 1 == 1 { -m } else { m }
+            };
+            alpha = (alpha + val) & mask;
+            out[idx] = store(alpha);
+            idx += 1;
+            if idx >= count || br.left() <= 0 || br.bit() == 0 {
+                break;
+            }
+        }
+        if idx >= count {
+            break;
+        }
+        let mut run = get(&mut br, 4);
+        if run == 0 {
+            run = get(&mut br, 11);
+        }
+        let run = (run as usize).min(count - idx);
+        out[idx..idx + run].fill(store(alpha));
+        idx += run;
+    }
+}
+
 fn decode_coeffs(d: &[u8], blocks: &mut [i16]) -> Result<()> {
     let mut br = Bits { d, pos: 0 };
     decode_dcs(&mut br, blocks)?;
@@ -191,6 +238,8 @@ struct FrameHeader {
     width: usize,
     height: usize,
     c444: bool,
+    /// 0 for no alpha plane, 1 for an 8-bit one, 2 for a 16-bit one.
+    alpha: u8,
     /// Bytes of header, before the picture.
     size: usize,
     luma: [u8; 64],
@@ -232,7 +281,7 @@ impl FrameHeader {
             [4; 64]
         };
         let chroma = if flags & 1 != 0 { matrix(f, at)? } else { luma };
-        Ok(Self { width, height, c444: f[12] & 0xC0 == 0xC0, size, luma, chroma })
+        Ok(Self { width, height, c444: f[12] & 0xC0 == 0xC0, alpha: f[17] & 0xF, size, luma, chroma })
     }
 }
 
@@ -255,7 +304,7 @@ fn put_blocks(blocks: &mut [i16], offs: &[(usize, usize)], qm: &[i16; 64], twelv
     }
 }
 
-fn decode_slice(d: &[u8], h: &FrameHeader, (x, y, n): (usize, usize, usize), planes: &mut [Vec<u16>; 3], stride: [usize; 3]) -> Result<()> {
+fn decode_slice(d: &[u8], h: &FrameHeader, (x, y, n): (usize, usize, usize), planes: &mut [Vec<u16>; 4], stride: [usize; 4]) -> Result<()> {
     let hdr = (d[0] >> 3) as usize;
     if hdr < 6 || hdr > d.len() {
         return Err(bad("the slice header is truncated"));
@@ -272,7 +321,7 @@ fn decode_slice(d: &[u8], h: &FrameHeader, (x, y, n): (usize, usize, usize), pla
     let body = &d[hdr..];
     let (yb, rest) = body.split_at(ys);
     let (ub, rest) = rest.split_at(us);
-    let vb = &rest[..vs];
+    let (vb, ab) = rest.split_at(vs);
     let (ql, qc) = (scaled(&h.luma, q), scaled(&h.chroma, q));
     let mut blocks = vec![0i16; n * 4 * 64];
     decode_coeffs(yb, &mut blocks)?;
@@ -285,6 +334,15 @@ fn decode_slice(d: &[u8], h: &FrameHeader, (x, y, n): (usize, usize, usize), pla
         }
         put_blocks(&mut blocks, block_offsets(p, h.c444), &qc, h.c444, &mut planes[p], stride[p], (x, y), mb_width(p, h.c444));
     }
+    if h.alpha != 0 && !ab.is_empty() {
+        // the alpha plane is full size, `n` macroblocks of 16 by 16 samples, coded in raster order
+        let mut a = vec![0u16; n * 16 * 16];
+        unpack_alpha(ab, &mut a, if h.alpha == 2 { 16 } else { 8 }, if h.c444 { 12 } else { 10 });
+        for row in 0..16 {
+            let at = (y * 16 + row) * stride[3] + x * 16;
+            planes[3][at..at + n * 16].copy_from_slice(&a[row * n * 16..(row + 1) * n * 16]);
+        }
+    }
     Ok(())
 }
 
@@ -296,8 +354,8 @@ pub fn decode_frame(d: &[u8], pts: i64) -> Result<VideoFrame> {
     let f = &d[8..];
     let h = FrameHeader::parse(f)?;
     let (mbw, mbh) = (h.width.div_ceil(16), h.height.div_ceil(16));
-    let stride: [usize; 3] = std::array::from_fn(|p| mbw * mb_width(p, h.c444));
-    let mut planes: [Vec<u16>; 3] = std::array::from_fn(|p| vec![0u16; stride[p] * mbh * 16]);
+    let stride: [usize; 4] = std::array::from_fn(|p| mbw * mb_width(if p == 3 { 0 } else { p }, h.c444));
+    let mut planes: [Vec<u16>; 4] = std::array::from_fn(|p| vec![0u16; if p == 3 && h.alpha == 0 { 0 } else { stride[p] * mbh * 16 }]);
     let pic = &f[h.size..];
     if pic.len() < 8 || (pic[0] >> 3) < 8 || (pic[0] >> 3) as usize > pic.len() {
         return Err(bad("the picture header is truncated"));
@@ -322,7 +380,12 @@ pub fn decode_frame(d: &[u8], pts: i64) -> Result<VideoFrame> {
         decode_slice(data, &h, s, &mut planes, stride)?;
         at += len;
     }
-    let pix_fmt = if h.c444 { PixelFormat::Yuv444p12 } else { PixelFormat::Yuv422p10 };
+    let pix_fmt = match (h.c444, h.alpha != 0) {
+        (true, false) => PixelFormat::Yuv444p12,
+        (false, false) => PixelFormat::Yuv422p10,
+        (true, true) => PixelFormat::Yuva444p12,
+        (false, true) => PixelFormat::Yuva422p10,
+    };
     let out = pix_fmt
         .planes(h.width, h.height)
         .iter()

@@ -2,7 +2,7 @@
 //! with. Every command returns the player's status afterwards, so one call both acts and shows
 //! the effect.
 
-use crate::{base64, rgb_frame_with, to_png, tone_map_peak, Player, SeekMode, State, Transfer};
+use crate::{base64, png_frame_with, tone_map_peak, Player, SeekMode, State, Transfer};
 use ironav_core::{ColorInfo, HdrMetadata};
 use ironav_core::{Error, ErrorCode, Result};
 use serde_json::{json, Value};
@@ -101,8 +101,7 @@ impl Player {
             return Err(Error::new(ErrorCode::InvalidArgument, "this file has no video to take a picture of"));
         }
         let f = self.frame().ok_or_else(|| Error::new(ErrorCode::NotFound, "no picture is available yet").hint("wait for the state to leave \"buffering\""))?;
-        let (w, h, rgb) = rgb_frame_with(&f.frame, f.color, f.hdr, max_w, max_h);
-        Ok((w, h, to_png(w, h, &rgb)?))
+        png_frame_with(&f.frame, f.color, f.hdr, max_w, max_h)
     }
 
     /// Run one command, `{"cmd": "seek", "to": 12.5}`. Returns the resulting status, plus any

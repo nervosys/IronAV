@@ -10,7 +10,7 @@ use eframe::egui::{self, Color32, RichText};
 use ironav_core::Error;
 use ironav_engine::desktop::{Link, CONNECTION_ENV};
 use ironav_formats::FORMATS;
-use ironav_player::{rgb_frame_with, to_png, AudioMode, OpenOptions, Player, SeekMode, State, TimedFrame};
+use ironav_player::{png_frame_with, rgb_frame_with, to_png, AudioMode, OpenOptions, Player, SeekMode, State, TimedFrame};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
@@ -234,8 +234,7 @@ impl PlayerApp {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
                 let name = format!("{stem}-{}s.png", frame.time as u64);
                 let target = path.with_file_name(name);
-                let (w, h, rgb) = rgb_frame_with(&frame.frame, frame.color, frame.hdr, None, None);
-                std::fs::write(&target, to_png(w, h, &rgb)?)?;
+                std::fs::write(&target, png_frame_with(&frame.frame, frame.color, frame.hdr, None, None)?.2)?;
                 Ok(format!("Saved {}", target.display()))
             })();
             let _ = send.send(saved);

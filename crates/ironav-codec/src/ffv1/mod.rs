@@ -9,7 +9,9 @@
 //!
 //! Colour: YUV 4:2:0, 4:2:2, 4:4:0 and 4:4:4 at 8, 10 and 12 bits, grey at 8 bits, and RGB at 8 bits
 //! (the reversible colour transform), all with or without an alpha plane. The alpha plane is
-//! decoded, to keep the entropy coder in step, and dropped: IronAV has no pixel format with alpha.
+//! delivered: `Rgba` for RGB and the `Yuva...` formats for YUV (4:2:0 at 8 and 10 bits, 4:2:2 and 4:4:4
+//! at 8, 10 and 12 bits, as FFmpeg has them); alpha with grey, with 4:4:0 and with 4:2:0 at 12 bits, which
+//! no pixel format here holds, is decoded to keep the entropy coder in step and dropped.
 //! RGB comes out as `Rgb24`.
 //!
 //! Not decoded: version 2 (experimental) and 4, grey and RGB above 8 bits, other bit depths (9, 14,
@@ -364,14 +366,15 @@ impl Config {
                     (h, v) => return Err(unsupported(format!("chroma subsampled by {h} and {v} bits"))),
                 };
                 let depth = if bps <= 8 { 8 } else { bps as u8 };
-                base.with_depth(depth).ok_or_else(|| unsupported(format!("YUV at {bps} bits")))
+                let base = base.with_depth(depth).ok_or_else(|| unsupported(format!("YUV at {bps} bits")))?;
+                Ok(if self.transparency { base.with_alpha().unwrap_or(base) } else { base })
             }
             1 => {
                 if self.hshift != 0 || self.vshift != 0 {
                     return Err(bad("chroma subsampling in the RGB colorspace"));
                 }
                 if bps <= 8 {
-                    Ok(PixelFormat::Rgb24)
+                    Ok(if self.transparency { PixelFormat::Rgba } else { PixelFormat::Rgb24 })
                 } else {
                     Err(unsupported(format!("RGB at {bps} bits")))
                 }
@@ -560,7 +563,8 @@ struct SliceOut {
     y: usize,
     w: usize,
     h: usize,
-    /// One plane each of Y, Cb, Cr (or grey, or R, G, B), each `plane_w * plane_h` samples; alpha is dropped.
+    /// One plane each of Y, Cb, Cr (or grey, or R, G, B), each `plane_w * plane_h` samples, then the alpha
+    /// plane if the picture format has one.
     planes: Vec<Vec<u16>>,
 }
 
@@ -741,6 +745,9 @@ impl SliceDec<'_, '_> {
                 out[0][y * w + x] = r as u16 & 0xFF;
                 out[1][y * w + x] = g as u16 & 0xFF;
                 out[2][y * w + x] = b as u16 & 0xFF;
+                if planes == 4 {
+                    out[3][y * w + x] = rows[3][1][3 + x] as u16 & 0xFF;
+                }
             }
         }
         Ok(())
@@ -866,9 +873,12 @@ fn decode_slice(cfg: &Config, key: bool, width: usize, height: usize, mut job: J
         if cfg.transparency {
             let mut a = vec![0u16; w * h];
             dec.plane(w, h, 2, bits, &mut a)?;
+            if cfg.pixel_format().is_ok_and(PixelFormat::has_alpha) {
+                out.push(a);
+            }
         }
     } else {
-        out = vec![vec![0u16; w * h]; 3];
+        out = vec![vec![0u16; w * h]; 3 + cfg.transparency as usize];
         dec.rgb(w, h, &mut out)?;
     }
     Ok(SliceOut { x, y, w, h, planes: out })
@@ -1116,21 +1126,26 @@ impl Ffv1Decoder {
             if o.x + o.w > width || o.y + o.h > height {
                 return Err(bad("a slice lies outside the picture (2)"));
             }
-            if fmt == PixelFormat::Rgb24 {
+            if matches!(fmt, PixelFormat::Rgb24 | PixelFormat::Rgba) {
                 let (r, g, b) = (&o.planes[0], &o.planes[1], &o.planes[2]);
+                let bpp = if fmt == PixelFormat::Rgba { 4 } else { 3 };
                 for yy in 0..o.h {
-                    let row = ((o.y + yy) * width + o.x) * 3;
+                    let row = ((o.y + yy) * width + o.x) * bpp;
                     for xx in 0..o.w {
                         let i = yy * o.w + xx;
-                        planes[0][row + xx * 3] = r[i] as u8;
-                        planes[0][row + xx * 3 + 1] = g[i] as u8;
-                        planes[0][row + xx * 3 + 2] = b[i] as u8;
+                        planes[0][row + xx * bpp] = r[i] as u8;
+                        planes[0][row + xx * bpp + 1] = g[i] as u8;
+                        planes[0][row + xx * bpp + 2] = b[i] as u8;
+                        if bpp == 4 {
+                            planes[0][row + xx * bpp + 3] = o.planes[3][i] as u8;
+                        }
                     }
                 }
                 continue;
             }
             for (pi, src) in o.planes.iter().enumerate() {
-                let (sw, sh, px, py) = if pi == 0 {
+                // the luma and the alpha plane are full size
+                let (sw, sh, px, py) = if pi == 0 || pi == 3 {
                     (o.w, o.h, o.x, o.y)
                 } else {
                     (ceil_shift(o.w, hs), ceil_shift(o.h, vs), o.x >> hs, o.y >> vs)

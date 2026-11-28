@@ -291,6 +291,23 @@ pub fn plan(job: &Job) -> Result<Plan> {
             }
         }
 
+        // no encoder writes alpha: a re-encoded picture that has it is converted to the same format
+        // without it first (the decoders give alpha since the alpha formats were added, and the
+        // encoders take the formats they took before)
+        if media == MediaType::Video && (to != s.codec || !chain.is_empty()) {
+            if let StreamParams::Video { pix_fmt, .. } = &params {
+                if pix_fmt.has_alpha() {
+                    let opaque = pix_fmt.without_alpha();
+                    let mut args = serde_json::Map::new();
+                    args.insert("pix_fmt".into(), opaque.name().into());
+                    let call = FilterCall { name: "format".into(), args };
+                    warnings.push(format!("{at}: the alpha of the {} pictures is dropped, as {} is written without alpha", pix_fmt.name(), to.name()));
+                    params = build_filter(&call.name, &call.args)?.output_params(&params);
+                    chain.push(call);
+                }
+            }
+        }
+
         // ProRes is written as 10-bit 4:2:2, or as 4:4:4 (10 or 12 bit, kept as they are) for the 4444
         // profiles; other pictures are converted to the one the profile takes first
         if media == MediaType::Video && to == CodecId::ProRes {

@@ -19,6 +19,10 @@ pub fn rgb_frame(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> (u32
 /// depth, from the peak the HDR metadata gives (1000 nits without it). With `None`, or SDR
 /// limited-range info, the result is exactly [`rgb_frame`]'s.
 pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
+    if v.pix_fmt.has_alpha() {
+        // the picture shown is the colour alone
+        return rgb_frame_with(&without_alpha(v), info, hdr, max_w, max_h);
+    }
     let mut src: Cow<VideoFrame> = Cow::Borrowed(v);
     if let Some((w, h)) = fit(v.width, v.height, max_w, max_h) {
         let mut scaled = resize_frame(v, w, h);
@@ -157,6 +161,9 @@ fn convert_8bit(src: &VideoFrame, k: &Fixed, out: &mut [u8]) {
 /// fast path is tested against and as the baseline `bench_decode` times; not for use in a player.
 #[doc(hidden)]
 pub fn rgb_frame_reference(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
+    if v.pix_fmt.has_alpha() {
+        return rgb_frame_reference(&without_alpha(v), max_w, max_h);
+    }
     let mut scaled;
     let mut src = v;
     if let Some((w, h)) = fit(v.width, v.height, max_w, max_h) {
@@ -220,6 +227,53 @@ fn fit(w: u32, h: u32, max_w: Option<u32>, max_h: Option<u32>) -> Option<(u32, u
         return None;
     }
     Some((((w as f64 * s).round() as u32).max(2) & !1, ((h as f64 * s).round() as u32).max(2) & !1))
+}
+
+/// `v` without its alpha: the colour planes of a `Yuva...` frame, or the RGB of an `Rgba` one.
+fn without_alpha(v: &VideoFrame) -> VideoFrame {
+    ironav_codec::convert_pixel_format(v.clone(), v.pix_fmt.without_alpha(), ironav_codec::Matrix::Bt709)
+}
+
+/// A PNG of `v` fitted into `max_w` x `max_h`: RGBA when the picture has an alpha channel (the
+/// colour as [`rgb_frame_with`] shows it, the alpha as stored), RGB otherwise. Returns
+/// `(width, height, png)`.
+pub fn png_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>, max_w: Option<u32>, max_h: Option<u32>) -> Result<(u32, u32, Vec<u8>)> {
+    if !v.pix_fmt.has_alpha() {
+        let (w, h, rgb) = rgb_frame_with(v, info, hdr, max_w, max_h);
+        return Ok((w, h, to_png(w, h, &rgb)?));
+    }
+    // scale first, so the colour and the alpha come from the same pixels
+    let scaled = match fit(v.width, v.height, max_w, max_h) {
+        Some((w, h)) => resize_frame(v, w, h),
+        None => v.clone(),
+    };
+    let rgba = ironav_codec::convert_pixel_format(scaled.clone(), PixelFormat::Rgba, ironav_codec::Matrix::Bt709);
+    let (w, h, mut px) = rgb_frame_with(&scaled, info, hdr, None, None);
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for ((o, c), a) in out.as_chunks_mut::<4>().0.iter_mut().zip(px.as_chunks_mut::<3>().0.iter()).zip(rgba.planes[0].as_chunks::<4>().0) {
+        o[..3].copy_from_slice(c);
+        o[3] = a[3];
+    }
+    Ok((w, h, to_png_rgba(w, h, &out)?))
+}
+
+/// [`png_frame_with`] without colour information.
+pub fn png_frame(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> Result<(u32, u32, Vec<u8>)> {
+    png_frame_with(v, None, None, max_w, max_h)
+}
+
+/// A PNG of straight (not premultiplied) RGBA pixels.
+pub fn to_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let fail = |e: png::EncodingError| Error::new(ErrorCode::Internal, format!("png encoding failed: {e}"));
+    let mut enc = png::Encoder::new(&mut buf, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut w = enc.write_header().map_err(fail)?;
+    w.write_image_data(rgba).map_err(fail)?;
+    w.finish().map_err(fail)?;
+    Ok(buf)
 }
 
 pub fn to_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>> {

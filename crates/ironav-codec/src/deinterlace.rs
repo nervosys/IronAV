@@ -186,8 +186,8 @@ pub fn deinterlace_frame(frame: &VideoFrame, order: FieldOrder) -> Result<VideoF
 }
 
 fn validate(f: &VideoFrame) -> Result<()> {
-    if f.pix_fmt == PixelFormat::Rgb24 {
-        return Err(Error::invalid_arg("deinterlace takes planar YUV or gray, not rgb24")
+    if matches!(f.pix_fmt, PixelFormat::Rgb24 | PixelFormat::Rgba) {
+        return Err(Error::invalid_arg("deinterlace takes planar YUV or gray, not rgb")
             .hint("put `format:pix_fmt=yuv420p` before it")
             .alternatives(["yuv420p", "yuv422p", "yuv444p", "gray8"]));
     }

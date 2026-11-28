@@ -82,10 +82,33 @@ pub enum PixelFormat {
     /// 4:4:0 with 12-bit samples stored as little-endian 16-bit words.
     #[cfg_attr(feature = "serde", serde(rename = "yuv440p12le"))]
     Yuv440p12,
+    /// 4:2:0 with 8-bit samples and a full-resolution 8-bit alpha plane (FFmpeg's `yuva420p`).
+    Yuva420p,
+    /// 4:2:2 with 8-bit samples and an alpha plane.
+    Yuva422p,
+    /// 4:4:4 with 8-bit samples and an alpha plane.
+    Yuva444p,
+    /// 4:2:0 with 10-bit samples and a 10-bit alpha plane, little-endian 16-bit words.
+    #[cfg_attr(feature = "serde", serde(rename = "yuva420p10le"))]
+    Yuva420p10,
+    /// 4:2:2 with 10-bit samples and a 10-bit alpha plane.
+    #[cfg_attr(feature = "serde", serde(rename = "yuva422p10le"))]
+    Yuva422p10,
+    /// 4:4:4 with 10-bit samples and a 10-bit alpha plane.
+    #[cfg_attr(feature = "serde", serde(rename = "yuva444p10le"))]
+    Yuva444p10,
+    /// 4:2:2 with 12-bit samples and a 12-bit alpha plane.
+    #[cfg_attr(feature = "serde", serde(rename = "yuva422p12le"))]
+    Yuva422p12,
+    /// 4:4:4 with 12-bit samples and a 12-bit alpha plane.
+    #[cfg_attr(feature = "serde", serde(rename = "yuva444p12le"))]
+    Yuva444p12,
+    /// Packed 8-bit R, G, B, A (FFmpeg's `rgba`); the alpha is straight, not premultiplied.
+    Rgba,
 }
 
 impl PixelFormat {
-    pub const ALL: [PixelFormat; 14] = [
+    pub const ALL: [PixelFormat; 23] = [
         Self::Gray8,
         Self::Yuv420p,
         Self::Yuv422p,
@@ -100,6 +123,15 @@ impl PixelFormat {
         Self::Yuv440p,
         Self::Yuv440p10,
         Self::Yuv440p12,
+        Self::Yuva420p,
+        Self::Yuva422p,
+        Self::Yuva444p,
+        Self::Yuva420p10,
+        Self::Yuva422p10,
+        Self::Yuva444p10,
+        Self::Yuva422p12,
+        Self::Yuva444p12,
+        Self::Rgba,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -117,25 +149,75 @@ impl PixelFormat {
             Self::Yuv440p => "yuv440p",
             Self::Yuv440p10 => "yuv440p10le",
             Self::Yuv440p12 => "yuv440p12le",
+            Self::Yuva420p => "yuva420p",
+            Self::Yuva422p => "yuva422p",
+            Self::Yuva444p => "yuva444p",
+            Self::Yuva420p10 => "yuva420p10le",
+            Self::Yuva422p10 => "yuva422p10le",
+            Self::Yuva444p10 => "yuva444p10le",
+            Self::Yuva422p12 => "yuva422p12le",
+            Self::Yuva444p12 => "yuva444p12le",
+            Self::Rgba => "rgba",
         }
+    }
+    /// True if the format carries an alpha channel (the last plane of the `Yuva...` formats, or the
+    /// fourth byte of `Rgba`).
+    pub fn has_alpha(self) -> bool {
+        matches!(self, Self::Yuva420p | Self::Yuva422p | Self::Yuva444p | Self::Yuva420p10 | Self::Yuva422p10 | Self::Yuva444p10 | Self::Yuva422p12 | Self::Yuva444p12 | Self::Rgba)
+    }
+    /// The same picture without its alpha: `Yuva420p` is `Yuv420p`, `Rgba` is `Rgb24`; formats
+    /// without alpha are returned unchanged.
+    pub fn without_alpha(self) -> PixelFormat {
+        match self {
+            Self::Yuva420p => Self::Yuv420p,
+            Self::Yuva422p => Self::Yuv422p,
+            Self::Yuva444p => Self::Yuv444p,
+            Self::Yuva420p10 => Self::Yuv420p10,
+            Self::Yuva422p10 => Self::Yuv422p10,
+            Self::Yuva444p10 => Self::Yuv444p10,
+            Self::Yuva422p12 => Self::Yuv422p12,
+            Self::Yuva444p12 => Self::Yuv444p12,
+            Self::Rgba => Self::Rgb24,
+            other => other,
+        }
+    }
+    /// The same picture with an alpha channel, if there is such a format (`Yuv420p12` and
+    /// `Yuv440p` at any depth have none).
+    pub fn with_alpha(self) -> Option<PixelFormat> {
+        Some(match self {
+            Self::Yuv420p => Self::Yuva420p,
+            Self::Yuv422p => Self::Yuva422p,
+            Self::Yuv444p => Self::Yuva444p,
+            Self::Yuv420p10 => Self::Yuva420p10,
+            Self::Yuv422p10 => Self::Yuva422p10,
+            Self::Yuv444p10 => Self::Yuva444p10,
+            Self::Yuv422p12 => Self::Yuva422p12,
+            Self::Yuv444p12 => Self::Yuva444p12,
+            Self::Rgb24 => Self::Rgba,
+            other if other.has_alpha() => other,
+            _ => return None,
+        })
     }
     /// Bits per sample.
     pub fn bit_depth(self) -> u8 {
         match self {
-            Self::Yuv420p10 | Self::Yuv422p10 | Self::Yuv444p10 | Self::Yuv440p10 => 10,
-            Self::Yuv420p12 | Self::Yuv422p12 | Self::Yuv444p12 | Self::Yuv440p12 => 12,
+            Self::Yuv420p10 | Self::Yuv422p10 | Self::Yuv444p10 | Self::Yuv440p10 | Self::Yuva420p10 | Self::Yuva422p10 | Self::Yuva444p10 => 10,
+            Self::Yuv420p12 | Self::Yuv422p12 | Self::Yuv444p12 | Self::Yuv440p12 | Self::Yuva422p12 | Self::Yuva444p12 => 12,
             _ => 8,
         }
     }
-    /// The format with the same layout at `depth` bits (8, 10 or 12), if there is one.
+    /// The format with the same layout at `depth` bits (8, 10 or 12), if there is one; alpha stays.
     pub fn with_depth(self, depth: u8) -> Option<PixelFormat> {
         use PixelFormat::*;
+        if self.has_alpha() {
+            return if self == Rgba { (depth == 8).then_some(self) } else { self.without_alpha().with_depth(depth)?.with_alpha() };
+        }
         let layout = match self {
             Yuv420p | Yuv420p10 | Yuv420p12 => 0,
             Yuv422p | Yuv422p10 | Yuv422p12 => 1,
             Yuv444p | Yuv444p10 | Yuv444p12 => 2,
             Yuv440p | Yuv440p10 | Yuv440p12 => 3,
-            Gray8 | Rgb24 => return (depth == 8).then_some(self),
+            _ => return (depth == 8).then_some(self),
         };
         let row = match depth {
             8 => [Yuv420p, Yuv422p, Yuv444p, Yuv440p],
@@ -163,6 +245,13 @@ impl PixelFormat {
             Self::Yuv440p => vec![(w, h, 1), (w, ch, 1), (w, ch, 1)],
             Self::Yuv440p10 => vec![(w, h, 2), (w, ch, 2), (w, ch, 2)],
             Self::Yuv440p12 => vec![(w, h, 2), (w, ch, 2), (w, ch, 2)],
+            Self::Rgba => vec![(w, h, 4)],
+            alpha => {
+                // the alpha plane is always full size, with the samples of the colour planes
+                let mut p = alpha.without_alpha().planes(w, h);
+                p.push((w, h, p[0].2));
+                p
+            }
         }
     }
     pub fn frame_bytes(self, w: usize, h: usize) -> usize {

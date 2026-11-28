@@ -992,8 +992,7 @@ fn grab_frames(open: Opener, t: f64, t_end: f64, n: usize, max_side: u32, png: b
         let target = t + (k as f64 + 0.5) * (t_end - t) / n as f64;
         let Some((at, pic)) = picture_at(open, &info, target, hwaccel, ctx)? else { continue };
         let (w, h, bytes) = if png {
-            let (w, h, rgb) = ironav_player::rgb_frame(&pic, Some(max_side), Some(max_side));
-            (w, h, ironav_player::to_png(w, h, &rgb)?)
+            ironav_player::png_frame(&pic, Some(max_side), Some(max_side))?
         } else {
             jpeg_of(&pic, max_side)?
         };
