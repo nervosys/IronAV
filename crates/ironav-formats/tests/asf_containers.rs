@@ -3,7 +3,7 @@
 //! metadata, a WMV2 or MS MPEG-4 video stream listed as unsupported beside playable audio, and damaged
 //! files (never a panic). Skipped without `ffmpeg` on PATH (ffprobe is needed for the packet check).
 
-use ironav_core::{CodecId, Demuxer, ErrorCode, Frame, Packet};
+use ironav_core::{CodecId, Demuxer, ErrorCode, Frame, Packet, StreamParams};
 use ironav_formats::asf;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -118,16 +118,35 @@ fn seeking_with_and_without_the_simple_index() {
     let audio_bytes = std::fs::read(&audio).unwrap();
     for (label, data) in [("by bisection (audio only)", audio_bytes), ("with the index", bytes), ("without the index", plain)] {
         let all = read_all(&mut asf::open(Cursor::new(data.clone())).unwrap());
+        let probe = asf::open(Cursor::new(data.clone())).unwrap();
+        let video: Vec<usize> = probe.streams().iter().filter(|s| matches!(s.params, StreamParams::Video { .. })).map(|s| s.index).collect();
         for t in [0.0, 0.5, 1.5, 2.9] {
             let mut d = asf::open(Cursor::new(data.clone())).unwrap();
             // read a little first, so the seek has to move back and forth
             d.read_packet().unwrap();
             let landed = d.seek(t).unwrap();
-            assert!(landed <= t + 1e-9 && t - landed < 0.3, "{label}: seek to {t} landed on {landed}");
             let rest = read_all(&mut d);
-            let first = all.iter().position(|p| p.pts as f64 / 1000.0 >= landed - 1e-9).unwrap();
-            assert_eq!(rest.len(), all.len() - first, "{label}: seek to {t}");
-            assert!(rest.iter().zip(&all[first..]).all(|(a, b)| a.pts == b.pts && a.data == b.data), "{label}: seek to {t}");
+            if video.is_empty() {
+                assert!(landed <= t + 1e-9 && t - landed < 0.3, "{label}: seek to {t} landed on {landed}");
+                let first = all.iter().position(|p| p.pts as f64 / 1000.0 >= landed - 1e-9).unwrap();
+                assert_eq!(rest.len(), all.len() - first, "{label}: seek to {t}");
+                assert!(rest.iter().zip(&all[first..]).all(|(a, b)| a.pts == b.pts && a.data == b.data), "{label}: seek to {t}");
+            } else {
+                // the video lands on its last key frame at or before the time, and goes on from it;
+                // the audio starts at its last object at or before that
+                let keys: Vec<i64> = all.iter().filter(|p| video.contains(&p.stream) && ironav_formats::is_keyframe(probe.streams()[p.stream].codec, &p.data) == Some(true)).map(|p| p.pts).collect();
+                let wanted = keys.iter().copied().filter(|&k| k as f64 <= t * 1000.0).max().unwrap_or(keys[0]);
+                assert!((landed * 1000.0).round() as i64 == wanted, "{label}: seek to {t} landed on {landed}");
+                for s in 0..probe.streams().len() {
+                    let mine: Vec<&Packet> = all.iter().filter(|p| p.stream == s).collect();
+                    let got: Vec<&Packet> = rest.iter().filter(|p| p.stream == s).collect();
+                    let from = if video.contains(&s) { mine.iter().position(|p| p.pts >= wanted).unwrap() } else { mine.iter().rposition(|p| p.pts <= wanted).unwrap_or(0) };
+                    assert_eq!(got.len(), mine.len() - from, "{label}: seek to {t}, stream {s} ({:?}), landed {landed}, from {from}, got pts {:?}, mine pts {:?}", probe.streams()[s].codec, got.iter().take(3).map(|p| p.pts).collect::<Vec<_>>(), mine.iter().take(3).map(|p| p.pts).collect::<Vec<_>>());
+                    assert!(got.iter().zip(&mine[from..]).all(|(a, b)| a.pts == b.pts && a.data == b.data), "{label}: seek to {t}, stream {s}");
+                }
+                let first_video = rest.iter().find(|p| video.contains(&p.stream)).unwrap();
+                assert_eq!(ironav_formats::is_keyframe(probe.streams()[first_video.stream].codec, &first_video.data), Some(true), "{label}: seek to {t}");
+            }
             eprintln!("{label}: seek to {t:.1} s landed on {landed:.3} s");
         }
     }
@@ -150,12 +169,12 @@ fn metadata_is_read_cleaned() {
 }
 
 #[test]
-fn video_streams_are_listed_as_unsupported_and_the_audio_plays() {
+fn video_streams_without_a_decoder_are_listed_as_unsupported_and_the_audio_plays() {
     if !have("ffmpeg") {
         return;
     }
     let dir = scratch("video");
-    for (vcodec, name) in [("wmv2", "WMV2"), ("msmpeg4", "MPEG-4 version 3")] {
+    for (vcodec, name) in [("mjpeg", "Motion JPEG"), ("mpeg4", "MPEG-4 Part 2")] {
         let file = dir.join(format!("{vcodec}.wmv"));
         let args = ["-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=2", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=2", "-c:v", vcodec, "-c:a", "wmav2", "-b:a", "64k", "-shortest", file.to_str().unwrap()];
         if run("ffmpeg", &args).is_none() {

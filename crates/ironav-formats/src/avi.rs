@@ -378,7 +378,7 @@ fn video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
         b"H263" | b"U263" | b"S263" => CodecId::H263,
         b"FLV1" => CodecId::Flv1,
         b"MJPG" | b"AVRN" | b"LJPG" => CodecId::Mjpeg,
-        f => return crate::lossless::codec_for_fourcc(f),
+        f => return crate::msvideo::codec_for_fourcc(f).or_else(|| crate::lossless::codec_for_fourcc(f)),
     })
 }
 
@@ -544,6 +544,10 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                             let comp: [u8; 4] = s.format[16..20].try_into().unwrap();
                             let up = (if comp == [0; 4] { s.handler } else { comp }).map(|b| b.to_ascii_uppercase());
                             extradata = crate::lossless::codec_data(codec, up, s.format.get(40..).unwrap_or(&[]));
+                        }
+                        c if crate::msvideo::is_msvideo(c) => {
+                            // WMV2's header fields follow the 40 byte bitmap header
+                            extradata = s.format.get(40..).unwrap_or(&[]).to_vec();
                         }
                         _ => {}
                     }

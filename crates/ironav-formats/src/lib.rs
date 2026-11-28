@@ -34,6 +34,7 @@ pub mod tta;
 pub mod wv;
 mod jpeg;
 mod lossless;
+mod msvideo;
 mod keyframe;
 pub use keyframe::is_keyframe;
 mod y4m;
@@ -130,20 +131,20 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "mkv",
         extensions: &["mkv", "mka"],
-        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), TTA (`A_TTA1`, read), G.711 and IMA, Microsoft and Yamaha ADPCM (`A_MS/ACM`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead",
+        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), MS-MPEG4 v2 and v3, WMV1 and WMV2 video (`V_MS/VFW/FOURCC`, `V_MPEG4/MS/V3`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), TTA (`A_TTA1`, read), G.711 and IMA, Microsoft and Yamaha ADPCM (`A_MS/ACM`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead",
         media: MediaType::Video,
         demux: true,
         mux: true,
-        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Vp8, CodecId::Vp9, CodecId::Av1, CodecId::Mjpeg, CodecId::Mpeg4, CodecId::Mpeg2Video, CodecId::Aac, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Eac3, CodecId::Dts, CodecId::TrueHd, CodecId::Mlp, CodecId::Opus, CodecId::Vorbis, CodecId::Flac, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le],
+        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Vp8, CodecId::Vp9, CodecId::Av1, CodecId::Mjpeg, CodecId::Mpeg4, CodecId::Mpeg2Video, CodecId::MsMpeg4V2, CodecId::MsMpeg4V3, CodecId::Wmv1, CodecId::Wmv2, CodecId::Aac, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Eac3, CodecId::Dts, CodecId::TrueHd, CodecId::Mlp, CodecId::Opus, CodecId::Vorbis, CodecId::Flac, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le],
     },
     FormatSpec {
         name: "avi",
         extensions: &["avi", "divx"],
-        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), H.264 or Motion-JPEG video and PCM, A-law, u-law, IMA, Microsoft and Yamaha ADPCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
+        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), MS-MPEG4 (MP43, DIV3 and the other version 3 FourCCs; MP42, DIV2), WMV1, WMV2, H.264 or Motion-JPEG video and PCM, A-law, u-law, IMA, Microsoft and Yamaha ADPCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::Mpeg4, CodecId::H263, CodecId::Flv1, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::AdpcmImaWav, CodecId::AdpcmMs, CodecId::AdpcmYamaha, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
+        codecs: &[CodecId::Mpeg4, CodecId::H263, CodecId::Flv1, CodecId::MsMpeg4V2, CodecId::MsMpeg4V3, CodecId::Wmv1, CodecId::Wmv2, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::AdpcmImaWav, CodecId::AdpcmMs, CodecId::AdpcmYamaha, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
     },
     FormatSpec {
         name: "srt",
@@ -319,11 +320,11 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "asf",
         extensions: &["asf", "wma", "wmv"],
-        description: "ASF (Windows Media): WMA 1 and 2 audio (format tags 0x160 and 0x161) from the header's WAVEFORMATEX, with objects put together from fragments across data packets, compressed payloads and audio spread descrambling; times in milliseconds less the preroll; seeks by the Simple Index when there is one, else by bisecting the packets' send times; video (WMV1, WMV2, WMV3, VC-1, MS MPEG-4), WMA Pro, WMA Lossless and WMA Voice streams are reported as unsupported, not played; read only",
-        media: MediaType::Audio,
+        description: "ASF (Windows Media): WMA 1 and 2 audio (format tags 0x160 and 0x161) from the header's WAVEFORMATEX, MS-MPEG4 v2 and v3, WMV1 and WMV2 video (the BITMAPINFOHEADER's extra bytes as extradata; seeks land on a video key frame), with objects put together from fragments across data packets, compressed payloads and audio spread descrambling; times in milliseconds less the preroll; seeks by the Simple Index when there is one, else by bisecting the packets' send times; other video (WMV3, VC-1, MS-MPEG4 v1), WMA Pro, WMA Lossless and WMA Voice streams are reported as unsupported, not played; read only",
+        media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::WmaV1, CodecId::WmaV2],
+        codecs: &[CodecId::MsMpeg4V2, CodecId::MsMpeg4V3, CodecId::Wmv1, CodecId::Wmv2, CodecId::WmaV1, CodecId::WmaV2],
     },
     FormatSpec {
         name: "wavpack",

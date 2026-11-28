@@ -6,7 +6,7 @@ A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so 
 > **Status: foundation (v0.1.10).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
 > and both GUIs are working and tested. Containers: **WAV, FLAC, Y4M, MP4, QuickTime MOV (read and write), Matroska/WebM (read and write), Ogg, ADTS, MP3, JPEG and MPEG transport streams (read and write); AVI (read, with OpenDML), FLV, AIFF and AIFF-C, CAF and IVF (read), MPEG program streams (`.mpg`, `.vob`, read) and raw MPEG-1/2 video (`.m2v`, read; MPEG-2 also written); subtitles as streams (`.srt`, `.vtt`, `.ass`/`.ssa` files and Matroska text tracks, read; Blu-ray PGS in `.sup` files and Matroska, and DVD VobSub in Matroska and in MPEG program streams, read as bitmap subtitle streams); `probe` also lists the entries of M3U and PLS playlists and the chapters and attachments of Matroska files; raw H.264 and HEVC (Annex B: read and written as files, and read as live sources).**
 > Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, WavPack (lossless; hybrid files give their lossy part), TTA (lossless), G.711 (A-law and mu-law) and ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash and Yamaha) are decoded only.
-> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark, and for the lossless FFV1, HuffYUV, FFVHuff and Ut Video; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
+> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark, Microsoft MPEG-4 v2 and v3, WMV1 and WMV2, and for the lossless FFV1, HuffYUV, FFVHuff and Ut Video; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
 > NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable) and decode H.264, HEVC and AV1 (NVDEC).
 > AV1 is decoded on NVIDIA GPUs (NVDEC) or in software (key, intra-only and inter frames, superres included). VP9 and AV1 copy between WebM, Matroska and MP4.
 > Live sources: **files as they grow, pipes, TCP, UDP, SRT (with encryption), RTSP/RTSPS, HLS over HTTP(S), WebRTC ingest (WHIP, over TLS with `whips://`), YouTube, cameras and microphones (Media Foundation, Video4Linux2, AVFoundation), and screens (DXGI Desktop Duplication, X11, CoreGraphics).**
@@ -1253,6 +1253,32 @@ custom and odd sizes, `-q:v` 1 to 31, intra-only and long GOPs, `-flags +mv4`, G
 `-structured_slices`) are byte-identical in 3GP, AVI, QuickTime, Matroska and FLV. The tests are `crates/ironav-codec/src/h263/tests.rs` and
 `crates/ironav-formats/tests/h263_ffmpeg.rs`, which skips without `ffmpeg`.
 
+## Microsoft MPEG-4, WMV1 and WMV2
+
+Microsoft MPEG-4 versions 2 and 3 (DivX ;-) 3 and `MP43`), WMV1 (Windows Media Video 7) and WMV2 (Windows Media Video 8) are decoded in software as the
+`msmpeg4v2`, `msmpeg4v3`, `wmv1` and `wmv2` codecs, by `ironav_codec::msmpeg4::MsMpeg4Decoder` (`ironav-codec/src/msmpeg4`, a translation of FFmpeg's
+`msmpeg4dec.c`, `msmpeg4.c`, `wmv2dec.c`, `wmv2dsp.c`, `msmpeg4_vc1_data.c` and the matching parts of `simple_idct.c`; the code tables are generated from
+FFmpeg's sources by `tools/gen_msmpeg4_tables.py`; cargo feature `msmpeg4`, on the MPEG-4 decoder's IDCT, motion compensation and scans). Decoded: the picture
+headers of all four (version 2 and 3 carry their frame rate and bit rate in an extension header after an intra picture, WMV1 in the header, WMV2 in the
+stream's extradata), the Microsoft run-level, motion vector, macroblock and DC tables with their escape codes, intra DC and AC prediction, slices, WMV1's
+inter-intra prediction and per-macroblock run-level tables, and WMV2's skip maps, per-macroblock run-level tables, own IDCT, mspel half-sample filters,
+adaptive block transforms (8x4 and 4x8) and loop filter. Not decoded, and refused as errors: version 1 (`MPG4`, `MP41`, `DIV1`: FFmpeg has no encoder for
+it, so no stream was available to check) and WMV2 J pictures (IntraX8). A WMV2 picture whose skip map skips every macroblock is dropped, as FFmpeg does.
+Pictures come out as `Yuv420p` at once (no reordering). They are not encoded.
+
+They are read from AVI (the `MP42`, `DIV2`, `MP43`, `DIV3`, `DIV4`, `DIV5`, `DIV6`, `AP41`, `COL1`, `3IVD`, `MPG3`, `WMV1` and `WMV2` FOURCCs), Matroska
+(`V_MS/VFW/FOURCC` with one of those FOURCCs, and `V_MPEG4/MS/V3`) and ASF (`.asf`, `.wmv`: the Stream Properties' picture size and BITMAPINFOHEADER, whose
+extra bytes are WMV2's extradata; a media object arrives in fragments across data packets and is put together before it is decoded; times are the
+object's presentation time less the preroll, as for audio). A seek in an ASF file with video lands on the last video key frame at or before the time (found
+from the picture headers, reading back through earlier packets when need be). Key frames are found from the picture headers.
+
+Measured against `ffmpeg -flags +bitexact -idct simple -f rawvideo`: 45 clips made with FFmpeg's `msmpeg4`, `msmpeg4v2`, `wmv1` and `wmv2` encoders (QCIF to CIF,
+odd and tiny sizes, `-q:v` 1 to 31, intra-only and long GOPs, bit rates that switch WMV1's per-macroblock tables and inter-intra prediction on and off,
+WMV2 with `-flags +loop`) are byte-identical in AVI, a subset in Matroska and ASF, and in ASF with WMA audio alongside. FFmpeg's encoders never write
+WMV2's mspel, adaptive block transforms or J pictures, and its own decoder cannot read the slices its `-ps` option writes for these codecs, so those paths are
+translated from the decoder and covered by unit tests, not by sample streams. The tests are `crates/ironav-codec/src/msmpeg4/tests.rs` and
+`crates/ironav-formats/tests/msmpeg4_ffmpeg.rs`, which skips without `ffmpeg` (with these encoders).
+
 ## Lossless video: FFV1, HuffYUV, FFVHuff and Ut Video
 
 Four lossless video codecs are decoded in software, as `ffv1`, `huffyuv`, `ffvhuff` and `utvideo` (`ironav_codec::ffv1::Ffv1Decoder`,
@@ -1654,7 +1680,7 @@ Stream Properties, Header Extension, Stream Bitrate Properties, Codec List, and 
 parsed with their error correction, padding, single and multiple payloads, compressed payloads and replicated data; media objects are reassembled
 across fragments and packets, and audio spread streams are descrambled. Times are milliseconds less the preroll. Seeking uses the Simple Index
 when the file has one (FFmpeg's muxer writes one only with video), else a bisection of the packets by send time, and lands on the last object at or
-before the time. Video (WMV1, WMV2, WMV3, VC-1, MS MPEG-4), WMA Pro, WMA Lossless and WMA Voice streams are not decoded: they are listed by
+before the time. Video is read for MS-MPEG4 v2 and v3, WMV1 and WMV2 (see "Microsoft MPEG-4, WMV1 and WMV2"; other video, such as WMV3 and VC-1, is not decoded). WMA Pro, WMA Lossless and WMA Voice streams are not decoded: they are listed by
 `unsupported_streams` (named by FourCC or format tag), and a file with nothing playable is refused with an error naming them. DRM-protected files
 are not handled. Damaged headers, packets, sizes and fragments are errors, not panics.
 

@@ -13,7 +13,7 @@ const ROW_SHIFT: u32 = 11;
 const COL_SHIFT: u32 = 20;
 
 /// The row transform of one row of `block` (raster order, 8 coefficients per row), in place.
-fn row(b: &mut [i16]) {
+pub(crate) fn row(b: &mut [i16]) {
     if b[1..8].iter().all(|&v| v == 0) {
         let dc = (b[0] as i32 * 8) as i16;
         b[..8].fill(dc);
@@ -47,7 +47,7 @@ fn row(b: &mut [i16]) {
 }
 
 /// The column transform of column `c` of `block`, returning the 8 unshifted-out values.
-fn col(block: &[i16], c: usize) -> [i32; 8] {
+pub(crate) fn col(block: &[i16], c: usize) -> [i32; 8] {
     let k: [i32; 8] = std::array::from_fn(|i| block[i * 8 + c] as i32);
     let mut a0 = W4.wrapping_mul(k[0].wrapping_add((1 << (COL_SHIFT - 1)) / W4));
     let mut a1 = a0;

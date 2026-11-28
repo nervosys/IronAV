@@ -939,7 +939,7 @@ fn track_video_codec(t: &MkTrack) -> Option<CodecId> {
         return match t.private.get(16..20)?.to_ascii_uppercase().as_slice() {
             b"H263" | b"U263" | b"S263" => Some(CodecId::H263),
             b"FLV1" => Some(CodecId::Flv1),
-            _ => None,
+            f => crate::msvideo::codec_for_fourcc(f.try_into().ok()?),
         };
     }
     video_codec(&t.codec)
@@ -955,6 +955,7 @@ fn video_codec(id: &str) -> Option<CodecId> {
         "V_THEORA" => CodecId::Theora,
         "V_FFV1" => CodecId::Ffv1,
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => CodecId::Mpeg4,
+        "V_MPEG4/MS/V3" => CodecId::MsMpeg4V3,
         "V_MJPEG" => CodecId::Mjpeg,
         "V_MPEG2" => CodecId::Mpeg2Video,
         "V_MPEG1" => CodecId::Mpeg1Video,
@@ -1104,6 +1105,11 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
             CodecId::Vp9 => {
                 let (bits, chroma) = vp9.unwrap_or((8, 1));
                 Config { prefix: Vec::new(), nal_length: 0, bits, chroma }
+            }
+            c if crate::msvideo::is_msvideo(c) => {
+                // WMV2's header fields follow the 40 byte bitmap header
+                extradata = t.private.get(40..).unwrap_or(&[]).to_vec();
+                Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }
             }
             CodecId::Mpeg4 | CodecId::Mpeg2Video | CodecId::Mpeg1Video => {
                 extradata = t.private.clone();

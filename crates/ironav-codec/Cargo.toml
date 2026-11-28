@@ -26,7 +26,7 @@ workspace = true
 # example); those are enabled with it.
 [features]
 default = [
-    "aac", "ac3", "adpcm", "alac", "av1", "dts", "flac", "h264", "hevc", "jpeg", "mlp", "h263", "mp3", "mpeg2", "mpeg4", "opus", "prores", "tta", "wavpack", "wma",
+    "aac", "ac3", "adpcm", "alac", "av1", "dts", "flac", "h264", "hevc", "jpeg", "mlp", "h263", "msmpeg4", "mp3", "mpeg2", "mpeg4", "opus", "prores", "tta", "wavpack", "wma",
     "ffv1", "huffyuv", "utvideo", "theora", "vorbis", "vp8", "vp9", "voice", "resample", "filters", "order", "serde",
 ]
 # One feature per codec module (the decoder and, where there is one, the encoder).
@@ -41,6 +41,8 @@ flac = []
 h264 = []
 # Needs MPEG-4's bit reader, IDCT, motion compensation and tables.
 h263 = ["mpeg4"]
+# Needs MPEG-4's bit reader, IDCT, motion compensation and tables.
+msmpeg4 = ["mpeg4"]
 # Needs H.264's bit reader, CABAC and tables.
 hevc = ["h264"]
 jpeg = []

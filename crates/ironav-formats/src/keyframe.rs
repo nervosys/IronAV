@@ -47,6 +47,8 @@ pub fn is_keyframe(codec: CodecId, data: &[u8]) -> Option<bool> {
         CodecId::Mpeg4 => data.windows(5).find(|w| w[..4] == [0, 0, 1, 0xB6]).map(|w| w[4] >> 6 == 0),
         CodecId::H263 => ironav_codec::h263::is_key_frame(data),
         CodecId::Flv1 => ironav_codec::h263::flv_is_key_frame(data),
+        CodecId::MsMpeg4V2 | CodecId::MsMpeg4V3 | CodecId::Wmv1 => ironav_codec::msmpeg4::is_key_frame(data, false),
+        CodecId::Wmv2 => ironav_codec::msmpeg4::is_key_frame(data, true),
         // the first picture header: a 10-bit temporal reference, then the 3-bit picture coding type
         CodecId::Mpeg2Video | CodecId::Mpeg1Video => data.windows(6).find(|w| w[..4] == [0, 0, 1, 0]).map(|w| w[5] >> 3 & 7 == 1),
         // FFV1 says in its first range coded bit; HuffYUV, FFVHuff and Ut Video have no other kind of frame

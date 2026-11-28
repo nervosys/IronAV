@@ -224,6 +224,11 @@ codecs! {
     Mpeg4 => "mpeg4", Video;
     H263 => "h263", Video;
     Flv1 => "flv1", Video;
+    MsMpeg4V1 => "msmpeg4v1", Video;
+    MsMpeg4V2 => "msmpeg4v2", Video;
+    MsMpeg4V3 => "msmpeg4v3", Video;
+    Wmv1 => "wmv1", Video;
+    Wmv2 => "wmv2", Video;
     Mpeg2Video => "mpeg2video", Video;
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;
