@@ -19,6 +19,9 @@
 //! | TrueHD, MLP | `mlp::MlpDecoder` (lossless) | none | none |
 //! | WMA 1, WMA 2 | `wma::WmaDecoder` | none | none |
 //! | WavPack | `wavpack::WavPackDecoder` (lossless; the lossy part of hybrid) | none | none |
+//! | TTA | `tta::TtaDecoder` (lossless) | none | none |
+//! | ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash, Yamaha) | `adpcm::AdpcmDecoder` | none | none |
+//! | G.711 (A-law, mu-law) | `g711::G711Decoder` | none | none |
 //! | ALAC | `alac::AlacDecoder` | `alac::AlacEncoder` | `encoders::AlacEncoder` |
 //! | AV1 | `av1::Av1Decoder` | `av1::Av1Encoder` | `encoders::Av1Encoder` |
 //! | FLAC | `flac::FlacDecoder` | `flac::FlacEncoder` | `encoders::FlacEncoder` |
@@ -57,6 +60,12 @@ pub mod mlp;
 pub mod wma;
 #[cfg(feature = "wavpack")]
 pub mod wavpack;
+#[cfg(feature = "tta")]
+pub mod tta;
+#[cfg(feature = "adpcm")]
+pub mod adpcm;
+#[cfg(feature = "adpcm")]
+pub mod g711;
 #[cfg(feature = "h264")]
 pub mod change;
 #[cfg(feature = "flac")]
@@ -223,6 +232,18 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "wavpack")]
             if c == CodecId::WavPack {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-wavpack" });
+            }
+            #[cfg(feature = "tta")]
+            if c == CodecId::Tta {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-tta" });
+            }
+            #[cfg(feature = "adpcm")]
+            if matches!(c, CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmImaQt | CodecId::AdpcmSwf | CodecId::AdpcmYamaha) {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-adpcm" });
+            }
+            #[cfg(feature = "adpcm")]
+            if matches!(c, CodecId::PcmAlaw | CodecId::PcmMulaw) {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-g711" });
             }
             #[cfg(feature = "alac")]
             if c == CodecId::Alac {
@@ -480,6 +501,12 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::WmaV1 | CodecId::WmaV2 => Ok(Box::new(wma::WmaDecoder::new(s)?)),
         #[cfg(feature = "wavpack")]
         CodecId::WavPack => Ok(Box::new(wavpack::WavPackDecoder::new(s)?)),
+        #[cfg(feature = "tta")]
+        CodecId::Tta => Ok(Box::new(tta::TtaDecoder::new(s)?)),
+        #[cfg(feature = "adpcm")]
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmImaQt | CodecId::AdpcmSwf | CodecId::AdpcmYamaha => Ok(Box::new(adpcm::AdpcmDecoder::new(s)?)),
+        #[cfg(feature = "adpcm")]
+        CodecId::PcmAlaw | CodecId::PcmMulaw => Ok(Box::new(g711::G711Decoder::new(s)?)),
         #[cfg(feature = "alac")]
         CodecId::Alac => Ok(Box::new(alac::AlacDecoder::new(&s.extradata, &s.params)?)),
         #[cfg(feature = "opus")]

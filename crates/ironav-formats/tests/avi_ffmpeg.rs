@@ -133,7 +133,7 @@ fn unsupported_codecs_are_reported() {
         return;
     }
     let dir = scratch();
-    let f = make(&dir, "a.avi", &["-c:v", "mjpeg", "-c:a", "adpcm_ms"]).expect("ffmpeg writes the file");
+    let f = make(&dir, "a.avi", &["-c:v", "mjpeg", "-c:a", "adpcm_g722"]).expect("ffmpeg writes the file");
     let d = open_demuxer(&f).unwrap();
     assert_eq!(d.streams().len(), 1);
     assert_eq!(d.unsupported_streams().len(), 1, "{:?}", d.unsupported_streams());

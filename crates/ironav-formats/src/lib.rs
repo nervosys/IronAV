@@ -28,7 +28,9 @@ pub use oggwrite::OggStreamWriter;
 pub mod renditions;
 pub mod rtp;
 pub mod ts;
+mod blocks;
 mod wav;
+pub mod tta;
 pub mod wv;
 mod jpeg;
 mod keyframe;
@@ -73,7 +75,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "wav",
         extensions: &["wav", "wave"],
-        description: "RIFF/WAVE uncompressed PCM audio; read only: DTS (format tag 0x2001, or 16-bit stereo PCM holding DTS, as DTS CDs are ripped), whose core is decoded",
+        description: "RIFF/WAVE uncompressed PCM audio; read only: A-law and mu-law (format tags 6 and 7), IMA ADPCM (tag 0x11, 2 to 5 bits a sample), Microsoft ADPCM (tag 2, with the coefficient table of the header) and Yamaha ADPCM (tag 0x20), decoded to 16-bit samples with the block alignment as the packet unit, and DTS (format tag 0x2001, or 16-bit stereo PCM holding DTS, as DTS CDs are ripped), whose core is decoded",
         media: MediaType::Audio,
         demux: true,
         mux: true,
@@ -127,7 +129,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "mkv",
         extensions: &["mkv", "mka"],
-        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead",
+        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), TTA (`A_TTA1`, read), G.711 and IMA, Microsoft and Yamaha ADPCM (`A_MS/ACM`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead",
         media: MediaType::Video,
         demux: true,
         mux: true,
@@ -136,11 +138,11 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "avi",
         extensions: &["avi", "divx"],
-        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), H.264 or Motion-JPEG video and PCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
+        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), H.264 or Motion-JPEG video and PCM, A-law, u-law, IMA, Microsoft and Yamaha ADPCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::Mpeg4, CodecId::H263, CodecId::Flv1, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
+        codecs: &[CodecId::Mpeg4, CodecId::H263, CodecId::Flv1, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::AdpcmImaWav, CodecId::AdpcmMs, CodecId::AdpcmYamaha, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
     },
     FormatSpec {
         name: "srt",
@@ -307,11 +309,11 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "flv",
         extensions: &["flv"],
-        description: "Flash Video: read with Sorenson Spark (codec id 2), H.264 (codec id 7), HEVC (codec id 12 and enhanced FLV `hvc1`) or AV1 (enhanced FLV `av01`) video and AAC, MP3 or PCM audio, with times in milliseconds; seeks to key frames through an index built in one pass over the tags; streams of other codecs (screen video, VP6, ADPCM, Nellymoser, Speex, A-law, u-law) are reported as unsupported, not played; read only",
+        description: "Flash Video: read with Sorenson Spark (codec id 2), H.264 (codec id 7), HEVC (codec id 12 and enhanced FLV `hvc1`) or AV1 (enhanced FLV `av01`) video and AAC, MP3 or PCM audio, with times in milliseconds; seeks to key frames through an index built in one pass over the tags; Flash ADPCM (sound format 1), A-law (7) and u-law (8) audio are read too (G.711 at 8 kHz); streams of other codecs (screen video, VP6, Nellymoser, Speex) are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Av1, CodecId::Flv1, CodecId::Aac, CodecId::Mp3, CodecId::PcmU8, CodecId::PcmS16Le],
+        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Av1, CodecId::Flv1, CodecId::Aac, CodecId::Mp3, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::AdpcmSwf, CodecId::PcmAlaw, CodecId::PcmMulaw],
     },
     FormatSpec {
         name: "asf",
@@ -332,22 +334,31 @@ pub static FORMATS: &[FormatSpec] = &[
         codecs: &[CodecId::WavPack],
     },
     FormatSpec {
-        name: "aiff",
-        extensions: &["aiff", "aif", "aifc"],
-        description: "AIFF and AIFF-C: big-endian integer PCM of 8 to 32 bits, and AIFF-C `NONE`, `sowt` (little-endian), `fl32` and `fl64` (float), read as little-endian PCM; other AIFF-C compressions are refused by name; seeks to the sample; read only",
+        name: "tta",
+        extensions: &["tta"],
+        description: "TTA (The True Audio): lossless 8, 16 and 24-bit audio, mono to 16 channels, a frame (a second of samples) a packet through the seek table, so it seeks by frame; an ID3v2 tag in front is skipped; password-protected files and 32-bit samples are refused; read only (Matroska `A_TTA1` is read too)",
         media: MediaType::Audio,
         demux: true,
         mux: false,
-        codecs: &[CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le],
+        codecs: &[CodecId::Tta],
+    },
+    FormatSpec {
+        name: "aiff",
+        extensions: &["aiff", "aif", "aifc"],
+        description: "AIFF and AIFF-C: big-endian integer PCM of 8 to 32 bits, and AIFF-C `NONE`, `sowt` (little-endian), `fl32` and `fl64` (float), read as little-endian PCM, `alaw` and `ulaw` (G.711) and `ima4` (IMA ADPCM in blocks of 64 frames); other AIFF-C compressions are refused by name; seeks to the sample or block; read only",
+        media: MediaType::Audio,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::AdpcmImaQt],
     },
     FormatSpec {
         name: "caf",
         extensions: &["caf"],
-        description: "Core Audio Format: linear PCM (8 to 32-bit integer, 32 and 64-bit float, either byte order), ALAC and AAC with their magic cookies and packet tables (priming and remainder frames); other formats are refused by name; seeks by packet; read only",
+        description: "Core Audio Format: linear PCM (8 to 32-bit integer, 32 and 64-bit float, either byte order), A-law and u-law (`alaw`, `ulaw`), IMA ADPCM (`ima4`), ALAC and AAC with their magic cookies and packet tables (priming and remainder frames); other formats are refused by name; seeks by packet; read only",
         media: MediaType::Audio,
         demux: true,
         mux: false,
-        codecs: &[CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::Alac, CodecId::Aac],
+        codecs: &[CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::AdpcmImaQt, CodecId::Alac, CodecId::Aac],
     },
     FormatSpec {
         name: "ivf",
@@ -418,6 +429,8 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(asf::open(f)?))
     } else if wv::looks_like_wv(magic) {
         Ok(Box::new(wv::open(f)?))
+    } else if tta::looks_like_tta(magic) || behind_id3.as_ref().is_some_and(|b| b.starts_with(b"TTA1")) {
+        Ok(Box::new(tta::open(f)?))
     } else if flv::looks_like_flv(magic) {
         Ok(Box::new(flv::open(f)?))
     } else if ivf::looks_like_ivf(magic) {

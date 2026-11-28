@@ -4,8 +4,10 @@
 //!
 //! Read: 8, 16, 24 and 32-bit integer PCM (other widths are left-justified in their bytes, as the
 //! format stores them), and AIFF-C `NONE`, `twos`, `in24`, `in32`, `raw ` (8-bit unsigned), `sowt`
-//! (little-endian) and `fl32` and `fl64` (float). Any other AIFF-C compression (u-law, A-law, IMA4,
-//! MACE and so on) is refused by name. The sample rate is read from its 80-bit extended form.
+//! (little-endian) and `fl32` and `fl64` (float), `alaw` and `ulaw` (G.711, a byte a sample) and `ima4`
+//! (IMA ADPCM in QuickTime blocks of 34 bytes a channel, 64 frames, read a block at a time). Any other
+//! AIFF-C compression (MACE and so on) is refused by name. The sample rate is read from its 80-bit
+//! extended form.
 //!
 //! The reader also serves CAF's linear PCM (`RawPcmDemuxer`).
 //!
@@ -138,7 +140,7 @@ pub(crate) fn fourcc_text(f: &[u8]) -> String {
 }
 
 fn unsupported(msg: String) -> Error {
-    Error::new(ErrorCode::UnsupportedCodec, msg).hint("AIFF files with integer PCM (8 to 32 bits), or AIFF-C NONE, sowt, fl32 and fl64, are read")
+    Error::new(ErrorCode::UnsupportedCodec, msg).hint("AIFF files with integer PCM (8 to 32 bits), or AIFF-C NONE, sowt, fl32, fl64, alaw, ulaw and ima4, are read")
 }
 
 /// Opens an AIFF or AIFF-C file.
@@ -202,8 +204,14 @@ pub fn open<R: Read + Seek + Send + 'static>(mut r: R) -> Result<Box<dyn Demuxer
     if bits == 0 || bits > 64 {
         return Err(Error::invalid_input("AIFF: the sample size is zero or implausible"));
     }
+    if &kind == b"ima4" {
+        let block = 34 * channels as u64;
+        return Ok(Box::new(crate::blocks::BlockDemuxer::new("aiff", r, start, len, CodecId::AdpcmImaQt, rate.round() as u32, channels, Vec::new(), block, 64)?));
+    }
     // (codec, bytes per sample, big-endian)
     let (codec, width, big) = match &kind {
+        b"alaw" | b"ALAW" => (CodecId::PcmAlaw, 1, false),
+        b"ulaw" | b"ULAW" => (CodecId::PcmMulaw, 1, false),
         b"fl32" | b"FL32" => (CodecId::PcmF32Le, 4, true),
         b"fl64" | b"FL64" => (CodecId::PcmF64Le, 8, true),
         b"NONE" | b"twos" | b"in24" | b"in32" | b"sowt" | b"raw " => {
@@ -225,7 +233,7 @@ pub fn open<R: Read + Seek + Send + 'static>(mut r: R) -> Result<Box<dyn Demuxer
     // the COMM chunk's frame count may be 0 for a streamed file, or larger than the sound data
     let have = len / (width as u64 * channels as u64);
     let frames = if frames == 0 { have } else { have.min(frames as u64) };
-    let layout = PcmLayout { codec, rate: rate.round() as u32, channels, width, big, signed8: &kind != b"raw " };
+    let layout = PcmLayout { codec, rate: rate.round() as u32, channels, width, big, signed8: &kind != b"raw " && !matches!(codec, CodecId::PcmAlaw | CodecId::PcmMulaw) };
     Ok(Box::new(RawPcmDemuxer::new("aiff", r, start, frames * width as u64 * channels as u64, &layout)?))
 }
 
@@ -300,9 +308,29 @@ mod tests {
 
     #[test]
     fn other_compressions_are_named_in_the_error() {
-        let e = open(Cursor::new(file(b"ulaw", 1, 16, 8000, &[0, 0]))).err().unwrap();
+        let e = open(Cursor::new(file(b"MAC3", 1, 16, 8000, &[0, 0]))).err().unwrap();
         assert_eq!(e.code, ErrorCode::UnsupportedCodec);
-        assert!(e.message.contains("ulaw"), "{}", e.message);
+        assert!(e.message.contains("MAC3"), "{}", e.message);
+    }
+
+    #[test]
+    fn g711_bytes_are_left_as_they_are() {
+        for (kind, codec) in [(b"alaw", CodecId::PcmAlaw), (b"ulaw", CodecId::PcmMulaw)] {
+            let mut d = open(Cursor::new(file(kind, 1, 8, 8000, &[0x00, 0x7F, 0x80, 0xFF]))).unwrap();
+            assert_eq!(d.streams()[0].codec, codec);
+            assert_eq!(d.read_packet().unwrap().unwrap().data, [0x00, 0x7F, 0x80, 0xFF], "8-bit bytes are not flipped");
+        }
+    }
+
+    #[test]
+    fn ima4_is_read_in_blocks_of_64_frames() {
+        let data = vec![0u8; 34 * 2 * 3 + 5];
+        let mut d = open(Cursor::new(file(b"ima4", 2, 16, 22050, &data))).unwrap();
+        let s = &d.streams()[0];
+        assert_eq!((s.codec, s.duration), (CodecId::AdpcmImaQt, Some(192)));
+        let p = d.read_packet().unwrap().unwrap();
+        assert_eq!((p.pts, p.duration, p.data.len()), (0, 192, 204));
+        assert!(d.read_packet().unwrap().is_none(), "the cut block is dropped");
     }
 
     #[test]

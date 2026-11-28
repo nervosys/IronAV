@@ -7,9 +7,11 @@
 //! audio is found through the packet table (variable packet sizes and frame counts, the priming
 //! and remainder frames), and goes to the MP4 reader's machinery (`Mp4Demuxer::from_parts`), which
 //! reads and seeks by packet. For AAC the priming frames become the stream's `lead_in` and the
-//! valid frame count its duration, so playback is gapless.
+//! valid frame count its duration, so playback is gapless. A-law and u-law (`alaw`, `ulaw`: a byte a
+//! sample) are read as PCM is, and IMA ADPCM (`ima4`: blocks of 34 bytes a channel, 64 frames) through
+//! the packet table.
 //!
-//! Not handled: other codecs (IMA4, u-law, A-law, FLAC, Opus, MP3 and so on are refused by name),
+//! Not handled: other codecs (FLAC, Opus, MP3 and so on are refused by name),
 //! the channel layout (`chan`), lpcm with non-byte-aligned samples, and edit counts.
 
 use crate::aiff::{fourcc_text, PcmLayout, RawPcmDemuxer};
@@ -39,7 +41,7 @@ fn bad(msg: impl std::fmt::Display) -> Error {
 }
 
 fn unsupported(msg: String) -> Error {
-    Error::new(ErrorCode::UnsupportedCodec, msg).hint("CAF files with linear PCM, ALAC or AAC are read")
+    Error::new(ErrorCode::UnsupportedCodec, msg).hint("CAF files with linear PCM, A-law, u-law, IMA4, ALAC or AAC are read")
 }
 
 fn be32(b: &[u8], at: usize) -> u32 {
@@ -202,6 +204,20 @@ pub fn open<R: Read + Seek + Send + 'static>(mut r: R) -> Result<Box<dyn Demuxer
             let layout = PcmLayout { codec, rate: d.rate, channels: d.channels as u16, width, big: d.flags & 2 == 0, signed8: true };
             Ok(Box::new(RawPcmDemuxer::new("caf", r, start, len, &layout)?))
         }
+        b"alaw" | b"ulaw" => {
+            let codec = if &d.format == b"alaw" { CodecId::PcmAlaw } else { CodecId::PcmMulaw };
+            if d.bytes_per_packet != d.channels || (d.frames_per_packet != 1 && d.frames_per_packet != 0) {
+                return Err(unsupported(format!("CAF: '{}' with {} bytes in a packet of {} frames", fourcc_text(&d.format), d.bytes_per_packet, d.frames_per_packet)));
+            }
+            let layout = PcmLayout { codec, rate: d.rate, channels: d.channels as u16, width: 1, big: false, signed8: false };
+            Ok(Box::new(RawPcmDemuxer::new("caf", r, start, len, &layout)?))
+        }
+        b"ima4" => {
+            if d.bytes_per_packet != 34 * d.channels || d.frames_per_packet != 64 {
+                return Err(unsupported(format!("CAF: 'ima4' with {} bytes in a packet of {} frames", d.bytes_per_packet, d.frames_per_packet)));
+            }
+            compressed(r, d, cookie, pakt, start, len)
+        }
         b"alac" | b"aac " => compressed(r, d, cookie, pakt, start, len),
         other => Err(unsupported(format!("CAF: the '{}' format is not supported", fourcc_text(other)))),
     }
@@ -210,7 +226,9 @@ pub fn open<R: Read + Seek + Send + 'static>(mut r: R) -> Result<Box<dyn Demuxer
 /// ALAC and AAC: packets found through the packet table (or the description, when packets are of one size).
 fn compressed<R: Read + Seek + Send + 'static>(r: R, d: Desc, cookie: Option<Vec<u8>>, pakt: Option<Vec<u8>>, start: u64, len: u64) -> Result<Box<dyn Demuxer>> {
     let alac = &d.format == b"alac";
-    let cookie = cookie.ok_or_else(|| bad("the file has no magic cookie (kuki chunk)"))?;
+    let ima4 = &d.format == b"ima4";
+    // IMA4 has no magic cookie
+    let cookie = if ima4 { Vec::new() } else { cookie.ok_or_else(|| bad("the file has no magic cookie (kuki chunk)"))? };
     let mut samples = Vec::new();
     let (mut priming, mut valid) = (0i64, None);
     let mut off = start;
@@ -238,6 +256,10 @@ fn compressed<R: Read + Seek + Send + 'static>(r: R, d: Desc, cookie: Option<Vec
                 return Err(bad("the packet table has a negative packet count"));
             }
             let mut at = 24;
+            if n == 0 && d.bytes_per_packet != 0 && d.frames_per_packet != 0 {
+                // packets of one size, whose count is the data's (FFmpeg writes the table with no entries)
+                while push(d.bytes_per_packet as u64, d.frames_per_packet as u64, &mut off, &mut dts) {}
+            }
             for _ in 0..n {
                 let size = if d.bytes_per_packet == 0 { vlq(p, &mut at) } else { Some(d.bytes_per_packet as u64) };
                 let frames = if d.frames_per_packet == 0 { vlq(p, &mut at) } else { Some(d.frames_per_packet as u64) };
@@ -260,7 +282,9 @@ fn compressed<R: Read + Seek + Send + 'static>(r: R, d: Desc, cookie: Option<Vec
     let (mut channels, mut rate) = (d.channels as u16, d.rate);
     let time_base = Rational::new(1, rate as i64);
     let mut bits = None;
-    let (codec, extradata) = if alac {
+    let (codec, extradata) = if ima4 {
+        (CodecId::AdpcmImaQt, Vec::new())
+    } else if alac {
         let cfg = alac_config(&cookie).ok_or_else(|| bad("the ALAC magic cookie is malformed"))?;
         bits = Some(cfg[5]);
         channels = cfg[9] as u16;
@@ -296,7 +320,7 @@ fn compressed<R: Read + Seek + Send + 'static>(r: R, d: Desc, cookie: Option<Vec
     }
     // AAC's priming frames are trimmed by the decoder, so its duration is what is kept; ALAC's are not
     let (lead_in, duration) = match valid {
-        Some(v) if !alac && v > 0 && priming >= 0 && priming + v <= total => (priming, v),
+        Some(v) if !alac && !ima4 && v > 0 && priming >= 0 && priming + v <= total => (priming, v),
         _ => (0, total),
     };
     let stream = StreamInfo { index: 0, codec, time_base, duration: Some(duration), bits, extradata, lead_in, params: StreamParams::Audio { sample_rate: rate, channels } };
@@ -362,6 +386,36 @@ mod tests {
         let mut d = open(Cursor::new(fl)).unwrap();
         assert_eq!(d.streams()[0].codec, CodecId::PcmF32Le);
         assert_eq!(d.read_packet().unwrap().unwrap().data, 0.5f32.to_le_bytes());
+    }
+
+    #[test]
+    fn g711_is_read_as_bytes() {
+        for (kind, codec) in [(b"alaw", CodecId::PcmAlaw), (b"ulaw", CodecId::PcmMulaw)] {
+            let f = file(&[desc(8000.0, kind, 0, 2, 1, 2, 8), data(&[1, 2, 3, 4])]);
+            let mut d = open(Cursor::new(f)).unwrap();
+            assert_eq!((d.streams()[0].codec, d.streams()[0].duration), (codec, Some(2)));
+            assert_eq!(d.read_packet().unwrap().unwrap().data, [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn ima4_packets_come_from_the_description_when_the_table_has_no_entries() {
+        // FFmpeg writes a packet table with a count of 0 and the valid frame count: 100 frames in 2 packets
+        let mut pakt = Vec::new();
+        pakt.extend(0i64.to_be_bytes());
+        pakt.extend(100i64.to_be_bytes());
+        pakt.extend(0i32.to_be_bytes());
+        pakt.extend(28i32.to_be_bytes());
+        let f = file(&[desc(22050.0, b"ima4", 0, 34, 64, 1, 4), data(&[0u8; 68]), chunk(b"pakt", &pakt)]);
+        let mut d = open(Cursor::new(f)).unwrap();
+        assert_eq!((d.streams()[0].codec, d.streams()[0].duration), (CodecId::AdpcmImaQt, Some(100)));
+        let a = d.read_packet().unwrap().unwrap();
+        let b = d.read_packet().unwrap().unwrap();
+        assert_eq!((a.duration, a.data.len(), b.duration, b.data.len()), (64, 34, 36, 34));
+        assert!(d.read_packet().unwrap().is_none());
+        // a block length that is not 34 bytes a channel is refused
+        let wrong = file(&[desc(22050.0, b"ima4", 0, 36, 64, 1, 4), data(&[0u8; 72])]);
+        assert_eq!(open(Cursor::new(wrong)).err().unwrap().code, ErrorCode::UnsupportedCodec);
     }
 
     #[test]

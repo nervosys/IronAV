@@ -5,7 +5,7 @@ A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so 
 
 > **Status: foundation (v0.1.10).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
 > and both GUIs are working and tested. Containers: **WAV, FLAC, Y4M, MP4, QuickTime MOV (read and write), Matroska/WebM (read and write), Ogg, ADTS, MP3, JPEG and MPEG transport streams (read and write); AVI (read, with OpenDML), FLV, AIFF and AIFF-C, CAF and IVF (read), MPEG program streams (`.mpg`, `.vob`, read) and raw MPEG-1/2 video (`.m2v`, read; MPEG-2 also written); subtitles as streams (`.srt`, `.vtt`, `.ass`/`.ssa` files and Matroska text tracks, read; Blu-ray PGS in `.sup` files and Matroska, and DVD VobSub in Matroska and in MPEG program streams, read as bitmap subtitle streams); `probe` also lists the entries of M3U and PLS playlists and the chapters and attachments of Matroska files; raw H.264 and HEVC (Annex B: read and written as files, and read as live sources).**
-> Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, and WavPack (lossless; hybrid files give their lossy part) are decoded only.
+> Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, WavPack (lossless; hybrid files give their lossy part), TTA (lossless), G.711 (A-law and mu-law) and ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash and Yamaha) are decoded only.
 > Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
 > NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable) and decode H.264, HEVC and AV1 (NVDEC).
 > AV1 is decoded on NVIDIA GPUs (NVDEC) or in software (key, intra-only and inter frames, superres included). VP9 and AV1 copy between WebM, Matroska and MP4.
@@ -1670,6 +1670,43 @@ of digital silence (the zero-run mode), full-scale squares and silence; with blo
 seconds of 4096-sample blocks (to the start, the middle, near the end and past the end) lands on a block and the packets after it equal a
 full read. The tests are `crates/ironav-codec/src/wavpack/tests.rs` (with small FFmpeg-made files in `crates/ironav-codec/tests/data`) and
 `crates/ironav-formats/tests/wavpack_ffmpeg.rs`, which skips without `ffmpeg` on the PATH.
+
+## G.711, ADPCM and TTA
+
+Three more audio families are decoded, all to 16-bit samples (24-bit TTA to 24-bit) in the f64 scale of the other lossless codecs here, so the
+integers come back exactly. They are translations of FFmpeg's decoders, and the tests compare them with FFmpeg's output sample for sample.
+
+**G.711** (`pcm_alaw`, `pcm_mulaw`, `g711::G711Decoder`): a byte a sample through the 256-entry tables of FFmpeg's `pcm.c`. Read from WAV (format
+tags 6 and 7), AVI, Matroska (`A_MS/ACM`), CAF (`alaw`, `ulaw`), AIFF-C (`alaw`, `ulaw`) and FLV (sound formats 7 and 8, 8 kHz). RTP's PCMU and PCMA
+were already turned into PCM by the depacketiser.
+
+**ADPCM** (`adpcm_ima_wav`, `adpcm_ms`, `adpcm_ima_qt`, `adpcm_swf`, `adpcm_yamaha`, `adpcm::AdpcmDecoder`): IMA ADPCM in WAV blocks (WAV tag 0x11, with
+2 to 5 bits a sample, the sub-blocks of 3 and 5-bit forms as FFmpeg reads them) and in QuickTime blocks (`ima4`: 34 bytes a channel for 64 frames, the
+predictor kept from block to block when the new header is close to it, as FFmpeg does), Microsoft ADPCM (tag 2, mono to 6 channels, with the
+coefficient pairs of the format's extension, or the standard seven when there are none), Flash ADPCM (a packet of bit-packed blocks of up to 4096
+frames) and Yamaha ADPCM (tag 0x20, nibbles with the state kept across packets). The block alignment of the WAVEFORMATEX is the packet unit
+(`adpcm::wave_extradata` makes the stream's extradata from it); a packet longer than a block is decoded a block at a time, and a last block that is cut
+short is decoded as far as it goes, or dropped when it has no room for its header, as FFmpeg's ADPCM parser and decoder do. Read from WAV, AVI and
+Matroska (`A_MS/ACM`), CAF and AIFF-C (`ima4`) and FLV (sound format 1); in WAV the packets are runs of whole blocks, their times follow from the frames
+a block holds, and a seek lands on a block. Where a Matroska block has discard padding, or a CAF packet table gives a valid frame count that ends inside
+the last packet, the last packet lasts only to there and the decoder cuts its output to its duration, as FFmpeg's does. MP4 and MOV `ima4`, `alaw` and
+`ulaw` entries are not read, and G.722 and G.726 are not decoded.
+
+**TTA** (`tta`, `tta::TtaDecoder`, the `tta` format): The True Audio, lossless, 8, 16 and 24-bit samples, 1 to 16 channels. Each frame (`256 * rate / 245`
+samples, the last one short) is decoded on its own: adaptive Rice codes, the 8-tap sign-LMS filter (wrapping 32-bit arithmetic as FFmpeg's C has it), the
+fixed first-order predictor and the channel decorrelation. The CRCs are not checked, as in FFmpeg. `.tta` files are read through the seek table (a packet a
+frame, with its sample position, so a seek lands on a frame; a frame cut by the end of the file is left out; an ID3v2 tag in front is skipped and the
+tags after the frames are ignored). Matroska `A_TTA1` tracks are read too; their header is made from the track and the segment's duration, as FFmpeg does,
+so the short last frame is found as FFmpeg finds it. Password-protected streams (format 2) and 32-bit samples are refused with an error that says so.
+
+Measured against `ffmpeg -f s16le` (and `s32le`, `u8`) on files made with FFmpeg's encoders when the tests run: 64 ADPCM and G.711 files (G.711 in WAV, AVI,
+Matroska, CAF, AIFF-C and FLV; IMA WAV, Microsoft and Yamaha ADPCM in WAV, AVI and Matroska, mono and stereo at 11.025 to 44.1 kHz and with block sizes of
+256, 512 and 2048 bytes; IMA QuickTime in CAF and AIFF-C; Flash ADPCM in FLV at 11.025, 22.05 and 44.1 kHz) and 46 TTA files (23 cases as `.tta` and Matroska:
+8, 16 and 24-bit, mono, stereo, 3 and 6 channels, 8 to 48 kHz, one frame to several, tones with noise, bursts, squares and silence) decode identically, with
+the same sample counts and times that follow them. Files cut in the middle of a block decode as FFmpeg decodes them, and seeking lands on a block or a
+frame with the packets after it equal to a full read. FFmpeg has no encoder for the 2, 3 and 5-bit IMA WAV forms, so those are covered by unit tests only.
+The tests are `crates/ironav-codec/src/{g711.rs,adpcm/tests.rs,tta/tests.rs}`, `crates/ironav-formats/tests/adpcm_ffmpeg.rs` and `tta_ffmpeg.rs`, which skip
+without `ffmpeg` on the PATH.
 
 ## FLV, AIFF, CAF and IVF
 

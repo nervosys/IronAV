@@ -976,9 +976,24 @@ fn audio_codec(id: &str) -> Option<CodecId> {
         "A_MLP" => CodecId::Mlp,
         "A_WAVPACK4" => CodecId::WavPack,
         "A_ALAC" => CodecId::Alac,
+        "A_TTA1" => CodecId::Tta,
         s if s == "A_AAC" || s.starts_with("A_AAC/") => CodecId::Aac,
         _ => return None,
     })
+}
+
+/// The codec and extradata of an `A_MS/ACM` track, whose CodecPrivate is a WAVEFORMATEX: G.711 (tags 6 and
+/// 7) and ADPCM (IMA 0x11, Microsoft 2, Yamaha 0x20). `None` for other tags, and for other CodecIDs.
+fn acm_format(id: &str, private: &[u8]) -> Option<(CodecId, Vec<u8>)> {
+    if id != "A_MS/ACM" {
+        return None;
+    }
+    let (tag, _, _, _, bits) = crate::wav::fmt_fields(private).ok()?;
+    match (tag, bits) {
+        (6, 8) => Some((CodecId::PcmAlaw, Vec::new())),
+        (7, 8) => Some((CodecId::PcmMulaw, Vec::new())),
+        _ => Some((crate::wav::adpcm_codec(tag)?, ironav_codec::adpcm::wave_extradata(private))),
+    }
 }
 
 /// The nominal frame rate closest to `fps` (to 0.02 %), or `fps` as a short fraction.
@@ -1053,7 +1068,7 @@ fn pcm_format(id: &str, bits: Option<u8>) -> Result<Option<MkPcm>> {
     Ok(Some(MkPcm { codec, width, big }))
 }
 
-fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples: &mut Vec<Sample>, vp9: Option<(u8, u8)>) -> Result<Option<TrackInfo>> {
+fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples: &mut Vec<Sample>, vp9: Option<(u8, u8)>, segment_ns: Option<f64>) -> Result<Option<TrackInfo>> {
     if t.kind == TRACK_SUBTITLE {
         return Ok(subtitle_codec(&t.codec).map(|codec| build_subtitle(t, codec, index, frames, scale, samples)));
     }
@@ -1063,7 +1078,8 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
         _ => return Ok(None),
     };
     let pcm = if video { None } else { pcm_format(&t.codec, t.bits)? };
-    let codec = if video { track_video_codec(t) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)) };
+    let acm = if video { None } else { acm_format(&t.codec, &t.private) };
+    let codec = if video { track_video_codec(t) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)).or(acm.as_ref().map(|a| a.0)) };
     // big-endian samples are turned little-endian by the reader, a sample at a time
     let swap = pcm.as_ref().map_or(0, |p| if p.big { p.width } else { 0 });
     let Some(codec) = codec else { return Ok(None) };
@@ -1142,11 +1158,38 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
         if let Some(p) = &pcm {
             bits = Some(p.width as u8 * 8);
         }
+        // TTA has no CodecPrivate: the header its decoder reads is made from the track's audio element and the
+        // segment's duration (the sample count, to the millisecond), as FFmpeg makes it; the ACM codecs' extradata
+        // comes from the WAVEFORMATEX
+        let g711 = matches!(codec, CodecId::PcmAlaw | CodecId::PcmMulaw);
+        let adpcm = ironav_codec::adpcm::is_adpcm(codec);
+        if codec == CodecId::Tta {
+            let samples_total = segment_ns.map_or(0, |ns| ((ns as i64).max(0) as i128 * rate as i128 + 500_000_000) / 1_000_000_000);
+            extradata = b"TTA1".to_vec();
+            extradata.extend(1u16.to_le_bytes());
+            extradata.extend(t.channels.to_le_bytes());
+            extradata.extend((t.bits.unwrap_or(0) as u16).to_le_bytes());
+            extradata.extend(rate.to_le_bytes());
+            extradata.extend(u32::try_from(samples_total).unwrap_or(0).to_le_bytes());
+            extradata.extend([0u8; 4]);
+            bits = None;
+        }
+        if let Some((_, ex)) = &acm {
+            extradata = ex.clone();
+            bits = None;
+        }
+        // the frames of a TTA stream are a second of samples, and the last holds the rest of the count
+        let tta = (codec == CodecId::Tta).then(|| ironav_codec::tta::Header::parse(&extradata).ok()).flatten();
+        let tta_last = tta.and_then(|h| {
+            let (fl, n) = (h.frame_len() as u64, frames.len() as u64);
+            let last = (h.samples as u64).checked_sub(n.checked_sub(1)? * fl)?;
+            (1..=fl).contains(&last).then_some(last as u32)
+        });
         // Opus always counts in 48 kHz samples, whatever rate the file says it came from.
         let opus = codec == CodecId::Opus;
         let rate = if opus { 48_000 } else { rate };
         // PCM blocks are whole sample frames of whatever length they hold, so each one's length comes from its size
-        let fixed = if pcm.is_some() { Some(0) } else { audio_frame_len(t, codec) };
+        let fixed = if pcm.is_some() || g711 || adpcm { Some(0) } else if let Some(h) = &tta { Some(h.frame_len()) } else { audio_frame_len(t, codec) };
         match fixed.filter(|_| rate > 0).or(if opus { Some(0) } else { None }) {
             Some(len) => {
                 time_base = Rational::new(1, rate as i64);
@@ -1164,7 +1207,7 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
                 }
                 let tolerance = rate as i64 / 500 + 1; // the file's ticks are coarser than a sample
                 let mut next: Option<i64> = None;
-                for f in frames {
+                for (fi, f) in frames.iter().enumerate() {
                     let len = if opus {
                         // a block's frames share one TOC byte, and so one length
                         let n = ironav_codec::opus::packet_samples(&f.head[..f.size.min(2) as usize]).unwrap_or(960);
@@ -1172,6 +1215,14 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
                         n.saturating_sub((f.discard as i128 * 48_000 / 1_000_000_000) as u32)
                     } else if let Some(p) = &pcm {
                         f.size / (p.width * t.channels.max(1) as usize) as u32
+                    } else if g711 {
+                        f.size / t.channels.max(1) as u32
+                    } else if adpcm {
+                        // the discard padding of the last block is not audio: the packet lasts to where it ends
+                        let discard = ((f.discard.max(0) as i128 * rate as i128 + 500_000_000) / 1_000_000_000) as u32;
+                        (ironav_codec::adpcm::frames_in(codec, t.channels, &extradata, f.size as usize) as u32).saturating_sub(discard)
+                    } else if fi + 1 == frames.len() {
+                        tta_last.unwrap_or(len)
                     } else {
                         len
                     };
@@ -1275,7 +1326,8 @@ fn build_tracks<R: Read + Seek>(scan: &mut Scan<R>, mk: &[MkTrack], vp9_hint: Op
                 }
             }
         }
-        let built = build_track(t, tracks.len(), &frames, scan.scale, &mut samples, vp9)?;
+        let segment_ns = scan.duration.map(|d| d * scan.scale as f64);
+        let built = build_track(t, tracks.len(), &frames, scan.scale, &mut samples, vp9, segment_ns)?;
         if built.is_none() {
             unsupported.push(describe_track(t));
         }

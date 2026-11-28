@@ -17,8 +17,9 @@
 //! discards. That one pass also does what the `keyframes` object of the metadata would, and is
 //! right for files whose metadata is missing or wrong (live recordings), so the object is not read.
 //!
-//! Streams of other codecs (screen video, VP6, ADPCM, Nellymoser, Speex, A-law and
-//! u-law, other enhanced FourCCs) are reported by `unsupported_streams`, not played. Not handled:
+//! Flash ADPCM (sound format 1), A-law (7) and u-law (8) audio are read too (the G.711 formats at
+//! 8 kHz, as FFmpeg does). Streams of other codecs (screen video, VP6, Nellymoser,
+//! Speex, other enhanced FourCCs) are reported by `unsupported_streams`, not played. Not handled:
 //! encrypted tags (skipped), a second sequence header after the first (a change of picture size
 //! mid-stream), multiple audio or video tracks of enhanced FLV, enhanced audio.
 
@@ -199,6 +200,9 @@ enum AudioKind {
     Aac,
     Mp3,
     Pcm,
+    Adpcm,
+    Alaw,
+    Ulaw,
 }
 
 /// What a tag's body is, after its codec header.
@@ -275,10 +279,10 @@ fn audio_head(b: &[u8]) -> std::result::Result<Option<(AudioKind, Body)>, String
         },
         2 | 14 => Some((AudioKind::Mp3, frame(1))),
         0 | 3 => Some((AudioKind::Pcm, frame(1))),
-        1 => return Err("audio: ADPCM (sound format 1)".into()),
+        1 => Some((AudioKind::Adpcm, frame(1))),
         4..=6 => return Err("audio: Nellymoser (sound format 4, 5 or 6)".into()),
-        7 => return Err("audio: A-law (sound format 7)".into()),
-        8 => return Err("audio: u-law (sound format 8)".into()),
+        7 => Some((AudioKind::Alaw, frame(1))),
+        8 => Some((AudioKind::Ulaw, frame(1))),
         9 => return Err("audio: enhanced FLV audio (sound format 9)".into()),
         11 => return Err("audio: Speex (sound format 11)".into()),
         n => return Err(format!("audio: sound format {n}")),
@@ -554,6 +558,10 @@ fn audio_track(kind: AudioKind, flags: u8, config: Option<&[u8]>, mp3: Option<He
             let h = mp3.ok_or("audio: MP3 with no readable frame header")?;
             (h.codec(), h.sample_rate, h.channels())
         }
+        AudioKind::Adpcm => (CodecId::AdpcmSwf, 44100u32 >> (3 - (flags >> 2 & 3)), 1 + (flags & 1) as u16),
+        // G.711 is always 8 kHz in FLV
+        AudioKind::Alaw => (CodecId::PcmAlaw, 8000, 1 + (flags & 1) as u16),
+        AudioKind::Ulaw => (CodecId::PcmMulaw, 8000, 1 + (flags & 1) as u16),
         AudioKind::Pcm => {
             let rate = 44100u32 >> (3 - (flags >> 2 & 3));
             let channels = 1 + (flags & 1) as u16;

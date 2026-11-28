@@ -248,10 +248,9 @@ fn aiff_stereo_24_bit_and_other_compressions() {
     assert_eq!(audio_params(&d.streams()[0]), (48000, 2));
     drop(d);
     check_audio_exact(&f, "aiff", CodecId::PcmS24Le);
-    // a-law is AIFF-C `alaw`: refused, naming it
+    // a-law is AIFF-C `alaw`: read as G.711
     if let Some(f) = make(&dir, "alaw.aifc", false, true, &["-c:a", "pcm_alaw"]) {
-        let e = open_demuxer(&f).err().expect("a-law is not read");
-        assert!(e.message.to_ascii_lowercase().contains("alaw"), "{}", e.message);
+        assert_eq!(open_demuxer(&f).unwrap().streams()[0].codec, CodecId::PcmAlaw);
     }
 }
 

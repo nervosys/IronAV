@@ -353,6 +353,11 @@ fn audio_codec(w: &WaveFormat) -> std::result::Result<CodecId, String> {
         (3, 32) => CodecId::PcmF32Le,
         (3, 64) => CodecId::PcmF64Le,
         (1 | 3, b) => return Err(format!("PCM at {b} bits (wFormatTag {})", w.tag)),
+        (6, 8) => CodecId::PcmAlaw,
+        (7, 8) => CodecId::PcmMulaw,
+        (0x11, _) => CodecId::AdpcmImaWav,
+        (2, _) => CodecId::AdpcmMs,
+        (0x20, _) => CodecId::AdpcmYamaha,
         (0x55, _) => CodecId::Mp3,
         (0x50, _) => CodecId::Mp2,
         (0x2000, _) => CodecId::Ac3,
@@ -568,8 +573,11 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                 let codec = *codec;
                 let rate = w.rate as i128;
                 let time_base = Rational::new(1, w.rate as i64);
-                let pcm = codec.sample_format().is_some();
-                let frame_bytes = (w.channels as u32 * (w.bits as u32 / 8)).max(1);
+                let g711 = matches!(codec, CodecId::PcmAlaw | CodecId::PcmMulaw);
+                let pcm = codec.sample_format().is_some() || g711;
+                // an ADPCM chunk is whole blocks: its time is the frames they hold
+                let adpcm = ironav_codec::adpcm::is_adpcm(codec).then(|| [w.block_align.to_le_bytes().as_slice(), &w.bits.to_le_bytes(), &w.extra].concat());
+                let frame_bytes = if g711 { w.channels as u32 } else { (w.channels as u32 * (w.bits as u32 / 8)).max(1) };
                 // the stream's own clock: `scale / rate` seconds a tick, a tick a chunk or `sample_size` bytes
                 let (mut scale, mut trate, mut sample_size) = (s.scale, s.rate, s.sample_size);
                 // VBR MPEG audio: a block align of a frame's samples, and a sample size to match, means a chunk a frame
@@ -589,19 +597,23 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                 let mut total = 0i64;
                 let at = |ticks: u64| ((ticks as i128 * scale as i128 * rate + trate as i128 / 2) / trate as i128) as i64;
                 for e in chunks.iter().filter(|e| e.size > 0) {
-                    let (t0, t1) = if sample_size > 0 {
-                        let (a, b) = (bytes / sample_size as u64, (bytes + e.size as u64) / sample_size as u64);
-                        bytes += e.size as u64;
-                        (a, b)
+                    let (p0, p1) = if let Some(ex) = &adpcm {
+                        (total, total + ironav_codec::adpcm::frames_in(codec, w.channels, ex, e.size as usize) as i64)
                     } else {
-                        count += 1;
-                        (count - 1, count)
+                        let (t0, t1) = if sample_size > 0 {
+                            let (a, b) = (bytes / sample_size as u64, (bytes + e.size as u64) / sample_size as u64);
+                            bytes += e.size as u64;
+                            (a, b)
+                        } else {
+                            count += 1;
+                            (count - 1, count)
+                        };
+                        (at(t0), at(t1))
                     };
-                    let (p0, p1) = (at(t0), at(t1));
                     total = p1;
                     samples.push(Sample { stream: index as u16, sync: true, offset: e.offset, size: e.size, dts: p0, cts_offset: 0, duration: u32::try_from((p1 - p0).max(0)).unwrap_or(u32::MAX) });
                 }
-                let extradata = if codec == CodecId::Aac { w.extra.clone() } else { Vec::new() };
+                let extradata = if codec == CodecId::Aac { w.extra.clone() } else { adpcm.clone().unwrap_or_default() };
                 let bits = pcm.then_some(w.bits as u8);
                 let stream = StreamInfo { index, codec, time_base, duration: Some(total), bits, extradata, lead_in: 0, params: StreamParams::Audio { sample_rate: w.rate, channels: w.channels } };
                 tracks.push(TrackInfo { stream, config: Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }, convert: false, swap: 0, unwrap: Vec::new(), meta: Default::default() });
@@ -611,7 +623,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
     if tracks.is_empty() {
         let what = if unsupported.is_empty() { "no stream".to_string() } else { unsupported.join("; ") };
         return Err(Error::new(ErrorCode::UnsupportedCodec, format!("AVI: no stream IronAV can play ({what})"))
-            .hint("AVI files with MPEG-4 Part 2 (XVID, DIVX), H.264 or Motion-JPEG video and PCM, MP2, MP3, AC-3 or AAC audio are read"));
+            .hint("AVI files with MPEG-4 Part 2 (XVID, DIVX), H.264 or Motion-JPEG video and PCM, A-law, u-law, ADPCM, MP2, MP3, AC-3 or AAC audio are read"));
     }
     if samples.is_empty() {
         return Err(bad("the file has no frames (no index, and no chunks in a movi list)"));

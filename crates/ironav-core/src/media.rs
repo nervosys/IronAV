@@ -206,6 +206,14 @@ codecs! {
     Vorbis => "vorbis", Audio;
     Flac => "flac", Audio;
     Alac => "alac", Audio;
+    PcmAlaw => "pcm_alaw", Audio;
+    PcmMulaw => "pcm_mulaw", Audio;
+    AdpcmImaWav => "adpcm_ima_wav", Audio;
+    AdpcmMs => "adpcm_ms", Audio;
+    AdpcmImaQt => "adpcm_ima_qt", Audio;
+    AdpcmSwf => "adpcm_swf", Audio;
+    AdpcmYamaha => "adpcm_yamaha", Audio;
+    Tta => "tta", Audio;
     RawVideo => "rawvideo", Video;
     H264 => "h264", Video;
     Hevc => "hevc", Video;
