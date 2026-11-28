@@ -23,6 +23,7 @@
 //! | AV1 | `av1::Av1Decoder` | `av1::Av1Encoder` | `encoders::Av1Encoder` |
 //! | FLAC | `flac::FlacDecoder` | `flac::FlacEncoder` | `encoders::FlacEncoder` |
 //! | H.264 | `h264::H264Decoder` | `h264::H264Encoder` | `encoders::H264Encoder` |
+//! | H.263, Sorenson Spark (FLV1) | `h263::H263Decoder` | none | none |
 //! | HEVC | `hevc::HevcDecoder` | `hevc::HevcEncoder` | `encoders::HevcEncoder` |
 //! | JPEG | `jpeg::JpegDecoder` | `jpeg::JpegEncoder` | `encoders::JpegEncoder` |
 //! | MP3 | `mp3::Mp3Decoder` | `mp3::Mp3Encoder` | `encoders::Mp3Encoder` |
@@ -77,6 +78,8 @@ pub mod jpeg;
 mod deinterlace;
 #[cfg(feature = "filters")]
 mod filters;
+#[cfg(feature = "h263")]
+pub mod h263;
 #[cfg(feature = "mp3")]
 pub mod mp3;
 #[cfg(feature = "mpeg2")]
@@ -224,6 +227,10 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "alac")]
             if c == CodecId::Alac {
                 return Some(CodecImpl { codec: c, decode: true, encode: true, implementation: "ironav-alac" });
+            }
+            #[cfg(feature = "h263")]
+            if c == CodecId::H263 || c == CodecId::Flv1 {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-h263" });
             }
             #[cfg(feature = "mpeg4")]
             if c == CodecId::Mpeg4 {
@@ -493,6 +500,8 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::Mjpeg => Ok(Box::new(jpeg::JpegDecoder::new())),
         #[cfg(feature = "prores")]
         CodecId::ProRes => Ok(Box::new(prores::ProResDecoder::new())),
+        #[cfg(feature = "h263")]
+        CodecId::H263 | CodecId::Flv1 => Ok(Box::new(h263::H263Decoder::new(s.codec == CodecId::Flv1))),
         #[cfg(feature = "mpeg4")]
         CodecId::Mpeg4 => Ok(Box::new(mpeg4::Mpeg4Decoder::new(&s.extradata))),
         #[cfg(feature = "mpeg2")]

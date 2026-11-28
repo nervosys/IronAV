@@ -136,11 +136,11 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "avi",
         extensions: &["avi", "divx"],
-        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.264 or Motion-JPEG video and PCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
+        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), H.264 or Motion-JPEG video and PCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::Mpeg4, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
+        codecs: &[CodecId::Mpeg4, CodecId::H263, CodecId::Flv1, CodecId::H264, CodecId::Mjpeg, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::Mp3, CodecId::Mp2, CodecId::Ac3, CodecId::Aac],
     },
     FormatSpec {
         name: "srt",
@@ -307,11 +307,11 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "flv",
         extensions: &["flv"],
-        description: "Flash Video: read with H.264 (codec id 7), HEVC (codec id 12 and enhanced FLV `hvc1`) or AV1 (enhanced FLV `av01`) video and AAC, MP3 or PCM audio, with times in milliseconds; seeks to key frames through an index built in one pass over the tags; streams of other codecs (Sorenson H.263, screen video, VP6, ADPCM, Nellymoser, Speex, A-law, u-law) are reported as unsupported, not played; read only",
+        description: "Flash Video: read with Sorenson Spark (codec id 2), H.264 (codec id 7), HEVC (codec id 12 and enhanced FLV `hvc1`) or AV1 (enhanced FLV `av01`) video and AAC, MP3 or PCM audio, with times in milliseconds; seeks to key frames through an index built in one pass over the tags; streams of other codecs (screen video, VP6, ADPCM, Nellymoser, Speex, A-law, u-law) are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
-        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Av1, CodecId::Aac, CodecId::Mp3, CodecId::PcmU8, CodecId::PcmS16Le],
+        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Av1, CodecId::Flv1, CodecId::Aac, CodecId::Mp3, CodecId::PcmU8, CodecId::PcmS16Le],
     },
     FormatSpec {
         name: "asf",

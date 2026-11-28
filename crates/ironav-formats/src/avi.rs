@@ -370,6 +370,8 @@ fn video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
     Some(match &up {
         b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" | b"3IV2" | b"MP4S" | b"M4S2" => CodecId::Mpeg4,
         b"H264" | b"AVC1" | b"X264" | b"DAVC" => CodecId::H264,
+        b"H263" | b"U263" | b"S263" => CodecId::H263,
+        b"FLV1" => CodecId::Flv1,
         b"MJPG" | b"AVRN" | b"LJPG" => CodecId::Mjpeg,
         _ => return None,
     })

@@ -12,8 +12,8 @@
 pub(crate) mod bits;
 pub(crate) mod idct;
 mod mb;
-mod mc;
-mod tables;
+pub(crate) mod mc;
+pub(crate) mod tables;
 
 pub mod enc;
 pub use enc::Mpeg4Encoder;
@@ -115,7 +115,7 @@ const INTRA_LAST: usize = 67;
 const INTER_LAST: usize = 58;
 
 impl Tables {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let pairs = |codes: &[u8], bits: &[u8]| -> Vlc {
             Vlc::new(codes.iter().zip(bits).map(|(&c, &b)| (c as u32, b as u32)))
         };

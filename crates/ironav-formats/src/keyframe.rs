@@ -45,6 +45,8 @@ pub fn is_keyframe(codec: CodecId, data: &[u8]) -> Option<bool> {
         // a sequence header in the same unit is enough to read the frame header after it
         CodecId::Av1 => av1_sample(data, &mut false).map(|(_, key)| key),
         CodecId::Mpeg4 => data.windows(5).find(|w| w[..4] == [0, 0, 1, 0xB6]).map(|w| w[4] >> 6 == 0),
+        CodecId::H263 => ironav_codec::h263::is_key_frame(data),
+        CodecId::Flv1 => ironav_codec::h263::flv_is_key_frame(data),
         // the first picture header: a 10-bit temporal reference, then the 3-bit picture coding type
         CodecId::Mpeg2Video | CodecId::Mpeg1Video => data.windows(6).find(|w| w[..4] == [0, 0, 1, 0]).map(|w| w[5] >> 3 & 7 == 1),
         c if c.media_type() == MediaType::Video && !matches!(c, CodecId::RawVideo | CodecId::ProRes | CodecId::Mjpeg) => None,

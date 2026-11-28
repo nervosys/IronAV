@@ -2,7 +2,8 @@
 //! an extension byte for its top bits, stream id, body) each followed by the size of the tag before
 //! it. Audio tags are type 8, video 9, script data 18.
 //!
-//! Read: H.264 (codec id 7: the AVCDecoderConfigurationRecord of the sequence header packet, NAL
+//! Read: Sorenson Spark (codec id 2: H.263 pictures, one per tag, the size from the first key frame),
+//! H.264 (codec id 7: the AVCDecoderConfigurationRecord of the sequence header packet, NAL
 //! units with a composition time offset, end of sequence), HEVC (codec id 12, laid out as H.264 is,
 //! and the "enhanced FLV" `hvc1` form), AV1 (enhanced FLV `av01`), AAC (the AudioSpecificConfig
 //! packet, then raw frames), MP3 and PCM (format 0, big-endian as FFmpeg reads it, and 3,
@@ -16,7 +17,7 @@
 //! discards. That one pass also does what the `keyframes` object of the metadata would, and is
 //! right for files whose metadata is missing or wrong (live recordings), so the object is not read.
 //!
-//! Streams of other codecs (Sorenson H.263, screen video, VP6, ADPCM, Nellymoser, Speex, A-law and
+//! Streams of other codecs (screen video, VP6, ADPCM, Nellymoser, Speex, A-law and
 //! u-law, other enhanced FourCCs) are reported by `unsupported_streams`, not played. Not handled:
 //! encrypted tags (skipped), a second sequence header after the first (a change of picture size
 //! mid-stream), multiple audio or video tracks of enhanced FLV, enhanced audio.
@@ -189,6 +190,8 @@ enum VideoKind {
     H264,
     Hevc,
     Av1,
+    /// Sorenson Spark: a frame type byte, then the H.263 picture.
+    Flv1,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -241,7 +244,9 @@ fn video_head(b: &[u8]) -> std::result::Result<Option<(VideoKind, Body)>, String
     let kind = match b0 & 15 {
         7 => VideoKind::H264,
         12 => VideoKind::Hevc,
-        2 => return Err("video: Sorenson H.263 (codec id 2)".into()),
+        2 => {
+            return Ok((frame_type != 5 && b.len() > 1).then_some((VideoKind::Flv1, Body::Frame { key: frame_type == 1, cts: 0, skip: 1 })));
+        }
         3 => return Err("video: Screen Video (codec id 3)".into()),
         4 => return Err("video: VP6 (codec id 4)".into()),
         5 => return Err("video: VP6 with alpha (codec id 5)".into()),
@@ -286,6 +291,8 @@ struct Scan<K> {
     kind: Option<std::result::Result<K, String>>,
     config: Option<Vec<u8>>,
     samples: Vec<Sample>,
+    /// The start of the first key frame's data (Sorenson Spark has its picture size there).
+    head: Vec<u8>,
     /// The first audio tag's format byte.
     flags: u8,
     mp3: Option<Header>,
@@ -293,7 +300,7 @@ struct Scan<K> {
 
 impl<K> Scan<K> {
     fn new() -> Self {
-        Self { kind: None, config: None, samples: Vec::new(), flags: 0, mp3: None }
+        Self { kind: None, config: None, samples: Vec::new(), head: Vec::new(), flags: 0, mp3: None }
     }
 }
 
@@ -358,7 +365,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<Mp4Demuxer<R>> {
                         meta = Some(parse_meta(&d)).filter(|m| m.width.is_some() || m.height.is_some() || m.frame_rate.is_some());
                     }
                     9 => {
-                        let peek = grab(&mut b, &mut got, size.min(8))?;
+                        let peek = grab(&mut b, &mut got, size.min(16))?;
                         match video_head(&peek) {
                             Err(text) => {
                                 video.kind.get_or_insert(Err(text));
@@ -375,6 +382,9 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<Mp4Demuxer<R>> {
                                     }
                                 }
                                 Body::Frame { key, cts, skip } if size as usize > skip => {
+                                    if kind == VideoKind::Flv1 && key && video.head.is_empty() {
+                                        video.head = peek[skip..].to_vec();
+                                    }
                                     video.samples.push(Sample { stream: 0, sync: key, offset: body + skip as u64, size: (size as usize - skip) as u32, dts: ts, cts_offset: cts, duration: 0 });
                                 }
                                 Body::Frame { .. } => {}
@@ -429,7 +439,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<Mp4Demuxer<R>> {
     let mut samples = Vec::new();
     // video first, then audio
     if let Some(kind) = video.kind {
-        match kind.and_then(|k| video_track(k, video.config.as_deref(), meta.as_ref(), &mut video.samples)) {
+        match kind.and_then(|k| video_track(k, video.config.as_deref(), &video.head, meta.as_ref(), &mut video.samples)) {
             Ok(t) => {
                 for mut s in video.samples {
                     s.stream = tracks.len() as u16;
@@ -458,22 +468,24 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<Mp4Demuxer<R>> {
     if tracks.is_empty() {
         let what = if unsupported.is_empty() { "the file has no audio or video tags".to_string() } else { unsupported.join("; ") };
         return Err(Error::new(ironav_core::ErrorCode::UnsupportedCodec, format!("FLV: no stream IronAV can play ({what})"))
-            .hint("FLV files with H.264, HEVC or AV1 video and AAC, MP3 or PCM audio are read"));
+            .hint("FLV files with Sorenson Spark, H.264, HEVC or AV1 video and AAC, MP3 or PCM audio are read"));
     }
     Ok(Mp4Demuxer::from_parts(r, "flv", tracks, samples).with_extras(Vec::new(), Vec::new(), unsupported))
 }
 
-fn video_track(kind: VideoKind, config: Option<&[u8]>, meta: Option<&Meta>, samples: &mut [Sample]) -> std::result::Result<TrackInfo, String> {
+fn video_track(kind: VideoKind, config: Option<&[u8]>, head: &[u8], meta: Option<&Meta>, samples: &mut [Sample]) -> std::result::Result<TrackInfo, String> {
     let name = match kind {
         VideoKind::H264 => "H.264",
         VideoKind::Hevc => "HEVC",
         VideoKind::Av1 => "AV1",
+        VideoKind::Flv1 => return flv1_track(head, meta, samples),
     };
     let cfg = config.ok_or_else(|| format!("video: {name} with no sequence header"))?;
     let c = match kind {
         VideoKind::H264 => parse_avcc(cfg),
         VideoKind::Hevc => parse_hvcc(cfg),
         VideoKind::Av1 => av1c_config(cfg),
+        VideoKind::Flv1 => unreachable!("Sorenson Spark has its own track"),
     }
     .map_err(|e| format!("video: {name}: {}", e.message))?;
     let (codec, mut extradata) = (
@@ -481,6 +493,7 @@ fn video_track(kind: VideoKind, config: Option<&[u8]>, meta: Option<&Meta>, samp
             VideoKind::H264 => CodecId::H264,
             VideoKind::Hevc => CodecId::Hevc,
             VideoKind::Av1 => CodecId::Av1,
+            VideoKind::Flv1 => unreachable!("Sorenson Spark has its own track"),
         },
         Vec::new(),
     );
@@ -505,6 +518,25 @@ fn video_track(kind: VideoKind, config: Option<&[u8]>, meta: Option<&Meta>, samp
     let params = StreamParams::Video { width, height, pix_fmt: c.pix_fmt(), frame_rate };
     let stream = StreamInfo { index: 0, codec, time_base: Rational::new(1, 1000), duration: Some(end), bits: None, extradata, lead_in: 0, params };
     Ok(TrackInfo { stream, convert: matches!(kind, VideoKind::H264 | VideoKind::Hevc), config: c, swap: 0, unwrap: Vec::new(), meta: Default::default() })
+}
+
+/// A Sorenson Spark track: no configuration record, the picture size from the first key frame's header
+/// (or the metadata).
+fn flv1_track(head: &[u8], meta: Option<&Meta>, samples: &mut [Sample]) -> std::result::Result<TrackInfo, String> {
+    let from_meta = meta.and_then(|m| Some((m.width?, m.height?))).filter(|(w, h)| (1.0..=65535.0).contains(w) && (1.0..=65535.0).contains(h)).map(|(w, h)| (w as u32, h as u32));
+    let (width, height) = ironav_codec::h263::flv_picture_size(head).or(from_meta).ok_or("video: Sorenson Spark with no key frame to give its picture size")?;
+    let end = set_durations(samples);
+    let n = samples.len() as i64;
+    let first = samples.first().map_or(0, |s| s.dts);
+    let measured = if end > first { n as f64 * 1000.0 / (end - first) as f64 } else { 0.0 };
+    let frame_rate = match meta.and_then(|m| m.frame_rate).map(rate_of) {
+        Some(r) if r.num > 0 => r,
+        _ => rate_of(measured),
+    };
+    let config = Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 };
+    let params = StreamParams::Video { width, height, pix_fmt: config.pix_fmt(), frame_rate };
+    let stream = StreamInfo { index: 0, codec: CodecId::Flv1, time_base: Rational::new(1, 1000), duration: Some(end), bits: None, extradata: Vec::new(), lead_in: 0, params };
+    Ok(TrackInfo { stream, convert: false, config, swap: 0, unwrap: Vec::new(), meta: Default::default() })
 }
 
 fn audio_track(kind: AudioKind, flags: u8, config: Option<&[u8]>, mp3: Option<Header>, samples: &mut [Sample]) -> std::result::Result<TrackInfo, String> {

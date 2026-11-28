@@ -932,6 +932,19 @@ fn build_subtitle(t: &MkTrack, codec: CodecId, index: usize, frames: &[&Frame], 
     TrackInfo { stream, config: Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }, convert: false, swap: 0, unwrap: t.encodings.clone(), meta: t.meta }
 }
 
+/// The codec of a video track: by its codec id, or for `V_MS/VFW/FOURCC` by the compression FOURCC of the
+/// BITMAPINFOHEADER in its private data (the codecs that have no Matroska id of their own).
+fn track_video_codec(t: &MkTrack) -> Option<CodecId> {
+    if t.codec == "V_MS/VFW/FOURCC" {
+        return match t.private.get(16..20)?.to_ascii_uppercase().as_slice() {
+            b"H263" | b"U263" | b"S263" => Some(CodecId::H263),
+            b"FLV1" => Some(CodecId::Flv1),
+            _ => None,
+        };
+    }
+    video_codec(&t.codec)
+}
+
 fn video_codec(id: &str) -> Option<CodecId> {
     Some(match id {
         "V_MPEG4/ISO/AVC" => CodecId::H264,
@@ -1050,7 +1063,7 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
         _ => return Ok(None),
     };
     let pcm = if video { None } else { pcm_format(&t.codec, t.bits)? };
-    let codec = if video { video_codec(&t.codec) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)) };
+    let codec = if video { track_video_codec(t) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)) };
     // big-endian samples are turned little-endian by the reader, a sample at a time
     let swap = pcm.as_ref().map_or(0, |p| if p.big { p.width } else { 0 });
     let Some(codec) = codec else { return Ok(None) };

@@ -6,7 +6,7 @@ A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so 
 > **Status: foundation (v0.1.10).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
 > and both GUIs are working and tested. Containers: **WAV, FLAC, Y4M, MP4, QuickTime MOV (read and write), Matroska/WebM (read and write), Ogg, ADTS, MP3, JPEG and MPEG transport streams (read and write); AVI (read, with OpenDML), FLV, AIFF and AIFF-C, CAF and IVF (read), MPEG program streams (`.mpg`, `.vob`, read) and raw MPEG-1/2 video (`.m2v`, read; MPEG-2 also written); subtitles as streams (`.srt`, `.vtt`, `.ass`/`.ssa` files and Matroska text tracks, read; Blu-ray PGS in `.sup` files and Matroska, and DVD VobSub in Matroska and in MPEG program streams, read as bitmap subtitle streams); `probe` also lists the entries of M3U and PLS playlists and the chapters and attachments of Matroska files; raw H.264 and HEVC (Annex B: read and written as files, and read as live sources).**
 > Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, and WavPack (lossless; hybrid files give their lossy part) are decoded only.
-> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9 and Theora; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
+> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
 > NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable) and decode H.264, HEVC and AV1 (NVDEC).
 > AV1 is decoded on NVIDIA GPUs (NVDEC) or in software (key, intra-only and inter frames, superres included). VP9 and AV1 copy between WebM, Matroska and MP4.
 > Live sources: **files as they grow, pipes, TCP, UDP, SRT (with encryption), RTSP/RTSPS, HLS over HTTP(S), WebRTC ingest (WHIP, over TLS with `whips://`), YouTube, cameras and microphones (Media Foundation, Video4Linux2, AVFoundation), and screens (DXGI Desktop Duplication, X11, CoreGraphics).**
@@ -1232,6 +1232,27 @@ follow FFmpeg's code without a sample. Seeks in Ogg land on key frames and the p
 bit-flipped headers, packets and files give errors. The tests are `crates/ironav-formats/tests/theora_ffmpeg.rs` and
 `crates/ironav-engine/tests/theora.rs`, and they skip without `ffmpeg` (with libtheora).
 
+## H.263 and Sorenson Spark
+
+H.263 (ITU-T H.263 baseline and the H.263+ annexes FFmpeg's `h263` and `h263p` encoders write) and Sorenson Spark (FLV1, Flash Video's codec id 2)
+are decoded in software as the `h263` and `flv1` codecs, by `ironav_codec::h263::H263Decoder` (`ironav-codec/src/h263`, a translation of FFmpeg's
+`ituh263dec.c`, `flvdec.c`, `h263.c` and the H.263 parts of `mpegvideo_motion.c`, on the MPEG-4 decoder's IDCT, motion compensation, bit reader
+and VLC tables, which are unchanged). Decoded: I and P pictures from sub-QCIF to 16CIF, the PLUSPTYPE custom picture sizes (also ones that are not a
+whole number of macroblocks), group of blocks headers, Annex D (Unrestricted Motion Vector), Annex F (four vectors per macroblock and overlapped
+motion compensation), Annex I (Advanced Intra Coding), Annex J (the Deblocking Filter), Annex K (Slice Structured), Annex T (Modified Quantization),
+the Alternative Inter VLC, and Sorenson Spark's own header and escape codes with its disposable P pictures. Not decoded, and refused as errors: PB and
+B pictures, Syntax-based Arithmetic Coding, Reference Picture Selection, and reference picture resampling. Pictures come out as `Yuv420p` at once
+(no reordering). H.263 and Spark are not encoded.
+
+They are read from 3GP and QuickTime (`s263` and `h263` sample entries), AVI (`H263`, `U263`, `S263` and `FLV1` FOURCCs), Matroska
+(`V_MS/VFW/FOURCC` with one of those FOURCCs) and FLV (codec id 2, whose first key frame gives the picture size). Key frames are found from the
+picture headers.
+
+Measured against `ffmpeg -flags +bitexact -idct simple -f rawvideo`: 61 clips made with FFmpeg's `h263`, `h263p` and `flv` encoders (sub-QCIF to 4CIF,
+custom and odd sizes, `-q:v` 1 to 31, intra-only and long GOPs, `-flags +mv4`, GOB headers, `-umv`, `-obmc`, `-aiv`, `-flags +aic+loop`,
+`-structured_slices`) are byte-identical in 3GP, AVI, QuickTime, Matroska and FLV. The tests are `crates/ironav-codec/src/h263/tests.rs` and
+`crates/ironav-formats/tests/h263_ffmpeg.rs`, which skips without `ffmpeg`.
+
 ## VP8
 
 VP8 video is decoded in software (`ironav-codec/src/vp8`, a port of FFmpeg's `vp8.c` and `vp8dsp.c`; the probability, quantiser and
@@ -1837,7 +1858,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability, and [docs/security/com
 Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `ironav-cli` and `ironav-gui` (egui sets that floor), 1.88 for the library crates; IronAV is built and tested with the current stable release
 Lean build for servers/agents without the graphics or sound stack: `cargo build --release --no-default-features -p ironav-cli`
 
-Codec features: `ironav-codec` puts each codec behind a cargo feature: `aac`, `ac3`, `alac`, `av1`, `flac`, `h264`,
+Codec features: `ironav-codec` puts each codec behind a cargo feature: `aac`, `ac3`, `alac`, `av1`, `flac`, `h263`, `h264`,
 `hevc`, `jpeg`, `mp3`, `mpeg2`, `mpeg4`, `opus`, `prores`, `theora`, `vorbis`, `vp8` and `vp9`. Three more name shared parts:
 `voice` (the voice-link DSP, which needs `resample`, the windowed-sinc resampler), `filters` (the filter registry)
 and `order` (H.264 and HEVC picture order). `serde` gives the registries and core types their serialisation. All are

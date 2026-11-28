@@ -214,6 +214,8 @@ codecs! {
     Theora => "theora", Video;
     Vp9 => "vp9", Video;
     Mpeg4 => "mpeg4", Video;
+    H263 => "h263", Video;
+    Flv1 => "flv1", Video;
     Mpeg2Video => "mpeg2video", Video;
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;

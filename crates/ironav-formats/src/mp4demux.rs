@@ -614,6 +614,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             b"av01" => CodecId::Av1,
             b"vp09" => CodecId::Vp9,
             b"mp4v" => CodecId::Mpeg4,
+            b"s263" | b"h263" => CodecId::H263,
             b"jpeg" | b"mjpa" => CodecId::Mjpeg,
             b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => CodecId::ProRes,
             _ => return Ok(None),

@@ -1,6 +1,7 @@
 //! The MSB-first bit reader and the lookup-table VLCs of MPEG-4 Part 2.
 
 /// Bits of a byte range, most significant first; reads past the end see zeros.
+#[derive(Clone)]
 pub(crate) struct Bits<'a> {
     d: &'a [u8],
     pub pos: usize,
@@ -37,6 +38,11 @@ impl<'a> Bits<'a> {
 
     pub fn bit(&mut self) -> bool {
         self.read(1) != 0
+    }
+
+    /// The bits left before the end of the data (negative when read past it).
+    pub fn left(&self) -> isize {
+        (self.d.len() * 8) as isize - self.pos as isize
     }
 
     /// Whether the reader is past the end of its data.

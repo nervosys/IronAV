@@ -35,6 +35,8 @@ fn codec_meta(c: CodecId) -> (&'static str, &'static str) {
         Theora => ("Theora", "Lossy video codec of Xiph.Org (VP3 family) in Ogg and Matroska; decoded (version 3.2 and later: 4:2:0, 4:2:2 and 4:4:4, the picture region, golden and previous frames, the loop filter, bit-exact to FFmpeg), not encoded."),
         Vp9 => ("VP9", "Royalty-free lossy video codec from Google; WebM and YouTube."),
         Mpeg4 => ("MPEG-4 Part 2", "Legacy lossy video codec (DivX/Xvid family)."),
+        H263 => ("H.263", "Legacy lossy video codec (ITU-T H.263, also H.263+ and H.263++ pictures) of videoconferencing, 3GP phones and early Flash; decoded (I and P pictures, the standard and custom picture sizes, unrestricted and long motion vectors, advanced prediction with four vectors per macroblock and overlapped blocks, advanced intra coding, the deblocking filter, alternative inter VLC, modified quantisation and slice structure; bit-exact to FFmpeg), not encoded. PB and B pictures, SAC, reference picture selection and resampling are refused."),
+        Flv1 => ("Sorenson Spark (FLV1)", "Lossy video codec of Flash Video (Sorenson H.263 variant, FLV codec id 2 and AVI FLV1); decoded (I, P and disposable P pictures, bit-exact to FFmpeg), not encoded."),
         Mpeg2Video => ("MPEG-2 video", "Lossy video codec (ITU-T H.262 / ISO 13818-2) of broadcast, DVD and DVB; decoded (progressive and interlaced, 4:2:0 and 4:2:2) and encoded in software (progressive, 4:2:0)."),
         Mpeg1Video => ("MPEG-1 video", "Legacy lossy video codec (ISO 11172-2) of Video CD; decoded."),
         ProRes => ("Apple ProRes", "Intra-frame mezzanine codec for editing."),
