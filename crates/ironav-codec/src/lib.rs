@@ -36,6 +36,9 @@
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |
+//! | FFV1 | `ffv1::Ffv1Decoder` (lossless) | none | none |
+//! | HuffYUV, FFVHuff | `huffyuv::HuffYuvDecoder` (lossless) | none | none |
+//! | Ut Video | `utvideo::UtVideoDecoder` (lossless) | none | none |
 //! | VP8 | `vp8::Vp8Decoder` | `vp8::Vp8Encoder` | `encoders::Vp8Encoder` |
 //! | VP9 | `vp9::Vp9Decoder` | `vp9::Vp9Encoder` | `encoders::Vp9Encoder` |
 //!
@@ -105,8 +108,16 @@ pub mod prores;
 pub mod vorbis;
 #[cfg(feature = "theora")]
 pub mod theora;
+#[cfg(feature = "ffv1")]
+pub mod ffv1;
+#[cfg(feature = "huffyuv")]
+pub mod huffyuv;
+#[cfg(feature = "utvideo")]
+pub mod utvideo;
 #[cfg(feature = "vp8")]
 pub mod vp8;
+#[cfg(any(feature = "huffyuv", feature = "utvideo"))]
+mod lossless;
 mod options;
 mod pcm;
 #[cfg(feature = "filters")]
@@ -296,6 +307,18 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "theora")]
             if c == CodecId::Theora {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-theora" });
+            }
+            #[cfg(feature = "ffv1")]
+            if c == CodecId::Ffv1 {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-ffv1" });
+            }
+            #[cfg(feature = "huffyuv")]
+            if matches!(c, CodecId::HuffYuv | CodecId::FfvHuff) {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-huffyuv" });
+            }
+            #[cfg(feature = "utvideo")]
+            if c == CodecId::UtVideo {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-utvideo" });
             }
             #[cfg(feature = "vp8")]
             if c == CodecId::Vp8 {
@@ -515,6 +538,12 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::Vorbis => Ok(trimmed(s, Box::new(vorbis::VorbisDecoder::new(&s.extradata, &s.params)?))),
         #[cfg(feature = "theora")]
         CodecId::Theora => Ok(Box::new(theora::TheoraDecoder::new(s)?)),
+        #[cfg(feature = "ffv1")]
+        CodecId::Ffv1 => Ok(Box::new(ffv1::Ffv1Decoder::new(s)?)),
+        #[cfg(feature = "huffyuv")]
+        CodecId::HuffYuv | CodecId::FfvHuff => Ok(Box::new(huffyuv::HuffYuvDecoder::new(s)?)),
+        #[cfg(feature = "utvideo")]
+        CodecId::UtVideo => Ok(Box::new(utvideo::UtVideoDecoder::new(s)?)),
         #[cfg(feature = "vp8")]
         CodecId::Vp8 => Ok(Box::new(vp8::Vp8Decoder::new())),
         #[cfg(feature = "h264")]

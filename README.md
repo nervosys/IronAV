@@ -6,7 +6,7 @@ A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so 
 > **Status: foundation (v0.1.10).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
 > and both GUIs are working and tested. Containers: **WAV, FLAC, Y4M, MP4, QuickTime MOV (read and write), Matroska/WebM (read and write), Ogg, ADTS, MP3, JPEG and MPEG transport streams (read and write); AVI (read, with OpenDML), FLV, AIFF and AIFF-C, CAF and IVF (read), MPEG program streams (`.mpg`, `.vob`, read) and raw MPEG-1/2 video (`.m2v`, read; MPEG-2 also written); subtitles as streams (`.srt`, `.vtt`, `.ass`/`.ssa` files and Matroska text tracks, read; Blu-ray PGS in `.sup` files and Matroska, and DVD VobSub in Matroska and in MPEG program streams, read as bitmap subtitle streams); `probe` also lists the entries of M3U and PLS playlists and the chapters and attachments of Matroska files; raw H.264 and HEVC (Annex B: read and written as files, and read as live sources).**
 > Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, WavPack (lossless; hybrid files give their lossy part), TTA (lossless), G.711 (A-law and mu-law) and ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash and Yamaha) are decoded only.
-> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
+> Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark, and for the lossless FFV1, HuffYUV, FFVHuff and Ut Video; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
 > NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable) and decode H.264, HEVC and AV1 (NVDEC).
 > AV1 is decoded on NVIDIA GPUs (NVDEC) or in software (key, intra-only and inter frames, superres included). VP9 and AV1 copy between WebM, Matroska and MP4.
 > Live sources: **files as they grow, pipes, TCP, UDP, SRT (with encryption), RTSP/RTSPS, HLS over HTTP(S), WebRTC ingest (WHIP, over TLS with `whips://`), YouTube, cameras and microphones (Media Foundation, Video4Linux2, AVFoundation), and screens (DXGI Desktop Duplication, X11, CoreGraphics).**
@@ -1253,6 +1253,34 @@ custom and odd sizes, `-q:v` 1 to 31, intra-only and long GOPs, `-flags +mv4`, G
 `-structured_slices`) are byte-identical in 3GP, AVI, QuickTime, Matroska and FLV. The tests are `crates/ironav-codec/src/h263/tests.rs` and
 `crates/ironav-formats/tests/h263_ffmpeg.rs`, which skips without `ffmpeg`.
 
+## Lossless video: FFV1, HuffYUV, FFVHuff and Ut Video
+
+Four lossless video codecs are decoded in software, as `ffv1`, `huffyuv`, `ffvhuff` and `utvideo` (`ironav_codec::ffv1::Ffv1Decoder`,
+`huffyuv::HuffYuvDecoder` and `utvideo::UtVideoDecoder`; cargo features `ffv1`, `huffyuv` and `utvideo`), translations of FFmpeg's `ffv1dec.c`,
+`huffyuvdec.c` and `utvideodec.c`. None is encoded.
+
+- **FFV1** (RFC 9043), versions 0, 1 and 3: the range coder with the default or a custom state transition table, both context models, and the
+  Golomb-Rice coder. Version 3 slices are found from their trailers, decoded on several threads, and their CRCs are checked; key frames come from
+  the first range coded bit, and the contexts carry over inter frames. YUV 4:2:0, 4:2:2, 4:4:0 and 4:4:4 at 8, 10 and 12 bits, grey, and RGB
+  (the reversible colour transform), delivered as `Gray8`, the `Yuv...` formats or `Rgb24`; an alpha plane is decoded and dropped, as IronAV has no
+  picture format with alpha. Not decoded: versions 2 and 4, Bayer, 9 and 16-bit samples, 4:1:1 and 4:1:0.
+- **HuffYUV and FFVHuff**: left, plane and median prediction; HuffYUV's 4:2:2 and RGB (24 and 32 bits, delivered as `Rgb24`), FFVHuff's 4:2:0,
+  4:4:4, 4:4:0, grey and planar RGB at 8 to 12 bits, with the Huffman tables of the frame when the stream has them. Streams before version 2 (the
+  old style, with no tables) are refused.
+- **Ut Video**: ULY0, ULY2, ULY4, ULH0, ULH2, ULH4 (the ULH forms differ only in the colour matrix, which IronAV leaves to the caller), ULRG and
+  ULRA (the alpha dropped); none, left, gradient and median prediction, any number of slices, and interlaced frames.
+
+They are read from Matroska (`V_FFV1`, and `V_MS/VFW/FOURCC` for the others: a bitmap header, then the codec data) and AVI (the FourCCs `FFV1`,
+`HFYU`, `FFVH`, `ULY0`, `ULY2`, `ULY4`, `ULH0`, `ULH2`, `ULH4`, `ULRG` and `ULRA`; the codec data follows the bitmap header). The stream's pixel
+format comes from the codec data (for FFV1 versions 0 and 1, which keep it in each key frame, from the first frame). Every HuffYUV, FFVHuff and
+Ut Video frame is a key frame; FFV1's come from the bitstream. They are not read from a live Matroska stream, which cannot carry the codec data on.
+Damaged and truncated frames are errors, not panics.
+
+Measured against `ffmpeg -f rawvideo` on clips from FFmpeg's own encoders (176x144 and odd sizes, 10 frames, with and without noise; every clip also
+equals the source it was made from): 90 clips (38 FFV1, 13 HuffYUV, 18 FFVHuff and 21 Ut Video, in Matroska and a part of them also in AVI) are byte-identical to FFmpeg's decode: FFV1 versions 0, 1 and 3 with the range coder (default and custom tables, both context models) and the Golomb-Rice coder, 1 to 9 slices with CRCs, inter frames, 4:2:0, 4:2:2, 4:4:4 and grey at 8 bits, 4:2:0, 4:2:2 and 4:4:4 at 10 and 12 bits, RGB and RGBA (and YUVA); HuffYUV left, plane and median in 4:2:2 and RGB 24 and 32 bits, with a tall frame; FFVHuff left, plane and median in 4:2:0, 4:2:2, 4:4:4, 4:4:0, 10 and 12 bits, grey, planar RGB and YUVA, with and without a table per frame; Ut Video ULY0, ULY2, ULY4, ULH0, ULH2, ULH4, ULRG and ULRA with none, left and median prediction, slices and interlacing. The Ut Video gradient predictor, which FFmpeg's encoder lacks, is checked on median frames
+rewritten to say gradient, in an AVI the test writes. The tests are `crates/ironav-formats/tests/lossless_video_ffmpeg.rs` (skipped without
+`ffmpeg`) and the unit tests in each codec's module.
+
 ## VP8
 
 VP8 video is decoded in software (`ironav-codec/src/vp8`, a port of FFmpeg's `vp8.c` and `vp8dsp.c`; the probability, quantiser and
@@ -1896,7 +1924,7 @@ Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `
 Lean build for servers/agents without the graphics or sound stack: `cargo build --release --no-default-features -p ironav-cli`
 
 Codec features: `ironav-codec` puts each codec behind a cargo feature: `aac`, `ac3`, `alac`, `av1`, `flac`, `h263`, `h264`,
-`hevc`, `jpeg`, `mp3`, `mpeg2`, `mpeg4`, `opus`, `prores`, `theora`, `vorbis`, `vp8` and `vp9`. Three more name shared parts:
+`ffv1`, `hevc`, `huffyuv`, `jpeg`, `mp3`, `mpeg2`, `mpeg4`, `opus`, `prores`, `theora`, `utvideo`, `vorbis`, `vp8` and `vp9`. Three more name shared parts:
 `voice` (the voice-link DSP, which needs `resample`, the windowed-sinc resampler), `filters` (the filter registry)
 and `order` (H.264 and HEVC picture order). `serde` gives the registries and core types their serialisation. All are
 on by default, so the workspace crates are unchanged. A small build turns the defaults off and names what it needs,

@@ -228,6 +228,10 @@ codecs! {
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;
     Mjpeg => "mjpeg", Video;
+    Ffv1 => "ffv1", Video;
+    HuffYuv => "huffyuv", Video;
+    FfvHuff => "ffvhuff", Video;
+    UtVideo => "utvideo", Video;
     SubRip => "subrip", Subtitle;
     Ass => "ass", Subtitle;
     WebVtt => "webvtt", Subtitle;

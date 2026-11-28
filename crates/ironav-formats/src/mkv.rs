@@ -953,6 +953,7 @@ fn video_codec(id: &str) -> Option<CodecId> {
         "V_VP9" => CodecId::Vp9,
         "V_VP8" => CodecId::Vp8,
         "V_THEORA" => CodecId::Theora,
+        "V_FFV1" => CodecId::Ffv1,
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => CodecId::Mpeg4,
         "V_MJPEG" => CodecId::Mjpeg,
         "V_MPEG2" => CodecId::Mpeg2Video,
@@ -1079,7 +1080,9 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
     };
     let pcm = if video { None } else { pcm_format(&t.codec, t.bits)? };
     let acm = if video { None } else { acm_format(&t.codec, &t.private) };
-    let codec = if video { track_video_codec(t) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)).or(acm.as_ref().map(|a| a.0)) };
+    // the lossless codecs other than FFV1 are VfW tracks: a bitmap header, whose compression is the FourCC, then the codec data
+    let vfw = if video && t.codec == "V_MS/VFW/FOURCC" { crate::lossless::from_bitmap_header(&t.private) } else { None };
+    let codec = if video { vfw.as_ref().map(|v| v.0).or_else(|| track_video_codec(t)) } else { pcm.as_ref().map(|p| p.codec).or_else(|| audio_codec(&t.codec)).or(acm.as_ref().map(|a| a.0)) };
     // big-endian samples are turned little-endian by the reader, a sample at a time
     let swap = pcm.as_ref().map_or(0, |p| if p.big { p.width } else { 0 });
     let Some(codec) = codec else { return Ok(None) };
@@ -1120,6 +1123,14 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
                 extradata = t.private.clone();
                 av1c_config(&t.private)?
             }
+            CodecId::Ffv1 | CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo => {
+                // the pixel format is set from the codec data and the first frame, when the track is built
+                extradata = match &vfw {
+                    Some(v) => v.1.clone(),
+                    None => t.private.clone(),
+                };
+                Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }
+            }
             _ => Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 },
         };
         convert = matches!(codec, CodecId::H264 | CodecId::Hevc);
@@ -1135,7 +1146,9 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
                 None => i.checked_sub(1).map_or(1, |p| sorted[i] - sorted[p]),
             };
             let cts_offset = i32::try_from(f.tc - dts).map_err(|_| bad("a frame is shown implausibly long after it is decoded"))?;
-            samples.push(Sample { stream: stream_no, sync: f.key, offset: f.offset, size: f.size, dts, cts_offset, duration: u32::try_from(duration.max(0)).unwrap_or(u32::MAX) });
+            // HuffYUV, FFVHuff and Ut Video have no frame that needs another, whatever the block says
+            let sync = f.key || crate::lossless::is_intra(codec);
+            samples.push(Sample { stream: stream_no, sync, offset: f.offset, size: f.size, dts, cts_offset, duration: u32::try_from(duration.max(0)).unwrap_or(u32::MAX) });
         }
         let fps = if t.default_ns > 0 {
             1e9 / t.default_ns as f64
@@ -1332,6 +1345,21 @@ fn build_tracks<R: Read + Seek>(scan: &mut Scan<R>, mk: &[MkTrack], vp9_hint: Op
             unsupported.push(describe_track(t));
         }
         if let Some(mut info) = built {
+            // the lossless codecs: the pixel format is in the codec data, or for FFV1 versions 0 and 1 in the first frame
+            if crate::lossless::is_lossless(info.stream.codec) {
+                if let StreamParams::Video { width, height, pix_fmt, .. } = &mut info.stream.params {
+                    let mut head = Vec::new();
+                    if let Some(f) = frames.first() {
+                        let mut raw = vec![0u8; (f.size as usize).min(1 << 16)];
+                        if scan.r.seek(SeekFrom::Start(f.offset)).is_ok() && scan.r.read_exact(&mut raw).is_ok() {
+                            head = unwrap_frame(&t.encodings, raw).unwrap_or_default();
+                        }
+                    }
+                    if let Some(p) = crate::lossless::pix_fmt(info.stream.codec, &info.stream.extradata, *width, *height, &head) {
+                        *pix_fmt = p;
+                    }
+                }
+            }
             // MPEG-2 whose codec configuration has no sequence header: the first picture has one
             if let (Some(f), Some(CodecId::Mpeg2Video)) = (frames.iter().find(|f| f.key), video_codec(&t.codec)) {
                 let mut head = vec![0u8; (f.size as usize).min(1024)];

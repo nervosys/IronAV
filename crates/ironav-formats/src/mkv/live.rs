@@ -289,6 +289,10 @@ impl MkvStream {
                 _ => continue,
             };
             let Some(codec) = (if video { video_codec(&t.codec) } else { audio_codec(&t.codec) }) else { continue };
+            // the lossless codecs need their codec data, which a live stream does not carry on: they are not read live
+            if crate::lossless::is_lossless(codec) {
+                continue;
+            }
             if t.encoded {
                 return Err(Error::new(ErrorCode::UnsupportedFormat, format!("track {} uses a Matroska content encoding (header stripping, compression or encryption)", t.number)));
             }

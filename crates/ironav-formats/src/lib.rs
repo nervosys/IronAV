@@ -33,6 +33,7 @@ mod wav;
 pub mod tta;
 pub mod wv;
 mod jpeg;
+mod lossless;
 mod keyframe;
 pub use keyframe::is_keyframe;
 mod y4m;

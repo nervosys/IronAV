@@ -378,7 +378,7 @@ fn video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
         b"H263" | b"U263" | b"S263" => CodecId::H263,
         b"FLV1" => CodecId::Flv1,
         b"MJPG" | b"AVRN" | b"LJPG" => CodecId::Mjpeg,
-        _ => return None,
+        f => return crate::lossless::codec_for_fourcc(f),
     })
 }
 
@@ -539,6 +539,12 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                             extradata = mpeg4_config(&d);
                             packed = divx_packed(&d);
                         }
+                        CodecId::Ffv1 | CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo => {
+                            // the codec data follows the 40 byte bitmap header
+                            let comp: [u8; 4] = s.format[16..20].try_into().unwrap();
+                            let up = (if comp == [0; 4] { s.handler } else { comp }).map(|b| b.to_ascii_uppercase());
+                            extradata = crate::lossless::codec_data(codec, up, s.format.get(40..).unwrap_or(&[]));
+                        }
                         _ => {}
                     }
                 }
@@ -559,12 +565,18 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                     } else {
                         let d = head(&mut r, e, 4096);
                         crate::keyframe::is_keyframe(codec, &d).unwrap_or(n == 0)
-                    };
+                    } || crate::lossless::is_intra(codec);
                     last = Some(samples.len());
                     samples.push(Sample { stream: index as u16, sync: key, offset: e.offset, size: e.size, dts: slot, cts_offset: 0, duration: 1 });
                     slot += 1;
                 }
-                let pix_fmt = config.pix_fmt();
+                let mut pix_fmt = config.pix_fmt();
+                if crate::lossless::is_lossless(codec) {
+                    let first = chunks.iter().find(|e| e.size > 0).map(|e| head(&mut r, e, 1 << 16)).unwrap_or_default();
+                    if let Some(p) = crate::lossless::pix_fmt(codec, &extradata, *width, *height, &first) {
+                        pix_fmt = p;
+                    }
+                }
                 let duration = slot;
                 let stream = StreamInfo { index, codec, time_base, duration: Some(duration), bits: None, extradata, lead_in: 0, params: StreamParams::Video { width: *width, height: *height, pix_fmt, frame_rate } };
                 tracks.push(TrackInfo { stream, config, convert, swap: 0, unwrap: Vec::new(), meta: Default::default() });
