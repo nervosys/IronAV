@@ -28,11 +28,28 @@ jobs:
       - name: Linux build dependencies (sound, windowing)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
-      # FFmpeg makes the tests that compare IronAV with FFmpeg run instead of skipping themselves;
-      # Ubuntu's FFmpeg is older than a developer's, so it also checks they hold across versions
-      - name: FFmpeg (for the comparison tests)
+      # FFmpeg makes the tests that compare IronAV with FFmpeg run instead of skipping themselves.
+      # Each runner gets its platform's usual build (Ubuntu's apt package, Homebrew, the Chocolatey
+      # package of the gyan.dev build), so the comparisons are checked across FFmpeg versions, on
+      # arm64 (macOS) as well as x86-64, and against FFmpeg's own SIMD paths on each.
+      - name: FFmpeg (for the comparison tests, Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y ffmpeg && ffmpeg -hide_banner -version | head -1
+      - name: FFmpeg (for the comparison tests, macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install ffmpeg && ffmpeg -hide_banner -version | head -1
+      - name: FFmpeg (for the comparison tests, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Chocolatey puts its shims on PATH for later steps
+          "C:/ProgramData/chocolatey/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:/ProgramData/chocolatey/bin/ffmpeg.exe" -hide_banner -version | Select-Object -First 1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
