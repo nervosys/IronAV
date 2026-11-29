@@ -588,7 +588,8 @@ FFmpeg filters one chroma block before the next block's chroma edges are deblock
 a different offset (its development tree has since fixed part of this, after 9.0.1). This decoder deblocks the whole picture
 first, as the specification orders, and matches NVDEC on every sample of every such 4:2:0 stream tried (the
 `hevc_sao_on_16x16_blocks_decodes_to_what_hardware_decodes` test keeps one); 4:2:2, which this GPU cannot decode, was checked by
-hand at the first differing sample.
+hand at the first differing sample. FFmpeg fixed it in commit e5a08f7c0e (after 9.0.2); `hevc_ffmpeg_compare` has 16x16 CTU clips and accepts
+a few differing chroma samples, and nothing else, from an FFmpeg that still has the bug.
 10-bit HEVC GPU decoding was compared with FFmpeg's software decoder on a 60-frame 720p Main 10 clip: every sample of every
 frame is identical. 10-bit H.264 (High 10) is decoded in software only, and NVENC does not encode 10-bit H.264 (consumer NVENC cannot; the software encoder does, see the H.264 section).
 
