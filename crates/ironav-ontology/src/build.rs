@@ -53,6 +53,7 @@ fn codec_meta(c: CodecId) -> (&'static str, &'static str) {
         Mpeg2Video => ("MPEG-2 video", "Lossy video codec (ITU-T H.262 / ISO 13818-2) of broadcast, DVD and DVB; decoded (progressive and interlaced, 4:2:0 and 4:2:2) and encoded in software (progressive, 4:2:0)."),
         Mpeg1Video => ("MPEG-1 video", "Legacy lossy video codec (ISO 11172-2) of Video CD; decoded."),
         ProRes => ("Apple ProRes", "Intra-frame mezzanine codec for editing."),
+        Dnxhd => ("Avid DNxHD / DNxHR", "Intra-frame mezzanine codec of Avid (SMPTE VC-3); decoded (DNxHD at 8 and 10 bits, progressive and interlaced; DNxHR LB, SQ, HQ, HQX and 444 with the colour transform; bit-exact to FFmpeg), not encoded."),
         Ffv1 => ("FFV1", "Lossless intra video codec of FFmpeg, an archival standard (RFC 9043); decoded (versions 0, 1 and 3; the range coder, with custom state tables, and the Golomb-Rice coder; YUV 4:2:0, 4:2:2, 4:4:0 and 4:4:4 at 8, 10 and 12 bits, grey and 8-bit RGB, alpha dropped; slices on several threads, with their CRCs; bit-exact to FFmpeg), not encoded."),
         HuffYuv => ("HuffYUV", "Lossless intra video codec (Huffman coded left, plane or median prediction); decoded (YUV 4:2:2 and 4:2:0, RGB; bit-exact to FFmpeg), not encoded."),
         FfvHuff => ("FFVHuff", "FFmpeg's variant of HuffYUV (per-frame tables, planar formats up to 12 bits); decoded (bit-exact to FFmpeg), not encoded."),

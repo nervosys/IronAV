@@ -53,7 +53,7 @@ pub fn is_keyframe(codec: CodecId, data: &[u8]) -> Option<bool> {
         CodecId::Mpeg2Video | CodecId::Mpeg1Video => data.windows(6).find(|w| w[..4] == [0, 0, 1, 0]).map(|w| w[5] >> 3 & 7 == 1),
         // FFV1 says in its first range coded bit; HuffYUV, FFVHuff and Ut Video have no other kind of frame
         CodecId::Ffv1 => ironav_codec::ffv1::is_keyframe(data),
-        c if c.media_type() == MediaType::Video && !matches!(c, CodecId::RawVideo | CodecId::ProRes | CodecId::Mjpeg | CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo) => None,
+        c if c.media_type() == MediaType::Video && !matches!(c, CodecId::RawVideo | CodecId::ProRes | CodecId::Mjpeg | CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo | CodecId::Dnxhd) => None,
         _ => Some(true),
     }
 }

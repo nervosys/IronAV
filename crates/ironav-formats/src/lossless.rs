@@ -1,4 +1,5 @@
-//! The lossless video codecs (FFV1, HuffYUV, FFVHuff, Ut Video) in Matroska and AVI: how a track says
+//! The lossless video codecs (FFV1, HuffYUV, FFVHuff, Ut Video) and DNxHD (which is no more lossless than
+//! the rest of an intra-only codec, but is found and probed alike) in Matroska and AVI: how a track says
 //! which codec it holds, what codec data the decoder is given, and the pixel format the stream decodes to.
 //!
 //! Matroska names FFV1 `V_FFV1`, whose `CodecPrivate` is the version 3 configuration record; every
@@ -14,6 +15,7 @@ pub(crate) fn codec_for_fourcc(fourcc: &[u8; 4]) -> Option<CodecId> {
         b"FFV1" => CodecId::Ffv1,
         b"HFYU" => CodecId::HuffYuv,
         b"FFVH" => CodecId::FfvHuff,
+        b"AVDN" | b"AVDH" => CodecId::Dnxhd,
         f if ironav_codec::utvideo::is_supported_fourcc(*f) => CodecId::UtVideo,
         _ => return None,
     })
@@ -21,7 +23,7 @@ pub(crate) fn codec_for_fourcc(fourcc: &[u8; 4]) -> Option<CodecId> {
 
 /// Codecs whose every frame stands alone, whatever the container's flags say.
 pub(crate) fn is_intra(codec: CodecId) -> bool {
-    matches!(codec, CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo)
+    matches!(codec, CodecId::HuffYuv | CodecId::FfvHuff | CodecId::UtVideo | CodecId::Dnxhd)
 }
 
 /// Whether `codec` is one of these.
@@ -56,6 +58,7 @@ pub(crate) fn pix_fmt(codec: CodecId, extradata: &[u8], width: u32, height: u32,
         CodecId::Ffv1 => ironav_codec::ffv1::Ffv1Decoder::probe_format(extradata, first, width, height),
         CodecId::HuffYuv | CodecId::FfvHuff => ironav_codec::huffyuv::HuffYuvDecoder::probe_format(extradata, height),
         CodecId::UtVideo => ironav_codec::utvideo::pixel_format(extradata.get(..4)?.try_into().ok()?),
+        CodecId::Dnxhd => ironav_codec::dnxhd::probe(first).map(|p| p.2),
         _ => None,
     }
 }

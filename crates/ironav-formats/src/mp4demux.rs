@@ -359,6 +359,19 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             let n = r.read(&mut head)?;
             mpeg2_chroma_from_picture(t, &head[..n]);
         }
+        // DNxHD and DNxHR: the sample entry does not say the bit depth or chroma format, the first frame's header does
+        for (i, t) in tracks.iter_mut().enumerate() {
+            if t.stream.codec != CodecId::Dnxhd {
+                continue;
+            }
+            let Some(first) = samples.iter().find(|s| s.stream as usize == i) else { continue };
+            let mut head = vec![0u8; (first.size as usize).min(1024)];
+            r.seek(SeekFrom::Start(first.offset))?;
+            let n = r.read(&mut head)?;
+            if let (Some((_, _, p)), StreamParams::Video { pix_fmt, .. }) = (ironav_codec::dnxhd::probe(&head[..n]), &mut t.stream.params) {
+                *pix_fmt = p;
+            }
+        }
         if tracks.is_empty() {
             return Err(Error::new(ErrorCode::UnsupportedCodec, "the MP4 has no audio or video track IronAV recognises"));
         }
@@ -617,6 +630,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             b"s263" | b"h263" => CodecId::H263,
             b"jpeg" | b"mjpa" => CodecId::Mjpeg,
             b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => CodecId::ProRes,
+            b"AVdn" | b"AVdh" => CodecId::Dnxhd,
             _ => return Ok(None),
         };
         let (width, height) = (be16(e, 24)? as u32, be16(e, 26)? as u32);
@@ -624,7 +638,8 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
         let kids_at = if be16(e, 8)? == 1 { 94 } else { 78 };
         let kids = e.get(kids_at..).unwrap_or(&[]);
         // an mp4v entry holds MPEG-4 Part 2, MPEG-2 or MPEG-1 video: the esds object type says which
-        let codec = match (codec, child(kids, b"esds")?) {
+        // (only that entry has one: a QuickTime entry of DNxHD ends in a zero-size box, which is no box to look in)
+        let codec = match (codec, if codec == CodecId::Mpeg4 { child(kids, b"esds")? } else { None }) {
             (CodecId::Mpeg4, Some(es)) => match esds_parts(es)?.0 {
                 0x60..=0x65 => CodecId::Mpeg2Video,
                 0x6A => CodecId::Mpeg1Video,

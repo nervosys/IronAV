@@ -321,6 +321,7 @@ codecs! {
     Mpeg2Video => "mpeg2video", Video;
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;
+    Dnxhd => "dnxhd", Video;
     Mjpeg => "mjpeg", Video;
     Ffv1 => "ffv1", Video;
     HuffYuv => "huffyuv", Video;

@@ -942,6 +942,10 @@ fn track_video_codec(t: &MkTrack) -> Option<CodecId> {
             f => crate::msvideo::codec_for_fourcc(f.try_into().ok()?),
         };
     }
+    // a QuickTime track: its private data is the sample description, whose FourCC (after the size) names the codec
+    if t.codec == "V_QUICKTIME" {
+        return t.private.get(4..8).is_some_and(|f| f == b"AVdn" || f == b"AVdh").then_some(CodecId::Dnxhd);
+    }
     video_codec(&t.codec)
 }
 
