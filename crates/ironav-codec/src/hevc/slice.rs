@@ -8,6 +8,8 @@ use super::tables::*;
 use super::transform::{self, ScalingFactors};
 use crate::h264::bits::BitReader;
 use ironav_core::{Error, Result};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
 pub(super) fn bad(msg: &str) -> Error {
@@ -62,6 +64,50 @@ impl Scans {
     }
 }
 
+/// The picture a slice segment is decoded into. Wavefront rows decoded on several threads each hold a
+/// copy (see `share`); the copies write different CTBs (the row above is read only up to what its
+/// thread has published), so this is a plain pointer rather than a `&mut`.
+pub struct PicRef<'a> {
+    p: *mut CurPic,
+    _life: PhantomData<&'a mut CurPic>,
+}
+
+// SAFETY: the pointer is used only as `share` documents; the picture's buffers are plain data.
+unsafe impl Send for PicRef<'_> {}
+
+impl<'a> PicRef<'a> {
+    pub fn new(p: &'a mut CurPic) -> Self {
+        PicRef { p, _life: PhantomData }
+    }
+
+    /// Another reference to the same picture, for a thread decoding another CTB row.
+    ///
+    /// SAFETY: threads holding copies may only write the samples and side information of CTBs they
+    /// decode, must read CTBs of other rows only after the thread decoding them has published them with a
+    /// release store that the reader loaded with acquire, and must not change the picture's vectors
+    /// themselves (lengths, capacity) or its other fields.
+    pub unsafe fn share(&self) -> PicRef<'a> {
+        PicRef { p: self.p, _life: PhantomData }
+    }
+}
+
+impl Deref for PicRef<'_> {
+    type Target = CurPic;
+    #[inline(always)]
+    fn deref(&self) -> &CurPic {
+        // SAFETY: the pointer came from a live `&mut CurPic` that outlives `'a`
+        unsafe { &*self.p }
+    }
+}
+
+impl DerefMut for PicRef<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut CurPic {
+        // SAFETY: as above; see `share` for what concurrent copies may do
+        unsafe { &mut *self.p }
+    }
+}
+
 /// State that outlives one slice segment: dependent segments continue from it.
 #[derive(Default)]
 pub struct Carry {
@@ -101,9 +147,13 @@ pub struct Dec<'a> {
     pub(super) refs: &'a [Vec<super::RefPic>; 2],
     pub(super) poc: i32,
     pub(super) cab: Cabac<'a>,
-    pub(super) pic: &'a mut CurPic,
+    pub(super) pic: PicRef<'a>,
     /// Called with the number of CTB rows decoded each time one is completed.
-    on_row: Option<&'a mut (dyn FnMut(&CurPic, usize) + 'a)>,
+    on_row: Option<&'a (dyn Fn(&CurPic, usize) + Sync + 'a)>,
+    /// The contexts after the second CTB of the CTB row above, for the next row to start from.
+    wpp_ctx: Option<[u8; MAX_CONTEXTS]>,
+    /// CTBs decoded by this decoder (added to the picture's count when it is done).
+    ctbs_decoded: usize,
     scans: &'static Scans,
     init: &'static [u8; HEVC_CONTEXTS],
     slice_qp: i32,
@@ -134,7 +184,7 @@ pub struct Dec<'a> {
 const CTX_IDX_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 0];
 
 impl<'a> Dec<'a> {
-    pub fn new(ctx: &SliceCtx<'a>, pic: &'a mut CurPic, rbsp: &'a [u8], carry: &Carry) -> Result<Self> {
+    pub fn new(ctx: &SliceCtx<'a>, pic: PicRef<'a>, rbsp: &'a [u8], carry: &Carry) -> Result<Self> {
         let hdr = ctx.hdr;
         let init_type = match hdr.slice_type {
             SliceType::I => 0,
@@ -180,6 +230,8 @@ impl<'a> Dec<'a> {
             cab,
             pic,
             on_row: None,
+            wpp_ctx: None,
+            ctbs_decoded: 0,
             scans: Scans::get(),
             init,
             slice_qp,
@@ -205,7 +257,7 @@ impl<'a> Dec<'a> {
     }
 
     /// Has `on_row` called as each CTB row is decoded.
-    pub fn with_row_hook(mut self, on_row: &'a mut (dyn FnMut(&CurPic, usize) + 'a)) -> Self {
+    pub fn with_row_hook(mut self, on_row: &'a (dyn Fn(&CurPic, usize) + Sync + 'a)) -> Self {
         self.on_row = Some(on_row);
         self
     }
@@ -246,51 +298,27 @@ impl<'a> Dec<'a> {
     // ---------------------------------------------------------------- slice data loop
 
     pub fn run(&mut self, carry: &mut Carry) -> Result<()> {
+        self.wpp_ctx = carry.wpp_ctx;
+        let r = self.run_ctbs(carry);
+        carry.wpp_ctx = self.wpp_ctx;
+        self.pic.ctbs_done += std::mem::take(&mut self.ctbs_decoded);
+        r
+    }
+
+    /// CTBs decoded since the last call (for the picture's count, when rows were decoded on other threads).
+    pub(super) fn take_ctbs_decoded(&mut self) -> usize {
+        std::mem::take(&mut self.ctbs_decoded)
+    }
+
+    fn run_ctbs(&mut self, carry: &mut Carry) -> Result<()> {
         let sps = self.sps;
         let pps = self.pps;
         let nctb = sps.ctb_w * sps.ctb_h;
         let mut ts = self.geo.rs_to_ts[self.hdr.segment_address];
         let first_ts = ts;
         loop {
-            let rs = self.geo.ts_to_rs[ts];
-            self.ctb_x = rs % sps.ctb_w;
-            self.ctb_y = rs / sps.ctb_w;
+            let end = self.ctb(ts, first_ts)?;
             let tile = self.geo.tile_id[ts];
-            let tile_start = ts == 0 || self.geo.tile_id[ts - 1] != tile;
-            let row_start_in_tile = pps.entropy_sync && (self.ctb_x == 0 || self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] != tile);
-            self.pic.ctb_slice_addr[rs] = self.slice_addr_rs;
-            self.pic.ctb_slice_idx[rs] = self.slice_idx;
-            if tile_start && (ts != first_ts || self.hdr.dependent) {
-                self.cab.init_contexts(self.init, self.slice_qp);
-                self.last_qp_y = self.slice_qp;
-            } else if row_start_in_tile {
-                // wavefront: continue from the contexts after the second CTB of the row above, when it exists
-                let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
-                let ctb = 1i32 << sps.log2_ctb;
-                // (9.3.1: this comes before a dependent slice segment's carrying on from the one
-                // before it, so a row start with no CTB above right, as in a picture one CTB wide,
-                // starts from the initial contexts)
-                match carry.wpp_ctx {
-                    Some(c) if self.avail(x0, y0, x0 as i32 + ctb, y0 as i32 - ctb) => self.cab.set_contexts(&c),
-                    _ => self.cab.init_contexts(self.init, self.slice_qp),
-                }
-                self.last_qp_y = self.slice_qp;
-            }
-            if self.hdr.sao_luma || self.hdr.sao_chroma {
-                self.parse_sao(rs)?;
-            }
-            let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
-            self.coding_quadtree(x0, y0, sps.log2_ctb, 0)?;
-            self.pic.ctbs_done += 1;
-            if self.ctb_x + 1 == sps.ctb_w {
-                if let Some(h) = self.on_row.as_mut() {
-                    h(self.pic, self.ctb_y + 1);
-                }
-            }
-            let end = self.cab.terminate() == 1;
-            if pps.entropy_sync && (self.ctb_x == 1 || (self.ctb_x > 1 && self.geo.tile_id[self.geo.rs_to_ts[rs - 2]] != tile && self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] == tile)) {
-                carry.wpp_ctx = Some(self.cab.contexts());
-            }
             ts += 1;
             if end {
                 break;
@@ -311,6 +339,104 @@ impl<'a> Dec<'a> {
         }
         carry.end_ctx = Some(self.cab.contexts());
         carry.last_qp_y = self.last_qp_y;
+        Ok(())
+    }
+
+    /// Decodes the CTB at tile-scan address `ts` (`first_ts` is the segment's first): the context set-up
+    /// at the start of a tile or of a wavefront row, its SAO parameters and coding quadtree, and the
+    /// end_of_slice_segment_flag, which is returned.
+    pub(super) fn ctb(&mut self, ts: usize, first_ts: usize) -> Result<bool> {
+        let sps = self.sps;
+        let pps = self.pps;
+        let rs = self.geo.ts_to_rs[ts];
+        self.ctb_x = rs % sps.ctb_w;
+        self.ctb_y = rs / sps.ctb_w;
+        let tile = self.geo.tile_id[ts];
+        let tile_start = ts == 0 || self.geo.tile_id[ts - 1] != tile;
+        let row_start_in_tile = pps.entropy_sync && (self.ctb_x == 0 || self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] != tile);
+        self.pic.ctb_slice_addr[rs] = self.slice_addr_rs;
+        self.pic.ctb_slice_idx[rs] = self.slice_idx;
+        if tile_start && (ts != first_ts || self.hdr.dependent) {
+            self.cab.init_contexts(self.init, self.slice_qp);
+            self.last_qp_y = self.slice_qp;
+        } else if row_start_in_tile {
+            // wavefront: continue from the contexts after the second CTB of the row above, when it exists
+            let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
+            let ctb = 1i32 << sps.log2_ctb;
+            // (9.3.1: this comes before a dependent slice segment's carrying on from the one
+            // before it, so a row start with no CTB above right, as in a picture one CTB wide,
+            // starts from the initial contexts)
+            match self.wpp_ctx {
+                Some(c) if self.avail(x0, y0, x0 as i32 + ctb, y0 as i32 - ctb) => self.cab.set_contexts(&c),
+                _ => self.cab.init_contexts(self.init, self.slice_qp),
+            }
+            self.last_qp_y = self.slice_qp;
+        }
+        if self.hdr.sao_luma || self.hdr.sao_chroma {
+            self.parse_sao(rs)?;
+        }
+        let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
+        self.coding_quadtree(x0, y0, sps.log2_ctb, 0)?;
+        self.ctbs_decoded += 1;
+        if self.ctb_x + 1 == sps.ctb_w {
+            if let Some(h) = self.on_row {
+                h(&self.pic, self.ctb_y + 1);
+            }
+        }
+        let end = self.cab.terminate() == 1;
+        if pps.entropy_sync && (self.ctb_x == 1 || (self.ctb_x > 1 && self.geo.tile_id[self.geo.rs_to_ts[rs - 2]] != tile && self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] == tile)) {
+            self.wpp_ctx = Some(self.cab.contexts());
+        }
+        Ok(end)
+    }
+
+    /// Decodes the CTB row `k` of a segment whose rows go to several threads (see `wpp`): starts at its
+    /// entry point, follows the row above at a lag of two CTBs, and publishes its progress.
+    pub(super) fn run_wpp_row(&mut self, sh: &super::wpp::WppRows, k: usize, hook: &(dyn Fn(&CurPic, usize) + Sync)) -> Result<()> {
+        let w = self.sps.ctb_w;
+        let row = sh.row0 + k;
+        let x_first = if k == 0 { sh.x0 } else { 0 };
+        self.cab.restart_at(sh.starts[k]);
+        self.wpp_ctx = sh.carry_wpp_ctx;
+        // how far the row above is known to have got
+        let mut above = 0;
+        for x in x_first..w {
+            if k > 0 {
+                // the row above must be through the CTB up and to the right
+                let need = (x + 2).min(w);
+                if above < need {
+                    above = sh.wait(k - 1, need)?;
+                }
+                if x == 0 {
+                    // (a row above that began after its second CTB saved nothing: the contexts from before)
+                    self.wpp_ctx = sh.row_ctx(k - 1).or(sh.carry_wpp_ctx);
+                }
+            } else if sh.aborted() {
+                return Err(bad("another CTB row failed"));
+            }
+            let rs = row * w + x;
+            let end = self.ctb(rs, sh.first_ts)?;
+            if x == 1 {
+                sh.set_row_ctx(k, self.wpp_ctx);
+            }
+            sh.publish(k, x + 1);
+            if x + 1 == w {
+                sh.row_complete(k, &self.pic, hook);
+            }
+            if end {
+                if k + 1 != sh.rows {
+                    return Err(bad("slice segment ends before its last entry point"));
+                }
+                sh.set_final(self.cab.contexts(), self.last_qp_y);
+                return Ok(());
+            }
+        }
+        if k + 1 == sh.rows {
+            return Err(bad("slice data runs past its last entry point"));
+        }
+        if self.cab.terminate() != 1 {
+            return Err(bad("missing end_of_subset_one_bit"));
+        }
         Ok(())
     }
 

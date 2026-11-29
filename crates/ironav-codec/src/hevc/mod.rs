@@ -22,16 +22,19 @@ pub use enc::HevcEncoder;
 pub(crate) mod ps;
 mod shared;
 mod slice;
+mod wpp;
 mod tables;
 mod transform;
 
-use crate::h264::bits::{split_annexb, unescape};
+use crate::h264::bits::split_annexb;
 use filter::RowFilter;
 use frame::{CurPic, Geometry, SliceInfo};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
 use ps::{parse_pps, parse_slice_header, parse_sps, Pps, SliceHeader, SliceType, Sps};
 use shared::{BufPool, Publisher, SharedFrame};
-use slice::{active_scaling_list, Carry, Dec, SliceCtx};
+use slice::{active_scaling_list, Carry, Dec, PicRef, SliceCtx};
+use std::sync::Mutex;
+use wpp::Budget;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -43,6 +46,51 @@ fn unsupported(msg: &str) -> Error {
 
 /// Pictures decoded at once by default, at most.
 const MAX_THREADS: usize = 16;
+
+/// The RBSP of a NAL unit's payload, and where its emulation prevention bytes were: for each, the number
+/// of RBSP bytes before it.
+fn unescape_positions(nal: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut epb = Vec::new();
+    let mut zeros = 0;
+    for &b in nal {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            epb.push(out.len());
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    (out, epb)
+}
+
+/// The RBSP offsets where the substreams of a slice segment's data start. The entry point offsets count
+/// the bytes of the NAL unit, emulation prevention bytes included (7.4.7.1), so each byte offset is
+/// mapped back past the emulation prevention bytes before it. Empty if the segment has no entry points or
+/// they do not fit the data.
+fn entry_starts(hdr: &SliceHeader, epb: &[usize], len: usize) -> Vec<usize> {
+    if hdr.entry_points.is_empty() {
+        return Vec::new();
+    }
+    // The header ends in a byte with a one bit, so no emulation prevention byte sits at its end: those
+    // before the data start are all in the header.
+    let data = hdr.data_offset;
+    let in_header = epb.iter().filter(|&&k| k < data).count();
+    let mut starts = vec![data];
+    let mut escaped = (data + in_header) as u64;
+    for &size in &hdr.entry_points {
+        escaped += u64::from(size);
+        // the prevention bytes (the j-th being at escaped position epb[j] + j) before this position
+        let before = epb.iter().enumerate().take_while(|&(j, &k)| ((k + j) as u64) < escaped).count();
+        let Some(rbsp_at) = escaped.checked_sub(before as u64) else { return Vec::new() };
+        if rbsp_at >= len as u64 {
+            return Vec::new();
+        }
+        starts.push(rbsp_at as usize);
+    }
+    starts
+}
 
 /// A reference picture of a slice's list.
 #[derive(Clone)]
@@ -91,6 +139,7 @@ struct Work {
     slice_addr_rs: i32,
     out: Out,
     pool: Arc<BufPool>,
+    budget: Arc<Budget>,
 }
 
 impl Work {
@@ -107,16 +156,33 @@ impl Work {
                 cr_qp_offset: hdr.cr_qp_offset,
             });
         }
-        let Work { pic, sps, pps, geo, scaling, poc, carry, slice_idx, slice_addr_rs, out, .. } = self;
+        let Work { pic, sps, pps, geo, scaling, poc, carry, slice_idx, slice_addr_rs, out, budget, .. } = self;
         let (sps, pps, geo) = (&**sps, &**pps, &**geo);
         let ctx = SliceCtx { sps, pps, hdr, geo, scaling: scaling.as_deref(), slice_idx: *slice_idx, slice_addr_rs: *slice_addr_rs, refs, poc: *poc };
-        let mut hook = |p: &CurPic, rows: usize| {
-            if let Out::Follow(rf) = out {
+        // the loop filters follow the rows; with rows decoded on several threads they are told of them in order
+        let out = Mutex::new(out);
+        let hook = |p: &CurPic, rows: usize| {
+            if let Out::Follow(rf) = &mut **out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
                 rf.rows_decoded(p, sps, pps, geo, rows);
             }
         };
-        let mut dec = Dec::new(&ctx, pic, rbsp, carry)?.with_row_hook(&mut hook);
-        dec.run(carry)
+        let started = std::time::Instant::now();
+        let before = pic.ctbs_done;
+        let planned = wpp::plan(&ctx, rbsp.len());
+        let extra = match planned {
+            Some(rows) if budget.prefer_parallel() => Some(budget.extra(rows - 1)).filter(|e| e.count() > 0),
+            _ => None,
+        };
+        let r = if let Some(extra) = &extra {
+            wpp::run_segment(&ctx, pic, rbsp, carry, &hook, extra.count(), budget)
+        } else {
+            let mut dec = Dec::new(&ctx, PicRef::new(pic), rbsp, carry)?.with_row_hook(&hook);
+            dec.run(carry)
+        };
+        if planned.is_some() && r.is_ok() {
+            budget.record(extra.is_some(), started.elapsed().as_nanos() as u64, pic.ctbs_done - before);
+        }
+        r
     }
 
     /// Filters what is left, publishes the whole picture and builds its output frame.
@@ -146,6 +212,8 @@ impl Work {
 /// first error of a slice is returned. If this panics, the picture is published as it is (its publisher
 /// is dropped), so no reader waits for it forever.
 fn run_picture(mut work: Work, slices: Vec<SliceJob>) -> Option<Error> {
+    let budget = work.budget.clone();
+    let _slot = budget.enter();
     let mut err = None;
     for (hdr, rbsp, refs) in &slices {
         if let Err(e) = work.slice(hdr, rbsp, refs) {
@@ -251,6 +319,8 @@ pub struct HevcDecoder {
     bufs: Arc<BufPool>,
     /// Whether the loop filters follow the decoding where they can (they do, but for tests).
     follow: bool,
+    /// The threads the decoder may use at once: pictures decoded side by side and wavefront rows.
+    budget: Arc<Budget>,
     sps: Vec<Option<Arc<Sps>>>,
     pps: Vec<Option<Arc<Pps>>>,
     cur: Option<Cur>,
@@ -292,6 +362,7 @@ impl HevcDecoder {
             failed: None,
             bufs: Arc::new(BufPool::default()),
             follow: true,
+            budget: Arc::new(Budget::adaptive(std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS))),
             sps: vec![None; 16],
             pps: vec![None; 64],
             cur: None,
@@ -314,6 +385,20 @@ impl HevcDecoder {
     /// allows. The loop filters still follow the decoding row by row. Same as `with_threads(1)`.
     pub fn low_delay() -> Self {
         Self::with_threads(1)
+    }
+
+    /// Sets how many threads the decoder may run at once, counting the pictures decoded side by side and
+    /// the extra threads that decode the CTB rows of a wavefront picture in parallel (default: the number
+    /// of cores). A decoder that decodes pictures one at a time (`low_delay`) uses all of them for rows.
+    pub fn with_thread_budget(mut self, threads: usize) -> Self {
+        self.budget = Arc::new(Budget::new(threads));
+        self
+    }
+
+    /// Slice segments decoded on several threads so far (for tests).
+    #[doc(hidden)]
+    pub fn parallel_segments(&self) -> usize {
+        self.budget.segments()
     }
 
     /// Makes the loop filters wait for the whole picture instead of following the decoding row by row, as
@@ -582,13 +667,14 @@ impl HevcDecoder {
         let mut pic = CurPic::reusing(&sps, pts, poc, self.bufs.take_work(|_| true));
         let (frame, publisher) = Publisher::new(SharedFrame::new(&self.bufs, &sps, poc, pts, false));
         let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher, std::mem::take(&mut pic.frame.snap))) } else { Out::Whole(publisher) };
-        let work = Work { pic, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone() };
+        let work = Work { pic, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone(), budget: self.budget.clone() };
         self.cur = Some(Cur { work, slices: Vec::new(), frame, sps, poc, output, refs: [Vec::new(), Vec::new()], st_before: before, st_after: after, lt_curr: lt });
         Ok(())
     }
 
-    fn slice(&mut self, nal_type: u8, tid: u8, rbsp: &[u8], pts: i64) -> Result<()> {
-        let hdr = parse_slice_header(rbsp, nal_type, tid, &self.sps, &self.pps, self.last_hdr.as_ref())?;
+    fn slice(&mut self, nal_type: u8, tid: u8, rbsp: &[u8], epb: &[usize], pts: i64) -> Result<()> {
+        let mut hdr = parse_slice_header(rbsp, nal_type, tid, &self.sps, &self.pps, self.last_hdr.as_ref())?;
+        hdr.entry_starts = entry_starts(&hdr, epb, rbsp.len());
         if hdr.first_slice_segment {
             self.finish_picture();
             self.start_picture(nal_type, tid, &hdr, pts)?;
@@ -604,6 +690,8 @@ impl HevcDecoder {
         }
         let c = self.cur.as_mut().unwrap();
         if self.threads <= 1 {
+            let budget = c.work.budget.clone();
+            let _slot = budget.enter();
             c.work.slice(&hdr, rbsp, &c.refs)
         } else {
             c.slices.push((hdr, rbsp.to_vec(), c.refs.clone()));
@@ -626,7 +714,7 @@ impl Decoder for HevcDecoder {
             if layer != 0 {
                 continue;
             }
-            let rbsp = unescape(&nal[2..]);
+            let (rbsp, epb) = unescape_positions(&nal[2..]);
             let r = match ty {
                 33 => parse_sps(&rbsp).map(|s| {
                     let id = s.id;
@@ -648,7 +736,7 @@ impl Decoder for HevcDecoder {
                     self.after_eos = true;
                     Ok(())
                 }
-                0..=9 | 16..=21 => self.slice(ty, tid, &rbsp, packet.pts),
+                0..=9 | 16..=21 => self.slice(ty, tid, &rbsp, &epb, packet.pts),
                 _ => Ok(()),
             };
             if let Err(e) = r {
