@@ -32,8 +32,13 @@ fn ffmpeg_secs(input: &Path, threads: &str, pix_fmt: &str) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
-fn ironav_decode(data: &[u8], threads: Option<usize>) -> (Vec<Frame>, f64) {
+/// `budget` limits the threads of all kinds (pictures side by side and wavefront rows); `None` leaves it at the
+/// number of cores. One picture at a time with a budget of 1 decodes on the calling thread alone.
+fn ironav_decode(data: &[u8], threads: Option<usize>, budget: Option<usize>) -> (Vec<Frame>, f64) {
     let mut d = threads.map_or_else(HevcDecoder::new, HevcDecoder::with_threads);
+    if let Some(b) = budget {
+        d = d.with_thread_budget(b);
+    }
     let t = Instant::now();
     let mut frames = d.decode(&Packet { stream: 0, pts: 0, duration: 0, data: data.to_vec() }).unwrap();
     frames.extend(d.flush().unwrap());
@@ -71,15 +76,20 @@ fn clip(profile: &str, pix_fmt: &str, n: usize) {
     let ffmpeg_timing = std::env::var_os("IRONAV_HEVC_NO_FFMPEG_TIMING").is_none();
     let mut one = Vec::new();
     let mut many = Vec::new();
+    let mut low = Vec::new();
     let mut f1 = Vec::new();
     let mut fn_ = Vec::new();
     let mut got = Vec::new();
     let mut got_many = Vec::new();
+    let mut got_low = Vec::new();
     for _ in 0..3 {
-        let (fr, s) = ironav_decode(&data, Some(1));
+        let (fr, s) = ironav_decode(&data, Some(1), Some(1));
         one.push(s);
         got = fr;
-        let (fm, sm) = ironav_decode(&data, None);
+        let (fl, sl) = ironav_decode(&data, Some(1), None);
+        low.push(sl);
+        got_low = fl;
+        let (fm, sm) = ironav_decode(&data, None, None);
         many.push(sm);
         got_many = fm;
         if ffmpeg_timing {
@@ -88,17 +98,18 @@ fn clip(profile: &str, pix_fmt: &str, n: usize) {
         }
     }
     let n = got.len() as f64;
-    eprintln!("{profile}: best of 3: IronAV 1 thread {:.1} fps, default threads {:.1} fps", n / best(&one), n / best(&many));
+    eprintln!("{profile}: best of 3: IronAV 1 thread {:.1} fps, low delay (wavefront rows on all cores) {:.1} fps, default threads {:.1} fps", n / best(&one), n / best(&low), n / best(&many));
     eprintln!(
-        "{profile}: {} pictures ({} KB); IronAV 1 thread {:.1} fps, default threads {:.1} fps; FFmpeg -threads 1 {:.1} fps, default {:.1} fps (median of 3, wall clock; FFmpeg's includes process start)",
+        "{profile}: {} pictures ({} KB); IronAV 1 thread {:.1} fps, low delay {:.1} fps, default threads {:.1} fps; FFmpeg -threads 1 {:.1} fps, default {:.1} fps (median of 3, wall clock; FFmpeg's includes process start)",
         got.len(),
         data.len() / 1024,
         n / median(one),
+        n / median(low),
         n / median(many),
         n / median(f1),
         n / median(fn_),
     );
-    for (label, frames) in [("one thread", &got), ("default threads", &got_many)] {
+    for (label, frames) in [("one thread", &got), ("low delay", &got_low), ("default threads", &got_many)] {
         let mut out = Vec::with_capacity(want.len());
         for f in frames {
             if let Frame::Video(v) = f {
@@ -118,11 +129,23 @@ fn clip(profile: &str, pix_fmt: &str, n: usize) {
         let mut secs = vec![Vec::new(); counts.len()];
         for _ in 0..3 {
             for (k, &t) in counts.iter().enumerate() {
-                secs[k].push(ironav_decode(&data, Some(t)).1);
+                secs[k].push(ironav_decode(&data, Some(t), None).1);
             }
         }
         let line: Vec<String> = counts.iter().zip(secs).map(|(t, s)| format!("{t}: {:.1}", got.len() as f64 / median(s))).collect();
         eprintln!("{profile}: fps by threads (median of 3, alternating): {}", line.join(", "));
+    }
+    // IRONAV_HEVC_WPP_SWEEP: how the speed of one picture at a time grows with the threads for its CTB rows
+    if std::env::var_os("IRONAV_HEVC_WPP_SWEEP").is_some() {
+        let budgets = [1usize, 2, 4, 8, 16];
+        let mut secs = vec![Vec::new(); budgets.len()];
+        for _ in 0..3 {
+            for (k, &b) in budgets.iter().enumerate() {
+                secs[k].push(ironav_decode(&data, Some(1), Some(b)).1);
+            }
+        }
+        let line: Vec<String> = budgets.iter().zip(secs).map(|(b, s)| format!("{b}: {:.1}", got.len() as f64 / median(s))).collect();
+        eprintln!("{profile}: fps by wavefront threads, one picture at a time (median of 3, alternating): {}", line.join(", "));
     }
     let _ = std::fs::remove_file(&hevc);
 }

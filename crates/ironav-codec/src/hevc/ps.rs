@@ -760,6 +760,9 @@ pub struct SliceHeader {
     pub loop_filter_across_slices: bool,
     /// Entry point offsets in bytes of the escaped slice segment data.
     pub entry_points: Vec<u32>,
+    /// Where each substream of the slice segment data starts in the RBSP, first the data itself (filled in
+    /// by the decoder from `entry_points` and the emulation prevention bytes; empty without entry points).
+    pub entry_starts: Vec<usize>,
     /// Offset in the unescaped RBSP where the slice segment data begins.
     pub data_offset: usize,
     pub nal_type: u8,
@@ -834,6 +837,7 @@ pub fn parse_slice_header(rbsp: &[u8], nal_type: u8, temporal_id: u8, sps_tab: &
         h.dependent = true;
         h.segment_address = segment_address;
         h.entry_points.clear();
+        h.entry_starts.clear();
         h
     } else {
         SliceHeader {
@@ -866,6 +870,7 @@ pub fn parse_slice_header(rbsp: &[u8], nal_type: u8, temporal_id: u8, sps_tab: &
             tc_offset_div2: pps.tc_offset_div2,
             loop_filter_across_slices: pps.loop_filter_across_slices,
             entry_points: Vec::new(),
+            entry_starts: Vec::new(),
             data_offset: 0,
             nal_type,
             temporal_id,
