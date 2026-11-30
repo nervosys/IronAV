@@ -243,6 +243,39 @@ fn adpcm_and_g711_match_ffmpeg() {
 }
 
 /// The file cut in the middle of a block: FFmpeg decodes the whole blocks and the cut one as far as it goes.
+/// A MOV whose last `ima4` block has its full length in `stts`, its padding cut only by the edit list (as
+/// FFmpeg 9.1 writes it; 9.0 shortens the last `stts` entry as well): made from a 9.0-style file by giving
+/// the last block its 64 frames back. IronAV decodes as many samples as the edit shows, the same ones.
+#[test]
+fn an_edit_list_cuts_the_padding_of_the_last_ima4_block() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not on PATH; skipping");
+        return;
+    }
+    let dir = scratch("ima4-elst");
+    let mov = dir.join("a.mov");
+    assert!(ffmpeg(&["-f", "lavfi", "-i", "sine=f=440:r=22050:d=0.9", "-c:a", "adpcm_ima_qt", mov.to_str().unwrap()]));
+    let (want, stream, _) = decode_file(&mov);
+    assert_eq!((want.len(), stream.duration), (19845, Some(19845)));
+    let mut b = std::fs::read(&mov).unwrap();
+    let at = b.windows(4).position(|w| w == b"stts").expect("an stts box") + 4;
+    let entries = u32::from_be_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
+    let last = at + 8 + (entries - 1) * 8;
+    let (count, dur) = (u32::from_be_bytes(b[last..last + 4].try_into().unwrap()), u32::from_be_bytes(b[last + 4..last + 8].try_into().unwrap()));
+    if (count, dur) != (1, 19845 % 64) {
+        eprintln!("this FFmpeg writes the last block as ({count}, {dur}) already");
+    }
+    b[last + 4..last + 8].copy_from_slice(&64u32.to_be_bytes());
+    let full = dir.join("full.mov");
+    std::fs::write(&full, &b).unwrap();
+    let (got, stream, times) = decode_file(&full);
+    assert_eq!(stream.duration, Some(19845));
+    assert_eq!(times.iter().map(|t| t.1).sum::<i64>(), 19845);
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "the samples differ at {:?}", first_difference(&got, &want));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_file_cut_in_a_block_decodes_as_ffmpeg_does() {
     if !have_ffmpeg() {

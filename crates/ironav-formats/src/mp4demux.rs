@@ -834,6 +834,19 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     if let (Some(span), true, StreamParams::Audio { .. }) = (span, lead_in > 0, &params) {
         duration = span;
     }
+    // an audio edit from the start that ends inside the last sample cuts that sample short: the padding of
+    // a last block of fixed size (QuickTime `ima4`, as FFmpeg 9.1 writes it). Only when the movie's time
+    // scale counts the track's samples exactly, so a segment rounded to the millisecond cuts nothing.
+    if let (Some(span), 0, StreamParams::Audio { .. }) = (span, lead_in, &params) {
+        let exact = movie_ts.is_multiple_of(timescale);
+        if let (true, Some(last)) = (exact, samples[first..].last_mut()) {
+            let cut = duration - span;
+            if cut > 0 && cut < last.duration as i64 {
+                last.duration -= cut as u32;
+                duration = span;
+            }
+        }
+    }
     let stream = StreamInfo { index, codec, time_base, duration: Some(duration), bits, extradata, lead_in, params };
     // a visual entry has 78 bytes of fields (94 for a version 1 QuickTime one) before its child boxes
     let meta = if is_video { colour::visual_meta(e.get(if be16(e, 8)? == 1 { 94 } else { 78 }..).unwrap_or(&[])) } else { VideoMeta::default() };
