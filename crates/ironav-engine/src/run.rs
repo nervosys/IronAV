@@ -65,6 +65,10 @@ struct Runtime {
     decoder: Option<Box<dyn Decoder>>,
     filters: Vec<Box<dyn Filter>>,
     encoder: Option<Box<dyn Encoder>>,
+    /// A text subtitle written as another text codec: the codec the cues come in, its codec data (a
+    /// `tx3g` entry for `mov_text`) and the codec written. Cues are converted one at a time, with no
+    /// decoder or encoder.
+    text_from: Option<(CodecId, Vec<u8>, CodecId)>,
     rep: StepReport,
 }
 
@@ -178,7 +182,8 @@ fn execute(
         let src = &plan.input_at(st.input_file).streams[st.input_stream];
         let dst = &plan.output.streams[st.output_stream];
         let (mut hw_name, mut hw_dec_name) = (None, None);
-        let (decoder, encoder, filters) = if st.action == Action::Transcode {
+        let text_from = (st.action == Action::Transcode && dst.params.media_type() == MediaType::Subtitle).then(|| (src.codec, src.extradata.clone(), dst.codec));
+        let (decoder, encoder, filters) = if st.action == Action::Transcode && text_from.is_none() {
             let mut fs = Vec::new();
             for fc in &st.filters {
                 fs.push(build_filter(&fc.name, &fc.args)?);
@@ -307,6 +312,7 @@ fn execute(
             decoder,
             filters,
             encoder,
+            text_from,
             rep: StepReport { input_stream: st.input_stream, hardware_encoder: hw_name, hardware_decoder: hw_dec_name, ..Default::default() },
         });
     }
@@ -428,6 +434,12 @@ fn process(
         rt.rep.packets_in += 1;
         let out = match rt.action {
             Action::Copy => vec![p],
+            // a cue is written as a timed-text sample or a SubRip cue; a cue that shows nothing is dropped
+            Action::Transcode if rt.text_from.is_some() => {
+                let (from, entry, to) = rt.text_from.as_ref().expect("checked");
+                let data = if *to == CodecId::SubRip { ironav_formats::subtitle::to_subrip_cue(*from, entry, &p.data) } else { ironav_formats::movtext::encode_cue(*from, &p.data) };
+                data.map(|data| Packet { data, ..p }).into_iter().collect()
+            }
             Action::Transcode => {
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
                 let frames = dec.decode(&p)?;
@@ -443,7 +455,7 @@ fn process(
     }
 
     for rt in runtimes.iter_mut() {
-        if rt.action == Action::Transcode {
+        if rt.action == Action::Transcode && rt.text_from.is_none() {
             let dec = rt.decoder.as_mut().expect("decoder");
             let frames = dec.flush()?;
             let orders = dec.field_orders();

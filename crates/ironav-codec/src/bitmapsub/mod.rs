@@ -1,11 +1,12 @@
-//! Bitmap subtitles: Blu-ray PGS (`hdmv_pgs_subtitle`) and DVD VobSub (`dvd_subtitle`), decoded to
-//! paletted bitmaps with their display times. Nothing here reads text from the pictures (no OCR).
+//! Bitmap subtitles: Blu-ray PGS (`hdmv_pgs_subtitle`), DVD VobSub (`dvd_subtitle`) and DVB (`dvb_subtitle`),
+//! decoded to paletted bitmaps with their display times. Nothing here reads text from the pictures (no OCR).
 //!
 //! A decoder is fed a stream's packets in order and hands back events: the pictures to show, from
 //! when to when, in seconds on the stream's clock, on a canvas of the video's size. Colours follow
 //! FFmpeg's decoders (`pgssubdec.c`, `dvdsubdec.c`). Malformed data is dropped, never a panic, and
 //! sizes are capped at [`MAX_DIM`] on a side.
 
+mod dvb;
 mod dvd;
 mod pgs;
 #[doc(hidden)]
@@ -13,6 +14,7 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use dvb::DvbSubDecoder;
 pub use dvd::DvdSubDecoder;
 pub use pgs::PgsDecoder;
 
@@ -58,19 +60,21 @@ pub struct SubtitleBitmap {
     pub rects: Vec<SubRect>,
 }
 
-/// A decoder for either kind of bitmap subtitle.
+/// A decoder for any kind of bitmap subtitle.
 pub enum BitmapSubDecoder {
     Pgs(PgsDecoder),
     Dvd(DvdSubDecoder),
+    Dvb(DvbSubDecoder),
 }
 
 impl BitmapSubDecoder {
-    /// A decoder for `codec` (`HdmvPgs` or `DvdSub`), or `None` for any other. `extradata` is the
+    /// A decoder for `codec` (`HdmvPgs`, `DvdSub` or `DvbSub`), or `None` for any other. `extradata` is the
     /// track's private data (the `.idx` text for VobSub) and `tick` the stream's seconds per tick.
     pub fn new(codec: CodecId, extradata: &[u8], tick: f64) -> Option<Self> {
         match codec {
             CodecId::HdmvPgs => Some(Self::Pgs(PgsDecoder::new(tick))),
             CodecId::DvdSub => Some(Self::Dvd(DvdSubDecoder::new(extradata, tick))),
+            CodecId::DvbSub => Some(Self::Dvb(DvbSubDecoder::new(extradata, tick))),
             _ => None,
         }
     }
@@ -81,6 +85,7 @@ impl BitmapSubDecoder {
         match self {
             Self::Pgs(d) => d.push(pts, data),
             Self::Dvd(d) => d.push(pts, duration, data),
+            Self::Dvb(d) => d.push(pts, data),
         }
     }
 
@@ -89,6 +94,7 @@ impl BitmapSubDecoder {
         match self {
             Self::Pgs(d) => d.finish(),
             Self::Dvd(_) => Vec::new(),
+            Self::Dvb(d) => d.finish(),
         }
     }
 }

@@ -332,6 +332,8 @@ codecs! {
     WebVtt => "webvtt", Subtitle;
     HdmvPgs => "hdmv_pgs_subtitle", Subtitle;
     DvdSub => "dvd_subtitle", Subtitle;
+    MovText => "mov_text", Subtitle;
+    DvbSub => "dvb_subtitle", Subtitle;
 }
 
 impl CodecId {

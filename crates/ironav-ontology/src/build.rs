@@ -63,6 +63,8 @@ fn codec_meta(c: CodecId) -> (&'static str, &'static str) {
         Ass => ("ASS / SSA", "Advanced SubStation Alpha subtitles (.ass, .ssa, and Matroska S_TEXT/ASS): timed events with styling override tags; read as a subtitle stream of cues."),
         WebVtt => ("WebVTT", "Web Video Text Tracks subtitles (.vtt, and Matroska S_TEXT/WEBVTT); read as a subtitle stream of cues."),
         HdmvPgs => ("Blu-ray PGS subtitles", "Presentation Graphic Stream bitmap subtitles of Blu-ray discs (.sup, and Matroska S_HDMV/PGS); read as a subtitle stream of display sets and decoded to bitmaps for display; no text is recovered (no OCR)."),
+        MovText => ("MP4 timed text (mov_text)", "3GPP timed text subtitles (the tx3g sample entry of MP4 and MOV, and QuickTime text): a 16-bit length, UTF-8 text and optional style boxes (bold, italic, underline, colour); read as a subtitle stream of cues, and written to MP4 and MOV from SubRip, WebVTT or ASS text."),
+        DvbSub => ("DVB subtitles", "Bitmap subtitles of digital television (MPEG-TS private stream with the subtitling descriptor, Matroska S_DVBSUB): page, region, CLUT and object segments with 2, 4 and 8-bit run-length pixels, decoded to bitmaps for display; no text is recovered (no OCR)."),
         DvdSub => ("DVD VobSub subtitles", "DVD subpicture bitmap subtitles (VobSub; Matroska S_VOBSUB and DVD program streams); read as a subtitle stream of subpicture packets and decoded to bitmaps for display; no text is recovered (no OCR)."),
     }
 }

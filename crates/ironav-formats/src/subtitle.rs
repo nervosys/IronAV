@@ -11,7 +11,7 @@
 
 use ironav_core::{CodecId, Demuxer, Error, ErrorCode, Packet, Rational, Result, StreamInfo, StreamParams};
 use serde::Serialize;
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// The longest subtitle file read (bytes).
 pub const MAX_FILE_BYTES: usize = 16 << 20;
@@ -141,6 +141,23 @@ fn is_timestamp_tag(c: &[char]) -> bool {
     c.iter().skip(1).take(14).position(|&x| x == '>').is_some_and(|n| n > 0 && c[1..=n].iter().all(|x| x.is_ascii_digit() || *x == ':' || *x == '.'))
 }
 
+/// The character an entity name (`amp`, `#233`, `#xe9`) stands for.
+pub(crate) fn entity_char(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        "lrm" => Some('\u{200e}'),
+        "rlm" => Some('\u{200f}'),
+        n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32),
+        n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
 fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -148,19 +165,7 @@ fn decode_entities(s: &str) -> String {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
         let end = rest.find(';').filter(|&e| e <= 10);
-        let decoded = end.and_then(|e| match &rest[1..e] {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some('\u{a0}'),
-            "lrm" => Some('\u{200e}'),
-            "rlm" => Some('\u{200f}'),
-            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32),
-            n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        });
+        let decoded = end.and_then(|e| entity_char(&rest[1..e]));
         match (decoded, end) {
             (Some(c), Some(e)) => {
                 out.push(c);
@@ -181,8 +186,79 @@ fn decode_entities(s: &str) -> String {
 pub fn plain_text(codec: CodecId, data: &[u8]) -> String {
     let text = String::from_utf8_lossy(&data[..data.len().min(MAX_CUE_BYTES * 2)]);
     match codec {
+        CodecId::MovText => crate::movtext::plain_text(data),
         CodecId::Ass => strip_markup(ass_event_text(&text)),
         _ => strip_markup(&text),
+    }
+}
+
+/// A SubRip cue (its lines, with SubRip's `<b>`, `<i>`, `<u>` and `<font>` markup) for one cue of another
+/// text codec: `mov_text` through its style records and the track's defaults (`entry`, the `tx3g` entry's
+/// body), an ASS event as its text with the override blocks dropped, WebVTT as it is. A cue that shows
+/// nothing gives `None`.
+pub fn to_subrip_cue(codec: CodecId, entry: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let text = match codec {
+        CodecId::MovText => {
+            let s = crate::movtext::parse_sample(&data[..data.len().min(MAX_CUE_BYTES * 8)])?;
+            crate::movtext::to_markup(&s, &crate::movtext::Defaults::from_entry(entry))
+        }
+        CodecId::Ass => strip_markup(ass_event_text(&String::from_utf8_lossy(&data[..data.len().min(MAX_CUE_BYTES * 2)]))),
+        _ => String::from_utf8_lossy(&data[..data.len().min(MAX_CUE_BYTES * 2)]).into_owned(),
+    };
+    let text = text.trim_matches(|c| c == '\r' || c == '\n');
+    (!text.trim().is_empty()).then(|| text.as_bytes().to_vec())
+}
+
+/// Writes one SubRip stream as an `.srt` file: each packet is a cue, numbered from 1, its start and end
+/// from the packet's time and duration on the stream's time base, its lines as they are (with `\n` line
+/// breaks), a blank line after each.
+pub struct SrtMuxer {
+    out: Box<dyn crate::WriteSeek>,
+    time_base: Rational,
+    cues: u32,
+}
+
+impl SrtMuxer {
+    pub fn new(out: Box<dyn crate::WriteSeek>) -> Self {
+        SrtMuxer { out, time_base: Rational::new(1, 1000), cues: 0 }
+    }
+
+    fn ms(&self, t: i64) -> i64 {
+        let (num, den) = (self.time_base.num as i128, self.time_base.den.max(1) as i128);
+        (t as i128 * num * 1000 / den).clamp(0, i64::MAX as i128) as i64
+    }
+}
+
+fn srt_time(ms: i64) -> String {
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+impl ironav_core::Muxer for SrtMuxer {
+    fn write_header(&mut self, streams: &[StreamInfo]) -> Result<()> {
+        match streams {
+            [s] if s.codec == CodecId::SubRip => {
+                self.time_base = s.time_base;
+                Ok(())
+            }
+            _ => Err(Error::new(ErrorCode::UnsupportedFormat, "an .srt file holds one SubRip subtitle stream").hint("keep only the subtitle stream; text cues of other codecs are converted to SubRip")),
+        }
+    }
+
+    fn write_packet(&mut self, p: &Packet) -> Result<()> {
+        let text = String::from_utf8_lossy(&p.data).replace("\r\n", "\n").replace('\r', "\n");
+        let text = text.trim_matches('\n');
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.cues += 1;
+        let (start, end) = (self.ms(p.pts), self.ms(p.pts.saturating_add(p.duration.max(0))));
+        write!(self.out, "{}\n{} --> {}\n{}\n\n", self.cues, srt_time(start), srt_time(end.max(start)), text)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
     }
 }
 

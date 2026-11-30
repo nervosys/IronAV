@@ -19,6 +19,7 @@ mod mp4;
 mod mp3;
 mod mp4demux;
 mod mpegvideo;
+pub mod movtext;
 pub mod stream;
 mod ogg;
 mod vpxav1;
@@ -113,25 +114,25 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "mp4",
         extensions: &["mp4", "m4a", "m4v"],
-        description: "MP4 (ISO BMFF) with H.264 or HEVC video (or VP9 or AV1 copied from another file, or MPEG-4 Part 2 or MPEG-2 `mp4v` video, copied or encoded by IronAV) and optionally AAC, MP2, AC-3, FLAC or ALAC audio (AAC copied or encoded, MP2 encoded or copied, AC-3 copied or encoded, with its dac3 box), and E-AC-3 audio (`ec-3` with `dec3`, read only) and DTS audio (`dtsc`, `dtsh`, `dtsl` with `ddts`, read only; `dtse` is not read) and TrueHD audio (`mlpa` with `dmlp`, read only). Read as well as written; written with the index first (fast-start), or fragmented (moov, then a moof and mdat per fragment) when a fragment length is given; fragmented files are read too",
+        description: "MP4 (ISO BMFF) with H.264 or HEVC video (or VP9 or AV1 copied from another file, or MPEG-4 Part 2 or MPEG-2 `mp4v` video, copied or encoded by IronAV) and optionally AAC, MP2, AC-3, FLAC or ALAC audio (AAC copied or encoded, MP2 encoded or copied, AC-3 copied or encoded, with its dac3 box), and E-AC-3 audio (`ec-3` with `dec3`, read only) and DTS audio (`dtsc`, `dtsh`, `dtsl` with `ddts`, read only; `dtse` is not read) and TrueHD audio (`mlpa` with `dmlp`, read only), G.711 (`alaw`, `ulaw`) and QuickTime IMA ADPCM (`ima4`) audio (read only), and timed text subtitles (`tx3g`, `mov_text`; a SubRip, WebVTT or ASS file is written as one, with its bold, italic, underline and colour). Read as well as written; written with the index first (fast-start), or fragmented (moov, then a moof and mdat per fragment) when a fragment length is given; fragmented files are read too",
         media: MediaType::Video,
         demux: true,
         mux: true,
-        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Mpeg4, CodecId::Mpeg2Video, CodecId::Vp9, CodecId::Av1, CodecId::Aac, CodecId::Mp2, CodecId::Ac3, CodecId::Flac, CodecId::Alac],
+        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Mpeg4, CodecId::Mpeg2Video, CodecId::Vp9, CodecId::Av1, CodecId::Aac, CodecId::Mp2, CodecId::Ac3, CodecId::Flac, CodecId::Alac, CodecId::MovText],
     },
     FormatSpec {
         name: "mov",
         extensions: &["mov", "qt"],
-        description: "QuickTime MOV (ISO BMFF with QuickTime sound entries): read as MP4 is, with H.264, HEVC, ProRes, Motion-JPEG or AAC video and audio, and PCM audio; written with a 'qt  ' brand and the MP4 index layout (fast-start)",
+        description: "QuickTime MOV (ISO BMFF with QuickTime sound entries): read as MP4 is, with H.264, HEVC, ProRes, Motion-JPEG or AAC video and audio, and PCM, G.711 (`alaw`, `ulaw`) and IMA ADPCM (`ima4`) audio, and timed text (`tx3g`, and QuickTime `text`); written with a 'qt  ' brand and the MP4 index layout (fast-start)",
         media: MediaType::Video,
         demux: true,
         mux: true,
-        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Vp9, CodecId::Av1, CodecId::Mjpeg, CodecId::ProRes, CodecId::Aac, CodecId::Flac, CodecId::Alac, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le],
+        codecs: &[CodecId::H264, CodecId::Hevc, CodecId::Vp9, CodecId::Av1, CodecId::Mjpeg, CodecId::ProRes, CodecId::Aac, CodecId::Flac, CodecId::Alac, CodecId::PcmU8, CodecId::PcmS16Le, CodecId::PcmS24Le, CodecId::PcmS32Le, CodecId::PcmF32Le, CodecId::PcmF64Le, CodecId::MovText],
     },
     FormatSpec {
         name: "mkv",
         extensions: &["mkv", "mka"],
-        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), MS-MPEG4 v2 and v3, WMV1 and WMV2 video (`V_MS/VFW/FOURCC`, `V_MPEG4/MS/V3`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), TTA (`A_TTA1`, read), G.711 and IMA, Microsoft and Yamaha ADPCM (`A_MS/ACM`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead",
+        description: "Matroska: read (also WebM, with any codec the file holds) and written with H.264, HEVC, VP8, VP9, AV1 or Motion-JPEG or MPEG-4 Part 2 or MPEG-2 video (copied; VP8, MJPEG, MPEG-4 and MPEG-2 also encoded by IronAV where it has the codec) and AAC, FLAC, MP3, MP2 (read, copied or encoded), AC-3 (copied or encoded), E-AC-3 (copied), DTS (`A_DTS`, read), Theora video (`V_THEORA`, read), MS-MPEG4 v2 and v3, WMV1 and WMV2 video (`V_MS/VFW/FOURCC`, `V_MPEG4/MS/V3`, read), TrueHD and MLP (`A_TRUEHD`, `A_MLP`, copied), WavPack (`A_WAVPACK4`, read), TTA (`A_TTA1`, read), G.711 and IMA, Microsoft and Yamaha ADPCM (`A_MS/ACM`, read), Opus, Vorbis or PCM audio copied or encoded (PCM as integer or float, little- or big-endian); any number of tracks of each kind; no SeekHead; DVB subtitles (`S_DVBSUB`) are read as bitmap subtitles",
         media: MediaType::Video,
         demux: true,
         mux: true,
@@ -149,10 +150,10 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "srt",
         extensions: &["srt"],
-        description: "SubRip subtitles: one subtitle stream of timed cues (the `subrip` codec; each packet is a cue's lines, markup kept, with its time and duration in milliseconds). Tolerates a byte order mark, UTF-16, Latin-1, CRLF, a period before the milliseconds and missing blank lines or indexes; text is capped and binary data refused; read only",
+        description: "SubRip subtitles: one subtitle stream of timed cues (the `subrip` codec; each packet is a cue's lines, markup kept, with its time and duration in milliseconds). Tolerates a byte order mark, UTF-16, Latin-1, CRLF, a period before the milliseconds and missing blank lines or indexes; text is capped and binary data refused; written from a file's text subtitle stream, with `mov_text`, ASS and WebVTT cues converted to SubRip (an ASS event keeps its text, its override tags dropped)",
         media: MediaType::Subtitle,
         demux: true,
-        mux: false,
+        mux: true,
         codecs: &[CodecId::SubRip],
     },
     FormatSpec {
@@ -302,7 +303,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "mpegts",
         extensions: &["ts", "m2ts", "mts"],
-        description: "MPEG transport stream (broadcast, IPTV, HLS segments); 192-byte M2TS packets are read too; MPEG-2 video is read and written (stream type 0x02); AC-3 is read (stream type 0x81, or 0x06 with the AC-3 descriptor) and written as 0x81 with the AC-3 registration descriptor; E-AC-3 is read (stream type 0x87, 0x84 or 0xA1, or 0x06 with the E-AC-3 descriptor); DTS is read (stream type 0x82, 0x85, 0x8A or 0xA2, or 0x06 with the DTS descriptor); Blu-ray TrueHD is read (stream type 0x83; the AC-3 packets that share its PID are dropped)",
+        description: "MPEG transport stream (broadcast, IPTV, HLS segments); 192-byte M2TS packets are read too; MPEG-2 video is read and written (stream type 0x02); AC-3 is read (stream type 0x81, or 0x06 with the AC-3 descriptor) and written as 0x81 with the AC-3 registration descriptor; E-AC-3 is read (stream type 0x87, 0x84 or 0xA1, or 0x06 with the E-AC-3 descriptor); DTS is read (stream type 0x82, 0x85, 0x8A or 0xA2, or 0x06 with the DTS descriptor); Blu-ray TrueHD is read (stream type 0x83; the AC-3 packets that share its PID are dropped); DVB subtitles are read (stream type 0x06 with the subtitling descriptor) as bitmap subtitles of the `dvb_subtitle` codec",
         media: MediaType::Video,
         demux: true,
         mux: true,
@@ -542,6 +543,7 @@ fn build_muxer(path: &Path, format: &str, fragment_seconds: Option<f64>, create:
         "hevc" => Ok(Box::new(annexb::AnnexBMuxer::new(out, CodecId::Hevc))),
         "m2v" => Ok(Box::new(mpegvideo::MpegVideoMuxer::new(out))),
         "mpegts" => Ok(Box::new(ts::TsMuxer::new(out))),
+        "srt" => Ok(Box::new(subtitle::SrtMuxer::new(out))),
         _ => Err(Error::new(ErrorCode::UnsupportedFormat, format!("format '{format}' cannot be written"))),
     }
 }

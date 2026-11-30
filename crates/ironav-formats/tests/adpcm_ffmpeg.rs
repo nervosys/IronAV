@@ -2,11 +2,11 @@
 //! with FFmpeg when the test runs, decode through IronAV's readers and decoders to exactly what
 //! FFmpeg's decoder makes of them: the same 16-bit samples, the same count, and times that follow
 //! the sample count. WAV, AVI, Matroska, CAF, AIFF-C and FLV, mono and stereo, at several rates; also
-//! a file cut in the middle of a block, and seeking. Skipped without `ffmpeg` on PATH.
+//! a file cut in the middle of a block, and seeking. MOV files with `alaw`, `ulaw` and `ima4` sample
+//! entries are compared as well. Skipped without `ffmpeg` on PATH.
 //!
-//! Not covered: MP4/MOV `alaw`, `ulaw` and `ima4` sample entries (the MP4 reader is not changed for them),
-//! RTP (its depacketiser already turns G.711 into PCM), and the 2, 3 and 5-bit IMA WAV forms (FFmpeg
-//! has no encoder for them; the decoder is unit-tested only).
+//! Not covered: RTP (its depacketiser already turns G.711 into PCM), and the 2, 3 and 5-bit IMA WAV
+//! forms (FFmpeg has no encoder for them; the decoder is unit-tested only).
 
 use ironav_core::{Demuxer, Frame, Packet, StreamInfo};
 use std::path::{Path, PathBuf};
@@ -118,10 +118,20 @@ fn run_case(dir: &Path, c: &Case) -> (Vec<String>, bool) {
     let (got, stream, times) = decode_file(&file);
     let ironav_core::StreamParams::Audio { sample_rate, channels } = stream.params else { panic!("audio stream") };
     let mut problems = Vec::new();
+    // a MOV says its last IMA QuickTime block lasts only as long as the audio does, and IronAV decodes
+    // that much; FFmpeg's decode goes on to the end of the block, with samples of padding
+    let want = if c.codec == "adpcm_ima_qt" && c.ext == "mov" {
+        if want.len() < got.len() || want.len() - got.len() >= 64 * c.channels {
+            problems.push(format!("IronAV decoded {} samples, FFmpeg {}", got.len(), want.len()));
+        }
+        &want[..got.len().min(want.len())]
+    } else {
+        &want[..]
+    };
     if sample_rate != c.rate || channels as usize != c.channels {
         problems.push(format!("parameters {sample_rate} Hz {channels} ch"));
     }
-    if let Some(i) = first_difference(&got, &want) {
+    if let Some(i) = first_difference(&got, want) {
         problems.push(format!("first difference at sample {i} (IronAV {} samples, FFmpeg {})", got.len(), want.len()));
     }
     let frames = (got.len() / c.channels) as i64;
@@ -170,7 +180,7 @@ fn cases() -> Vec<Case> {
     };
     // G.711 in every container that has it
     for codec in ["pcm_alaw", "pcm_mulaw"] {
-        for ext in ["wav", "avi", "mkv", "caf", "aiff"] {
+        for ext in ["wav", "avi", "mkv", "caf", "aiff", "mov"] {
             add(codec, ext, 2, 22050, 0.5, &[]);
             add(codec, ext, 1, 8000, 0.7, &[]);
         }
@@ -190,7 +200,7 @@ fn cases() -> Vec<Case> {
         add("adpcm_ms", "wav", 1, 22050, 0.4, &["-block_size", bs]);
     }
     // IMA QuickTime in CAF and AIFF-C
-    for ext in ["caf", "aiff"] {
+    for ext in ["caf", "aiff", "mov"] {
         add("adpcm_ima_qt", ext, 2, 44100, 0.5, &[]);
         add("adpcm_ima_qt", ext, 1, 22050, 0.9, &[]);
     }

@@ -184,3 +184,262 @@ pub fn dvd_spu(x: u16, y: u16, w: u16, h: u16, pixels: &[u8], colormap: [u8; 4],
     spu.extend_from_slice(&seq);
     spu
 }
+
+/// One DVB subtitle segment: `0x0F`, its type, the page id, the length and the body.
+pub fn dvb_segment(kind: u8, page: u16, body: &[u8]) -> Vec<u8> {
+    let mut s = vec![0x0F, kind];
+    s.extend_from_slice(&page.to_be_bytes());
+    s.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    s.extend_from_slice(body);
+    s
+}
+
+/// A bit writer, most significant bit first.
+#[derive(Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    bits: usize,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u32, n: usize) {
+        for i in (0..n).rev() {
+            if self.bits.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if (value >> i) & 1 != 0 {
+                *self.bytes.last_mut().unwrap() |= 0x80 >> (self.bits % 8);
+            }
+            self.bits += 1;
+        }
+    }
+}
+
+/// The pixel data sub-block of one line of `row` in `bpp` bits (2, 4 or 8) with run-length codes: the data
+/// type, the codes and the end of the string, then the `0xF0` that ends the line.
+pub fn dvb_line(row: &[u8], bpp: u8) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    let mut out = vec![match bpp {
+        2 => 0x10,
+        4 => 0x11,
+        _ => 0x12,
+    }];
+    let mut i = 0;
+    while i < row.len() {
+        let c = row[i];
+        let mut n = row[i..].iter().take_while(|&&p| p == c).count();
+        i += n;
+        while n > 0 {
+            match bpp {
+                2 => {
+                    let k = if n >= 29 {
+                        n.min(284)
+                    } else if n >= 12 {
+                        n.min(27)
+                    } else if n >= 3 {
+                        n.min(10)
+                    } else {
+                        n
+                    };
+                    match (k, c) {
+                        (1, 0) => w.put(0b0001, 4),
+                        (1, c) => w.put(c as u32, 2),
+                        (2, 0) => w.put(0b000001, 6),
+                        (2, c) => w.put(((c as u32) << 2) | c as u32, 4),
+                        (k, c) if k >= 29 => {
+                            w.put(0b000011, 6);
+                            w.put(k as u32 - 29, 8);
+                            w.put(c as u32, 2);
+                        }
+                        (k, c) if k >= 12 => {
+                            w.put(0b000010, 6);
+                            w.put(k as u32 - 12, 4);
+                            w.put(c as u32, 2);
+                        }
+                        (k, c) => {
+                            w.put(0b001, 3);
+                            w.put(k as u32 - 3, 3);
+                            w.put(c as u32, 2);
+                        }
+                    }
+                    n -= k;
+                }
+                4 => {
+                    let k = if n >= 25 {
+                        n.min(280)
+                    } else if n >= 9 {
+                        n.min(24)
+                    } else if c == 0 && n >= 3 {
+                        n.min(9)
+                    } else if n >= 4 {
+                        n.min(7)
+                    } else {
+                        n.min(2)
+                    };
+                    match (k, c) {
+                        (1, 0) => w.put(0b0000_1100, 8),
+                        (2, 0) => w.put(0b0000_1101, 8),
+                        (1, c) => w.put(c as u32, 4),
+                        (2, c) => w.put(((c as u32) << 4) | c as u32, 8),
+                        (k, 0) if k <= 9 => {
+                            w.put(0, 5);
+                            w.put(k as u32 - 2, 3);
+                        }
+                        (k, c) if k >= 25 => {
+                            w.put(0b0000_1111, 8);
+                            w.put(k as u32 - 25, 8);
+                            w.put(c as u32, 4);
+                        }
+                        (k, c) if k >= 9 => {
+                            w.put(0b0000_1110, 8);
+                            w.put(k as u32 - 9, 4);
+                            w.put(c as u32, 4);
+                        }
+                        (k, c) => {
+                            w.put(0b00_0010, 6);
+                            w.put(k as u32 - 4, 2);
+                            w.put(c as u32, 4);
+                        }
+                    }
+                    n -= k;
+                }
+                _ => {
+                    let k = n.min(127);
+                    match (k, c) {
+                        (1, c) if c != 0 => w.put(c as u32, 8),
+                        (k, 0) => {
+                            w.put(0, 8);
+                            w.put(k as u32, 8);
+                        }
+                        (k, c) if k < 3 => (0..k).for_each(|_| w.put(c as u32, 8)),
+                        (k, c) => {
+                            w.put(0, 8);
+                            w.put(0x80 | k as u32, 8);
+                            w.put(c as u32, 8);
+                        }
+                    }
+                    n -= k;
+                }
+            }
+        }
+    }
+    // the end of the string
+    match bpp {
+        2 => w.put(0, 6),
+        4 => w.put(0, 8),
+        _ => w.put(0, 16),
+    }
+    out.extend_from_slice(&w.bytes);
+    out.push(0xF0);
+    out
+}
+
+/// A region of a DVB display set: where it goes, how big it is, its depth in bits (2, 4 or 8), its CLUT,
+/// and its pixels (palette indices, `w * h`, drawn as one object at its top left corner).
+#[derive(Clone)]
+pub struct DvbRegion {
+    pub id: u8,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub depth: u8,
+    pub clut: u8,
+    pub pixels: Vec<u8>,
+    /// Fill the region with this index before drawing, or `None` for no fill.
+    pub fill: Option<u8>,
+}
+
+/// A CLUT: entries of an index, the depths it is for (bit 0x80: 2-bit, 0x40: 4-bit, 0x20: 8-bit) and the
+/// colour as Y, Cr, Cb and transparency (0 is opaque, 255 clear); written in the full range form, or packed
+/// in 16 bits (with Y to 6 bits, Cr and Cb to 4, T to 2) when `full` is false.
+#[derive(Clone)]
+pub struct DvbClut {
+    pub id: u8,
+    pub version: u8,
+    pub full: bool,
+    pub entries: Vec<(u8, u8, [u8; 4])>,
+}
+
+/// The segments of a display set on a page: the display definition (if `display` is given as width and
+/// height), the page composition (`state`: 0 normal, 1 acquisition point, 2 mode change; `timeout` in
+/// seconds), the CLUTs, the regions with their objects, and the end of the display set (left out if
+/// `end` is false).
+#[allow(clippy::too_many_arguments)]
+pub fn dvb_display_set(page: u16, version: u8, state: u8, timeout: u8, display: Option<(u16, u16)>, cluts: &[DvbClut], regions: &[DvbRegion], end: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some((w, h)) = display {
+        let mut d = vec![0u8];
+        d.extend_from_slice(&(w - 1).to_be_bytes());
+        d.extend_from_slice(&(h - 1).to_be_bytes());
+        out.extend(dvb_segment(0x14, page, &d));
+    }
+    let mut p = vec![timeout, (version << 4) | (state << 2) | 3];
+    for r in regions {
+        p.push(r.id);
+        p.push(0xFF);
+        p.extend_from_slice(&r.x.to_be_bytes());
+        p.extend_from_slice(&r.y.to_be_bytes());
+    }
+    out.extend(dvb_segment(0x10, page, &p));
+    for c in cluts {
+        let mut b = vec![c.id, (c.version << 4) | 0x0F];
+        for &(index, depths, [y, cr, cb, t]) in &c.entries {
+            b.push(index);
+            b.push(depths | 0x1E | c.full as u8);
+            if c.full {
+                b.extend_from_slice(&[y, cr, cb, t]);
+            } else {
+                b.push((y & 0xFC) | (cr >> 6));
+                b.push((((cr >> 4) & 3) << 6) | ((cb >> 4) << 2) | (t >> 6));
+            }
+        }
+        out.extend(dvb_segment(0x12, page, &b));
+    }
+    for r in regions {
+        let mut b = vec![r.id, (version << 4) | if r.fill.is_some() { 8 } else { 0 } | 7];
+        b.extend_from_slice(&r.w.to_be_bytes());
+        b.extend_from_slice(&r.h.to_be_bytes());
+        let code = match r.depth {
+            2 => 1,
+            4 => 2,
+            _ => 3,
+        };
+        b.push((code << 5) | (code << 2) | 3);
+        b.push(r.clut);
+        let fill = r.fill.unwrap_or(0);
+        b.push(if r.depth == 8 { fill } else { 0 });
+        b.push(match r.depth {
+            4 => (fill << 4) | 3,
+            2 => (fill << 2) | 3,
+            _ => 3,
+        });
+        b.extend_from_slice(&(r.id as u16).to_be_bytes()); // the object's id is the region's
+        b.extend_from_slice(&[0, 0, 0, 0]); // at (0, 0)
+        out.extend(dvb_segment(0x11, page, &b));
+    }
+    for r in regions {
+        let rows: Vec<&[u8]> = r.pixels.chunks(r.w as usize).collect();
+        let field = |first: usize| -> Vec<u8> { rows.iter().skip(first).step_by(2).flat_map(|row| dvb_line(row, r.depth)).collect() };
+        let (top, bottom) = (field(0), field(1));
+        let mut b = (r.id as u16).to_be_bytes().to_vec();
+        b.push(1); // coding by pixels
+        b.extend_from_slice(&(top.len() as u16).to_be_bytes());
+        b.extend_from_slice(&(bottom.len() as u16).to_be_bytes());
+        b.extend_from_slice(&top);
+        b.extend_from_slice(&bottom);
+        out.extend(dvb_segment(0x13, page, &b));
+    }
+    if end {
+        out.extend(dvb_segment(0x80, page, &[]));
+    }
+    out
+}
+
+/// A PES data field of a transport stream: the data identifier and stream id, the segments, and the end marker.
+pub fn dvb_pes_data(segments: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x20, 0x00];
+    d.extend_from_slice(segments);
+    d.push(0xFF);
+    d
+}

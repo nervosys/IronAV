@@ -247,5 +247,318 @@ fn dvd_garbage_and_truncation_never_panic() {
 fn the_decoder_for_a_codec() {
     assert!(BitmapSubDecoder::new(CodecId::HdmvPgs, b"", TICK).is_some());
     assert!(BitmapSubDecoder::new(CodecId::DvdSub, b"", TICK).is_some());
+    assert!(BitmapSubDecoder::new(CodecId::DvbSub, b"", TICK).is_some());
     assert!(BitmapSubDecoder::new(CodecId::SubRip, b"", TICK).is_none());
+}
+
+// ---- DVB subtitles ----
+
+fn dvb_decode(sets: &[(i64, Vec<u8>)]) -> Vec<SubtitleBitmap> {
+    let mut d = DvbSubDecoder::new(b"", TICK);
+    let mut out = Vec::new();
+    for (pts, data) in sets {
+        out.extend(d.push(*pts, data));
+    }
+    out.extend(d.finish());
+    out
+}
+
+/// Y, Cr, Cb and transparency of palette entry `i` of a test CLUT.
+fn dvb_color(i: u8) -> [u8; 4] {
+    [16 + (i % 40) * 5, 100 + (i % 7) * 12, 90 + (i % 5) * 16, if i == 0 { 255 } else { (i % 3) * 60 }]
+}
+
+fn dvb_clut(id: u8, depths: u8, n: usize, full: bool) -> DvbClut {
+    DvbClut { id, version: 0, full, entries: (0..n as u8).map(|i| (i, depths, dvb_color(i))).collect() }
+}
+
+/// A picture whose rows hold runs of many lengths (to use every run code), over `colors` indices.
+fn dvb_pixels(w: usize, h: usize, colors: usize, shift: usize) -> Vec<u8> {
+    const RUNS: [usize; 14] = [1, 2, 3, 5, 9, 10, 11, 12, 24, 27, 28, 29, 40, 130];
+    let mut out = Vec::new();
+    for y in 0..h {
+        let mut row = Vec::new();
+        let mut k = y + shift;
+        while row.len() < w {
+            let n = RUNS[k % RUNS.len()];
+            let c = ((k * 7 + y) % colors) as u8;
+            row.extend(std::iter::repeat_n(c, n.min(w - row.len())));
+            k += 1;
+        }
+        out.extend(row);
+    }
+    out
+}
+
+fn dvb_region(id: u8, x: u16, y: u16, w: u16, h: u16, depth: u8, clut: u8) -> DvbRegion {
+    let colors = (1usize << depth).min(200);
+    DvbRegion { id, x, y, w, h, depth, clut, pixels: dvb_pixels(w as usize, h as usize, colors, id as usize), fill: Some(0) }
+}
+
+/// The colour a full range CLUT entry (Y, Cr, Cb, T) stands for.
+fn rgba_of(c: [u8; 4]) -> [u8; 4] {
+    let [y, cr, cb, t] = c;
+    let [r, g, b] = yuv_to_rgb(y, cb, cr, false);
+    [r, g, b, if y == 0 { 0 } else { 255 - t }]
+}
+
+#[test]
+fn dvb_pixels_palettes_and_timing_round_trip_at_every_depth() {
+    for depth in [2u8, 4, 8] {
+        for wrapped in [false, true] {
+            let r = dvb_region(1, 60, 400, 331, 13, depth, 5);
+            let n = (1usize << depth).min(200);
+            let flags = match depth {
+                2 => 0x80,
+                4 => 0x40,
+                _ => 0x20,
+            };
+            let clut = dvb_clut(5, flags, n, true);
+            let set = dvb_display_set(1, 0, 2, 4, Some((1280, 720)), &[clut], std::slice::from_ref(&r), true);
+            let data = if wrapped { dvb_pes_data(&set) } else { set };
+            let events = dvb_decode(&[(180_000, data)]);
+            assert_eq!(events.len(), 1, "depth {depth}");
+            let e = &events[0];
+            assert!((e.start - 2.0).abs() < 1e-9 && (e.end - 6.0).abs() < 1e-9, "depth {depth}: {} to {}", e.start, e.end);
+            assert_eq!((e.canvas_w, e.canvas_h), (1280, 720));
+            let g = &e.rects[0];
+            assert_eq!((g.x, g.y, g.w, g.h), (60, 400, 331, 13), "depth {depth}");
+            assert_eq!(g.pixels, r.pixels, "depth {depth}: pixels");
+            assert_eq!(g.palette.len(), 1 << depth);
+            for i in 0..n {
+                assert_eq!(g.palette[i], rgba_of(dvb_color(i as u8)), "depth {depth}: entry {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dvb_packed_clut_entries_and_transparency() {
+    let r = dvb_region(1, 0, 0, 8, 2, 4, 1);
+    // packed entries keep Y to 6 bits, Cr and Cb to 4 and T to 2; Y of zero is clear whatever T says
+    let mut clut = dvb_clut(1, 0x40, 16, false);
+    clut.entries[3].2 = [0, 128, 128, 0];
+    clut.entries[4].2 = [0x80, 0x90, 0x70, 0xC0];
+    let events = dvb_decode(&[(0, dvb_display_set(1, 0, 2, 3, None, &[clut], &[r], true))]);
+    let p = &events[0].rects[0].palette;
+    assert_eq!(p[3][3], 0);
+    assert_eq!(p[4], {
+        let [r, g, b] = yuv_to_rgb(0x80, 0x70, 0x90, false);
+        [r, g, b, 255 - 0xC0]
+    });
+    // the canvas is the standard's default without a display definition
+    assert_eq!((events[0].canvas_w, events[0].canvas_h), (720, 576));
+}
+
+#[test]
+fn dvb_without_a_clut_uses_the_default_ones() {
+    for (depth, entries) in [(2u8, vec![(0usize, [0, 0, 0, 0]), (1, [255, 255, 255, 255]), (3, [127, 127, 127, 255])]), (4, vec![(1, [255, 0, 0, 255]), (7, [255, 255, 255, 255]), (9, [127, 0, 0, 255])]), (8, vec![(1, [255, 0, 0, 63]), (0x10, [170, 0, 0, 255]), (0x18, [170, 0, 0, 127]), (0x80, [127, 127, 127, 255]), (0x88, [0, 0, 0, 255])])] {
+        let r = dvb_region(1, 5, 6, 20, 4, depth, 9);
+        let events = dvb_decode(&[(0, dvb_display_set(1, 0, 2, 3, None, &[], &[r], true))]);
+        let p = &events[0].rects[0].palette;
+        for (i, want) in entries {
+            assert_eq!(p[i], want, "depth {depth} entry {i}");
+        }
+    }
+}
+
+#[test]
+fn dvb_events_end_at_the_time_out_the_next_set_or_a_clear() {
+    let region = |x| dvb_region(1, x, 100, 40, 8, 4, 1);
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let set = |version, timeout, x| dvb_display_set(1, version, 2, timeout, None, std::slice::from_ref(&clut), &[region(x)], true);
+    let clear = |version| dvb_display_set(1, version, 2, 5, None, &[], &[], true);
+    let events = dvb_decode(&[
+        (90_000, set(0, 3, 10)),    // 1 s, would last until 4 s
+        (270_000, set(1, 5, 20)),   // 3 s: replaces the first; would last until 8 s
+        (360_000, clear(2)),        // 4 s: clears it
+        (900_000, set(3, 2, 30)),   // 10 s, until 12 s
+        (1_080_000, set(4, 0, 40)), // 12 s, no time-out: until the next set
+        (1_260_000, set(5, 4, 50)), // 14 s, until 18 s; the stream ends
+    ]);
+    let times: Vec<(f64, f64)> = events.iter().map(|e| (e.start, e.end)).collect();
+    assert_eq!(times, vec![(1.0, 3.0), (3.0, 4.0), (10.0, 12.0), (12.0, 14.0), (14.0, 18.0)]);
+    assert_eq!(events.iter().map(|e| e.rects[0].x).collect::<Vec<_>>(), vec![10, 20, 30, 40, 50]);
+}
+
+#[test]
+fn dvb_a_repeated_page_version_changes_nothing_and_a_mode_change_forgets_regions() {
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let a = dvb_region(1, 10, 10, 30, 6, 4, 1);
+    let first = dvb_display_set(1, 0, 2, 5, None, std::slice::from_ref(&clut), std::slice::from_ref(&a), true);
+    // the same version again, naming no region: ignored, so the first page still stands
+    let again = dvb_display_set(1, 0, 0, 5, None, &[], &[], true);
+    let events = dvb_decode(&[(0, first.clone()), (90_000, again)]);
+    assert_eq!(events.len(), 2);
+    assert_eq!((events[0].start, events[0].end, events[1].start), (0.0, 1.0, 1.0));
+    assert_eq!(events[1].rects[0].pixels, a.pixels);
+    // a normal page keeps the region that is not redefined (here the page lists it again, in a new place)
+    let mut moved = dvb_segment(0x10, 1, &[5, 0x13, 1, 0xFF, 0, 50, 0, 60]);
+    moved.extend(dvb_segment(0x80, 1, &[]));
+    let events = dvb_decode(&[(0, first.clone()), (90_000, moved)]);
+    assert_eq!((events[1].rects[0].x, events[1].rects[0].y), (50, 60));
+    assert_eq!(events[1].rects[0].pixels, a.pixels);
+    // a mode change drops the regions: a page naming one that was not sent again shows nothing
+    let page = dvb_segment(0x10, 1, &[5, 0x1B, 1, 0xFF, 0, 50, 0, 60]);
+    let mut changed = page;
+    changed.extend(dvb_segment(0x80, 1, &[]));
+    let events = dvb_decode(&[(0, first), (90_000, changed)]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].end, 1.0);
+}
+
+#[test]
+fn dvb_objects_are_drawn_over_a_region_that_is_not_refilled() {
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let base = dvb_region(1, 0, 0, 16, 4, 4, 1);
+    let first = dvb_display_set(1, 0, 2, 9, None, std::slice::from_ref(&clut), std::slice::from_ref(&base), true);
+    // the same region again, with no fill and other pixels: the new ones are drawn on the old ones; index 0
+    // is drawn too (it is not transparent to the drawing, only to the picture)
+    let mut next = base.clone();
+    next.fill = None;
+    next.pixels = (0..16 * 4).map(|i| if i % 16 < 8 { 15 } else { 0 }).collect();
+    let second = dvb_display_set(1, 1, 0, 9, None, &[], std::slice::from_ref(&next), true);
+    let events = dvb_decode(&[(0, first), (90_000, second)]);
+    assert_eq!(events[1].rects[0].pixels, next.pixels);
+    // a fill with no object leaves the region blank: nothing is shown for a region nothing was drawn in
+    let mut blank = base.clone();
+    blank.fill = Some(3);
+    let mut set = dvb_display_set(1, 0, 2, 9, None, &[], std::slice::from_ref(&blank), true);
+    // drop the object segment (the fourth segment type 0x13)
+    let mut pos = 0;
+    let mut kept = Vec::new();
+    while pos < set.len() {
+        let len = 6 + u16::from_be_bytes([set[pos + 4], set[pos + 5]]) as usize;
+        if set[pos + 1] != 0x13 {
+            kept.extend_from_slice(&set[pos..pos + len]);
+        }
+        pos += len;
+    }
+    set = kept;
+    assert!(dvb_decode(&[(0, set)]).is_empty());
+}
+
+#[test]
+fn dvb_the_non_modifying_colour_flag_leaves_pixels_of_index_one() {
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let mut base = dvb_region(1, 0, 0, 12, 4, 4, 1);
+    base.pixels = vec![7; 48];
+    let first = dvb_display_set(1, 0, 2, 9, None, std::slice::from_ref(&clut), std::slice::from_ref(&base), true);
+    let mut over = base.clone();
+    over.fill = None;
+    over.pixels = (0..48).map(|i| [1u8, 2, 0, 1, 9, 9][i % 6]).collect();
+    let mut second = dvb_display_set(1, 1, 0, 9, None, &[], std::slice::from_ref(&over), true);
+    // set the flag in the object segment
+    let mut pos = 0;
+    while pos < second.len() {
+        let len = 6 + u16::from_be_bytes([second[pos + 4], second[pos + 5]]) as usize;
+        if second[pos + 1] == 0x13 {
+            second[pos + 6 + 2] |= 2;
+        }
+        pos += len;
+    }
+    let events = dvb_decode(&[(0, first), (90_000, second)]);
+    let want: Vec<u8> = (0..48).map(|i| match [1u8, 2, 0, 1, 9, 9][i % 6] {
+        1 => 7,
+        c => c,
+    }).collect();
+    assert_eq!(events[1].rects[0].pixels, want);
+}
+
+#[test]
+fn dvb_pixel_codes_are_mapped_to_the_depth_of_the_region() {
+    // a 2-bit string in a 4-bit region (default map 0, 7, 8, 15) and in an 8-bit one (0, 0x77, 0x88, 0xFF); a
+    // 4-bit string in an 8-bit region (index times 17)
+    let object = |kind: u8, codes: &[u8]| {
+        let mut line = vec![kind];
+        line.extend_from_slice(codes);
+        line.push(0xF0);
+        let mut b = vec![0, 1, 1, 0, line.len() as u8, 0, 0];
+        b.extend_from_slice(&line);
+        b
+    };
+    let run = |depth: u8, kind: u8, codes: &[u8], w: u16| {
+        let r = DvbRegion { id: 1, x: 0, y: 0, w, h: 1, depth, clut: 1, pixels: vec![0; w as usize], fill: Some(0) };
+        let mut set = dvb_display_set(1, 0, 2, 5, None, &[], &[r], false);
+        // replace the object segment with the hand-written one
+        let mut pos = 0;
+        let mut out = Vec::new();
+        while pos < set.len() {
+            let len = 6 + u16::from_be_bytes([set[pos + 4], set[pos + 5]]) as usize;
+            if set[pos + 1] == 0x13 {
+                out.extend(dvb_segment(0x13, 1, &object(kind, codes)));
+            } else {
+                out.extend_from_slice(&set[pos..pos + len]);
+            }
+            pos += len;
+        }
+        set = out;
+        set.extend(dvb_segment(0x80, 1, &[]));
+        dvb_decode(&[(0, set)]).remove(0).rects.remove(0).pixels
+    };
+    // 2-bit codes: "00 01" (one pixel of 0), "01", "10", "11", then the end of the string "00 00 00"
+    let codes = [0b0001_0110, 0b1100_0000];
+    assert_eq!(run(4, 0x10, &codes, 4), vec![0, 7, 8, 15]);
+    assert_eq!(run(8, 0x10, &codes, 4), vec![0, 0x77, 0x88, 0xFF]);
+    // 4-bit codes 1 and 2, then the end of the string "0000 0 000"
+    assert_eq!(run(8, 0x11, &[0x12, 0x00], 2), vec![0x11, 0x22]);
+}
+
+#[test]
+fn dvb_two_regions_a_display_window_and_a_missing_end_segment() {
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let a = dvb_region(1, 100, 50, 24, 4, 4, 1);
+    let b = dvb_region(2, 300, 400, 10, 5, 4, 1);
+    // display definition with a window starting at (40, 30): the regions go inside it
+    let mut set = Vec::new();
+    let mut dds = vec![0x08];
+    for v in [1919u16, 1079, 40, 1879, 30, 1049] {
+        dds.extend_from_slice(&v.to_be_bytes());
+    }
+    set.extend(dvb_segment(0x14, 1, &dds));
+    set.extend(dvb_display_set(1, 0, 2, 5, None, &[clut], &[a.clone(), b.clone()], false));
+    let events = dvb_decode(&[(0, set)]);
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].canvas_w, events[0].canvas_h), (1920, 1080));
+    let r = &events[0].rects;
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].x, r[0].y, r[0].pixels.clone()), (140, 80, a.pixels));
+    assert_eq!((r[1].x, r[1].y, r[1].pixels.clone()), (340, 430, b.pixels));
+}
+
+#[test]
+fn dvb_garbage_and_truncation_never_panic() {
+    let clut = dvb_clut(1, 0x40, 16, true);
+    let regions = [dvb_region(1, 10, 20, 61, 9, 4, 1), dvb_region(2, 0, 0, 40, 6, 2, 1), dvb_region(3, 5, 5, 33, 5, 8, 2)];
+    let good = dvb_pes_data(&dvb_display_set(1, 0, 2, 5, Some((720, 576)), &[clut, dvb_clut(2, 0x20, 60, true)], &regions, true));
+    let mut seed = 0x1357_9BDFu32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 8
+    };
+    for cut in 0..good.len() {
+        let mut d = DvbSubDecoder::new(b"", TICK);
+        d.push(0, &good[..cut]);
+        d.push(1, &good);
+        d.finish();
+    }
+    for _ in 0..3000 {
+        let mut bad = good.clone();
+        for _ in 0..1 + next() % 8 {
+            let i = next() as usize % bad.len();
+            bad[i] = next() as u8;
+        }
+        let mut d = DvbSubDecoder::new(b"", TICK);
+        d.push(0, &bad);
+        d.push(1, &good);
+        d.push(2, &dvb_display_set(1, 3, 0, 1, None, &[], &[], true));
+        d.finish();
+    }
+    // a region as large as the format allows, and one that is not
+    let mut d = DvbSubDecoder::new(b"", TICK);
+    let mut seg = vec![1, 0x0F];
+    seg.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    seg.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    seg.extend_from_slice(&[0x24, 1, 0, 0, 0, 0]);
+    assert!(d.push(0, &dvb_segment(0x11, 1, &seg)).is_empty());
 }

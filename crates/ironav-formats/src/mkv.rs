@@ -902,6 +902,7 @@ fn subtitle_codec(id: &str) -> Option<CodecId> {
         // bitmap subtitles: a block is a PGS display set, or a DVD subpicture packet
         "S_HDMV/PGS" => CodecId::HdmvPgs,
         "S_VOBSUB" => CodecId::DvdSub,
+        "S_DVBSUB" => CodecId::DvbSub,
         _ => return None,
     })
 }
@@ -914,7 +915,7 @@ fn build_subtitle(t: &MkTrack, codec: CodecId, index: usize, frames: &[&Frame], 
     let tick = Rational::new(scale as i64 / g, 1_000_000_000 / g);
     let default_ticks = (t.default_ns / scale.max(1)) as i64;
     // bitmaps are far larger than cues: a block may be a few MiB, and a film's track tens of them
-    let (max_size, max_total) = if matches!(codec, CodecId::HdmvPgs | CodecId::DvdSub) { (4 << 20, usize::MAX) } else { (crate::subtitle::MAX_CUE_BYTES * 2, crate::subtitle::MAX_TOTAL_BYTES) };
+    let (max_size, max_total) = if matches!(codec, CodecId::HdmvPgs | CodecId::DvdSub | CodecId::DvbSub) { (4 << 20, usize::MAX) } else { (crate::subtitle::MAX_CUE_BYTES * 2, crate::subtitle::MAX_TOTAL_BYTES) };
     let (mut end, mut bytes, mut cues) = (0i64, 0usize, 0usize);
     for f in frames {
         let size = f.size as usize;

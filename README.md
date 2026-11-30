@@ -725,19 +725,65 @@ forward from the previous keyframe and shows the last picture at or before it. L
 The player deinterlaces planar pictures that the decoder marks as interlaced. It keeps the first field and interpolates
 the missing lines, so playback, seek previews and snapshots all use the same picture at the original timestamp.
 
-In the desktop player's **Subtitles** menu, choose a Matroska or WebM text track, a Blu-ray PGS or DVD VobSub (bitmap)
-track, open an SRT, WebVTT, ASS, SSA or Blu-ray `.sup` file, or turn subtitles off. Subtitles start off for each video.
+In the desktop player's **Subtitles** menu, choose a Matroska or WebM text track, an MP4 or MOV timed-text track, a Blu-ray
+PGS, DVD VobSub or DVB (bitmap) track, open an SRT, WebVTT, ASS, SSA or Blu-ray `.sup` file, or turn subtitles off. Subtitles start off for each video.
 The selected track loads in the background and displays over the video, following the playback clock through pauses
 and seeks: text tracks as plain text, bitmap tracks as the pictures they hold, scaled from the subtitle canvas (the
 video size a PGS stream states, the video's size for DVD) to the displayed picture. Bitmap subtitles are PGS
 (`hdmv_pgs_subtitle`: compositions, epochs, palette updates, cropping, objects split over segments; an empty
 composition clears the screen) and DVD subpictures (`dvd_subtitle`: the 2-bit interlaced run-length pictures and
-HD 8-bit ones, with their start and stop dates). A VobSub track in Matroska uses its `.idx` palette; a subpicture
+HD 8-bit ones, with their start and stop dates) and DVB subtitles (see "DVB subtitles" below). A VobSub track in Matroska uses its `.idx` palette; a subpicture
 stream in an MPEG program stream has none (a DVD keeps it in its IFO file, which IronAV does not read), so it is
 drawn in white levels, as FFmpeg draws it without an IFO. Not supported: separate VobSub `.idx`/`.sub` pairs, DVD
 IFO palettes, forced-only filtering, and reading text from the pictures (there is no OCR, so an agent that probes
 a file sees that a bitmap subtitle track exists but not what it says). The decoded pixels of a track are kept in
 memory, up to 256 MiB.
+
+### MP4 and MOV timed text (`mov_text`)
+
+`CodecId::MovText` (`mov_text`) is the timed text of MP4 and QuickTime: the `tx3g` sample entry (MP4, 3GPP) and QuickTime's `text`
+entry, in tracks whose handler is `sbtl`, `text` or `subt`. A sample is a 16-bit length, the UTF-8 text and the style boxes that
+follow it. The reader decodes `styl` (bold, italic and underline by character, and the colour), `hlit` and `hclr` (a highlighted
+range, read as a coloured range) and the entry's defaults (the style, colour and size in the sample description) as FFmpeg's
+`movtext.c` does, with positions in characters; the other boxes (`twrp`, `dlay`, `tbox`, `blnk`) are skipped. The text goes into the same markup as SubRip (`<b>`, `<i>`, `<u>`, `<font color>`), so the player and the
+`subtitle::plain_text` helper show and strip it like any other text track. An empty sample (a length of 0) is a gap and gives no cue.
+IronAV writes `tx3g` to MP4 and MOV: SubRip, WebVTT and ASS cues (their bold, italic, underline and colour tags, `\N` breaks and
+entities, and the ASS `{\b1}`, `{\i1}`, `{\u1}`, `{\1c}` and `{\r}` overrides) become samples with a `styl` box, a gap between cues is
+an empty sample, overlaps are clipped and cues of no length are dropped; the sample description is FFmpeg's (Arial, 16 pt, a
+transparent black background). `ironav convert in.srt out.mp4` (or `.ass`, `.vtt`, `.mov`) works, and a Matroska file's SubRip track
+is copied into the MP4 with its video and audio; MP4 to MP4 copies the timed text. Not done: more than one subtitle track in one MP4,
+subtitles in fragmented MP4 (dropped with a warning), writing `mov_text` into Matroska, ASS drawing and positioning (text only),
+and the `dlay` and `blnk` effects. Checked with FFmpeg (`crates/ironav-formats/tests/mov_text_ffmpeg.rs`,
+`crates/ironav-engine/tests/subtitle_mp4.rs`): clips made by FFmpeg's `mov_text` encoder, as `.mp4` (`tx3g`), as `.mov` (`text`) and
+muxed with video and audio, read with the cue times, plain text and markup FFmpeg's SubRip output gives; what IronAV writes is read
+back by FFmpeg and ffprobe, copied by `ffmpeg -c copy`, and its samples are byte for byte the ones written.
+
+### DVB subtitles
+
+`CodecId::DvbSub` (`dvb_subtitle`, `bitmapsub::DvbSubDecoder`, ETSI EN 300 743) is decoded to the same paletted bitmaps as PGS and
+DVD (`BitmapSubDecoder` takes it, so the player and `SubtitleTrack` show it). It is read from MPEG transport streams (stream type
+0x06 with the subtitling descriptor, tag 0x59; the first language's composition and ancillary page ids are the stream's private
+data) and from Matroska (`S_DVBSUB`). A packet is the segments of a display set, with or without the `0x20 0x00` header and the
+`0xFF` end of the PES data field. The decoder keeps what a decoder keeps between display sets: page composition (time-out, version,
+the normal, acquisition and mode-change states), region composition (size, 2, 4 and 8-bit depth, fill, background, the objects in
+it), CLUT definition (full range and packed entries, with the flagged depths, and the transparency; the standard's default CLUTs when a
+region names none), object data (2, 4 and 8-bit run-length strings of both fields, the map tables between depths, the non-modifying
+colour flag) and the display definition (the canvas, and the display window offset). The pictures are the regions of the page that
+have something drawn in them, each at its place with its CLUT as the palette. An event starts at the packet's time and ends at the
+page time-out or at the next display set, whichever is first; a set with nothing to show (the clear sets encoders send) ends the
+event before it, and a stream that ends holds its last event for its time-out. Segments of every page id are decoded, as FFmpeg
+does by default. Regions are limited to 4096 by 4096 and 1.3 million pixels, and all of them together to 16 Mpixels; damaged data is
+never an error and cannot make the decoder panic (tested by truncation and by random damage).
+Where IronAV differs from FFmpeg's `dvbsubdec.c`: a CLUT entry flagged for several depths is set in each (FFmpeg's sets the lowest);
+the pixels of a non-modifying object are skipped at the right place (FFmpeg's pointer drifts there); the regions are returned in page
+order (FFmpeg's are reversed); text objects (character coding) and progressive pixel coding are not decoded. Not done: reading a
+DVB subtitle stream out of an MP4, a program stream or an HLS segment, writing one (FFmpeg has an encoder; IronAV does not),
+the teletext subtitles of the same broadcasts, and pages by id (every page is drawn). Checked with FFmpeg
+(`crates/ironav-formats/tests/dvb_subs.rs`): FFmpeg's `dvbsub` encoder turns a PGS file written by the tests into transport streams
+and Matroska, and the decoded indices, positions and sizes equal the source's; a hand-built transport stream with 2, 4 and 8-bit regions
+and alpha is rendered by FFmpeg (overlay on black) and the pixels match ours to within 3 levels, with nothing drawn outside the
+regions; the decoder's own tests (`crates/ironav-codec/src/bitmapsub/tests.rs`) cover every run-length code, timing and the state
+rules. FFmpeg's `dvbsub` encoder drops the last row of a region of odd height, so the tests use even heights.
 
 Use **Forward** or **Reverse** in the transport bar to choose 0.5×, 1×, 1.5×, 2×, or 4× playback. Forward rates
 resample the audio to keep it synchronized, so pitch follows speed. Reverse plays video silently.
@@ -1750,7 +1796,9 @@ short is decoded as far as it goes, or dropped when it has no room for its heade
 Matroska (`A_MS/ACM`), CAF and AIFF-C (`ima4`) and FLV (sound format 1); in WAV the packets are runs of whole blocks, their times follow from the frames
 a block holds, and a seek lands on a block. Where a Matroska block has discard padding, or a CAF packet table gives a valid frame count that ends inside
 the last packet, the last packet lasts only to there and the decoder cuts its output to its duration, as FFmpeg's does. MP4 and MOV `ima4`, `alaw` and
-`ulaw` entries are not read, and G.722 and G.726 are not decoded.
+`ulaw` entries are read (`alaw` and `ulaw` as one byte a sample, `ima4` in 34-byte blocks a channel; the decode equals FFmpeg's bit for
+bit, `crates/ironav-formats/tests/adpcm_ffmpeg.rs`, except that FFmpeg decodes the whole of the last `ima4` block where IronAV cuts
+at the packet's duration, so FFmpeg's decode is longer by less than one block), and G.722 and G.726 are not decoded.
 
 **TTA** (`tta`, `tta::TtaDecoder`, the `tta` format): The True Audio, lossless, 8, 16 and 24-bit samples, 1 to 16 channels. Each frame (`256 * rate / 245`
 samples, the last one short) is decoded on its own: adaptive Rice codes, the 8-tap sign-LMS filter (wrapping 32-bit arithmetic as FFmpeg's C has it), the
@@ -1864,7 +1912,7 @@ packet counts and times, and FFmpeg reads what IronAV writes without a decode er
 IronAV's own H.264 encoder with B-frames, a Matroska file remuxed to TS, and HEVC+MP3 transcoded to H.264+AAC. In all of
 them every frame decodes, the decode times always increase, and no presentation time is before its decode time.
 
-Not handled: subtitles (skipped when reading, refused when writing), more than one program,
+Not handled: subtitles when writing (DVB subtitles are read; see "DVB subtitles"), more than one program,
 and PMT changes during a stream.
 
 ## Performance

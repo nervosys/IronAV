@@ -232,6 +232,21 @@ fn has_dts_descriptor(desc: &[u8]) -> bool {
     false
 }
 
+/// The composition and ancillary page ids of the first language of a PMT subtitling descriptor (tag
+/// 0x59), four bytes as FFmpeg keeps them, if the descriptors have one.
+fn dvb_subtitle_pages(desc: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0;
+    while i + 2 <= desc.len() {
+        let (tag, len) = (desc[i], desc[i + 1] as usize);
+        let body = desc.get(i + 2..i + 2 + len)?;
+        if tag == 0x59 && body.len() >= 8 {
+            return Some(body[4..8].to_vec());
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// The OpusHead of an Opus stream from its PMT descriptors: the `Opus` registration descriptor
 /// (tag 0x05) and the user-defined extension descriptor 0x7F whose first byte is 0x80, followed by
 /// the channel configuration code. `None` when either is missing or the code is not one of 0 to 8.
@@ -400,6 +415,29 @@ struct Es {
     /// TrueHD: the substream count and samples per access unit of the last major sync, while the
     /// access units that follow it are in step; `None` until a major sync, and after a gap.
     mlp: Option<(usize, usize)>,
+}
+
+fn new_es(pid: u16, codec: CodecId) -> Es {
+    Es {
+        pid,
+        codec,
+        pes: Vec::new(),
+        broken: false,
+        cc: None,
+        random_access: false,
+        last: None,
+        carry: Vec::new(),
+        next: None,
+        rem: 0,
+        info: None,
+        out: None,
+        started: false,
+        frame: 0,
+        opus_lead: false,
+        opus_head: Vec::new(),
+        opus_pre: 0,
+        mlp: None,
+    }
 }
 
 #[derive(Default)]
@@ -591,7 +629,21 @@ impl TsParser {
                 let ac3 = ty == 0x06 && body.get(i + 5..i + 5 + es_len).is_some_and(has_ac3_descriptor);
                 let eac3 = ty == 0x06 && body.get(i + 5..i + 5 + es_len).is_some_and(has_eac3_descriptor);
                 let dts = ty == 0x06 && body.get(i + 5..i + 5 + es_len).is_some_and(has_dts_descriptor);
-                if let Some(codec) = if opus.is_some() { Some(CodecId::Opus) } else if dts { Some(CodecId::Dts) } else if eac3 { Some(CodecId::Eac3) } else if ac3 { Some(CodecId::Ac3) } else { codec_of(ty) } {
+                let dvb = if ty == 0x06 && opus.is_none() { body.get(i + 5..i + 5 + es_len).and_then(dvb_subtitle_pages) } else { None };
+                if let Some(pages) = dvb.filter(|_| !(ac3 || eac3 || dts)) {
+                    let mut es = new_es(pid, CodecId::DvbSub);
+                    es.info = Some(StreamInfo {
+                        index: 0,
+                        codec: CodecId::DvbSub,
+                        time_base: Rational::new(1, CLOCK),
+                        duration: None,
+                        bits: None,
+                        extradata: pages,
+                        lead_in: 0,
+                        params: StreamParams::Subtitle,
+                    });
+                    self.es.push(es);
+                } else if let Some(codec) = if opus.is_some() { Some(CodecId::Opus) } else if dts { Some(CodecId::Dts) } else if eac3 { Some(CodecId::Eac3) } else if ac3 { Some(CodecId::Ac3) } else { codec_of(ty) } {
                     self.es.push(Es {
                         pid,
                         codec,
@@ -658,6 +710,20 @@ impl TsParser {
         }
         let pts = pes_pts(&pes).map(|raw| self.unwrap(k, raw));
         let payload = pes[hdr..end].to_vec();
+        if codec == CodecId::DvbSub {
+            // the data identifier and stream id lead the segments, and an end marker follows them
+            let mut data = payload.as_slice();
+            if data.len() >= 2 && data[0] == 0x20 && data[1] == 0x00 {
+                data = &data[2..];
+            }
+            while data.last() == Some(&0xFF) {
+                data = &data[..data.len() - 1];
+            }
+            if let (Some(pts), false) = (pts, data.is_empty()) {
+                self.unit(k, Unit { pts, data: data.to_vec(), key: true, dur: None });
+            }
+            return;
+        }
         if codec.media_type() == ironav_core::MediaType::Video {
             let Some(pts) = pts.or_else(|| self.es[k].next) else { return };
             let key = if is_mpeg_video(codec) { crate::keyframe::is_keyframe(codec, &payload) == Some(true) } else { is_keyframe(codec, &payload) } || self.es[k].random_access;
@@ -954,7 +1020,7 @@ impl TsParser {
         for k in 0..self.es.len() {
             let Some(mut info) = self.es[k].info.clone() else { continue };
             let mut pts: Vec<i64> = held.iter().filter(|(j, _)| *j == k).map(|(_, u)| u.pts).collect();
-            if pts.is_empty() {
+            if pts.is_empty() && self.es[k].codec != CodecId::DvbSub {
                 continue;
             }
             if let StreamParams::Video { frame_rate, .. } = &mut info.params {

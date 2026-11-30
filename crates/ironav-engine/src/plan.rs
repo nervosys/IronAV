@@ -203,6 +203,46 @@ pub fn plan(job: &Job) -> Result<Plan> {
             warnings.push(format!("{at} ({media:?}) dropped: '{}' cannot hold {media:?}", spec.name));
             continue;
         }
+        if media == MediaType::Subtitle {
+            // text cues are copied where the format holds the codec, and written as timed text (`mov_text`)
+            // where it holds that: MP4 and MOV, as FFmpeg does; pictures are not turned into text
+            let text = matches!(s.codec, CodecId::SubRip | CodecId::Ass | CodecId::WebVtt | CodecId::MovText);
+            let to = if spec.codecs.contains(&s.codec) {
+                Some(s.codec)
+            } else if text && spec.codecs.contains(&CodecId::MovText) {
+                Some(CodecId::MovText)
+            } else if text && spec.codecs.contains(&CodecId::SubRip) {
+                Some(CodecId::SubRip)
+            } else {
+                None
+            };
+            let Some(to) = to else {
+                warnings.push(format!("{at} ({media:?}) dropped: '{}' cannot hold {}", spec.name, s.codec.name()));
+                continue;
+            };
+            if job.fragment_seconds.is_some() {
+                warnings.push(format!("{at} ({media:?}) dropped: fragmented output holds no subtitles"));
+                continue;
+            }
+            if taken.iter().any(|&(m, f)| m == media && !(spec.holds_several() && f == file)) {
+                warnings.push(format!("{at} ({media:?}) dropped: '{}' holds one {media:?} stream here and an earlier one was used", spec.name));
+                continue;
+            }
+            taken.push((media, file));
+            let action = if to == s.codec { Action::Copy } else { Action::Transcode };
+            if action == Action::Transcode {
+                warnings.push(format!("{at}: the {} cues are written as {}", s.codec.name(), to.name()));
+            }
+            let extradata = match (to, s.codec) {
+                (CodecId::MovText, CodecId::MovText) => s.extradata.clone(),
+                (CodecId::MovText, _) => ironav_formats::movtext::default_entry(),
+                (CodecId::SubRip, from) if from != CodecId::SubRip => Vec::new(),
+                _ => s.extradata.clone(),
+            };
+            out_streams.push(StreamInfo { index: steps.len(), codec: to, time_base: s.time_base, duration: s.duration, bits: None, extradata, lead_in: 0, params: s.params.clone() });
+            steps.push(Step { input_file: file, input_stream: s.index, output_stream: steps.len(), action, from_codec: s.codec, to_codec: to, filters: Vec::new(), bitrate_kbps: None, opus: None, keyint: None, refs: None, bframes: None, tiles: None, quarter_mv: false, altref: None, prores_profile: None, qp: None, low_latency: false, hardware: Vec::new() });
+            continue;
+        }
         if taken.iter().any(|&(m, f)| m == media && !(spec.holds_several() && f == file)) {
             warnings.push(format!("{at} ({media:?}) dropped: '{}' holds one {media:?} stream here and an earlier one was used", spec.name));
             continue;

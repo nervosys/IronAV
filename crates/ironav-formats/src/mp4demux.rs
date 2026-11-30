@@ -298,10 +298,14 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             if &kind != b"trak" {
                 continue;
             }
+            let before = samples.len();
             if let Some(t) = parse_trak(body, tracks.len(), &mut samples, movie_ts)? {
                 let tkhd = need(body, b"tkhd", "trak")?;
                 ids.push(if tkhd.first() == Some(&1) { be32(tkhd, 20)? } else { be32(tkhd, 12)? });
                 tracks.push(t);
+            } else {
+                // a track of a kind or codec not read: its samples are not the next track's
+                samples.truncate(before);
             }
         }
         if let Some(mvex) = mvex {
@@ -502,10 +506,11 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     }
     let hdlr = need(mdia, b"hdlr", "mdia")?;
     let handler: [u8; 4] = hdlr.get(8..12).ok_or_else(|| corrupt("hdlr is too short"))?.try_into().unwrap();
+    let is_sub = matches!(&handler, b"sbtl" | b"text" | b"subt");
     let is_video = match &handler {
         b"vide" => true,
-        b"soun" => false,
-        _ => return Ok(None), // subtitles, timecode, hints
+        b"soun" | b"sbtl" | b"text" | b"subt" => false,
+        _ => return Ok(None), // timecode, hints
     };
     let stbl = need(need(mdia, b"minf", "mdia")?, b"stbl", "minf")?;
     let stsd = need(stbl, b"stsd", "stbl")?;
@@ -513,6 +518,10 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
         return Err(corrupt("stsd has no sample entry"));
     };
     let (fourcc, e) = entry;
+    // timed text (3GPP `tx3g`, and QuickTime's `text`) is the one kind of subtitle track read
+    if is_sub && !matches!(&fourcc, b"tx3g" | b"text") {
+        return Ok(None);
+    }
 
     // Sample table, shared by every codec.
     let stts = need(stbl, b"stts", "stbl")?;
@@ -685,6 +694,15 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
         let pix_fmt = config.pix_fmt();
         let params = StreamParams::Video { width, height, pix_fmt, frame_rate };
         (codec, params, None, config, matches!(codec, CodecId::H264 | CodecId::Hevc))
+    } else if is_sub {
+        // a tx3g entry holds its default style and font table after the 8 bytes every sample entry
+        // starts with; a QuickTime `text` entry is another layout, and its samples are read with the
+        // defaults of the format
+        if &fourcc == b"tx3g" {
+            extradata = e.get(8..).unwrap_or(&[]).to_vec();
+            extradata.truncate(crate::subtitle::MAX_CUE_BYTES);
+        }
+        (CodecId::MovText, StreamParams::Subtitle, None, Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }, false)
     } else {
         // QuickTime sound entries of version 1 and 2 carry extra fields before the child boxes.
         let version = be16(e, 8)?;
@@ -721,6 +739,11 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             // TrueHD, the only codec `mlpa` is used for
             (None, b"mlpa") => CodecId::TrueHd,
             (None, b".mp3") => CodecId::Mp3,
+            // G.711 (a byte a sample), and IMA ADPCM as QuickTime has it (blocks of 34 bytes a channel
+            // that are 64 frames, one block to a sample)
+            (None, b"alaw") => CodecId::PcmAlaw,
+            (None, b"ulaw") => CodecId::PcmMulaw,
+            (None, b"ima4") => CodecId::AdpcmImaQt,
             _ => return Ok(None),
         };
         // version 2 states the rate and channel count in its own fields, as doubles and words
@@ -732,6 +755,11 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
         let mut bits = Some(be16(e, 18)? as u8).filter(|&b| b > 0);
         if let Some(p) = &pcm {
             bits = Some(p.bits);
+        }
+        match codec {
+            CodecId::PcmAlaw | CodecId::PcmMulaw => bits = Some(8),
+            CodecId::AdpcmImaQt => bits = None,
+            _ => {}
         }
         if codec == CodecId::Flac {
             let dfla = need(e.get(kids_at..).unwrap_or(&[]), b"dfLa", "the fLaC entry")?;
@@ -1179,6 +1207,10 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
                 }
                 raw
             };
+            // an empty timed-text sample (a length of zero) only ends the cue before it: a gap, not a cue
+            if t.stream.codec == CodecId::MovText && data.len() <= 2 && data.iter().all(|&b| b == 0) {
+                continue;
+            }
             self.seen[st] += 1;
             return Ok(Some(Packet { stream: st, pts: s.dts.saturating_add(s.cts_offset as i64), duration: s.duration as i64, data }));
         }

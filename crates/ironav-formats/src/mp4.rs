@@ -94,6 +94,8 @@ pub(crate) struct ParamSets {
 enum Kind {
     Video { width: u32, height: u32 },
     Audio { rate: u32, channels: u16, bits: u8 },
+    /// Timed text (`tx3g`): the samples follow one another, an empty one for each gap.
+    Subtitle,
 }
 
 struct Track {
@@ -144,6 +146,8 @@ struct Track {
     /// Fragmented output: added to every composition offset, so that the first fragment's earliest
     /// offset is zero (as in the index-first file); set when the `moov` is written.
     frag_shift: i64,
+    /// A timed-text track: where the last sample ends (media time units).
+    sub_end: u64,
 }
 
 /// One sample of a fragment: its size, duration, composition offset and whether it is a sync sample.
@@ -181,6 +185,16 @@ impl Track {
             Kind::Audio { rate, channels, bits } if self.codec == CodecId::Alac => Ok(self.alac_entry(rate, channels, bits)),
             Kind::Audio { rate, channels, bits } if self.codec.sample_format().is_some() => Ok(self.lpcm_entry(rate, channels, bits)),
             Kind::Audio { rate, channels, bits } => Ok(self.audio_entry(rate, channels, bits)),
+            Kind::Subtitle => {
+                let mut e = vec![0u8; 6];
+                e.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+                if self.config.len() >= 40 {
+                    e.extend_from_slice(&self.config);
+                } else {
+                    e.extend_from_slice(&crate::movtext::default_entry());
+                }
+                Ok(bx(b"tx3g", &e))
+            }
         }
     }
 
@@ -396,12 +410,12 @@ impl Track {
         let mut tkhd = u32s(&[0, 0, id, 0, ms]); // created, modified, track id, reserved, duration
         tkhd.extend_from_slice(&[0u8; 8]); // reserved
         tkhd.extend_from_slice(&0u32.to_be_bytes()); // layer, alternate group
-        tkhd.extend_from_slice(&(if self.is_video() { 0u16 } else { 0x0100 }).to_be_bytes()); // volume
+        tkhd.extend_from_slice(&(if self.is_video() || matches!(self.kind, Kind::Subtitle) { 0u16 } else { 0x0100 }).to_be_bytes()); // volume
         tkhd.extend_from_slice(&0u16.to_be_bytes());
         tkhd.extend_from_slice(&u32s(&MATRIX));
         let (w, h) = match self.kind {
             Kind::Video { width, height } => (width, height),
-            Kind::Audio { .. } => (0, 0),
+            Kind::Audio { .. } | Kind::Subtitle => (0, 0),
         };
         tkhd.extend_from_slice(&(w << 16).to_be_bytes());
         tkhd.extend_from_slice(&(h << 16).to_be_bytes());
@@ -413,12 +427,20 @@ impl Track {
         let mdhd = full(b"mdhd", 0, 0, &mdhd);
 
         let mut hdlr = u32s(&[0]);
-        hdlr.extend_from_slice(if self.is_video() { b"vide" } else { b"soun" });
+        hdlr.extend_from_slice(match self.kind {
+            Kind::Video { .. } => b"vide",
+            Kind::Audio { .. } => b"soun",
+            Kind::Subtitle => b"sbtl",
+        });
         hdlr.extend_from_slice(&[0u8; 12]);
         hdlr.extend_from_slice(b"IronAV\0");
         let hdlr = full(b"hdlr", 0, 0, &hdlr);
 
-        let media_header = if self.is_video() { full(b"vmhd", 0, 1, &[0u8; 8]) } else { full(b"smhd", 0, 0, &[0u8; 4]) };
+        let media_header = match self.kind {
+            Kind::Video { .. } => full(b"vmhd", 0, 1, &[0u8; 8]),
+            Kind::Audio { .. } => full(b"smhd", 0, 0, &[0u8; 4]),
+            Kind::Subtitle => full(b"nmhd", 0, 0, &[]),
+        };
         let url = full(b"url ", 0, 1, &[]);
         let mut dref = u32s(&[1]);
         dref.extend_from_slice(&url);
@@ -482,7 +504,7 @@ impl Track {
                 edts = bx(b"edts", &full(b"elst", 0, 0, &elst));
             }
         }
-        if !self.fragmented && !self.is_video() && self.lead_in > 0 {
+        if !self.fragmented && !self.is_video() && !matches!(self.kind, Kind::Subtitle) && self.lead_in > 0 {
             let lead = self.media_time(self.lead_in) as u64;
             let lead_units = lead * movie_ts / self.timescale as u64;
             // the audio ends where the stream says, not at the end of the last (padded) frame
@@ -918,6 +940,43 @@ impl Mp4Muxer {
     }
 
     /// Write a track's gathered samples to the file as one chunk.
+    /// One cue of a timed-text track. The samples of the track follow one another with no gaps, so
+    /// the time before a cue is an empty sample (a length of zero), and a cue that starts before the
+    /// last one ends starts where it ends instead.
+    fn write_cue(&mut self, t: usize, p: &Packet) -> Result<()> {
+        if p.duration <= 0 || p.data.len() > u16::MAX as usize + 64 * 1024 {
+            return Ok(());
+        }
+        let tr = &mut self.tracks[t];
+        let start = tr.media_time(p.pts).max(0) as u64;
+        let end = start + tr.media_duration(p.duration).max(1) as u64;
+        if end > u32::MAX as u64 || end <= tr.sub_end {
+            return Ok(());
+        }
+        let begin = start.max(tr.sub_end);
+        let mut samples: Vec<(Vec<u8>, u64)> = Vec::new();
+        if begin > tr.sub_end {
+            samples.push((vec![0, 0], begin - tr.sub_end));
+        }
+        samples.push((p.data.clone(), end - begin));
+        tr.sub_end = end;
+        for (sample, delta) in samples {
+            tr.sizes.push(sample.len() as u32);
+            match tr.stts.last_mut() {
+                Some(last) if last.1 == delta as u32 => last.0 += 1,
+                _ => tr.stts.push((1, delta as u32)),
+            }
+            tr.duration += delta;
+            tr.pending.extend_from_slice(&sample);
+            tr.pending_samples += 1;
+            tr.pending_dur += delta;
+        }
+        if tr.pending_dur * 2 >= tr.timescale as u64 {
+            self.flush_chunk(t)?;
+        }
+        Ok(())
+    }
+
     fn flush_chunk(&mut self, t: usize) -> Result<()> {
         let tr = &mut self.tracks[t];
         if tr.pending.is_empty() {
@@ -934,8 +993,8 @@ impl Mp4Muxer {
 
 impl Muxer for Mp4Muxer {
     fn write_header(&mut self, streams: &[StreamInfo]) -> Result<()> {
-        if streams.is_empty() || streams.len() > 2 {
-            return Err(Error::invalid_arg("this MP4 writer holds one video stream, one audio stream, or both"));
+        if streams.is_empty() || streams.len() > 3 {
+            return Err(Error::invalid_arg("this MP4 writer holds one video stream, one audio stream and one subtitle stream, or fewer"));
         }
         for (i, s) in streams.iter().enumerate() {
             let media = s.params.media_type();
@@ -969,6 +1028,14 @@ impl Muxer for Mp4Muxer {
                 (StreamParams::Audio { sample_rate, channels }, CodecId::Mp2 | CodecId::Ac3) => (Kind::Audio { rate: *sample_rate, channels: *channels, bits: 16 }, *sample_rate, 0),
                 (StreamParams::Audio { sample_rate, channels }, c) if self.quicktime && c.sample_format().is_some() => {
                     (Kind::Audio { rate: *sample_rate, channels: *channels, bits: pcm_bits(c) }, *sample_rate, 0)
+                }
+                (StreamParams::Subtitle, CodecId::MovText) => {
+                    if self.fragments.is_some() {
+                        return Err(Error::new(ErrorCode::UnsupportedFormat, "subtitles are not written to fragmented MP4").hint("leave fragment_seconds out, or drop the subtitle stream"));
+                    }
+                    // timed text counts in the cues' own units (milliseconds for text subtitles)
+                    let ts = if s.time_base.num == 1 && (1..=1_000_000).contains(&s.time_base.den) { s.time_base.den as u32 } else { 1000 };
+                    (Kind::Subtitle, ts, 0)
                 }
                 (StreamParams::Audio { .. }, CodecId::Flac) => {
                     let (rate, channels, bits) = flac_audio_params(s)?;
@@ -1016,6 +1083,7 @@ impl Muxer for Mp4Muxer {
                 frag_dts: 0,
                 frag_total: 0,
                 frag_shift: 0,
+                sub_end: 0,
             });
         }
 
@@ -1060,6 +1128,9 @@ impl Muxer for Mp4Muxer {
         }
         let t = p.stream;
         let tr = self.tracks.get_mut(t).ok_or_else(|| Error::new(ErrorCode::Internal, format!("packet for unknown output stream {t}")))?;
+        if matches!(tr.kind, Kind::Subtitle) {
+            return self.write_cue(t, p);
+        }
         let (sample, key, delta) = if tr.is_video() {
             let Some((sample, key)) = tr.video_sample(p)? else { return Ok(()) };
             tr.reordered |= tr.last_pts.is_some_and(|last| p.pts < last);
