@@ -161,6 +161,9 @@ pub(crate) enum Unwrap {
     Prepend(Vec<u8>),
     /// zlib compression (RFC 1950) of the whole frame.
     Inflate,
+    /// A D-10 (SMPTE 331M) AES3 element: a 4-byte header, then for each sample 8 channels of 32-bit
+    /// little-endian AES3 words, of which the first `channels` are kept as `bits`-bit (16 or 24) PCM.
+    Aes3 { channels: usize, bits: u8 },
 }
 
 /// The most a compressed frame may inflate to.
@@ -180,6 +183,21 @@ pub(crate) fn unwrap_frame(steps: &[Unwrap], mut data: Vec<u8>) -> Result<Vec<u8
                     .map_err(|e| corrupt(format!("a zlib-compressed frame does not inflate: {e}")))?;
                 if out.len() as u64 > MAX_INFLATED {
                     return Err(corrupt("a zlib-compressed frame inflates to more than 256 MiB"));
+                }
+                out
+            }
+            Unwrap::Aes3 { channels, bits } => {
+                let width = if *bits == 24 { 3 } else { 2 };
+                let mut out = Vec::with_capacity(data.len().saturating_sub(4) / 32 * channels * width);
+                for sample in data.get(4..).unwrap_or(&[]).as_chunks::<32>().0 {
+                    for word in sample.as_chunks::<4>().0.iter().take(*channels) {
+                        let w = u32::from_le_bytes(*word);
+                        if width == 3 {
+                            out.extend_from_slice(&((w >> 4) & 0xFF_FFFF).to_le_bytes()[..3]);
+                        } else {
+                            out.extend_from_slice(&(((w >> 12) & 0xFFFF) as u16).to_le_bytes());
+                        }
+                    }
                 }
                 out
             }
@@ -1192,7 +1210,10 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
                 continue;
             }
             if self.pos != s.offset {
-                self.r.seek(SeekFrom::Start(s.offset))?;
+                // relative, so a buffered reader keeps its buffer when the sample is in it: the tracks'
+                // samples interleave, and an absolute seek would read the buffer again at every switch
+                let here = self.r.stream_position()?;
+                self.r.seek_relative(s.offset as i64 - here as i64)?;
             }
             let mut raw = vec![0u8; s.size as usize];
             self.r.read_exact(&mut raw).map_err(|_| corrupt("a sample lies beyond the end of the file (truncated file?)"))?;

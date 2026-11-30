@@ -19,6 +19,7 @@ mod mp4;
 mod mp3;
 mod mp4demux;
 mod mpegvideo;
+mod mxf;
 pub mod movtext;
 pub mod stream;
 mod ogg;
@@ -372,6 +373,15 @@ pub static FORMATS: &[FormatSpec] = &[
         mux: false,
         codecs: &[CodecId::Vp8, CodecId::Vp9, CodecId::Av1],
     },
+    FormatSpec {
+        name: "mxf",
+        extensions: &["mxf"],
+        description: "MXF (SMPTE 377M): OP1a and OP-Atom files read, with MPEG-2 video (long GOP and D-10 IMX), DNxHD, H.264 (AVC intra or in-band parameter sets) and ProRes video, and uncompressed 16 and 24-bit PCM audio (big or little endian); the partitions, primer pack, header metadata and index table are read and the essence elements walked once, so seeks go to the key frame at or before the time; other essence is listed as unsupported; read only",
+        media: MediaType::Video,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::Mpeg2Video, CodecId::Dnxhd, CodecId::H264, CodecId::ProRes, CodecId::PcmS16Le, CodecId::PcmS24Le],
+    },
 ];
 
 pub fn find_format(name: &str) -> Result<&'static FormatSpec> {
@@ -472,6 +482,9 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(y4m::Y4mDemuxer::open(f)?))
     } else if mpegvideo::looks_like_es(magic) || mpegvideo::looks_like_ps(magic) {
         Ok(Box::new(mpegvideo::MpegVideoDemuxer::open(f, mpegvideo::looks_like_ps(magic))?))
+    } else if mxf::probe(&mut f) {
+        // an MXF file starts with a partition pack, after at most 64 KiB of run-in
+        Ok(Box::new(mxf::open(f)?))
     } else if sup::looks_like_sup(magic) {
         Ok(Box::new(sup::SupDemuxer::open(f)?))
     } else if let Some(kind) = subtitle::sniff(magic) {
