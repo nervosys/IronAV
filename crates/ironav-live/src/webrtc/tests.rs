@@ -33,7 +33,8 @@ struct Tls {
     client: Arc<ClientConfig>,
 }
 
-/// The TLS configuration of each port a test serves `whips://` on, for [`request`] to find.
+/// The TLS configuration of each port a test serves `whips://` on, for [`request`] to find. A port is
+/// handed out again once a test lets it go, so the newest entry for a port holds (looked up from the end).
 static TLS_PORTS: Mutex<Vec<(u16, Arc<ClientConfig>)>> = Mutex::new(Vec::new());
 
 fn pem(label: &str, der: &[u8]) -> String {
@@ -100,7 +101,7 @@ fn request(port: u16, method: &str, path: &str, token: Option<&str>, body: &str)
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-    let tls = TLS_PORTS.lock().unwrap().iter().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
+    let tls = TLS_PORTS.lock().unwrap().iter().rev().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
     let mut got = Vec::new();
     match tls {
         None => {
@@ -677,7 +678,7 @@ fn ffmpeg_publishes() {
 fn publisher_target(port: u16, path: &str, tls: bool) -> (String, WhipOptions) {
     let mut opts = WhipOptions::default();
     if tls {
-        opts.tls = TLS_PORTS.lock().unwrap().iter().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
+        opts.tls = TLS_PORTS.lock().unwrap().iter().rev().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
         assert!(opts.tls.is_some());
     }
     (format!("{}://127.0.0.1:{port}{path}", if tls { "https" } else { "http" }), opts)
@@ -1595,7 +1596,7 @@ struct WsClient {
 fn ws_request(port: u16, origin: Option<&str>) -> (u16, Vec<(String, String)>, WsClient) {
     let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let tls = TLS_PORTS.lock().unwrap().iter().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
+    let tls = TLS_PORTS.lock().unwrap().iter().rev().find(|(p, _)| *p == port).map(|(_, c)| c.clone());
     let mut io: Box<dyn Io> = match tls {
         None => Box::new(c),
         Some(config) => Box::new(TlsStream::connect(c, config, "localhost").unwrap()),
