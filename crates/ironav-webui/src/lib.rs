@@ -477,11 +477,12 @@ mod tests {
 
     #[test]
     fn launch_page_holds_the_url_not_on_any_command_line() {
-        let url = "http://127.0.0.1:1/?t=abc&x=<y>";
+        // the token has letters a hex name cannot hold, so the directory name cannot hold it by chance
+        let url = "http://127.0.0.1:1/?t=zqk&x=<y>";
         let dir = stage_launch_page(url).unwrap();
         let page = std::fs::read_to_string(dir.join(LAUNCH_PAGE)).unwrap();
-        assert!(page.contains("url=http://127.0.0.1:1/?t=abc&amp;x=&lt;y&gt;"), "{page}");
-        assert!(!dir.file_name().unwrap().to_string_lossy().contains("abc"));
+        assert!(page.contains("url=http://127.0.0.1:1/?t=zqk&amp;x=&lt;y&gt;"), "{page}");
+        assert!(!dir.file_name().unwrap().to_string_lossy().contains("zqk"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
