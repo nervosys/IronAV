@@ -258,6 +258,19 @@ fn an_edit_list_cuts_the_padding_of_the_last_ima4_block() {
     let (want, stream, _) = decode_file(&mov);
     assert_eq!((want.len(), stream.duration), (19845, Some(19845)));
     let mut b = std::fs::read(&mov).unwrap();
+    // the edit is taken only when the movie's time scale counts the track's samples exactly, as FFmpeg 9.0 and
+    // later write it (22050 here); an older FFmpeg's movie time scale leaves nothing to test
+    let timescale = |name: &[u8]| {
+        let at = b.windows(4).position(|w| w == name).expect("a header box") + 4;
+        let field = if b[at] == 1 { at + 20 } else { at + 12 };
+        u32::from_be_bytes(b[field..field + 4].try_into().unwrap())
+    };
+    let (movie, media) = (timescale(b"mvhd"), timescale(b"mdhd"));
+    if movie % media != 0 {
+        eprintln!("this FFmpeg writes a movie time scale of {movie} for a track of {media}; skipping");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let at = b.windows(4).position(|w| w == b"stts").expect("an stts box") + 4;
     let entries = u32::from_be_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
     let last = at + 8 + (entries - 1) * 8;

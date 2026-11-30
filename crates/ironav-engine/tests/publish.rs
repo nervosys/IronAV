@@ -13,13 +13,20 @@ use std::time::{Duration, Instant};
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ironav-formats/tests/data/h264_aac.ts");
 
 /// A port free for UDP and TCP both: a WHIP endpoint listens on each. Windows reserves ranges of TCP ports, so a
-/// port free for UDP alone can be refused for TCP (os error 10013).
+/// port free for UDP alone can be refused for TCP (os error 10013). The tests run at once and the port is let go
+/// before it is used, so a port is handed out once only: two tests given the same one would reach each other
+/// (a destination meant to be unreachable would connect to another test's receiver).
 fn free_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     loop {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+            let mut given = GIVEN.lock().unwrap();
+            if !given.contains(&port) {
+                given.push(port);
+                return port;
+            }
         }
     }
 }
