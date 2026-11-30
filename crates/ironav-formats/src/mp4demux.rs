@@ -556,7 +556,11 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     if fixed == 0 && count.checked_mul(4).is_none_or(|n| n > size_rows.len()) {
         return Err(corrupt("stsz claims more samples than it holds"));
     }
-    if count > MAX_TRACK_SAMPLES {
+    // audio of a constant sample size whose samples each last one tick (PCM and G.711, a sample a frame)
+    // is read in packets of up to 1024 samples of a chunk, as FFmpeg reads it: a packet a sample would
+    // be hundreds of millions of packets for a film's sound
+    let grouped = !is_video && fixed != 0 && deltas.iter().all(|&(n, d)| d == 1 || n == 0) && child(stbl, b"ctts")?.is_none();
+    if count > MAX_TRACK_SAMPLES && !grouped {
         return Err(corrupt(format!("a track lists {count} samples, more than IronAV indexes")));
     }
     let size_of = |i: usize| -> u32 { if fixed != 0 { fixed } else { u32::from_be_bytes(size_rows[i * 4..i * 4 + 4].try_into().unwrap()) } };
@@ -601,7 +605,32 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     let mut cur_cts = ci.next();
     let mut sample_no = 0usize;
     let mut stss_pos = 0usize;
-    for (chunk, &chunk_off) in offsets.iter().enumerate() {
+    if grouped {
+        if deltas.iter().map(|&(n, _)| n as u64).sum::<u64>() < count as u64 {
+            return Err(corrupt("stts covers fewer samples than stsz"));
+        }
+        for (chunk, &chunk_off) in offsets.iter().enumerate() {
+            let per_chunk = runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1);
+            let mut left = (per_chunk as usize).min(count - sample_no);
+            let mut off = chunk_off;
+            while left > 0 {
+                if samples.len() - first >= MAX_TRACK_SAMPLES {
+                    return Err(corrupt("a track has more packets than IronAV indexes"));
+                }
+                let k = left.min(1024);
+                let size = u32::try_from(fixed as u64 * k as u64).map_err(|_| corrupt("a sample is too large"))?;
+                samples.push(Sample { stream: index as u16, sync: true, offset: off, size, dts, cts_offset: 0, duration: k as u32 });
+                off += size as u64;
+                dts += k as i64;
+                sample_no += k;
+                left -= k;
+            }
+            if sample_no >= count {
+                break;
+            }
+        }
+    }
+    for (chunk, &chunk_off) in offsets.iter().enumerate().filter(|_| !grouped) {
         let per_chunk = runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1);
         let mut off = chunk_off;
         for _ in 0..per_chunk {
