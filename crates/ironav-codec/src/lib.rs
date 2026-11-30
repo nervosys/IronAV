@@ -35,6 +35,7 @@
 //! | MPEG-4 part 2 | `mpeg4::Mpeg4Decoder` | `mpeg4::Mpeg4Encoder` | `encoders::Mpeg4Encoder` |
 //! | Opus | `opus::OpusDecoder` | `opus::OpusEncoder` | `encoders::OpusEncoder` |
 //! | DNxHD, DNxHR | `dnxhd::DnxhdDecoder` | none | none |
+//! | DV (DV25, DV50, DVCPRO HD) | `dv::DvDecoder` | none | none |
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |
@@ -110,6 +111,8 @@ pub mod order;
 pub mod prores;
 #[cfg(feature = "dnxhd")]
 pub mod dnxhd;
+#[cfg(feature = "dv")]
+pub mod dv;
 #[cfg(feature = "vorbis")]
 pub mod vorbis;
 #[cfg(feature = "theora")]
@@ -293,6 +296,10 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "dnxhd")]
             if c == CodecId::Dnxhd {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-dnxhd" });
+            }
+            #[cfg(feature = "dv")]
+            if c == CodecId::DvVideo {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-dv" });
             }
             #[cfg(feature = "opus")]
             if c == CodecId::Opus {
@@ -572,6 +579,8 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::ProRes => Ok(Box::new(prores::ProResDecoder::new())),
         #[cfg(feature = "dnxhd")]
         CodecId::Dnxhd => Ok(Box::new(dnxhd::DnxhdDecoder::new())),
+        #[cfg(feature = "dv")]
+        CodecId::DvVideo => Ok(Box::new(dv::DvDecoder::new())),
         #[cfg(feature = "h263")]
         CodecId::H263 | CodecId::Flv1 => Ok(Box::new(h263::H263Decoder::new(s.codec == CodecId::Flv1))),
         #[cfg(feature = "msmpeg4")]

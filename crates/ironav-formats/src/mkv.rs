@@ -940,7 +940,10 @@ fn track_video_codec(t: &MkTrack) -> Option<CodecId> {
         return match t.private.get(16..20)?.to_ascii_uppercase().as_slice() {
             b"H263" | b"U263" | b"S263" => Some(CodecId::H263),
             b"FLV1" => Some(CodecId::Flv1),
-            f => crate::msvideo::codec_for_fourcc(f.try_into().ok()?),
+            f => {
+                let f: [u8; 4] = f.try_into().ok()?;
+                crate::msvideo::codec_for_fourcc(&f).or_else(|| crate::lossless::codec_for_fourcc(&f))
+            }
         };
     }
     // a QuickTime track: its private data is the sample description, whose FourCC (after the size) names the codec

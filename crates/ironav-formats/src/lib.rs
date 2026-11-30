@@ -10,6 +10,7 @@ mod avi;
 mod caf;
 mod dts;
 mod flv;
+mod dv;
 mod ivf;
 pub(crate) mod flac;
 mod mkv;
@@ -382,6 +383,15 @@ pub static FORMATS: &[FormatSpec] = &[
         mux: false,
         codecs: &[CodecId::Mpeg2Video, CodecId::Dnxhd, CodecId::H264, CodecId::ProRes, CodecId::PcmS16Le, CodecId::PcmS24Le],
     },
+    FormatSpec {
+        name: "dv",
+        extensions: &["dv", "dif"],
+        description: "Raw DV: DIF sequences of DV25 (525/60 at 4:1:1 and 625/50 at 4:2:0), DV50 and DVCPRO HD (1080i and 720p); the video is read as frames, each a key frame, and the audio of each frame as one PCM s16 stereo stream per pair of channels (48, 44.1 or 32 kHz, 12-bit audio expanded to 16 bits); seeks by frame; read only",
+        media: MediaType::Video,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::DvVideo, CodecId::PcmS16Le],
+    },
 ];
 
 pub fn find_format(name: &str) -> Result<&'static FormatSpec> {
@@ -448,6 +458,8 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(flv::open(f)?))
     } else if ivf::looks_like_ivf(magic) {
         Ok(Box::new(ivf::open(f)?))
+    } else if dv::looks_like_dv(magic) {
+        Ok(Box::new(dv::DvDemuxer::open(f)?))
     } else if avi::looks_like_avi(magic) {
         // Like Matroska, the AVI reader buffers for itself: it seeks over every chunk while indexing.
         Ok(Box::new(avi::open(f.into_inner())?))

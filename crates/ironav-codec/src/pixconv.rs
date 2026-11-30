@@ -62,7 +62,7 @@ fn to_yuv444(v: &VideoFrame, m: Matrix) -> [Vec<u8>; 3] {
         PixelFormat::Yuva420p | PixelFormat::Yuva422p | PixelFormat::Yuva444p | PixelFormat::Yuva420p10 | PixelFormat::Yuva422p10 | PixelFormat::Yuva444p10 | PixelFormat::Yuva422p12 | PixelFormat::Yuva444p12 | PixelFormat::Rgba => {
             unreachable!("alpha is split off before conversion")
         }
-        PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
+        PixelFormat::Yuv411p | PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
             let (cw, ch, _) = layout[1];
             [v.planes[0].clone(), resize_plane(&v.planes[1], cw, ch, w, h, 1), resize_plane(&v.planes[2], cw, ch, w, h, 1)]
         }
@@ -193,7 +193,7 @@ fn convert8(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
         PixelFormat::Yuva420p | PixelFormat::Yuva422p | PixelFormat::Yuva444p | PixelFormat::Yuva420p10 | PixelFormat::Yuva422p10 | PixelFormat::Yuva444p10 | PixelFormat::Yuva422p12 | PixelFormat::Yuva444p12 | PixelFormat::Rgba => {
             unreachable!("alpha is split off from the target")
         }
-        PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
+        PixelFormat::Yuv411p | PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv440p => {
             let (cw, ch, _) = to.planes(w, h)[1];
             vec![y, resize_plane(&u, w, h, cw, ch, 1), resize_plane(&vv, w, h, cw, ch, 1)]
         }

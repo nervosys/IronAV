@@ -53,6 +53,9 @@ impl SampleFormat {
 pub enum PixelFormat {
     Gray8,
     Yuv420p,
+    /// 4:1:1 (chroma a quarter as wide, full height) with 8-bit samples: FFmpeg's `yuv411p`, the chroma of
+    /// DV25 525/60 video.
+    Yuv411p,
     Yuv422p,
     Yuv444p,
     Rgb24,
@@ -108,9 +111,10 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    pub const ALL: [PixelFormat; 23] = [
+    pub const ALL: [PixelFormat; 24] = [
         Self::Gray8,
         Self::Yuv420p,
+        Self::Yuv411p,
         Self::Yuv422p,
         Self::Yuv444p,
         Self::Rgb24,
@@ -137,6 +141,7 @@ impl PixelFormat {
         match self {
             Self::Gray8 => "gray8",
             Self::Yuv420p => "yuv420p",
+            Self::Yuv411p => "yuv411p",
             Self::Yuv422p => "yuv422p",
             Self::Yuv444p => "yuv444p",
             Self::Rgb24 => "rgb24",
@@ -233,6 +238,7 @@ impl PixelFormat {
         match self {
             Self::Gray8 => vec![(w, h, 1)],
             Self::Yuv420p => vec![(w, h, 1), (cw, ch, 1), (cw, ch, 1)],
+            Self::Yuv411p => vec![(w, h, 1), (w.div_ceil(4), h, 1), (w.div_ceil(4), h, 1)],
             Self::Yuv422p => vec![(w, h, 1), (cw, h, 1), (cw, h, 1)],
             Self::Yuv444p => vec![(w, h, 1); 3],
             Self::Rgb24 => vec![(w, h, 3)],
@@ -322,6 +328,7 @@ codecs! {
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;
     Dnxhd => "dnxhd", Video;
+    DvVideo => "dvvideo", Video;
     Mjpeg => "mjpeg", Video;
     Ffv1 => "ffv1", Video;
     HuffYuv => "huffyuv", Video;

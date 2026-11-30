@@ -383,14 +383,19 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
         }
         // DNxHD and DNxHR: the sample entry does not say the bit depth or chroma format, the first frame's header does
         for (i, t) in tracks.iter_mut().enumerate() {
-            if t.stream.codec != CodecId::Dnxhd {
+            if !matches!(t.stream.codec, CodecId::Dnxhd | CodecId::DvVideo) {
                 continue;
             }
             let Some(first) = samples.iter().find(|s| s.stream as usize == i) else { continue };
             let mut head = vec![0u8; (first.size as usize).min(1024)];
             r.seek(SeekFrom::Start(first.offset))?;
             let n = r.read(&mut head)?;
-            if let (Some((_, _, p)), StreamParams::Video { pix_fmt, .. }) = (ironav_codec::dnxhd::probe(&head[..n]), &mut t.stream.params) {
+            let probed = if t.stream.codec == CodecId::DvVideo {
+                ironav_codec::dv::probe(&head[..n]).map(|p| p.2)
+            } else {
+                ironav_codec::dnxhd::probe(&head[..n]).map(|p| p.2)
+            };
+            if let (Some(p), StreamParams::Video { pix_fmt, .. }) = (probed, &mut t.stream.params) {
                 *pix_fmt = p;
             }
         }
@@ -658,6 +663,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             b"jpeg" | b"mjpa" => CodecId::Mjpeg,
             b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => CodecId::ProRes,
             b"AVdn" | b"AVdh" => CodecId::Dnxhd,
+            b"dvc " | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p" | b"dvh5" | b"dvh6" | b"dvhp" | b"dvhq" => CodecId::DvVideo,
             _ => return Ok(None),
         };
         let (width, height) = (be16(e, 24)? as u32, be16(e, 26)? as u32);
