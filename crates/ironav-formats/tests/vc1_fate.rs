@@ -239,6 +239,53 @@ fn sa20021_frames_match_fate() {
 }
 
 /// The interlaced samples are refused with a clear error, before any picture is output.
+/// FFmpeg 8's VC-1 parser puts the end-of-sequence marker in a packet of its own, and a stream can
+/// carry a packet of headers only: SA10091 fed that way (its headers repeated in a packet of their
+/// own, the marker split off the last packet) decodes to the same frames.
+#[test]
+fn header_only_and_end_of_sequence_packets_decode_the_same() {
+    let Some(file) = sample("SA10091.vc1") else { return };
+    let (want, error) = decode_all(&file);
+    assert!(error.is_none(), "{error:?}");
+    let mut demux = ironav_formats::open_demuxer(&file).expect("open");
+    let stream = demux.streams()[0].clone();
+    let mut packets = Vec::new();
+    while let Some(p) = demux.read_packet().expect("packet") {
+        packets.push(p);
+    }
+    let first = packets[0].clone();
+    let frame_at = first.data.windows(4).position(|w| w == [0, 0, 1, 0x0D]).expect("a frame start code");
+    assert!(frame_at > 0, "the first packet starts with its headers");
+    let mut headers = first.clone();
+    headers.data = first.data[..frame_at].to_vec();
+    let mut fed = vec![headers];
+    fed.extend(packets.iter().cloned());
+    let mut last = fed.pop().expect("a last packet");
+    if last.data.ends_with(&[0, 0, 1, 0x0A]) {
+        last.data = last.data[..last.data.len() - 4].to_vec();
+    }
+    let mut marker = last.clone();
+    marker.data = vec![0, 0, 1, 0x0A];
+    fed.push(last);
+    fed.push(marker);
+    let mut dec = ironav_codec::new_decoder_for(&stream).expect("decoder");
+    let mut got = Vec::new();
+    for p in &fed {
+        for f in dec.decode(p).expect("decode") {
+            if let Frame::Video(v) = f {
+                got.push((v.pts, v.planes.concat()));
+            }
+        }
+    }
+    for f in dec.flush().expect("flush") {
+        if let Frame::Video(v) = f {
+            got.push((v.pts, v.planes.concat()));
+        }
+    }
+    assert_eq!(got.len(), want.len(), "the frame count");
+    assert!(got == want, "the frames differ");
+}
+
 #[test]
 fn interlaced_samples_are_refused() {
     for name in ["SA10143.vc1", "ilaced_twomv.vc1"] {

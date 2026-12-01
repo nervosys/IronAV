@@ -394,6 +394,7 @@ const FRAME: u8 = 0x0D;
 const ENTRY_POINT: u8 = 0x0E;
 const SEQ_HDR: u8 = 0x0F;
 const SLICE: u8 = 0x0B;
+const END_OF_SEQ: u8 = 0x0A;
 
 /// A start-code segment of a packet: the code's last byte (`None` when the packet does not begin
 /// with a start code, so that the whole packet is the frame) and the escaped payload after it, up to
@@ -608,7 +609,12 @@ impl Vc1Decoder {
                 Some(_) => {}
             }
         }
-        let frame = frame.ok_or_else(|| Error::invalid_input("VC-1: a packet with no frame"))?;
+        let frame = match frame {
+            Some(f) => f,
+            // a packet of sequence and entry point headers only: the headers are taken, no picture
+            None if slices.is_empty() => return Ok(()),
+            None => return Err(Error::invalid_input("VC-1: slices with no frame")),
+        };
         let mut br = Bits::new(&frame);
         parse_picture_header(&mut self.v, &mut br)?;
         let pict = self.v.pict;
@@ -703,7 +709,23 @@ impl Decoder for Vc1Decoder {
         if packet.data.is_empty() {
             return Ok(Vec::new());
         }
-        self.decode_packet(&packet.data, packet.pts)?;
+        let mut data = &packet.data[..];
+        if data.ends_with(&[0, 0, 1, END_OF_SEQ]) {
+            data = &data[..data.len() - 4];
+        }
+        if data.is_empty() {
+            // a packet of the end-of-sequence marker only (FFmpeg 8's VC-1 parser splits it off):
+            // vc1_decode_frame releases the anchor picture it holds back, as at the end of the stream
+            let mut out = Vec::new();
+            if !self.low_delay {
+                if let Some(n) = self.next.take() {
+                    let pts = self.next_pts();
+                    out.push(Frame::Video(self.picture_frame(&n, pts)));
+                }
+            }
+            return Ok(out);
+        }
+        self.decode_packet(data, packet.pts)?;
         let mut out = Vec::new();
         while let Some(p) = self.pending.pop_front() {
             let pts = self.next_pts();
