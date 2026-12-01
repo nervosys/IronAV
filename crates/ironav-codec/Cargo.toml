@@ -26,7 +26,7 @@ workspace = true
 # example); those are enabled with it.
 [features]
 default = [
-    "aac", "ac3", "adpcm", "alac", "ape", "av1", "dts", "flac", "h264", "hevc", "jpeg", "mlp", "h263", "msmpeg4", "mp3", "mpeg2", "mpeg4", "opus", "prores", "dnxhd", "dv", "tta", "wavpack", "wma",
+    "aac", "ac3", "adpcm", "alac", "ape", "av1", "dts", "flac", "h264", "hevc", "jpeg", "mlp", "h263", "msmpeg4", "mp3", "mpeg2", "mpeg4", "opus", "prores", "dnxhd", "dv", "vc1", "tta", "wavpack", "wma",
     "ffv1", "huffyuv", "utvideo", "theora", "vorbis", "vp8", "vp9", "voice", "resample", "filters", "order", "serde",
 ]
 # One feature per codec module (the decoder and, where there is one, the encoder).
@@ -60,6 +60,9 @@ mpeg4 = []
 # Opus needs the resampler: its encoder runs SILK on 16 kHz input.
 opus = ["resample"]
 prores = []
+# VC-1 (WMV3) Simple and Main profile decoder, progressive pictures. Needs MPEG-4's bit reader and
+# tables of its own.
+vc1 = ["mpeg4"]
 # Avid DNxHD and DNxHR decoding.
 dnxhd = []
 # DV (DV25, DV50 and DVCPRO HD) decoding.

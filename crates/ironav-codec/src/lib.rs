@@ -37,6 +37,7 @@
 //! | Opus | `opus::OpusDecoder` | `opus::OpusEncoder` | `encoders::OpusEncoder` |
 //! | DNxHD, DNxHR | `dnxhd::DnxhdDecoder` | none | none |
 //! | DV (DV25, DV50, DVCPRO HD) | `dv::DvDecoder` | none | none |
+//! | VC-1 Simple and Main profiles, progressive (WMV3) | `vc1::Vc1Decoder` | none | none |
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |
@@ -116,6 +117,8 @@ pub mod prores;
 pub mod dnxhd;
 #[cfg(feature = "dv")]
 pub mod dv;
+#[cfg(feature = "vc1")]
+pub mod vc1;
 #[cfg(feature = "vorbis")]
 pub mod vorbis;
 #[cfg(feature = "theora")]
@@ -307,6 +310,10 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "dv")]
             if c == CodecId::DvVideo {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-dv" });
+            }
+            #[cfg(feature = "vc1")]
+            if c == CodecId::Wmv3 {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-vc1" });
             }
             #[cfg(feature = "opus")]
             if c == CodecId::Opus {
@@ -590,6 +597,13 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::Dnxhd => Ok(Box::new(dnxhd::DnxhdDecoder::new())),
         #[cfg(feature = "dv")]
         CodecId::DvVideo => Ok(Box::new(dv::DvDecoder::new())),
+        #[cfg(feature = "vc1")]
+        CodecId::Wmv3 => {
+            let StreamParams::Video { width, height, .. } = s.params else {
+                return Err(Error::invalid_input("VC-1: not a video stream"));
+            };
+            Ok(Box::new(vc1::Vc1Decoder::new(&s.extradata, width, height)?))
+        }
         #[cfg(feature = "h263")]
         CodecId::H263 | CodecId::Flv1 => Ok(Box::new(h263::H263Decoder::new(s.codec == CodecId::Flv1))),
         #[cfg(feature = "msmpeg4")]

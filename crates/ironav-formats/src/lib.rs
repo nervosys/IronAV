@@ -12,6 +12,7 @@ mod dts;
 mod flv;
 mod dv;
 mod ivf;
+mod rcv;
 pub(crate) mod flac;
 mod mkv;
 mod mkvwrite;
@@ -385,6 +386,15 @@ pub static FORMATS: &[FormatSpec] = &[
         codecs: &[CodecId::Vp8, CodecId::Vp9, CodecId::Av1],
     },
     FormatSpec {
+        name: "rcv",
+        extensions: &["rcv"],
+        description: "RCV: the VC-1 test bitstream of the FATE suite (WMV3 Simple and Main profile frames with the sequence header in the file); read only",
+        media: MediaType::Video,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::Wmv3],
+    },
+    FormatSpec {
         name: "mxf",
         extensions: &["mxf"],
         description: "MXF (SMPTE 377M): OP1a and OP-Atom files read, with MPEG-2 video (long GOP and D-10 IMX), DNxHD, H.264 (AVC intra or in-band parameter sets) and ProRes video, and uncompressed 16 and 24-bit PCM audio (big or little endian); the partitions, primer pack, header metadata and index table are read and the essence elements walked once, so seeks go to the key frame at or before the time; other essence is listed as unsupported; read only",
@@ -470,6 +480,8 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(flv::open(f)?))
     } else if ivf::looks_like_ivf(magic) {
         Ok(Box::new(ivf::open(f)?))
+    } else if rcv::looks_like_rcv(magic) {
+        Ok(Box::new(rcv::open(f)?))
     } else if dv::looks_like_dv(magic) {
         Ok(Box::new(dv::DvDemuxer::open(f)?))
     } else if avi::looks_like_avi(magic) {

@@ -1,0 +1,293 @@
+//! The overlap smoothing and the in-loop filter of the progressive profiles (`ff_vc1_i_overlap_filter`,
+//! `ff_vc1_i_loop_filter` of FFmpeg's `vc1_loopfilter.c`).
+
+use super::dsp::*;
+use super::{Ctx, Mbs, Picture, Vc1};
+
+/// A block of the store: (macroblock index, slot).
+type Slot = (usize, usize);
+
+/// Applies `f` to two blocks of the store (the two must be different slots).
+fn pair(m: &mut Mbs, a: Slot, b: Slot, f: impl FnOnce(&mut [i16; 64], &mut [i16; 64])) {
+    let mut x = m.blocks[a.0][a.1];
+    let mut y = m.blocks[b.0][b.1];
+    f(&mut x, &mut y);
+    m.blocks[a.0][a.1] = x;
+    m.blocks[b.0][b.1] = y;
+}
+
+/// The vertical overlap (`vc1_v_overlap_filter`) of the blocks of macroblock `bot` with those of
+/// the macroblock `top` above it, for the block number `i` (a slot number).
+fn v_case(m: &mut Mbs, top: usize, bot: usize, i: usize) {
+    match i {
+        0 => pair(m, (top, 1), (bot, 0), v_s_overlap),
+        1 => pair(m, (top, 3), (bot, 2), v_s_overlap),
+        2 => pair(m, (bot, 0), (bot, 1), v_s_overlap),
+        3 => pair(m, (bot, 2), (bot, 3), v_s_overlap),
+        _ => pair(m, (top, i), (bot, i), v_s_overlap),
+    }
+}
+
+/// The overlap smoothing of the intra macroblock `cur` (`ff_vc1_i_overlap_filter`, which runs for
+/// a picture with `pq >= 9` and the OVERLAP flag). The order is FFmpeg's: the horizontal
+/// smoothing of the macroblock with its left neighbour, then the vertical smoothing of the left
+/// neighbour with its upper neighbours, and on the last column the vertical smoothing of the
+/// macroblock itself. The blocks are the stored intra blocks of each macroblock.
+pub(super) fn i_overlap_filter(ctx: &mut Ctx, cur: usize) {
+    let (x, y) = (ctx.mb_x, ctx.mb_y);
+    let m = &mut *ctx.m;
+    let mb_w = m.mb_w;
+    let left = if x > 0 { Some(cur - 1) } else { None };
+    let last = x == mb_w - 1;
+
+    // horizontal smoothing (`vc1_h_overlap_filter`), for block numbers with the left neighbour
+    // for the cases 0, 2, 4 and 5, and within the macroblock for 1 and 3
+    for i in 0..6 {
+        if x == 0 && (i & 5) != 1 {
+            continue;
+        }
+        match i {
+            0 => pair(m, (left.unwrap(), 2), (cur, 0), |l, r| h_s_overlap(l, r, 1)),
+            2 => pair(m, (left.unwrap(), 3), (cur, 1), |l, r| h_s_overlap(l, r, 1)),
+            4 | 5 => pair(m, (left.unwrap(), i), (cur, i), |l, r| h_s_overlap(l, r, 1)),
+            1 => pair(m, (cur, 0), (cur, 2), |l, r| h_s_overlap(l, r, 1)),
+            _ => pair(m, (cur, 1), (cur, 3), |l, r| h_s_overlap(l, r, 1)),
+        }
+    }
+
+    // vertical smoothing (`vc1_v_overlap_filter`): the left neighbour with its upper neighbours,
+    // then (last column) the macroblock itself with its upper neighbour
+    let first = y == 0;
+    for i in 0..6 {
+        if first && (i & 2) == 0 {
+            continue;
+        }
+        if let Some(l) = left {
+            let top = if first { l } else { l - mb_w };
+            v_case(m, top, l, i);
+        }
+        if last {
+            let top = if first { cur } else { cur - mb_w };
+            v_case(m, top, cur, i);
+        }
+    }
+}
+
+/// The in-loop filter of an intra picture (and of the blocks of a picture after the overlap
+/// smoothing): every horizontal edge over the whole picture, then every vertical edge. The
+/// horizontal edges are the top edges of the macroblocks below the first row and the internal edge
+/// at row 8 of luma; the vertical edges are the left edges of the macroblocks right of the first
+/// column and the internal edge at column 8 of luma. Chroma has the macroblock edges only.
+pub(super) fn i_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
+    let pq = v.pq as i32;
+    let ys = m.mb_w * 16;
+    let cs = m.mb_w * 8;
+    for r in 0..m.mb_h {
+        for c in 0..m.mb_w {
+            let (lx, ly) = (c * 16, r * 16);
+            let (cx, cy) = (c * 8, r * 8);
+            if r != 0 {
+                v_loop_filter(&mut cur.y, ly * ys + lx, ys, 16, pq);
+                v_loop_filter(&mut cur.u, cy * cs + cx, cs, 8, pq);
+                v_loop_filter(&mut cur.v, cy * cs + cx, cs, 8, pq);
+            }
+            v_loop_filter(&mut cur.y, (ly + 8) * ys + lx, ys, 16, pq);
+        }
+    }
+    for r in 0..m.mb_h {
+        for c in 0..m.mb_w {
+            let (lx, ly) = (c * 16, r * 16);
+            let (cx, cy) = (c * 8, r * 8);
+            if c != 0 {
+                h_loop_filter(&mut cur.y, ly * ys + lx, ys, 16, pq);
+                h_loop_filter(&mut cur.u, cy * cs + cx, cs, 8, pq);
+                h_loop_filter(&mut cur.v, cy * cs + cx, cs, 8, pq);
+            }
+            h_loop_filter(&mut cur.y, ly * ys + lx + 8, ys, 16, pq);
+        }
+    }
+}
+
+/// The overlap smoothing of the intra blocks of a P picture at macroblock (`x`, `y`)
+/// (`ff_vc1_p_overlap_filter`): a neighbouring block takes part only when it is intra as well.
+/// The blocks are the stored intra blocks; the order is FFmpeg's: the horizontal smoothing, then
+/// the vertical smoothing with the left and upper neighbours.
+pub(super) fn p_overlap_filter(m: &mut Mbs, x: usize, y: usize) {
+    let mb_w = m.mb_w;
+    let cur = y * mb_w + x;
+    let idx = m.block_index(x, y);
+    let first = y == 0;
+    let last_col = x == mb_w - 1;
+    let left = if x > 0 { Some(cur - 1) } else { None };
+    let wraps = [m.b8, m.b8, m.b8, m.b8, m.mb_stride, m.mb_stride];
+
+    for i in 0..6 {
+        if x == 0 && (i & 5) != 1 {
+            continue;
+        }
+        if m.mb_type[idx[i]] != 0 && m.mb_type[idx[i] - 1] != 0 {
+            let l = left.unwrap_or(cur);
+            match i {
+                0 => pair(m, (l, 2), (cur, 0), |a, b| h_s_overlap(a, b, 1)),
+                2 => pair(m, (l, 3), (cur, 1), |a, b| h_s_overlap(a, b, 1)),
+                4 | 5 => pair(m, (l, i), (cur, i), |a, b| h_s_overlap(a, b, 1)),
+                1 => pair(m, (cur, 0), (cur, 2), |a, b| h_s_overlap(a, b, 1)),
+                _ => pair(m, (cur, 1), (cur, 3), |a, b| h_s_overlap(a, b, 1)),
+            }
+        }
+    }
+
+    for i in 0..6 {
+        if first && (i & 2) == 0 {
+            continue;
+        }
+        let sub = (i > 3) as usize;
+        if let Some(l) = left {
+            if m.mb_type[idx[i] + sub - 2] != 0 && m.mb_type[idx[i] + sub - wraps[i] - 2] != 0 {
+                let top = if first { l } else { l - mb_w };
+                v_case(m, top, l, i);
+            }
+        }
+        if last_col && m.mb_type[idx[i]] != 0 && m.mb_type[idx[i] - wraps[i]] != 0 {
+            let top = if first { cur } else { cur - mb_w };
+            v_case(m, top, cur, i);
+        }
+    }
+}
+
+/// The plane of block `b` of macroblock (`r`, `c`): 0 luma, 1 U, 2 V; its first sample, and the
+/// stride of the plane. Luma blocks are the 8x8 quadrants, chroma blocks the 8x8 chroma blocks.
+fn block_pos(m: &Mbs, r: usize, c: usize, b: usize) -> (usize, usize, usize) {
+    if b < 4 {
+        let (ys, x0, y0) = (m.mb_w * 16, c * 16 + (b & 1) * 8, r * 16 + (b >> 1) * 8);
+        (0, y0 * ys + x0, ys)
+    } else {
+        let cs = m.mb_w * 8;
+        (b - 3, r * 8 * cs + c * 8, cs)
+    }
+}
+
+/// The transform types as the block layer stores them (`TransformTypes`).
+const TT_8X4: u32 = 3;
+const TT_4X8: u32 = 6;
+const TT_4X4: u32 = 7;
+
+/// The edges across the horizontal boundaries of block `b` of macroblock (`r`, `c`)
+/// (`vc1_p_v_loop_filter`): the edge at the bottom of the upper blocks, or the macroblock's bottom
+/// edge (which the next row's macroblock would otherwise own), then the 4x4 transform edges.
+fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) {
+    let pos = m.mb_pos(c as isize, r as isize);
+    let below = m.mb_pos(c as isize, r as isize + 1);
+    let (plane, dst, lin) = block_pos(m, r, c, b);
+    let Picture { y, u, v, mv, .. } = cur;
+    let buf: &mut Vec<u8> = match plane {
+        0 => y,
+        1 => u,
+        _ => v,
+    };
+    let mvg = &mv[0];
+    let top_cbp = m.cbp[pos] >> (b * 4);
+    let tt = (m.ttblk[pos] >> (b * 4)) & 0xf;
+    if r + 1 < m.mb_h || b < 2 {
+        let top_intra = (m.is_intra[pos] >> b) & 1 != 0;
+        let (bot_intra, bot_cbp, mv_top, mv_bot) = if b < 2 {
+            let i = m.block_index(c, r);
+            ((m.is_intra[pos] >> (b + 2)) & 1 != 0, m.cbp[pos] >> ((b + 2) * 4), mvg[i[b]], mvg[i[b + 2]])
+        } else if b < 4 {
+            let i = m.block_index(c, r);
+            ((m.is_intra[below] >> (b - 2)) & 1 != 0, m.cbp[below] >> ((b - 2) * 4), mvg[i[b]], mvg[i[b] + m.b8])
+        } else {
+            ((m.is_intra[below] >> b) & 1 != 0, m.cbp[below] >> (b * 4), m.luma_mv[pos], m.luma_mv[below])
+        };
+        if top_intra || bot_intra || mv_top != mv_bot {
+            v_loop_filter(buf, dst + 8 * lin, lin, 8, pq);
+        } else {
+            let sel = (top_cbp | (bot_cbp >> 2)) & 3;
+            if sel & 1 != 0 {
+                v_loop_filter(buf, dst + 8 * lin + 4, lin, 4, pq);
+            }
+            if sel & 2 != 0 {
+                v_loop_filter(buf, dst + 8 * lin, lin, 4, pq);
+            }
+        }
+    }
+    if tt == TT_4X4 || tt == TT_8X4 {
+        if top_cbp & 5 != 0 {
+            v_loop_filter(buf, dst + 4 * lin + 4, lin, 4, pq);
+        }
+        if top_cbp & 10 != 0 {
+            v_loop_filter(buf, dst + 4 * lin, lin, 4, pq);
+        }
+    }
+}
+
+/// The edges across the vertical boundaries of block `b` of macroblock (`r`, `c`)
+/// (`vc1_p_h_loop_filter`): the edge at the right of the block (the next macroblock's left edge
+/// for the right blocks, not filtered at the last column), then the 4x4 transform edges.
+fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) {
+    let pos = m.mb_pos(c as isize, r as isize);
+    let right = m.mb_pos(c as isize + 1, r as isize);
+    let (plane, dst, lin) = block_pos(m, r, c, b);
+    let Picture { y, u, v, mv, .. } = cur;
+    let buf: &mut Vec<u8> = match plane {
+        0 => y,
+        1 => u,
+        _ => v,
+    };
+    let mvg = &mv[0];
+    let left_cbp = m.cbp[pos] >> (b * 4);
+    let tt = (m.ttblk[pos] >> (b * 4)) & 0xf;
+    let last_col = c + 1 == m.mb_w;
+    if !last_col || (b & 5) == 0 {
+        let left_intra = (m.is_intra[pos] >> b) & 1 != 0;
+        let i = m.block_index(c, r);
+        let (right_intra, right_cbp, mv_left, mv_right) = if b > 3 {
+            ((m.is_intra[right] >> b) & 1 != 0, m.cbp[right] >> (b * 4), m.luma_mv[pos], m.luma_mv[right])
+        } else if b & 1 == 1 {
+            ((m.is_intra[right] >> (b - 1)) & 1 != 0, m.cbp[right] >> ((b - 1) * 4), mvg[i[b]], mvg[i[b] + 1])
+        } else {
+            ((m.is_intra[pos] >> (b + 1)) & 1 != 0, m.cbp[pos] >> ((b + 1) * 4), mvg[i[b]], mvg[i[b] + 1])
+        };
+        if left_intra || right_intra || mv_left != mv_right {
+            h_loop_filter(buf, dst + 8, lin, 8, pq);
+        } else {
+            let sel = (left_cbp | (right_cbp >> 1)) & 5;
+            if sel & 1 != 0 {
+                h_loop_filter(buf, dst + 4 * lin + 8, lin, 4, pq);
+            }
+            if sel & 4 != 0 {
+                h_loop_filter(buf, dst + 8, lin, 4, pq);
+            }
+        }
+    }
+    if tt == TT_4X4 || tt == TT_4X8 {
+        if left_cbp & 3 != 0 {
+            h_loop_filter(buf, dst + 4 * lin + 4, lin, 4, pq);
+        }
+        if left_cbp & 12 != 0 {
+            h_loop_filter(buf, dst + 4, lin, 4, pq);
+        }
+    }
+}
+
+/// The in-loop filter of a P picture (`ff_vc1_p_loop_filter`): the horizontal edges of every
+/// macroblock, then its vertical edges, in raster order. Each edge is filtered with the 8-sample
+/// filter when the blocks on either side are intra or have different vectors, else with the 4-sample
+/// filters where the coded blocks lie.
+pub(super) fn p_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
+    let pq = v.pq as i32;
+    for r in 0..m.mb_h {
+        for c in 0..m.mb_w {
+            for b in 0..6 {
+                p_v_block(cur, m, r, c, b, pq);
+            }
+        }
+    }
+    for r in 0..m.mb_h {
+        for c in 0..m.mb_w {
+            for b in 0..6 {
+                p_h_block(cur, m, r, c, b, pq);
+            }
+        }
+    }
+}
