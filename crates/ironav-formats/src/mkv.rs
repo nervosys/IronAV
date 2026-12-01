@@ -1115,7 +1115,7 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
                 Config { prefix: Vec::new(), nal_length: 0, bits, chroma }
             }
             c if crate::msvideo::is_msvideo(c) => {
-                // WMV2's header fields follow the 40 byte bitmap header
+                // WMV2's and WMV3's header fields (WMV3's sequence header) follow the 40 byte bitmap header
                 extradata = t.private.get(40..).unwrap_or(&[]).to_vec();
                 Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }
             }

@@ -2,10 +2,11 @@
 //! stream properties, a data object of fixed-size data packets, and an optional simple index.
 //!
 //! Read: WMA 1 and 2 audio (format tags 0x160 and 0x161, from the stream's WAVEFORMATEX, which is
-//! the stream's `extradata`) and Microsoft MPEG-4 video (versions 2 and 3, WMV1 and WMV2: the stream's
+//! the stream's `extradata`) and Microsoft MPEG-4 video (versions 2 and 3, WMV1, WMV2 and WMV3 (VC-1 Simple and Main profiles): the stream's
 //! type-specific data is the picture size, then a BITMAPINFOHEADER whose extra bytes are the
 //! `extradata`), with times in milliseconds less the preroll, as FFmpeg gives them. Video objects are
-//! reassembled from fragments like audio ones; whether one is a key frame is told from its bitstream.
+//! reassembled from fragments like audio ones; whether one is a key frame is told from its bitstream, or, where the
+//! bitstream does not say (WMV3), from the payload's key-frame bit.
 //! A data packet is parsed as the ASF specification lays it out: the error correction data, the
 //! payload parsing information (packet length, padding, send time), then one payload or several,
 //! each a whole media object, a fragment of one (objects are reassembled from fragments across
@@ -14,7 +15,7 @@
 //! the audio spread (a span above 1) are descrambled as FFmpeg does.
 //!
 //! Streams IronAV does not decode go to `unsupported_streams`, named by their format tag or
-//! FourCC: other video (WMV3, VC-1, MS MPEG-4 version 1, MPEG-4 Part 2 and H.264), WMA Pro (0x162), WMA Lossless (0x163),
+//! FourCC: other video (VC-1 Advanced profile, WVC1 and WMVA, MS MPEG-4 version 1, MPEG-4 Part 2 and H.264), WMA Pro (0x162), WMA Lossless (0x163),
 //! WMA Voice (0x0A) and other audio and data streams. A file with nothing playable is refused with
 //! an error naming them.
 //!
@@ -414,6 +415,7 @@ struct Partial {
     size: usize,
     pts: i64,
     data: Vec<u8>,
+    key: bool,
 }
 
 /// The ASF reader.
@@ -436,7 +438,8 @@ pub struct AsfDemuxer<R: Read + Seek + Send> {
     /// Where the next data packet is.
     pos: u64,
     index: Option<SimpleIndex>,
-    ready: VecDeque<Packet>,
+    /// The ready packets, each with whether its object had the payload's key-frame bit.
+    ready: VecDeque<(Packet, bool)>,
 }
 
 /// What a data packet's header says.
@@ -668,7 +671,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AsfDemuxer<R>> {
     }
     if streams.is_empty() {
         let what = if unsupported.is_empty() { "the file has no streams".to_string() } else { unsupported.join("; ") };
-        return Err(Error::new(ErrorCode::UnsupportedCodec, format!("ASF: no stream IronAV can play ({what})")).hint("ASF files with WMA 1 or WMA 2 audio, or MS-MPEG4 v2, v3, WMV1 or WMV2 video, are read"));
+        return Err(Error::new(ErrorCode::UnsupportedCodec, format!("ASF: no stream IronAV can play ({what})")).hint("ASF files with WMA 1 or WMA 2 audio, or MS-MPEG4 v2, v3, WMV1, WMV2 or WMV3 video, are read"));
     }
 
     // the index, after the data object
@@ -739,10 +742,22 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
         Ok(buf)
     }
 
-    /// Adds a finished object to the ready queue.
-    fn emit(&mut self, stream: usize, pts: i64, data: Vec<u8>) {
+    /// Adds a finished object, and whether its payloads had the key-frame bit, to the ready queue.
+    fn emit(&mut self, stream: usize, pts: i64, data: Vec<u8>, key: bool) {
         let duration = self.routes.iter().flatten().find(|r| r.stream == stream).map_or(0, |r| r.duration);
-        self.ready.push_back(Packet { stream, pts, duration, data });
+        self.ready.push_back((Packet { stream, pts, duration, data }, key));
+    }
+
+    /// The next packet, and whether its object had the key-frame bit.
+    fn read_keyed(&mut self) -> Result<Option<(Packet, bool)>> {
+        loop {
+            if let Some(item) = self.ready.pop_front() {
+                return Ok(Some(item));
+            }
+            if !self.read_data_packet()? {
+                return Ok(None);
+            }
+        }
     }
 
     /// Descrambles an object of an audio spread stream, as FFmpeg does.
@@ -772,6 +787,7 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
             done += 1;
             let sn = c.u8()?;
             let number = (sn & 0x7F) as usize;
+            let key = sn & 0x80 != 0;
             let object = c.var(h.property >> 4, 0)?;
             let offset = c.var(h.property >> 2, 0)? as usize;
             let rep_len = c.var(h.property, 0)? as usize;
@@ -811,7 +827,7 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
                 while d.left() > 0 {
                     let n = d.u8()? as usize;
                     let obj = d.take(n)?.to_vec();
-                    self.emit(stream, time - self.preroll, obj);
+                    self.emit(stream, time - self.preroll, obj, key);
                     time += delta as i64;
                 }
                 continue;
@@ -836,7 +852,7 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
             let pts = presentation.map_or(h.send_time as i64, |p| p as i64) - self.preroll;
             let p = &mut self.partial[stream];
             if offset == 0 {
-                *p = Partial { active: true, number: object, size, pts, data: data.to_vec() };
+                *p = Partial { active: true, number: object, size, pts, data: data.to_vec(), key };
             } else if p.active && p.number == object && p.size == size && p.data.len() == offset {
                 p.data.extend_from_slice(data);
             } else if p.active && p.number == object && offset < p.data.len() {
@@ -850,11 +866,12 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
             if p.active && p.data.len() == size {
                 p.active = false;
                 let pts = p.pts;
+                let kf = p.key;
                 let mut obj = std::mem::take(&mut p.data);
                 if let Some(sp) = spread {
                     obj = Self::descramble(sp, obj);
                 }
-                self.emit(stream, pts, obj);
+                self.emit(stream, pts, obj, kf);
             }
         }
         Ok(())
@@ -925,11 +942,11 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
             let n = self.streams.len();
             let mut open: Vec<bool> = (0..n).map(|s| !self.discarded[s]).collect();
             let mut left = open.iter().filter(|&&o| o).count();
-            let mut buf: Vec<Packet> = Vec::new();
+            let mut buf: Vec<(Packet, bool)> = Vec::new();
             let mut errors = 0;
             while left > 0 {
-                let p = match self.read_packet() {
-                    Ok(Some(p)) => p,
+                let (p, kf) = match self.read_keyed() {
+                    Ok(Some(item)) => item,
                     Err(_) if self.pos < self.data_end && errors < 1000 => {
                         errors += 1;
                         continue;
@@ -942,16 +959,17 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
                 }
                 // a stream with nothing after the time (ended, or empty) must not make this read the rest of the file
                 let past = p.pts > target_ms.saturating_add(10_000);
-                buf.push(p);
+                buf.push((p, kf));
                 if past {
                     break;
                 }
             }
-            let is_key = |s: &Self, p: &Packet| crate::keyframe::is_keyframe(s.streams[p.stream].codec, &p.data) == Some(true);
-            let key = buf.iter().rposition(|p| video.contains(&p.stream) && p.pts <= target_ms && is_key(self, p));
+            // the bitstream tells a key frame where it can; WMV3's does not, so the payload's key-frame bit does
+            let is_key = |s: &Self, (p, k): &(Packet, bool)| crate::keyframe::is_keyframe(s.streams[p.stream].codec, &p.data).unwrap_or(*k);
+            let key = buf.iter().rposition(|item| video.contains(&item.0.stream) && item.0.pts <= target_ms && is_key(self, item));
             let landing = match key {
-                Some(k) => Some(buf[k].pts),
-                None if start == 0 || attempt >= 24 => Some(buf.iter().find(|p| video.contains(&p.stream)).map_or(target_ms, |p| p.pts)),
+                Some(k) => Some(buf[k].0.pts),
+                None if start == 0 || attempt >= 24 => Some(buf.iter().find(|p| video.contains(&p.0.stream)).map_or(target_ms, |p| p.0.pts)),
                 None => None,
             };
             let Some(landing) = landing else {
@@ -962,16 +980,16 @@ impl<R: Read + Seek + Send> AsfDemuxer<R> {
             };
             let first_video = key.unwrap_or(0);
             let mut last_before = vec![0usize; n];
-            for (i, p) in buf.iter().enumerate() {
+            for (i, (p, _)) in buf.iter().enumerate() {
                 if p.pts <= landing {
                     last_before[p.stream] = i;
                 }
             }
-            let kept: Vec<Packet> = buf
+            let kept: Vec<(Packet, bool)> = buf
                 .into_iter()
                 .enumerate()
-                .filter(|(i, p)| if video.contains(&p.stream) { key.is_none() || *i >= first_video } else { *i >= last_before[p.stream] })
-                .map(|(_, p)| p)
+                .filter(|(i, (p, _))| if video.contains(&p.stream) { key.is_none() || *i >= first_video } else { *i >= last_before[p.stream] })
+                .map(|(_, item)| item)
                 .collect();
             // the objects still queued came from the packets just read, and follow the kept ones
             let rest = std::mem::take(&mut self.ready);
@@ -1016,14 +1034,7 @@ impl<R: Read + Seek + Send> Demuxer for AsfDemuxer<R> {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
-        loop {
-            if let Some(p) = self.ready.pop_front() {
-                return Ok(Some(p));
-            }
-            if !self.read_data_packet()? {
-                return Ok(None);
-            }
-        }
+        Ok(self.read_keyed()?.map(|(p, _)| p))
     }
 
     fn discard(&mut self, stream: usize) {
@@ -1087,8 +1098,8 @@ impl<R: Read + Seek + Send> Demuxer for AsfDemuxer<R> {
                 kept.sort_by_key(|p| p.pts);
                 let landing = kept.iter().filter(|p| p.pts <= target_ms).map(|p| p.pts).min().or_else(|| kept.first().map(|p| p.pts)).unwrap_or(target_ms);
                 // the packets still queued came from the packets just read; the kept ones go first
-                let rest: VecDeque<Packet> = std::mem::take(&mut self.ready);
-                self.ready = kept.into_iter().collect();
+                let rest: VecDeque<(Packet, bool)> = std::mem::take(&mut self.ready);
+                self.ready = kept.into_iter().map(|p| (p, false)).collect();
                 self.ready.extend(rest);
                 return Ok(landing.max(0) as f64 / 1000.0);
             }
@@ -1150,14 +1161,20 @@ mod tests {
     }
 
     fn video_stream(number: u16, fourcc: &[u8; 4]) -> Vec<u8> {
+        video_stream_with(number, fourcc, &[])
+    }
+
+    /// A video stream whose BITMAPINFOHEADER is followed by `extra` bytes (the decoder's extradata).
+    fn video_stream_with(number: u16, fourcc: &[u8; 4], extra: &[u8]) -> Vec<u8> {
         let mut ts = Vec::new();
         ts.extend_from_slice(&320u32.to_le_bytes());
         ts.extend_from_slice(&240u32.to_le_bytes());
         ts.push(2);
-        ts.extend_from_slice(&40u16.to_le_bytes());
+        ts.extend_from_slice(&((40 + extra.len()) as u16).to_le_bytes());
         let mut bmi = vec![0u8; 40];
         bmi[..4].copy_from_slice(&40u32.to_le_bytes());
         bmi[16..20].copy_from_slice(fourcc);
+        bmi.extend_from_slice(extra);
         ts.extend_from_slice(&bmi);
         let mut b = VIDEO_MEDIA.to_vec();
         b.extend_from_slice(&[0u8; 16]);
@@ -1294,17 +1311,28 @@ mod tests {
 
     #[test]
     fn other_video_is_listed_as_unsupported_and_files_with_nothing_playable_are_refused() {
-        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream(2, b"WMV3")], &[], 256);
+        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream(2, b"WVC1")], &[], 256);
         let d = open_bytes(f).unwrap();
         assert_eq!(d.streams().len(), 1);
         assert_eq!(d.streams()[0].codec, CodecId::WmaV2);
         let u = d.unsupported_streams();
         assert_eq!(u.len(), 1);
-        assert!(u[0].contains("WMV3") && u[0].contains("320x240"), "{u:?}");
+        assert!(u[0].contains("VC-1") && u[0].contains("320x240"), "{u:?}");
         let f = file(&[file_properties(256, 0), video_stream(2, b"WVC1")], &[], 256);
         let e = open_bytes(f).err().unwrap();
         assert_eq!(e.code, ErrorCode::UnsupportedCodec);
         assert!(e.message.contains("VC-1"), "{}", e.message);
+    }
+
+    #[test]
+    fn wmv3_video_is_a_stream_with_its_sequence_header_as_extradata() {
+        let seq = [1u8, 2, 3, 4];
+        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream_with(2, b"WMV3", &seq)], &[], 256);
+        let d = open_bytes(f).unwrap();
+        assert_eq!(d.streams().len(), 2);
+        assert_eq!(d.streams()[1].codec, CodecId::Wmv3);
+        assert_eq!(d.streams()[1].extradata, seq);
+        assert!(d.unsupported_streams().is_empty());
     }
 
     #[test]
