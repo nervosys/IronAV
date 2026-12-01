@@ -326,6 +326,7 @@ codecs! {
     Wmv1 => "wmv1", Video;
     Wmv2 => "wmv2", Video;
     Wmv3 => "wmv3", Video;
+    Vc1 => "vc1", Video;
     Mpeg2Video => "mpeg2video", Video;
     Mpeg1Video => "mpeg1video", Video;
     ProRes => "prores", Video;

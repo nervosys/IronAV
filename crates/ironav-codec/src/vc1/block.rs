@@ -3,11 +3,13 @@
 //! placement of the intra blocks in the picture (`vc1_decode_i_block`, `vc1_decode_ac_coeff`,
 //! `vc1_decode_i_blocks`, `vc1_put_blocks_clamped` of FFmpeg's `vc1_block.c`).
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::dsp::*;
 use super::header::*;
 use super::inter::{self, chroma_mv_4mv, pred_mv};
+use super::loopfilter::i_overlap_filter;
 use super::tables::*;
 use super::{Ctx, Mbs, Picture, Vc1};
 use crate::mpeg4::bits::{Bits, Vlc};
@@ -336,12 +338,14 @@ fn decode_i_mb(ctx: &mut Ctx, mb_idx: usize) -> Result<()> {
 
 /// Decodes the I picture of the progressive profiles (`vc1_decode_i_blocks`). Intra blocks are
 /// kept per macroblock and put by `put_intra_blocks`.
-pub(super) fn decode_i_blocks(ctx: &mut Ctx) -> Result<()> {
+pub(super) fn decode_i_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
     i_codingsets(ctx.v)?;
     ctx.v.y_dc_scale = WMV3_DC_SCALE_TABLE[ctx.v.pq as usize] as i32;
-    for mb_y in 0..ctx.m.mb_h {
+    let start = rows.start;
+    clear_coded_row_above(ctx.m, start);
+    for mb_y in rows {
         ctx.mb_y = mb_y;
-        ctx.first_slice_line = mb_y == 0;
+        ctx.first_slice_line = mb_y == start;
         for mb_x in 0..ctx.m.mb_w {
             ctx.mb_x = mb_x;
             let mb_idx = mb_y * ctx.m.mb_w + mb_x;
@@ -352,7 +356,7 @@ pub(super) fn decode_i_blocks(ctx: &mut Ctx) -> Result<()> {
             // the overlap smoothing and the range reduction of this macroblock (the order of
             // vc1_decode_i_blocks: overlap first, then the scaling of the range reduced blocks)
             if ctx.v.overlap && ctx.v.pq >= 9 {
-                super::loopfilter::i_overlap_filter(ctx, mb_idx);
+                i_overlap_filter(ctx.m, ctx.mb_x, ctx.mb_y, mb_idx, true, None);
                 if ctx.v.rangeredfrm {
                     for slot in 0..6 {
                         for j in 0..64 {
@@ -366,6 +370,214 @@ pub(super) fn decode_i_blocks(ctx: &mut Ctx) -> Result<()> {
                         ctx.m.blocks[mb_idx][slot][j] = (ctx.m.blocks[mb_idx][slot][j] - 64).wrapping_mul(2);
                     }
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One intra block of an Advanced profile intra picture (`vc1_decode_i_block_adv`): the DC with its
+/// prediction, the AC coefficients in the scan of the prediction direction, the AC prediction from
+/// the neighbour that the direction names (rescaled when the quantisers differ), and the dequantising.
+/// The predictors of the block are stored for the blocks after it.
+#[allow(clippy::too_many_arguments)]
+fn decode_i_block_adv(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usize, coded: bool, codingset: usize, mquant: i32, a_avail: bool, c_avail: bool) -> Result<()> {
+    let quant = mquant.abs().min(31);
+    let halfpq = ctx.v.halfpq as i32;
+    let pquantizer = ctx.v.pquantizer;
+    let scale_half = if mquant < 0 { 0 } else { halfpq };
+
+    let dc_table = ctx.v.dc_table_index;
+    let mut dcdiff = sym(ctx.br, &vlcs().dc[dc_table][(n >= 4) as usize])? as i32;
+    if dcdiff != 0 {
+        let m = if quant == 1 || quant == 2 { 3 - quant } else { 0 };
+        if dcdiff == 119 {
+            dcdiff = ctx.br.read((8 + m) as u32) as i32;
+        } else if m != 0 {
+            dcdiff = (dcdiff << m) + ctx.br.read(m as u32) as i32 - ((1 << m) - 1);
+        }
+        if ctx.br.bit() {
+            dcdiff = -dcdiff;
+        }
+    }
+    let (pred, dir_left) = pred_dc_p(ctx, n, idx, a_avail, c_avail);
+    dcdiff += pred;
+    ctx.m.dc_val[idx] = dcdiff as i16;
+    ctx.v.y_dc_scale = WMV3_DC_SCALE_TABLE[quant as usize] as i32;
+    block[0] = (dcdiff * ctx.v.y_dc_scale) as i16;
+
+    // the AC prediction is used when a neighbour exists; the scan follows the prediction direction
+    let use_pred = ctx.v.ac_pred && (a_avail || c_avail);
+    let zz = &ctx.v.zz_8x8;
+    let scan = if ctx.v.ac_pred {
+        if dir_left {
+            zz[3]
+        } else {
+            zz[2]
+        }
+    } else {
+        zz[1]
+    };
+    let wrap = if n < 4 { ctx.m.b8 } else { ctx.m.mb_stride };
+    let src_idx = if dir_left { idx - 1 } else { idx - wrap };
+    let src_off = if dir_left { 0 } else { 8 };
+    let (left_sh, top_sh) = (ctx.v.left_blk_sh(), ctx.v.top_blk_sh());
+    let sh = if dir_left { left_sh } else { top_sh };
+    let scale = quant * 2 + scale_half;
+
+    // the quantisers of this block and of the neighbour its prediction comes from (`q2`)
+    let mb = ctx.m.mb_pos(ctx.mb_x as isize, ctx.mb_y as isize);
+    let q1_raw = ctx.m.qscale[mb];
+    let q2_raw = if n == 3 || (dir_left && n == 1) || (!dir_left && n == 2) {
+        q1_raw
+    } else if dir_left {
+        if c_avail {
+            ctx.m.qscale[ctx.m.mb_pos(ctx.mb_x as isize - 1, ctx.mb_y as isize)]
+        } else {
+            0
+        }
+    } else if a_avail && ctx.mb_y > 0 {
+        ctx.m.qscale[ctx.m.mb_pos(ctx.mb_x as isize, ctx.mb_y as isize - 1)]
+    } else {
+        0
+    };
+    let qs_of = |q: i32| q.abs() * 2 + (if q < 0 { 0 } else { halfpq }) - 1;
+    let dq = |q1s: i32| VC1_DQSCALE[(q1s - 1) as usize];
+    // the neighbour's predictors, rescaled to this block's quantiser when the two differ
+    let predictors = |m: &Mbs, q1: i32, q2: i32| -> [i16; 8] {
+        let mut p = [0i16; 8];
+        let src = &m.ac_val[src_idx];
+        for k in 1..8 {
+            let v = src[src_off + k] as i32;
+            p[k] = if q2 != 0 && q1 != q2 {
+                (((v.wrapping_mul(q2)).wrapping_mul(dq(q1)).wrapping_add(0x20000)) >> 18) as i16
+            } else {
+                v as i16
+            };
+        }
+        p
+    };
+    let mut stored = [0i16; 16];
+    let (q1s, q2s) = (qs_of(q1_raw), if q2_raw != 0 { qs_of(q2_raw) } else { 0 });
+    if q1s < 1 {
+        return Err(Error::invalid_input("VC-1: invalid quantiser in AC prediction"));
+    }
+    if coded {
+        let mut last = false;
+        let mut i: usize = 1;
+        while !last {
+            let (lst, skip, value) = decode_ac_coeff(ctx.v, ctx.br, codingset)?;
+            last = lst;
+            i += skip;
+            if i > 63 {
+                break;
+            }
+            block[scan[i] as usize] = value as i16;
+            i += 1;
+        }
+        if use_pred {
+            let p = predictors(&*ctx.m, q1s, q2s);
+            for k in 1..8 {
+                block[k << sh] = (block[k << sh] as i32 + p[k] as i32) as i16;
+            }
+        }
+        for k in 1..8 {
+            stored[k] = block[k << left_sh];
+            stored[k + 8] = block[k << top_sh];
+        }
+        for k in 1..64 {
+            if block[k] != 0 {
+                block[k] = (block[k] as i32 * scale) as i16;
+                if !pquantizer {
+                    block[k] = (block[k] as i32 + if block[k] < 0 { -quant } else { quant }) as i16;
+                }
+            }
+        }
+    } else if use_pred {
+        // no coefficients: the predictors are the block's AC values, kept for the blocks after it
+        let p = predictors(&*ctx.m, q1s, q2s);
+        let off = if dir_left { 0 } else { 8 };
+        for k in 1..8 {
+            stored[off + k] = p[k];
+            block[k << sh] = (p[k] as i32 * scale) as i16;
+            if !pquantizer && block[k << sh] != 0 {
+                let w = block[k << sh] as i32;
+                block[k << sh] = (w + if w < 0 { -quant } else { quant }) as i16;
+            }
+        }
+    }
+    ctx.m.ac_val[idx] = stored;
+    Ok(())
+}
+
+/// The first macroblock row of a slice has no row above it in the coded block flags: they are
+/// cleared (`vc1_decode_i_blocks_adv`), as the flags of the previous slice's last row are not used.
+fn clear_coded_row_above(m: &mut Mbs, start_row: usize) {
+    if start_row == 0 {
+        return;
+    }
+    let first = m.base + m.b8 * (2 * start_row - 1) - 2;
+    m.coded_block[first..first + m.b8 + 1].iter_mut().for_each(|x| *x = 0);
+}
+
+/// One intra macroblock of an Advanced profile intra picture (`vc1_decode_i_blocks_adv`): the coded
+/// block pattern, the AC prediction flag and the overflags of the macroblock, its quantiser, its six
+/// blocks with their DC and AC prediction, and the overlap smoothing of the macroblock when its
+/// overlap control asks for it (`ff_vc1_i_overlap_filter`).
+fn decode_i_mb_adv(ctx: &mut Ctx, mb_idx: usize) -> Result<()> {
+    let (x, y) = (ctx.mb_x, ctx.mb_y);
+    let pos = ctx.m.mb_pos(x as isize, y as isize);
+    let mut cbp = sym(ctx.br, &vlcs().mb_i)? as u32;
+    ctx.v.ac_pred = if ctx.v.acpred_is_raw { ctx.br.bit() } else { ctx.v.acpred_plane[mb_idx] != 0 };
+    if ctx.v.condover == CONDOVER_SELECT && ctx.v.overflg_is_raw {
+        ctx.v.over_flags_plane[mb_idx] = ctx.br.bit() as u8;
+    }
+    let mut mquant = ctx.v.pq as i32;
+    get_mquant(ctx, &mut mquant);
+    ctx.m.qscale[pos] = mquant;
+    let idx = ctx.m.block_index(x, y);
+    let first_row = ctx.first_slice_line;
+    let mut blocks = [[0i16; 64]; 6];
+    for k in 0..6 {
+        let mut val = (cbp >> (5 - k)) & 1;
+        if k < 4 {
+            val = coded_block_pred(ctx.m, idx[k], val as u8, ctx.m.b8) as u32;
+            cbp |= val << (5 - k);
+        }
+        ctx.m.mb_type[idx[k]] = 1;
+        let cs = if k < 4 { ctx.v.codingset } else { ctx.v.codingset2 };
+        let a_avail = !first_row || k == 2 || k == 3;
+        let c_avail = x > 0 || k == 1 || k == 3;
+        let slot = BLOCK_MAP[k];
+        decode_i_block_adv(ctx, &mut blocks[slot], k, idx[k], val != 0, cs, mquant, a_avail, c_avail)?;
+        inv_trans_8x8(&mut blocks[slot]);
+    }
+    ctx.m.blocks[mb_idx] = blocks;
+    if ctx.v.overlap && (ctx.v.pq >= 9 || ctx.v.condover != CONDOVER_NONE) {
+        let pq9 = ctx.v.pq >= 9;
+        let all = ctx.v.condover == CONDOVER_ALL;
+        i_overlap_filter(ctx.m, x, y, mb_idx, pq9, Some((all, &ctx.v.over_flags_plane)));
+    }
+    Ok(())
+}
+
+/// The intra picture of the Advanced profile over the macroblock rows `rows` of a slice
+/// (`vc1_decode_i_blocks_adv`). The first row of the slice has no row above it.
+pub(super) fn decode_i_blocks_adv(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
+    i_codingsets(ctx.v)?;
+    let start = rows.start;
+    clear_coded_row_above(ctx.m, start);
+    for mb_y in rows {
+        ctx.mb_y = mb_y;
+        ctx.first_slice_line = mb_y == start;
+        for mb_x in 0..ctx.m.mb_w {
+            ctx.mb_x = mb_x;
+            let mb_idx = mb_y * ctx.m.mb_w + mb_x;
+            let pos = ctx.m.mb_pos(mb_x as isize, mb_y as isize);
+            ctx.m.is_intra[pos] = 0x3F;
+            decode_i_mb_adv(ctx, mb_idx)?;
+            if ctx.br.overrun() {
+                return Err(Error::invalid_input("VC-1: the I picture runs past its data"));
             }
         }
     }
@@ -728,6 +940,12 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
         ttblk = TT_4X8;
     }
     let cs = v.codingset2;
+    // the 8x4 and 4x8 scans of the Advanced profile differ from the WMV2 ones (FFmpeg zz_8x4/zz_4x8)
+    let (scan8x4, scan4x8): (&[u8], &[u8]) = if v.profile == PROFILE_ADVANCED {
+        (&ADV_PROGRESSIVE_8X4_ZZ, &ADV_PROGRESSIVE_4X8_ZZ)
+    } else {
+        (&WMV2_SCANTABLE_A, &WMV2_SCANTABLE_B)
+    };
     let set = |block: &mut [i16; 64], idx: usize, value: i32| {
         let mut x = value * scale;
         if !pquantizer {
@@ -799,7 +1017,7 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
                     if i > 31 {
                         break;
                     }
-                    let idx = WMV2_SCANTABLE_A[i] as usize + off;
+                    let idx = scan8x4[i] as usize + off;
                     i += 1;
                     set(&mut block, idx, value);
                 }
@@ -827,7 +1045,7 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
                     if i > 31 {
                         break;
                     }
-                    let idx = WMV2_SCANTABLE_B[i] as usize + off;
+                    let idx = scan4x8[i] as usize + off;
                     i += 1;
                     set(&mut block, idx, value);
                 }
@@ -950,6 +1168,7 @@ fn decode_p_mb(ctx: &mut Ctx, mb_idx: usize, rf: &Picture) -> Result<()> {
             let mut cbp = 0u32;
             if intra {
                 ctx.m.luma_mv[pos] = [0, 0];
+                ctx.cur.mv[0][idx[0]] = [0, 0];
             } else {
                 let mv = pred_mv(ctx, 0, [dx, dy], true, &idx)?;
                 ctx.m.luma_mv[pos] = inter::mc_1mv(ctx.v, ctx.cur, rf, mb_w, mb_h, mb_x, mb_y, mv);
@@ -1009,6 +1228,8 @@ fn decode_p_mb(ctx: &mut Ctx, mb_idx: usize, rf: &Picture) -> Result<()> {
                 if !intra {
                     let mv = pred_mv(ctx, i, dmv, false, &idx)?;
                     inter::mc_4mv_luma(ctx.v, ctx.cur, rf, mb_w, mb_h, mb_x, mb_y, i, mv);
+                } else {
+                    ctx.cur.mv[0][idx[i]] = [0, 0];
                 }
                 intra_count += intra as i32;
             } else {
@@ -1056,12 +1277,13 @@ fn decode_p_mb(ctx: &mut Ctx, mb_idx: usize, rf: &Picture) -> Result<()> {
 /// The P picture of the progressive profiles (`vc1_decode_p_blocks`): each macroblock is decoded
 /// from the forward reference, its overlap smoothing is applied, and the intra blocks are kept for
 /// the put of the picture.
-pub(super) fn decode_p_blocks(ctx: &mut Ctx) -> Result<()> {
+pub(super) fn decode_p_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
     let rf = ctx.last.clone().ok_or_else(inter::missing_reference)?;
     p_codingsets(ctx.v)?;
-    for mb_y in 0..ctx.m.mb_h {
+    let start = rows.start;
+    for mb_y in rows {
         ctx.mb_y = mb_y;
-        ctx.first_slice_line = mb_y == 0;
+        ctx.first_slice_line = mb_y == start;
         for mb_x in 0..ctx.m.mb_w {
             ctx.mb_x = mb_x;
             let mb_idx = mb_y * ctx.m.mb_w + mb_x;
@@ -1224,13 +1446,14 @@ fn decode_b_mb(ctx: &mut Ctx, mb_idx: usize, fwd: &Picture, bwd: &Picture) -> Re
 
 /// The B picture of the progressive profiles (`vc1_decode_b_blocks`): each macroblock is decoded
 /// from the two anchors. B pictures are not references, so nothing of them is kept but the picture.
-pub(super) fn decode_b_blocks(ctx: &mut Ctx) -> Result<()> {
+pub(super) fn decode_b_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
     let fwd = ctx.last.clone().ok_or_else(inter::missing_reference)?;
     let bwd = ctx.next.clone().ok_or_else(inter::missing_reference)?;
     p_codingsets(ctx.v)?;
-    for mb_y in 0..ctx.m.mb_h {
+    let start = rows.start;
+    for mb_y in rows {
         ctx.mb_y = mb_y;
-        ctx.first_slice_line = mb_y == 0;
+        ctx.first_slice_line = mb_y == start;
         for mb_x in 0..ctx.m.mb_w {
             ctx.mb_x = mb_x;
             let mb_idx = mb_y * ctx.m.mb_w + mb_x;

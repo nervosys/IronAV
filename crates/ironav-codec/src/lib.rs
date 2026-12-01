@@ -312,7 +312,7 @@ pub fn implemented() -> Vec<CodecImpl> {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-dv" });
             }
             #[cfg(feature = "vc1")]
-            if c == CodecId::Wmv3 {
+            if c == CodecId::Wmv3 || c == CodecId::Vc1 {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-vc1" });
             }
             #[cfg(feature = "opus")]
@@ -598,7 +598,7 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         #[cfg(feature = "dv")]
         CodecId::DvVideo => Ok(Box::new(dv::DvDecoder::new())),
         #[cfg(feature = "vc1")]
-        CodecId::Wmv3 => {
+        CodecId::Wmv3 | CodecId::Vc1 => {
             let StreamParams::Video { width, height, .. } = s.params else {
                 return Err(Error::invalid_input("VC-1: not a video stream"));
             };

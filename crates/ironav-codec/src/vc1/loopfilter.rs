@@ -2,7 +2,7 @@
 //! `ff_vc1_i_loop_filter` of FFmpeg's `vc1_loopfilter.c`).
 
 use super::dsp::*;
-use super::{Ctx, Mbs, Picture, Vc1};
+use super::{Mbs, Picture, Vc1};
 
 /// A block of the store: (macroblock index, slot).
 type Slot = (usize, usize);
@@ -28,22 +28,29 @@ fn v_case(m: &mut Mbs, top: usize, bot: usize, i: usize) {
     }
 }
 
-/// The overlap smoothing of the intra macroblock `cur` (`ff_vc1_i_overlap_filter`, which runs for
-/// a picture with `pq >= 9` and the OVERLAP flag). The order is FFmpeg's: the horizontal
-/// smoothing of the macroblock with its left neighbour, then the vertical smoothing of the left
-/// neighbour with its upper neighbours, and on the last column the vertical smoothing of the
-/// macroblock itself. The blocks are the stored intra blocks of each macroblock.
-pub(super) fn i_overlap_filter(ctx: &mut Ctx, cur: usize) {
-    let (x, y) = (ctx.mb_x, ctx.mb_y);
-    let m = &mut *ctx.m;
+/// The overlap smoothing of the intra macroblock at (`x`, `y`), stored as `cur` (`ff_vc1_i_overlap_filter`).
+/// The order is FFmpeg's: the horizontal smoothing of the macroblock with its left neighbour, then the
+/// vertical smoothing of the left neighbour with its upper neighbours, and on the last column the
+/// vertical smoothing of the macroblock itself. `pq9` smooths every edge (the Simple and Main
+/// profiles, and an Advanced picture with pq >= 9). Otherwise the edges are smoothed as the overlap
+/// control of an Advanced intra picture asks: `cond` is (CONDOVER_ALL, the OVERFLAGS plane).
+pub(super) fn i_overlap_filter(m: &mut Mbs, x: usize, y: usize, cur: usize, pq9: bool, cond: Option<(bool, &[u8])>) {
     let mb_w = m.mb_w;
     let left = if x > 0 { Some(cur - 1) } else { None };
     let last = x == mb_w - 1;
+    let all = cond.is_some_and(|c| c.0);
+    let flags = cond.map(|c| c.1);
+    // the overflag of a macroblock (the flags only matter with an OVERFLAGS plane)
+    let of = |mb: usize| flags.is_some_and(|f| f[mb] != 0);
 
     // horizontal smoothing (`vc1_h_overlap_filter`), for block numbers with the left neighbour
     // for the cases 0, 2, 4 and 5, and within the macroblock for 1 and 3
     for i in 0..6 {
         if x == 0 && (i & 5) != 1 {
+            continue;
+        }
+        let gate = pq9 || all || (of(cur) && ((i & 5) == 1 || left.is_some_and(of)));
+        if !gate {
             continue;
         }
         match i {
@@ -64,11 +71,15 @@ pub(super) fn i_overlap_filter(ctx: &mut Ctx, cur: usize) {
         }
         if let Some(l) = left {
             let top = if first { l } else { l - mb_w };
-            v_case(m, top, l, i);
+            if pq9 || all || (of(l) && ((i & 2) != 0 || of(top))) {
+                v_case(m, top, l, i);
+            }
         }
         if last {
             let top = if first { cur } else { cur - mb_w };
-            v_case(m, top, cur, i);
+            if pq9 || all || (of(cur) && ((i & 2) != 0 || of(top))) {
+                v_case(m, top, cur, i);
+            }
         }
     }
 }
@@ -78,23 +89,27 @@ pub(super) fn i_overlap_filter(ctx: &mut Ctx, cur: usize) {
 /// horizontal edges are the top edges of the macroblocks below the first row and the internal edge
 /// at row 8 of luma; the vertical edges are the left edges of the macroblocks right of the first
 /// column and the internal edge at column 8 of luma. Chroma has the macroblock edges only.
-pub(super) fn i_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
+pub(super) fn i_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1, slice_top: &[bool]) {
+    // FFmpeg's order (`vc1_i_loop_filter`): within a macroblock the vertical-direction edges run
+    // before the horizontal ones, and the horizontal edges of a row run after the vertical edges
+    // of the next row (its top edge included), so the row's vertical pass is done first.
     let pq = v.pq as i32;
     let ys = m.mb_w * 16;
     let cs = m.mb_w * 8;
-    for r in 0..m.mb_h {
+    let v_row = |cur: &mut Picture, r: usize| {
         for c in 0..m.mb_w {
             let (lx, ly) = (c * 16, r * 16);
             let (cx, cy) = (c * 8, r * 8);
-            if r != 0 {
+            // the top edge of a slice's first row is not filtered (FFmpeg's TOP_EDGE)
+            if r != 0 && !slice_top[r] {
                 v_loop_filter(&mut cur.y, ly * ys + lx, ys, 16, pq);
                 v_loop_filter(&mut cur.u, cy * cs + cx, cs, 8, pq);
                 v_loop_filter(&mut cur.v, cy * cs + cx, cs, 8, pq);
             }
             v_loop_filter(&mut cur.y, (ly + 8) * ys + lx, ys, 16, pq);
         }
-    }
-    for r in 0..m.mb_h {
+    };
+    let h_row = |cur: &mut Picture, r: usize| {
         for c in 0..m.mb_w {
             let (lx, ly) = (c * 16, r * 16);
             let (cx, cy) = (c * 8, r * 8);
@@ -105,6 +120,15 @@ pub(super) fn i_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
             }
             h_loop_filter(&mut cur.y, ly * ys + lx + 8, ys, 16, pq);
         }
+    };
+    for r in 0..m.mb_h {
+        v_row(cur, r);
+        if r > 0 {
+            h_row(cur, r - 1);
+        }
+    }
+    if m.mb_h > 0 {
+        h_row(cur, m.mb_h - 1);
     }
 }
 
@@ -175,7 +199,7 @@ const TT_4X4: u32 = 7;
 /// The edges across the horizontal boundaries of block `b` of macroblock (`r`, `c`)
 /// (`vc1_p_v_loop_filter`): the edge at the bottom of the upper blocks, or the macroblock's bottom
 /// edge (which the next row's macroblock would otherwise own), then the 4x4 transform edges.
-fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) {
+fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, slice_bottom: bool) {
     let pos = m.mb_pos(c as isize, r as isize);
     let below = m.mb_pos(c as isize, r as isize + 1);
     let (plane, dst, lin) = block_pos(m, r, c, b);
@@ -188,7 +212,7 @@ fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) 
     let mvg = &mv[0];
     let top_cbp = m.cbp[pos] >> (b * 4);
     let tt = (m.ttblk[pos] >> (b * 4)) & 0xf;
-    if r + 1 < m.mb_h || b < 2 {
+    if !slice_bottom || b < 2 {
         let top_intra = (m.is_intra[pos] >> b) & 1 != 0;
         let (bot_intra, bot_cbp, mv_top, mv_bot) = if b < 2 {
             let i = m.block_index(c, r);
@@ -273,13 +297,16 @@ fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) 
 /// The in-loop filter of a P picture (`ff_vc1_p_loop_filter`): the horizontal edges of every
 /// macroblock, then its vertical edges, in raster order. Each edge is filtered with the 8-sample
 /// filter when the blocks on either side are intra or have different vectors, else with the 4-sample
-/// filters where the coded blocks lie.
-pub(super) fn p_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
+/// filters where the coded blocks lie. The edge between two slices is not filtered: FFmpeg gives the
+/// last row of a slice `BOTTOM_EDGE`, so its blocks 2 to 5 keep their bottom edges (`slice_top` marks
+/// the first row of each slice).
+pub(super) fn p_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1, slice_top: &[bool]) {
     let pq = v.pq as i32;
     for r in 0..m.mb_h {
+        let slice_bottom = r + 1 >= m.mb_h || slice_top.get(r + 1).copied().unwrap_or(false);
         for c in 0..m.mb_w {
             for b in 0..6 {
-                p_v_block(cur, m, r, c, b, pq);
+                p_v_block(cur, m, r, c, b, pq, slice_bottom);
             }
         }
     }

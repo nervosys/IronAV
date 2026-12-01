@@ -9,7 +9,6 @@ use ironav_core::{Error, ErrorCode, Result};
 
 /// Profiles, as the 2-bit PROFILE field gives them.
 pub(super) const PROFILE_SIMPLE: u8 = 0;
-pub(super) const PROFILE_MAIN: u8 = 1;
 pub(super) const PROFILE_COMPLEX: u8 = 2;
 pub(super) const PROFILE_ADVANCED: u8 = 3;
 
@@ -80,10 +79,10 @@ pub(super) fn decode210(br: &mut Bits) -> usize {
 pub(super) fn decode_sequence_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     v.profile = br.read(2) as u8;
     if v.profile == PROFILE_ADVANCED {
-        return Err(unsupported("Advanced profile is not supported by this decoder (stage 1: Simple and Main)"));
+        return decode_sequence_header_adv(v, br);
     }
     if v.profile == PROFILE_COMPLEX {
-        return Err(unsupported("the Complex profile is not supported by this decoder (stage 1: Simple and Main)"));
+        return Err(unsupported("the Complex profile is not supported by this decoder"));
     }
     v.res_y411 = br.bit();
     v.res_sprite = br.bit();
@@ -364,6 +363,92 @@ fn rotate_luts(v: &mut Vc1) {
     v.lut.use_ic[s] = false;
 }
 
+/// The macroblock fields of a P, B or BI picture (the motion vector modes, the skip, direct and
+/// motion type bitplanes, the coded block pattern tables, DQUANT and the transform type) of the
+/// Simple, Main and Advanced profiles.
+fn parse_motion_body(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+    match v.pict {
+        Pict::P => {
+            v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
+            let lowquant = if v.pq > 12 { 0 } else { 1 };
+            v.mv_mode = VC1_MV_PMODE_TABLE[lowquant][get_unary(br, true, 4) as usize];
+            if v.mv_mode == MV_PMODE_INTENSITY_COMP {
+                v.mv_mode2 = VC1_MV_PMODE_TABLE2[lowquant][get_unary(br, true, 3) as usize];
+                v.lumscale = br.read(6) as u8;
+                v.lumshift = br.read(6) as u8;
+                v.lut.use_ic[0] = true;
+                let (ls, lh) = (v.lumscale as u32, v.lumshift as u32);
+                for c in 0..2 {
+                    let (luty, lutuv) = (&mut v.lut.luty[0][c], &mut v.lut.lutuv[0][c]);
+                    init_lut(ls, lh, luty, lutuv, true);
+                }
+            }
+            if v.mv_mode == MV_PMODE_INTENSITY_COMP {
+                v.quarter_sample = v.mv_mode2 != MV_PMODE_1MV_HPEL && v.mv_mode2 != MV_PMODE_1MV_HPEL_BILIN;
+                v.mspel = v.mv_mode2 != MV_PMODE_1MV_HPEL_BILIN;
+            } else {
+                v.quarter_sample = v.mv_mode != MV_PMODE_1MV_HPEL && v.mv_mode != MV_PMODE_1MV_HPEL_BILIN;
+                v.mspel = v.mv_mode != MV_PMODE_1MV_HPEL_BILIN;
+            }
+            let mixed = (v.mv_mode == MV_PMODE_INTENSITY_COMP && v.mv_mode2 == MV_PMODE_MIXED_MV) || v.mv_mode == MV_PMODE_MIXED_MV;
+            let (mbw, mbh) = (v.mb_width, v.mb_height);
+            if mixed {
+                let mut raw = false;
+                bitplane_decoding(br, &mut v.mv_type_mb_plane, mbw, mbh, &mut raw)?;
+                v.mv_type_is_raw = raw;
+            } else {
+                v.mv_type_is_raw = false;
+                v.mv_type_mb_plane.fill(0);
+            }
+            let mut raw = false;
+            bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
+            v.skip_is_raw = raw;
+            if br.left() < 4 {
+                return Err(bad("truncated frame header"));
+            }
+            v.mv_table_index = br.read(2) as usize;
+            v.cbptab = br.read(2) as usize;
+            if v.dquant != 0 {
+                vop_dquant_decoding(v, br);
+            }
+            if v.vstransform {
+                v.ttmbf = br.bit();
+                v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
+            } else {
+                v.ttmbf = true;
+                v.ttfrm = 0;
+            }
+        }
+        Pict::B | Pict::BI => {
+            v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
+            v.mv_mode = if br.bit() { MV_PMODE_1MV } else { MV_PMODE_1MV_HPEL_BILIN };
+            v.quarter_sample = v.mv_mode == MV_PMODE_1MV;
+            v.mspel = v.quarter_sample;
+            let (mbw, mbh) = (v.mb_width, v.mb_height);
+            let mut raw = false;
+            bitplane_decoding(br, &mut v.direct_plane, mbw, mbh, &mut raw)?;
+            v.dmb_is_raw = raw;
+            let mut raw = false;
+            bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
+            v.skip_is_raw = raw;
+            v.mv_table_index = br.read(2) as usize;
+            v.cbptab = br.read(2) as usize;
+            if v.dquant != 0 {
+                vop_dquant_decoding(v, br);
+            }
+            if v.vstransform {
+                v.ttmbf = br.bit();
+                v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
+            } else {
+                v.ttmbf = true;
+                v.ttfrm = 0;
+            }
+        }
+        Pict::I => {}
+    }
+    Ok(())
+}
+
 /// Decodes the frame header of a progressive Simple or Main profile picture (`ff_vc1_parse_frame_header`).
 pub(super) fn parse_frame_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     v.field_mode = false;
@@ -448,90 +533,221 @@ pub(super) fn parse_frame_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
         return Err(unsupported("the intra X8 frame type is not supported"));
     }
     rotate_luts(v);
+    parse_motion_body(v, br)?;
+    v.c_ac_table_index = decode012(br);
+    if v.pict == Pict::I || v.pict == Pict::BI {
+        v.y_ac_table_index = decode012(br);
+    }
+    v.dc_table_index = br.bit() as usize;
+    if v.pict == Pict::BI {
+        v.pict = Pict::B;
+        v.bi_type = true;
+    }
+    Ok(())
+}
+
+/// The overlap control of an intra picture (`CONDOVER_*`): none, all blocks, or the blocks flagged
+/// in the OVERFLAGS bitplane.
+pub(super) const CONDOVER_NONE: u8 = 0;
+pub(super) const CONDOVER_ALL: u8 = 1;
+pub(super) const CONDOVER_SELECT: u8 = 2;
+
+/// The Advanced profile sequence header after its PROFILE field (`decode_sequence_header_adv`):
+/// the coded size limits, the interlace and frame flags, the display extension (which does not
+/// change the decoding) and the HRD parameters.
+fn decode_sequence_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+    v.res_rtm_flag = true;
+    br.skip(3); // LEVEL
+    if br.read(2) != 1 {
+        return Err(unsupported("only 4:2:0 chroma is supported"));
+    }
+    v.frmrtq_postproc = br.read(3) as u8;
+    v.bitrtq_postproc = br.read(5) as u8;
+    v.postprocflag = br.bit();
+    v.max_coded_width = (br.read(12) + 1) << 1;
+    v.max_coded_height = (br.read(12) + 1) << 1;
+    v.broadcast = br.bit();
+    v.interlace = br.bit();
+    v.tfcntrflag = br.bit();
+    v.finterpflag = br.bit();
+    br.skip(1);
+    if br.bit() {
+        return Err(unsupported("progressive segmented frames (PSF) are not supported"));
+    }
+    v.max_b_frames = 7;
+    if br.bit() {
+        // the display extension: the size (14 + 14 bits), then the aspect ratio, the frame rate and
+        // the colour description, each optional
+        br.skip(28);
+        if br.bit() && br.read(4) == 15 {
+            br.skip(16);
+        }
+        if br.bit() {
+            if br.bit() {
+                br.skip(16);
+            } else {
+                br.skip(12);
+            }
+        }
+        if br.bit() {
+            br.skip(24);
+        }
+    }
+    v.hrd_param_flag = br.bit();
+    if v.hrd_param_flag {
+        v.hrd_num_leaky_buckets = br.read(5) as usize;
+        br.skip(8);
+        br.skip(32 * v.hrd_num_leaky_buckets);
+    }
+    Ok(())
+}
+
+/// The entry point header (`ff_vc1_decode_entry_point`): the tools of the pictures that follow it.
+/// Returns the coded size when the entry point carries one. The range mapping fields are read and
+/// not applied, as FFmpeg's decoder does not apply them either.
+pub(super) fn decode_entry_point(v: &mut Vc1, br: &mut Bits) -> Option<(u32, u32)> {
+    br.skip(2); // BROKEN_LINK, CLOSED_ENTRY
+    v.panscanflag = br.bit();
+    v.refdist_flag = br.bit();
+    v.loop_filter = br.bit();
+    v.fastuvmc = br.bit();
+    v.extended_mv = br.bit();
+    v.dquant = br.read(2) as u8;
+    v.vstransform = br.bit();
+    v.overlap = br.bit();
+    v.quantizer_mode = br.read(2) as u8;
+    br.skip(8 * v.hrd_num_leaky_buckets);
+    let size = if br.bit() {
+        let w = (br.read(12) + 1) << 1;
+        let h = (br.read(12) + 1) << 1;
+        Some((w, h))
+    } else {
+        None
+    };
+    if v.extended_mv {
+        v.extended_dmv = br.bit();
+    }
+    if br.bit() {
+        br.skip(3); // RANGE_MAPY
+    }
+    if br.bit() {
+        br.skip(3); // RANGE_MAPUV
+    }
+    size
+}
+
+/// The frame header of an Advanced profile picture (`ff_vc1_parse_frame_header_adv`), for the
+/// progressive frames. A picture of an interlaced sequence whose frame is coded as a frame or a
+/// field of interlaced pictures is refused.
+pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+    v.field_mode = false;
+    v.p_frame_skipped = false;
+    v.rangeredfrm = false;
+    if v.interlace && decode012(br) != 0 {
+        return Err(unsupported("interlaced frames and fields are not supported by this decoder"));
+    }
+    // the picture type: P 0, B 10, I 110, BI 1110, a skipped P picture 1111
+    v.pict = match get_unary(br, false, 4) {
+        1 => Pict::B,
+        2 => Pict::I,
+        3 => Pict::BI,
+        4 => {
+            v.p_frame_skipped = true;
+            Pict::P
+        }
+        _ => Pict::P,
+    };
+    if v.tfcntrflag {
+        br.skip(8);
+    }
+    if v.broadcast {
+        br.skip(2); // RPTFRM, or TFF and RFF with interlaced sequences
+    }
+    if v.panscanflag {
+        return Err(unsupported("pan-scan information is not supported by this decoder"));
+    }
+    v.bi_type = false;
+    if v.p_frame_skipped {
+        return Ok(());
+    }
+    v.rnd = br.read(1) as i32;
+    if v.interlace {
+        br.skip(1); // UVSAMP
+    }
+    if v.finterpflag {
+        v.interpfrm = br.bit();
+    }
+    if v.pict == Pict::B {
+        let index = {
+            let i = br.read(3);
+            if i == 7 {
+                7 + br.read(4)
+            } else {
+                i
+            }
+        };
+        if index == 21 {
+            return Err(bad("invalid BFRACTION"));
+        }
+        v.bfraction = VC1_BFRACTION_LUT[index as usize] as i32;
+        if v.bfraction == 0 {
+            v.pict = Pict::BI;
+        }
+    }
+    // the quantiser
+    let pqindex = br.read(5) as usize;
+    if pqindex == 0 {
+        return Err(bad("PQINDEX 0"));
+    }
+    let mode = v.quantizer_mode;
+    v.pq = VC1_PQUANT_TABLE[if mode == QUANT_FRAME_IMPLICIT { 0 } else { 1 }][pqindex];
+    v.pqindex = pqindex as u8;
+    v.halfpq = if pqindex < 9 { br.bit() } else { false };
+    v.pquantizer = match mode {
+        QUANT_FRAME_IMPLICIT => pqindex < 9,
+        QUANT_NON_UNIFORM => false,
+        QUANT_FRAME_EXPLICIT => br.bit(),
+        _ => true,
+    };
+    v.dquantfrm = false;
+    if v.postprocflag {
+        br.skip(2); // POSTPROC
+    }
+    rotate_luts(v);
+    let (mbw, mbh) = (v.mb_width, v.mb_height);
     match v.pict {
-        Pict::P => {
-            v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
-            let lowquant = if v.pq > 12 { 0 } else { 1 };
-            v.mv_mode = VC1_MV_PMODE_TABLE[lowquant][get_unary(br, true, 4) as usize];
-            if v.mv_mode == MV_PMODE_INTENSITY_COMP {
-                v.mv_mode2 = VC1_MV_PMODE_TABLE2[lowquant][get_unary(br, true, 3) as usize];
-                v.lumscale = br.read(6) as u8;
-                v.lumshift = br.read(6) as u8;
-                v.lut.use_ic[0] = true;
-                let (ls, lh) = (v.lumscale as u32, v.lumshift as u32);
-                for c in 0..2 {
-                    let (luty, lutuv) = (&mut v.lut.luty[0][c], &mut v.lut.lutuv[0][c]);
-                    init_lut(ls, lh, luty, lutuv, true);
+        Pict::I | Pict::BI => {
+            let mut raw = false;
+            bitplane_decoding(br, &mut v.acpred_plane, mbw, mbh, &mut raw)?;
+            v.acpred_is_raw = raw;
+            v.condover = CONDOVER_NONE;
+            if v.overlap && v.pq <= 8 {
+                v.condover = decode012(br) as u8;
+                if v.condover == CONDOVER_SELECT {
+                    let mut raw = false;
+                    bitplane_decoding(br, &mut v.over_flags_plane, mbw, mbh, &mut raw)?;
+                    v.overflg_is_raw = raw;
                 }
             }
-            if v.mv_mode == MV_PMODE_INTENSITY_COMP {
-                v.quarter_sample = v.mv_mode2 != MV_PMODE_1MV_HPEL && v.mv_mode2 != MV_PMODE_1MV_HPEL_BILIN;
-                v.mspel = v.mv_mode2 != MV_PMODE_1MV_HPEL_BILIN;
-            } else {
-                v.quarter_sample = v.mv_mode != MV_PMODE_1MV_HPEL && v.mv_mode != MV_PMODE_1MV_HPEL_BILIN;
-                v.mspel = v.mv_mode != MV_PMODE_1MV_HPEL_BILIN;
-            }
-            let mixed = (v.mv_mode == MV_PMODE_INTENSITY_COMP && v.mv_mode2 == MV_PMODE_MIXED_MV) || v.mv_mode == MV_PMODE_MIXED_MV;
-            let (mbw, mbh) = (v.mb_width, v.mb_height);
-            if mixed {
-                let mut raw = false;
-                bitplane_decoding(br, &mut v.mv_type_mb_plane, mbw, mbh, &mut raw)?;
-                v.mv_type_is_raw = raw;
-            } else {
-                v.mv_type_is_raw = false;
-                v.mv_type_mb_plane.fill(0);
-            }
-            let mut raw = false;
-            bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
-            v.skip_is_raw = raw;
-            if br.left() < 4 {
-                return Err(bad("truncated frame header"));
-            }
-            v.mv_table_index = br.read(2) as usize;
-            v.cbptab = br.read(2) as usize;
-            if v.dquant != 0 {
-                vop_dquant_decoding(v, br);
-            }
-            if v.vstransform {
-                v.ttmbf = br.bit();
-                v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
-            } else {
-                v.ttmbf = true;
-                v.ttfrm = 0;
-            }
         }
-        Pict::B | Pict::BI => {
+        Pict::P | Pict::B => {
+            v.mvrange = if v.extended_mv { get_unary(br, false, 3) as u8 } else { 0 };
+            v.k_x = v.mvrange as u32 + 9 + (v.mvrange as u32 >> 1);
+            v.k_y = v.mvrange as u32 + 8;
+            v.range_x = 1 << (v.k_x - 1);
+            v.range_y = 1 << (v.k_y - 1);
             v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
-            v.mv_mode = if br.bit() { MV_PMODE_1MV } else { MV_PMODE_1MV_HPEL_BILIN };
-            v.quarter_sample = v.mv_mode == MV_PMODE_1MV;
-            v.mspel = v.quarter_sample;
-            let (mbw, mbh) = (v.mb_width, v.mb_height);
-            let mut raw = false;
-            bitplane_decoding(br, &mut v.direct_plane, mbw, mbh, &mut raw)?;
-            v.dmb_is_raw = raw;
-            let mut raw = false;
-            bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
-            v.skip_is_raw = raw;
-            v.mv_table_index = br.read(2) as usize;
-            v.cbptab = br.read(2) as usize;
-            if v.dquant != 0 {
-                vop_dquant_decoding(v, br);
-            }
-            if v.vstransform {
-                v.ttmbf = br.bit();
-                v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
-            } else {
-                v.ttmbf = true;
-                v.ttfrm = 0;
-            }
+            parse_motion_body(v, br)?;
         }
-        Pict::I => {}
     }
     v.c_ac_table_index = decode012(br);
     if v.pict == Pict::I || v.pict == Pict::BI {
         v.y_ac_table_index = decode012(br);
     }
     v.dc_table_index = br.bit() as usize;
+    if (v.pict == Pict::I || v.pict == Pict::BI) && v.dquant != 0 {
+        vop_dquant_decoding(v, br);
+    }
     if v.pict == Pict::BI {
         v.pict = Pict::B;
         v.bi_type = true;

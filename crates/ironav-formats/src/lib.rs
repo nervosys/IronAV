@@ -13,6 +13,7 @@ mod flv;
 mod dv;
 mod ivf;
 mod rcv;
+mod vc1es;
 pub(crate) mod flac;
 mod mkv;
 mod mkvwrite;
@@ -395,6 +396,15 @@ pub static FORMATS: &[FormatSpec] = &[
         codecs: &[CodecId::Wmv3],
     },
     FormatSpec {
+        name: "vc1",
+        extensions: &["vc1"],
+        description: "VC-1 (SMPTE 421M) elementary stream, Advanced profile: a start-code stream of sequence headers, entry points, frames and slices, split into frames as FFmpeg does; progressive pictures are decoded, interlaced ones are refused; read only",
+        media: MediaType::Video,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::Vc1],
+    },
+    FormatSpec {
         name: "mxf",
         extensions: &["mxf"],
         description: "MXF (SMPTE 377M): OP1a and OP-Atom files read, with MPEG-2 video (long GOP and D-10 IMX), DNxHD, H.264 (AVC intra or in-band parameter sets) and ProRes video, and uncompressed 16 and 24-bit PCM audio (big or little endian); the partitions, primer pack, header metadata and index table are read and the essence elements walked once, so seeks go to the key frame at or before the time; other essence is listed as unsupported; read only",
@@ -480,6 +490,8 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(flv::open(f)?))
     } else if ivf::looks_like_ivf(magic) {
         Ok(Box::new(ivf::open(f)?))
+    } else if vc1es::looks_like_vc1(magic) {
+        Ok(Box::new(vc1es::open(f)?))
     } else if rcv::looks_like_rcv(magic) {
         Ok(Box::new(rcv::open(f)?))
     } else if dv::looks_like_dv(magic) {

@@ -163,36 +163,71 @@ fn smm0015_frames_match_fate() {
     check_full("SMM0015.rcv", "vc1test_smm0015");
 }
 
+#[test]
+fn sa00040_frames_match_fate() {
+    check_full("SA00040.vc1", "vc1_sa00040");
+}
+
+#[test]
+fn sa00050_frames_match_fate() {
+    check_full("SA00050.vc1", "vc1_sa00050");
+}
+
+/// Slices: the P-picture loop filter leaves the edge between two slices alone.
+#[test]
+fn sa10091_frames_match_fate() {
+    check_full("SA10091.vc1", "vc1_sa10091");
+}
+
+#[test]
+fn sa20021_frames_match_fate() {
+    check_full("SA20021.vc1", "vc1_sa20021");
+}
+
+/// The interlaced samples are refused with a clear error, before any picture is output.
+#[test]
+fn interlaced_samples_are_refused() {
+    for name in ["SA10143.vc1", "ilaced_twomv.vc1"] {
+        let Some(file) = sample(name) else { continue };
+        let (frames, error) = decode_all(&file);
+        let error = error.unwrap_or_else(|| panic!("{name}: decoded {} frames without an error", frames.len()));
+        assert!(error.contains("interlaced"), "{name}: {error}");
+    }
+}
+
 /// A truncated or damaged file is read and decoded without a panic: the decode stops or continues
 /// with whatever it can read, and it always ends.
 #[test]
 fn truncated_and_damaged_samples_do_not_panic() {
-    let Some(file) = sample("SMM0005.rcv") else { return };
-    let bytes = std::fs::read(&file).expect("reading the sample");
     let dir = std::env::temp_dir().join(format!("ironav-vc1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cases: Vec<Vec<u8>> = vec![
-        bytes[..0].to_vec(),
-        bytes[..3].to_vec(),
-        bytes[..24].to_vec(),
-        bytes[..40].to_vec(),
-        bytes[..bytes.len() / 2].to_vec(),
-        bytes[..bytes.len() - 1].to_vec(),
-    ];
-    for at in [40usize, 200, bytes.len() / 3, bytes.len() / 2] {
-        let mut d = bytes.clone();
-        for k in 0..16 {
-            if let Some(b) = d.get_mut(at + k) {
-                *b ^= 0xA5;
+    for name in ["SMM0005.rcv", "SA00040.vc1", "SA20021.vc1"] {
+        let Some(file) = sample(name) else { continue };
+        let bytes = std::fs::read(&file).expect("reading the sample");
+        let ext = name.rsplit('.').next().unwrap_or("bin");
+        let mut cases: Vec<Vec<u8>> = vec![
+            bytes[..0].to_vec(),
+            bytes[..3].to_vec(),
+            bytes[..24].to_vec(),
+            bytes[..40].to_vec(),
+            bytes[..bytes.len() / 2].to_vec(),
+            bytes[..bytes.len() - 1].to_vec(),
+        ];
+        for at in [40usize, 200, bytes.len() / 3, bytes.len() / 2] {
+            let mut d = bytes.clone();
+            for k in 0..16 {
+                if let Some(b) = d.get_mut(at + k) {
+                    *b ^= 0xA5;
+                }
             }
+            cases.push(d);
         }
-        cases.push(d);
-    }
-    for (i, case) in cases.iter().enumerate() {
-        let path = dir.join(format!("case{i}.rcv"));
-        std::fs::write(&path, case).unwrap();
-        // the open, the packets and the decode may each fail; none may panic
-        let _ = decode_all(&path);
+        for (i, case) in cases.iter().enumerate() {
+            let path = dir.join(format!("case{i}.{ext}"));
+            std::fs::write(&path, case).unwrap();
+            // the open, the packets and the decode may each fail; none may panic
+            let _ = decode_all(&path);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
