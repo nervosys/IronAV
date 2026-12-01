@@ -566,6 +566,8 @@ fn decode_sequence_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     v.postprocflag = br.bit();
     v.max_coded_width = (br.read(12) + 1) << 1;
     v.max_coded_height = (br.read(12) + 1) << 1;
+    v.coded_width = v.max_coded_width;
+    v.coded_height = v.max_coded_height;
     v.broadcast = br.bit();
     v.interlace = br.bit();
     v.tfcntrflag = br.bit();
@@ -624,6 +626,10 @@ pub(super) fn decode_entry_point(v: &mut Vc1, br: &mut Bits) -> Option<(u32, u32
     } else {
         None
     };
+    if let Some((w, h)) = size {
+        v.coded_width = w;
+        v.coded_height = h;
+    }
     if v.extended_mv {
         v.extended_dmv = br.bit();
     }

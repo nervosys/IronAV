@@ -2,11 +2,11 @@
 //! stream properties, a data object of fixed-size data packets, and an optional simple index.
 //!
 //! Read: WMA 1 and 2 audio (format tags 0x160 and 0x161, from the stream's WAVEFORMATEX, which is
-//! the stream's `extradata`) and Microsoft MPEG-4 video (versions 2 and 3, WMV1, WMV2 and WMV3 (VC-1 Simple and Main profiles): the stream's
+//! the stream's `extradata`) and Microsoft MPEG-4 video (versions 2 and 3, WMV1, WMV2, WMV3 (VC-1 Simple and Main profiles) and WVC1 or WMVA (VC-1 Advanced profile): the stream's
 //! type-specific data is the picture size, then a BITMAPINFOHEADER whose extra bytes are the
 //! `extradata`), with times in milliseconds less the preroll, as FFmpeg gives them. Video objects are
 //! reassembled from fragments like audio ones; whether one is a key frame is told from its bitstream, or, where the
-//! bitstream does not say (WMV3), from the payload's key-frame bit.
+//! bitstream does not say (WMV3 and VC-1), from the payload's key-frame bit.
 //! A data packet is parsed as the ASF specification lays it out: the error correction data, the
 //! payload parsing information (packet length, padding, send time), then one payload or several,
 //! each a whole media object, a fragment of one (objects are reassembled from fragments across
@@ -15,7 +15,7 @@
 //! the audio spread (a span above 1) are descrambled as FFmpeg does.
 //!
 //! Streams IronAV does not decode go to `unsupported_streams`, named by their format tag or
-//! FourCC: other video (VC-1 Advanced profile, WVC1 and WMVA, MS MPEG-4 version 1, MPEG-4 Part 2 and H.264), WMA Pro (0x162), WMA Lossless (0x163),
+//! FourCC: other video (MS MPEG-4 version 1, MPEG-4 Part 2 and H.264), WMA Pro (0x162), WMA Lossless (0x163),
 //! WMA Voice (0x0A) and other audio and data streams. A file with nothing playable is refused with
 //! an error naming them.
 //!
@@ -671,7 +671,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AsfDemuxer<R>> {
     }
     if streams.is_empty() {
         let what = if unsupported.is_empty() { "the file has no streams".to_string() } else { unsupported.join("; ") };
-        return Err(Error::new(ErrorCode::UnsupportedCodec, format!("ASF: no stream IronAV can play ({what})")).hint("ASF files with WMA 1 or WMA 2 audio, or MS-MPEG4 v2, v3, WMV1, WMV2 or WMV3 video, are read"));
+        return Err(Error::new(ErrorCode::UnsupportedCodec, format!("ASF: no stream IronAV can play ({what})")).hint("ASF files with WMA 1 or WMA 2 audio, or MS-MPEG4 v2, v3, WMV1, WMV2, WMV3 or VC-1 video, are read"));
     }
 
     // the index, after the data object
@@ -1311,17 +1311,28 @@ mod tests {
 
     #[test]
     fn other_video_is_listed_as_unsupported_and_files_with_nothing_playable_are_refused() {
-        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream(2, b"WVC1")], &[], 256);
+        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream(2, b"MP41")], &[], 256);
         let d = open_bytes(f).unwrap();
         assert_eq!(d.streams().len(), 1);
         assert_eq!(d.streams()[0].codec, CodecId::WmaV2);
         let u = d.unsupported_streams();
         assert_eq!(u.len(), 1);
-        assert!(u[0].contains("VC-1") && u[0].contains("320x240"), "{u:?}");
-        let f = file(&[file_properties(256, 0), video_stream(2, b"WVC1")], &[], 256);
+        assert!(u[0].contains("MPEG-4 version 1") && u[0].contains("320x240"), "{u:?}");
+        let f = file(&[file_properties(256, 0), video_stream(2, b"MP41")], &[], 256);
         let e = open_bytes(f).err().unwrap();
         assert_eq!(e.code, ErrorCode::UnsupportedCodec);
-        assert!(e.message.contains("VC-1"), "{}", e.message);
+        assert!(e.message.contains("MPEG-4 version 1"), "{}", e.message);
+    }
+
+    #[test]
+    fn vc1_advanced_video_is_a_stream_with_its_sequence_header_and_entry_point_as_extradata() {
+        let extra = [0u8, 0, 1, 0x0F, 1, 2, 0, 0, 1, 0x0E, 3];
+        let f = file(&[file_properties(256, 0), wma_stream(1), video_stream_with(2, b"WVC1", &extra)], &[], 256);
+        let d = open_bytes(f).unwrap();
+        assert_eq!(d.streams().len(), 2);
+        assert_eq!(d.streams()[1].codec, CodecId::Vc1);
+        assert_eq!(d.streams()[1].extradata, extra);
+        assert!(d.unsupported_streams().is_empty());
     }
 
     #[test]

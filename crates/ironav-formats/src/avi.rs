@@ -546,7 +546,7 @@ pub fn open<R: Read + Seek + Send>(mut r: R) -> Result<AviDemuxer<R>> {
                             extradata = crate::lossless::codec_data(codec, up, s.format.get(40..).unwrap_or(&[]));
                         }
                         c if crate::msvideo::is_msvideo(c) => {
-                            // WMV2's and WMV3's header fields (WMV3's sequence header) follow the 40 byte bitmap header
+                            // WMV2's, WMV3's and VC-1's header fields (their sequence headers) follow the 40 byte bitmap header
                             extradata = s.format.get(40..).unwrap_or(&[]).to_vec();
                         }
                         _ => {}
@@ -816,10 +816,10 @@ mod tests {
         assert_eq!(u.len(), 1);
         assert!(u[0].contains("0x161"), "{u:?}");
         // nothing playable is an error that names what is in the file
-        let b = avi(&[video_strl(b"WVC1", &[]), wma], &chunks, true).bytes;
+        let b = avi(&[video_strl(b"VP80", &[]), wma], &chunks, true).bytes;
         let e = open(Cursor::new(b)).err().unwrap();
         assert_eq!(e.code, ErrorCode::UnsupportedCodec);
-        assert!(e.message.contains("WVC1") && e.message.contains("0x161"), "{}", e.message);
+        assert!(e.message.contains("VP80") && e.message.contains("0x161"), "{}", e.message);
     }
 
     #[test]

@@ -119,7 +119,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "mp4",
         extensions: &["mp4", "m4a", "m4v"],
-        description: "MP4 (ISO BMFF) with H.264 or HEVC video (or VP9 or AV1 copied from another file, or MPEG-4 Part 2 or MPEG-2 `mp4v` video, copied or encoded by IronAV) and optionally AAC, MP2, AC-3, FLAC or ALAC audio (AAC copied or encoded, MP2 encoded or copied, AC-3 copied or encoded, with its dac3 box), and E-AC-3 audio (`ec-3` with `dec3`, read only) and DTS audio (`dtsc`, `dtsh`, `dtsl` with `ddts`, read only; `dtse` is not read) and TrueHD audio (`mlpa` with `dmlp`, read only), G.711 (`alaw`, `ulaw`) and QuickTime IMA ADPCM (`ima4`) audio (read only), and timed text subtitles (`tx3g`, `mov_text`; a SubRip, WebVTT or ASS file is written as one, with its bold, italic, underline and colour). Read as well as written; written with the index first (fast-start), or fragmented (moov, then a moof and mdat per fragment) when a fragment length is given; fragmented files are read too",
+        description: "MP4 (ISO BMFF) with H.264 or HEVC video (or VP9 or AV1 copied from another file, or MPEG-4 Part 2 or MPEG-2 `mp4v` video, copied or encoded by IronAV, or VC-1 Advanced profile `vc-1` video with its `dvc1` box, read only) and optionally AAC, MP2, AC-3, FLAC or ALAC audio (AAC copied or encoded, MP2 encoded or copied, AC-3 copied or encoded, with its dac3 box), and E-AC-3 audio (`ec-3` with `dec3`, read only) and DTS audio (`dtsc`, `dtsh`, `dtsl` with `ddts`, read only; `dtse` is not read) and TrueHD audio (`mlpa` with `dmlp`, read only), G.711 (`alaw`, `ulaw`) and QuickTime IMA ADPCM (`ima4`) audio (read only), and timed text subtitles (`tx3g`, `mov_text`; a SubRip, WebVTT or ASS file is written as one, with its bold, italic, underline and colour). Read as well as written; written with the index first (fast-start), or fragmented (moov, then a moof and mdat per fragment) when a fragment length is given; fragmented files are read too",
         media: MediaType::Video,
         demux: true,
         mux: true,
@@ -146,7 +146,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "avi",
         extensions: &["avi", "divx"],
-        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), MS-MPEG4 (MP43, DIV3 and the other version 3 FourCCs; MP42, DIV2), WMV1, WMV2, H.264 or Motion-JPEG video and PCM, A-law, u-law, IMA, Microsoft and Yamaha ADPCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
+        description: "AVI (RIFF, and OpenDML for files over 1 GB): read with VC-1 (WVC1, WMVA) and WMV3 video, MPEG-4 Part 2 (XVID, DIVX, DX50, FMP4, MP4V; DivX packed bitstream too), H.263 (H263, U263, S263), Sorenson Spark (FLV1), MS-MPEG4 (MP43, DIV3 and the other version 3 FourCCs; MP42, DIV2), WMV1, WMV2, H.264 or Motion-JPEG video and PCM, A-law, u-law, IMA, Microsoft and Yamaha ADPCM, MP2, MP3 (CBR and VBR), AC-3 or AAC audio; seeks by the idx1 or OpenDML index, or scans the movi lists when there is none; streams of other codecs are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,
@@ -326,7 +326,7 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         name: "asf",
         extensions: &["asf", "wma", "wmv"],
-        description: "ASF (Windows Media): WMA 1 and 2 audio (format tags 0x160 and 0x161) from the header's WAVEFORMATEX, MS-MPEG4 v2 and v3, WMV1 and WMV2 video (the BITMAPINFOHEADER's extra bytes as extradata; seeks land on a video key frame), with objects put together from fragments across data packets, compressed payloads and audio spread descrambling; times in milliseconds less the preroll; seeks by the Simple Index when there is one, else by bisecting the packets' send times; other video (WMV3, VC-1, MS-MPEG4 v1), WMA Pro, WMA Lossless and WMA Voice streams are reported as unsupported, not played; read only",
+        description: "ASF (Windows Media): WMA 1 and 2 audio (format tags 0x160 and 0x161) from the header's WAVEFORMATEX, MS-MPEG4 v2 and v3, WMV1, WMV2, WMV3 and VC-1 (WVC1, WMVA) video (the BITMAPINFOHEADER's extra bytes as extradata; seeks land on a video key frame), with objects put together from fragments across data packets, compressed payloads and audio spread descrambling; times in milliseconds less the preroll; seeks by the Simple Index when there is one, else by bisecting the packets' send times; other video (MS-MPEG4 v1), WMA Pro, WMA Lossless and WMA Voice streams are reported as unsupported, not played; read only",
         media: MediaType::Video,
         demux: true,
         mux: false,

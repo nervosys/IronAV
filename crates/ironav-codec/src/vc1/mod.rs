@@ -1,6 +1,6 @@
-//! The VC-1 decoder for the Simple and Main profiles (WMV3), progressive pictures: I, P and B
-//! pictures with the motion compensation, the in-loop filter and the overlap smoothing of those
-//! profiles. A translation of FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`,
+//! The VC-1 decoder for the Simple and Main profiles (WMV3) and the Advanced profile (VC-1, WVC1),
+//! progressive pictures: I, P and B pictures with the motion compensation, the in-loop filter and
+//! the overlap smoothing of those profiles. A translation of FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`,
 //! `vc1_mc.c` and `vc1_loopfilter.c` (LGPL-2.1 or later; Copyright (c) 2006-2011 Konstantin
 //! Shishkov, Mashiat Sarker Shakkhar, Anonymous, Alex Beregszaszi, Michael Niedermayer).
 //!
@@ -9,12 +9,13 @@
 //! a per-macroblock store, and the picture is put (clamped) once every block has had its overlap
 //! smoothing, instead of through FFmpeg's ring of delayed puts; and the two in-loop filter passes
 //! run over the whole picture (all horizontal edges, then all vertical edges, in raster order of
-//! macroblocks), which is the order FFmpeg's scheduled filters produce.
+//! macroblocks), which is the order FFmpeg's scheduled filters produce, slice boundaries excepted
+//! as FFmpeg excepts them.
 //!
-//! Stage 1 covers: Simple and Main profile sequence headers with `RES_FASTTX` set (the only
-//! transform FFmpeg's VC-1 path implements exactly), progressive frames (no field or frame
-//! interlacing, no Advanced profile, no sprites, no intra X8), 8-bit 4:2:0 output. Anything else
-//! is reported as an error.
+//! Covered: Simple and Main profile sequence headers with `RES_FASTTX` set (the only transform
+//! FFmpeg's VC-1 path implements exactly), Advanced profile sequence headers and entry points with
+//! slices, progressive frames (no field or frame interlacing, no sprites, no intra X8), 8-bit 4:2:0
+//! output. Anything else is reported as an error.
 
 mod block;
 pub(crate) mod dsp;
@@ -29,7 +30,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::mpeg4::bits::Bits;
-use ironav_core::{Decoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{CodecId, Decoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, VideoFrame};
 
 use header::*;
 use tables::WMV1_SCANTABLE;
@@ -136,6 +137,11 @@ pub(super) struct Vc1 {
     pub postprocflag: bool,
     pub max_coded_width: u32,
     pub max_coded_height: u32,
+    /// The coded size of the pictures (FFmpeg's `coded_width` and `coded_height`): the entry point's
+    /// size when it has one, else the sequence header's maximum. The Advanced profile's motion
+    /// compensation reads its references with edges at this size.
+    pub coded_width: u32,
+    pub coded_height: u32,
     pub broadcast: bool,
     pub interlace: bool,
     pub tfcntrflag: bool,
@@ -235,6 +241,8 @@ impl Vc1 {
             postprocflag: false,
             max_coded_width: 0,
             max_coded_height: 0,
+            coded_width: 0,
+            coded_height: 0,
             broadcast: false,
             interlace: false,
             tfcntrflag: false,
@@ -431,6 +439,29 @@ fn unescape(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The sequence header and entry point of the extradata, as start-code segments (which begin with
+/// a start code). A sequence header is required.
+fn decode_extradata_segments(v: &mut Vc1, data: &[u8]) -> Result<()> {
+    let mut seq = false;
+    for (code, payload) in segments(data) {
+        let bytes = unescape(payload);
+        match code {
+            Some(SEQ_HDR) => {
+                decode_sequence_header(v, &mut Bits::new(&bytes))?;
+                seq = true;
+            }
+            Some(ENTRY_POINT) => {
+                decode_entry_point(v, &mut Bits::new(&bytes));
+            }
+            _ => {}
+        }
+    }
+    if !seq {
+        return Err(Error::invalid_input("VC-1: no sequence header"));
+    }
+    Ok(())
+}
+
 /// Parses a picture header with the header of the stream's profile.
 fn parse_picture_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     if v.profile == PROFILE_ADVANCED {
@@ -481,10 +512,12 @@ fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc
 }
 
 impl Vc1Decoder {
-    /// Opens the decoder from the stream's headers and the picture size. `extradata` is a sequence
-    /// header, optionally followed by an entry point, as start-code segments, or the bare sequence
-    /// header of a WMV3 stream.
-    pub fn new(extradata: &[u8], width: u32, height: u32) -> Result<Self> {
+    /// Opens the decoder from the stream's headers and the picture size. `codec` is `Vc1` (the
+    /// Advanced profile) or `Wmv3`. For `Vc1`, `extradata` is what the container gives: start-code
+    /// segments (a sequence header, and an entry point), found from the first start code on, as
+    /// FFmpeg's `ff_vc1_decode_extradata` does (a WVC1 extradata may start with a size byte). For
+    /// `Wmv3` it is the same, or the bare sequence header of a WMV3 stream.
+    pub fn new(codec: CodecId, extradata: &[u8], width: u32, height: u32) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(Error::invalid_input("VC-1: zero picture size"));
         }
@@ -494,24 +527,12 @@ impl Vc1Decoder {
         if extradata.is_empty() {
             return Err(Error::invalid_input("VC-1: no sequence header"));
         }
-        if extradata.starts_with(&[0, 0, 1]) {
-            let mut seq = false;
-            for (code, payload) in segments(extradata) {
-                let bytes = unescape(payload);
-                match code {
-                    Some(SEQ_HDR) => {
-                        decode_sequence_header(&mut v, &mut Bits::new(&bytes))?;
-                        seq = true;
-                    }
-                    Some(ENTRY_POINT) => {
-                        decode_entry_point(&mut v, &mut Bits::new(&bytes));
-                    }
-                    _ => {}
-                }
-            }
-            if !seq {
-                return Err(Error::invalid_input("VC-1: no sequence header"));
-            }
+        let first = extradata.windows(4).position(|w| w[..3] == [0, 0, 1]);
+        if codec == CodecId::Vc1 {
+            let start = first.ok_or_else(|| Error::invalid_input("VC-1: no sequence header"))?;
+            decode_extradata_segments(&mut v, &extradata[start..])?;
+        } else if extradata.starts_with(&[0, 0, 1]) {
+            decode_extradata_segments(&mut v, extradata)?;
         } else {
             decode_sequence_header(&mut v, &mut Bits::new(extradata))?;
         }

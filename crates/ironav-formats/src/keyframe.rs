@@ -118,8 +118,9 @@ mod tests {
         assert_eq!(is_keyframe(CodecId::H264, &[0, 0, 1, 0x41, 0b1000_1000]), Some(true));
         assert_eq!(is_keyframe(CodecId::H264, &[0, 0, 1, 0x09, 0xF0]), Some(false));
         assert_eq!(is_keyframe(CodecId::H264, &[1, 2, 3]), None);
-        // WMV3 picture types depend on the sequence header (B frames, range reduction), so the container says
+        // WMV3 and VC-1 picture types depend on the sequence header (B frames, range reduction), so the container says
         assert_eq!(is_keyframe(CodecId::Wmv3, &[0x40, 0, 0, 0]), None);
+        assert_eq!(is_keyframe(CodecId::Vc1, &[0, 0, 1, 0x0D, 0x40, 0, 0, 0]), None);
         // HEVC: VPS (32) before a CRA (21); a TRAIL_R (1)
         assert_eq!(is_keyframe(CodecId::Hevc, &[0, 0, 1, 0x40, 1, 0, 0, 1, 0x2A, 1]), Some(true));
         assert_eq!(is_keyframe(CodecId::Hevc, &[0, 0, 1, 0x02, 1]), Some(false));

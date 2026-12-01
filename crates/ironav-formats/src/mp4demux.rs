@@ -693,6 +693,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => CodecId::ProRes,
             b"AVdn" | b"AVdh" => CodecId::Dnxhd,
             b"dvc " | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p" | b"dvh5" | b"dvh6" | b"dvhp" | b"dvhq" => CodecId::DvVideo,
+            b"vc-1" => CodecId::Vc1,
             _ => return Ok(None),
         };
         let (width, height) = (be16(e, 24)? as u32, be16(e, 26)? as u32);
@@ -733,6 +734,14 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
                 // the decoder-specific info, if there is any, holds the sequence header
                 extradata = esds_parts(need(kids, b"esds", "the mp4v entry")?)?.1.unwrap_or_default();
                 Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: crate::mpegvideo::chroma_of(codec, &extradata) }
+            }
+            CodecId::Vc1 => {
+                // a dvc1 box (SMPTE RP 2025) holds a profile and level byte (0xC0 for the Advanced profile,
+                // else there is no extradata), 6 more bytes, then the sequence header and entry point
+                if let Some(d) = child(kids, b"dvc1")?.filter(|d| d.first().is_some_and(|b| b & 0xF0 == 0xC0)) {
+                    extradata = d.get(7..).unwrap_or(&[]).to_vec();
+                }
+                Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }
             }
             _ => Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 },
         };

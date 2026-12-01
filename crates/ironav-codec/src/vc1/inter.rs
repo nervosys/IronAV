@@ -6,6 +6,7 @@
 //! intensity compensated for the whole block that the kernels read.
 
 use super::dsp::*;
+use super::header::PROFILE_ADVANCED;
 use super::{Ctx, Mbs, Picture, Vc1};
 use ironav_core::{Error, Result};
 
@@ -248,11 +249,12 @@ pub(super) fn pred_b_mv(ctx: &mut Ctx, colo: &Picture, dmv: [[i32; 2]; 2], direc
             } else {
                 (0, 0)
             };
-            // the pull-back of the predictor (8.3.5.3.4, with the 32 units of a macroblock of the
-            // Simple and Main profiles)
-            let lim = 4 - (1 << 5);
-            let (qx, qy) = (mb_x << 5, mb_y << 5);
-            let (x_lim, y_lim) = ((mb_w << 5) - 4, (mb_h << 5) - 4);
+            // the pull-back of the predictor (8.3.5.3.4): a macroblock is 32 units in the Simple and
+            // Main profiles and 64 in the Advanced profile (ff_vc1_pred_b_mv's `sh`)
+            let sh = if ctx.v.profile == PROFILE_ADVANCED { 6 } else { 5 };
+            let lim = 4 - (1 << sh);
+            let (qx, qy) = (mb_x << sh, mb_y << sh);
+            let (x_lim, y_lim) = ((mb_w << sh) - 4, (mb_h << sh) - 4);
             if qx + px < lim {
                 px = lim - qx;
             }
@@ -326,15 +328,60 @@ pub(super) fn chroma_mv_4mv(m: &Mbs, mv: &[[i16; 2]], idx: &[usize; 6]) -> Optio
     }
 }
 
+/// The size of the luma plane a reference is read from (FFmpeg's `h_edge_pos` and `v_edge_pos`): the
+/// coded size for the Advanced profile, the macroblock-aligned size for the others.
+fn luma_edges(v: &Vc1, mb_w: usize, mb_h: usize) -> (usize, usize) {
+    if v.profile == PROFILE_ADVANCED {
+        (v.coded_width as usize, v.coded_height as usize)
+    } else {
+        (mb_w * 16, mb_h * 16)
+    }
+}
+
+/// The size of the chroma planes a reference is read from: half the luma size, rounded down.
+fn chroma_edges(v: &Vc1, mb_w: usize, mb_h: usize) -> (usize, usize) {
+    if v.profile == PROFILE_ADVANCED {
+        (v.coded_width as usize >> 1, v.coded_height as usize >> 1)
+    } else {
+        (mb_w * 8, mb_h * 8)
+    }
+}
+
+/// The source position of a luma block at (`bx`, `by`) displaced by the vector (`mx`, `my`), clamped
+/// as FFmpeg's `ff_vc1_mc_*` clamp it: the Advanced profile may read up to the coded size.
+fn luma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
+    let (x, y) = (bx + (mx >> 2), by + (my >> 2));
+    let (x, y) = if v.profile == PROFILE_ADVANCED {
+        (x.clamp(-17, v.coded_width as i32), y.clamp(-18, v.coded_height as i32 + 1))
+    } else {
+        (x.clamp(-16, mb_w as i32 * 16), y.clamp(-16, mb_h as i32 * 16))
+    };
+    (x as isize, y as isize)
+}
+
+/// The source position of a chroma block at (`bx`, `by`) displaced by the chroma vector (`mx`, `my`),
+/// clamped as FFmpeg's `ff_vc1_mc_*` clamp it.
+fn chroma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
+    let (x, y) = (bx + (mx >> 2), by + (my >> 2));
+    let (x, y) = if v.profile == PROFILE_ADVANCED {
+        let (cw, ch) = chroma_edges(v, mb_w, mb_h);
+        (x.clamp(-8, cw as i32), y.clamp(-8, ch as i32))
+    } else {
+        (x.clamp(-8, mb_w as i32 * 8), y.clamp(-8, mb_h as i32 * 8))
+    };
+    (x as isize, y as isize)
+}
+
 /// The block of `k` by `k` reference samples whose top-left is (`x0`, `y0`) of the plane `src`
-/// (`w` by `h`, stride `w`): the edge samples are replicated beyond the plane, the samples are
-/// range reduced when `rr`, and the rows are intensity compensated by the LUT of their parity.
+/// (stride `stride`, `w` by `h` samples): the edge samples are replicated beyond the `w` by `h`
+/// plane, the samples are range reduced when `rr`, and the rows are intensity compensated by the LUT
+/// of their parity.
 #[allow(clippy::too_many_arguments)]
-fn fetch(src: &[u8], w: usize, h: usize, x0: isize, y0: isize, k: usize, rr: bool, lut: Option<&[[u8; 256]; 2]>) -> Vec<u8> {
+fn fetch(src: &[u8], stride: usize, w: usize, h: usize, x0: isize, y0: isize, k: usize, rr: bool, lut: Option<&[[u8; 256]; 2]>) -> Vec<u8> {
     let mut buf = vec![0u8; k * k];
     for j in 0..k {
         let yy = y0 + j as isize;
-        let row = yy.clamp(0, h as isize - 1) as usize * w;
+        let row = yy.clamp(0, h as isize - 1) as usize * stride;
         let parity = (yy & 1) as usize;
         for i in 0..k {
             let xx = (x0 + i as isize).clamp(0, w as isize - 1) as usize;
@@ -366,12 +413,12 @@ fn ref_luts(v: &Vc1, slot: usize) -> (Option<&[[u8; 256]; 2]>, Option<&[[u8; 256
 /// averages into the existing chroma (the backward half of an interpolated macroblock).
 #[allow(clippy::too_many_arguments)]
 fn chroma_block(v: &Vc1, cur: &mut Picture, rf: &Picture, mb_w: usize, mb_h: usize, mb_x: usize, mb_y: usize, uvmx: i32, uvmy: i32, slot: usize, avg: bool) {
-    let (cs, ch) = (mb_w * 8, mb_h * 8);
-    let uvsx = (mb_x as i32 * 8 + (uvmx >> 2)).clamp(-8, mb_w as i32 * 8) as isize;
-    let uvsy = (mb_y as i32 * 8 + (uvmy >> 2)).clamp(-8, mb_h as i32 * 8) as isize;
+    let cs = mb_w * 8;
+    let (cw, ch) = chroma_edges(v, mb_w, mb_h);
+    let (uvsx, uvsy) = chroma_origin(v, mb_w, mb_h, mb_x as i32 * 8, mb_y as i32 * 8, uvmx, uvmy);
     let (_, lut_uv) = ref_luts(v, slot);
-    let bu = fetch(&rf.u, cs, ch, uvsx, uvsy, 9, v.rangeredfrm, lut_uv);
-    let bv = fetch(&rf.v, cs, ch, uvsx, uvsy, 9, v.rangeredfrm, lut_uv);
+    let bu = fetch(&rf.u, cs, cw, ch, uvsx, uvsy, 9, v.rangeredfrm, lut_uv);
+    let bv = fetch(&rf.v, cs, cw, ch, uvsx, uvsy, 9, v.rangeredfrm, lut_uv);
     let cx = ((uvmx & 3) << 1) as u32;
     let cy = ((uvmy & 3) << 1) as u32;
     let dpos = mb_y * 8 * cs + mb_x * 8;
@@ -402,15 +449,15 @@ fn chroma_round(t: i32, fastuvmc: bool, interp: bool) -> (i32, i32) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mc_block(v: &Vc1, cur: &mut Picture, rf: &Picture, mb_w: usize, mb_h: usize, mb_x: usize, mb_y: usize, mv: [i16; 2], slot: usize, avg: bool, interp: bool) -> [i16; 2] {
     let (mx, my) = (mv[0] as i32, mv[1] as i32);
-    let (ys, yh) = (mb_w * 16, mb_h * 16);
+    let ys = mb_w * 16;
     let (uvmx, uvmx_fast) = chroma_round(mx, v.fastuvmc, interp);
     let (uvmy, uvmy_fast) = chroma_round(my, v.fastuvmc, interp);
     let mspel = v.mspel as usize;
-    let src_x = (mb_x as i32 * 16 + (mx >> 2)).clamp(-16, mb_w as i32 * 16) as isize;
-    let src_y = (mb_y as i32 * 16 + (my >> 2)).clamp(-16, mb_h as i32 * 16) as isize;
+    let (ew, eh) = luma_edges(v, mb_w, mb_h);
+    let (src_x, src_y) = luma_origin(v, mb_w, mb_h, mb_x as i32 * 16, mb_y as i32 * 16, mx, my);
     let (lut_y, _) = ref_luts(v, slot);
     let k = 17 + 2 * mspel;
-    let buf = fetch(&rf.y, ys, yh, src_x - mspel as isize, src_y - mspel as isize, k, v.rangeredfrm, lut_y);
+    let buf = fetch(&rf.y, ys, ew, eh, src_x - mspel as isize, src_y - mspel as isize, k, v.rangeredfrm, lut_y);
     let dpos = mb_y * 16 * ys + mb_x * 16;
     let origin = mspel * k + mspel;
     if mspel != 0 {
@@ -435,14 +482,14 @@ pub(super) fn mc_1mv(v: &Vc1, cur: &mut Picture, rf: &Picture, mb_w: usize, mb_h
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mc_4mv_luma(v: &Vc1, cur: &mut Picture, rf: &Picture, mb_w: usize, mb_h: usize, mb_x: usize, mb_y: usize, n: usize, mv: [i16; 2]) {
     let (mx, my) = (mv[0] as i32, mv[1] as i32);
-    let (ys, yh) = (mb_w * 16, mb_h * 16);
+    let ys = mb_w * 16;
     let (ox, oy) = ((n & 1) * 8, (n >> 1) * 8);
-    let src_x = (mb_x as i32 * 16 + ox as i32 + (mx >> 2)).clamp(-16, mb_w as i32 * 16) as isize;
-    let src_y = (mb_y as i32 * 16 + oy as i32 + (my >> 2)).clamp(-16, mb_h as i32 * 16) as isize;
+    let (ew, eh) = luma_edges(v, mb_w, mb_h);
+    let (src_x, src_y) = luma_origin(v, mb_w, mb_h, mb_x as i32 * 16 + ox as i32, mb_y as i32 * 16 + oy as i32, mx, my);
     let (lut_y, _) = ref_luts(v, 0);
     let mspel = v.mspel as usize;
     let k = 9 + 2 * mspel;
-    let buf = fetch(&rf.y, ys, yh, src_x - mspel as isize, src_y - mspel as isize, k, v.rangeredfrm, lut_y);
+    let buf = fetch(&rf.y, ys, ew, eh, src_x - mspel as isize, src_y - mspel as isize, k, v.rangeredfrm, lut_y);
     let dpos = (mb_y * 16 + oy) * ys + mb_x * 16 + ox;
     let origin = mspel * k + mspel;
     if mspel != 0 {

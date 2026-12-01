@@ -1,10 +1,12 @@
-//! WMV3 (VC-1 Simple and Main profile) played from the containers that carry it: ASF (`.asf`, `.wmv`),
-//! AVI and Matroska. Each FATE sample (`SMM0005` with B frames, `SMM0015` with I and P pictures) is
-//! remuxed by FFmpeg with `-c copy` into each container, then opened with IronAV, decoded, and every
-//! frame compared with FFmpeg's reference (`tests/data/fate/vc1test_smm0005` and `vc1test_smm0015`):
-//! the frame count, and each frame's size and Adler-32 of its planar 4:2:0 bytes, in order. The
-//! presentation times must be strictly increasing; they are not compared with the references, which
-//! count frames, because each container keeps its own time base.
+//! VC-1 played from the containers that carry it: WMV3 (Simple and Main profile) from ASF (`.asf`,
+//! `.wmv`), AVI and Matroska, and the Advanced profile (`WVC1`, the `vc-1` MP4 sample entry with its
+//! `dvc1` box) from ASF, AVI, Matroska and MP4. Each FATE sample is remuxed by FFmpeg with `-c copy`
+//! into each container, then opened with IronAV, decoded, and every frame compared with FFmpeg's
+//! reference: `vc1test_smm0005` and `vc1test_smm0015` (WMV3, with B frames and I and P pictures) and
+//! `vc1_sa00050` and `vc1_sa10091` (Advanced profile; `SA10091` has slices). Each reference frame's
+//! size and Adler-32 of its planar 4:2:0 bytes must match, in order, and the frame counts must agree.
+//! The presentation times must be strictly increasing; they are not compared with the references,
+//! which count frames, because each container keeps its own time base.
 //!
 //! The samples are not in the repository: they are read from the directory named by the environment
 //! variable `IRONAV_FATE_SAMPLES` (its `vc1` subdirectory). Without the variable, a sample, or an
@@ -134,8 +136,9 @@ fn decode_video(file: &Path, seek_to: Option<f64>) -> Result<(f64, Vec<(i64, Vec
     Ok((landing, out))
 }
 
-/// Remuxes the sample into each container and checks the decode of each against the FATE reference.
-fn check_containers(test: &str, sample_name: &str, reference_name: &str) {
+/// Remuxes the sample into each of the `containers` (file extensions) and checks the decode of each
+/// against the FATE reference.
+fn check_containers(test: &str, sample_name: &str, reference_name: &str, containers: &[&str]) {
     let Some(input) = sample(sample_name) else { return };
     if !have_ffmpeg() {
         return;
@@ -143,8 +146,9 @@ fn check_containers(test: &str, sample_name: &str, reference_name: &str) {
     let refs = references(reference_name);
     assert!(!refs.is_empty(), "the reference has no frames");
     let scratch = Scratch::new(test);
-    for ext in ["asf", "avi", "mkv"] {
-        let out = scratch.0.join(format!("{}.{ext}", sample_name.trim_end_matches(".rcv")));
+    let stem = Path::new(sample_name).file_stem().and_then(|s| s.to_str()).unwrap_or("sample").to_string();
+    for &ext in containers {
+        let out = scratch.0.join(format!("{stem}.{ext}"));
         remux(&input, &out);
         let (_, frames) = decode_video(&out, None).unwrap_or_else(|e| panic!("{ext}: {e}"));
         let got: Vec<(usize, u32)> = frames.iter().map(|(_, data)| (data.len(), adler32(data))).collect();
@@ -164,12 +168,12 @@ fn check_containers(test: &str, sample_name: &str, reference_name: &str) {
 
 #[test]
 fn smm0005_b_frames_decode_from_asf_avi_and_matroska() {
-    check_containers("smm0005", "SMM0005.rcv", "vc1test_smm0005");
+    check_containers("smm0005", "SMM0005.rcv", "vc1test_smm0005", &["asf", "avi", "mkv"]);
 }
 
 #[test]
 fn smm0015_i_and_p_frames_decode_from_asf_avi_and_matroska() {
-    check_containers("smm0015", "SMM0015.rcv", "vc1test_smm0015");
+    check_containers("smm0015", "SMM0015.rcv", "vc1test_smm0015", &["asf", "avi", "mkv"]);
 }
 
 /// A seek in the ASF remux lands on a key frame (WMV3's bitstream does not say which picture is one, so
@@ -195,4 +199,17 @@ fn asf_seek_lands_on_a_key_frame_and_decodes_on_from_it() {
         let want = &refs[first + i];
         assert_eq!((data.len(), adler32(data)), (want.size, want.adler), "frame {} after the seek", first + i);
     }
+}
+
+/// The Advanced profile (progressive, I and P pictures) from every container: ASF, AVI, Matroska and
+/// MP4 (the `vc-1` sample entry with its `dvc1` box).
+#[test]
+fn sa00050_advanced_profile_decodes_from_asf_avi_matroska_and_mp4() {
+    check_containers("sa00050", "SA00050.vc1", "vc1_sa00050", &["asf", "avi", "mkv", "mp4"]);
+}
+
+/// The Advanced profile with slices, from every container.
+#[test]
+fn sa10091_advanced_profile_slices_decode_from_asf_avi_matroska_and_mp4() {
+    check_containers("sa10091", "SA10091.vc1", "vc1_sa10091", &["asf", "avi", "mkv", "mp4"]);
 }

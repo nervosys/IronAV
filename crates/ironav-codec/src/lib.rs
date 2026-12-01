@@ -37,7 +37,7 @@
 //! | Opus | `opus::OpusDecoder` | `opus::OpusEncoder` | `encoders::OpusEncoder` |
 //! | DNxHD, DNxHR | `dnxhd::DnxhdDecoder` | none | none |
 //! | DV (DV25, DV50, DVCPRO HD) | `dv::DvDecoder` | none | none |
-//! | VC-1 Simple and Main profiles, progressive (WMV3) | `vc1::Vc1Decoder` | none | none |
+//! | VC-1 progressive (WMV3: Simple and Main profiles; WVC1: Advanced profile), I, P and B pictures | `vc1::Vc1Decoder` | none | none |
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |
@@ -602,7 +602,7 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
             let StreamParams::Video { width, height, .. } = s.params else {
                 return Err(Error::invalid_input("VC-1: not a video stream"));
             };
-            Ok(Box::new(vc1::Vc1Decoder::new(&s.extradata, width, height)?))
+            Ok(Box::new(vc1::Vc1Decoder::new(s.codec, &s.extradata, width, height)?))
         }
         #[cfg(feature = "h263")]
         CodecId::H263 | CodecId::Flv1 => Ok(Box::new(h263::H263Decoder::new(s.codec == CodecId::Flv1))),

@@ -1,18 +1,25 @@
-//! The VC-1 (WMV3, Simple and Main profile, progressive) decoder against FFmpeg's FATE references
-//! for the `vc1test` samples SMM0005 and SMM0015 (`tests/ref/fate/vc1test_smm0005` and
-//! `vc1test_smm0015`, copied into `tests/data/fate/`). Each reference line is a frame: its stream,
-//! presentation time, decode time, duration, size in bytes and the Adler-32 of the frame's bytes
-//! (planar 4:2:0 at the picture size).
+//! The VC-1 decoder against FFmpeg's FATE references: the `vc1test` samples SMM0005 and SMM0015
+//! (WMV3, Simple and Main profile) and the Advanced profile samples of the `vc1` suite, and the
+//! Advanced profile MP4 `isom/vc1-wmapro.ism` (with B pictures; its video is decoded, its WMA Pro
+//! audio is not). The references are in `tests/data/fate/`. Each reference line is a frame: its
+//! stream, presentation time, decode time, duration, size in bytes and the Adler-32 of the frame's
+//! bytes (planar 4:2:0 at the picture size).
 //!
 //! The samples are not in the repository. They are read from the directory named by the environment
-//! variable `IRONAV_FATE_SAMPLES` (its `vc1` subdirectory holds `SMM0005.rcv` and `SMM0015.rcv`);
-//! without the variable, or without a file, a test prints why it is skipped and passes.
+//! variable `IRONAV_FATE_SAMPLES` (its `vc1` subdirectory holds the `vc1` samples, its `isom`
+//! subdirectory the ism); without the variable, or without a file, a test prints why it is skipped
+//! and passes.
 
 use ironav_core::Frame;
 use std::path::{Path, PathBuf};
 
 /// The samples directory, when the environment names one that holds the file `name`.
 fn sample(name: &str) -> Option<PathBuf> {
+    sample_at(&format!("vc1/{name}"))
+}
+
+/// The file at `relative` (under the samples directory), when it is there.
+fn sample_at(relative: &str) -> Option<PathBuf> {
     let dir = match std::env::var_os("IRONAV_FATE_SAMPLES") {
         Some(d) => PathBuf::from(d),
         None => {
@@ -20,7 +27,7 @@ fn sample(name: &str) -> Option<PathBuf> {
             return None;
         }
     };
-    let file = dir.join("vc1").join(name);
+    let file = dir.join(relative);
     if file.is_file() {
         Some(file)
     } else {
@@ -69,14 +76,17 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Decodes every picture of the stream in `file`: (presentation time, the frame's bytes). A
-/// packet or frame error ends the decode with the error text.
+/// Decodes every picture of the first video stream of `file`: (presentation time, the frame's
+/// bytes). A packet or frame error ends the decode with the error text.
 fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
     let mut demux = match ironav_formats::open_demuxer(file) {
         Ok(d) => d,
         Err(e) => return (Vec::new(), Some(format!("open: {e}"))),
     };
-    let stream = demux.streams()[0].clone();
+    let Some(stream) = demux.streams().iter().find(|s| s.codec.media_type() == ironav_core::MediaType::Video).cloned() else {
+        return (Vec::new(), Some("no video stream".to_string()));
+    };
+    let index = stream.index;
     let mut dec = match ironav_codec::new_decoder_for(&stream) {
         Ok(d) => d,
         Err(e) => return (Vec::new(), Some(format!("decoder: {e}"))),
@@ -91,6 +101,7 @@ fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
     };
     loop {
         match demux.read_packet() {
+            Ok(Some(p)) if p.stream != index => {}
             Ok(Some(p)) => match dec.decode(&p) {
                 Ok(frames) => take(frames, &mut out),
                 Err(e) => return (out, Some(format!("decode: {e}"))),
@@ -106,41 +117,84 @@ fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
     (out, None)
 }
 
-/// Compares the decode of `sample_name` with its reference, frame by frame, and returns the number of
-/// leading frames that match in presentation time, size and Adler-32, the number of reference frames,
-/// the number of decoded frames, and a report that names the first mismatch and any error that stopped
-/// the decode.
-fn compare_sample(sample_name: &str, reference_name: &str) -> Option<(usize, usize, usize, String)> {
-    let file = sample(sample_name)?;
+/// The result of a comparison: the leading frames that match in presentation time, size and
+/// Adler-32, the number of reference frames, the number of decoded frames, whether the presentation
+/// times increase, and a report that names the first mismatch and any error that stopped the decode.
+struct Comparison {
+    matching: usize,
+    total: usize,
+    decoded: usize,
+    increasing: bool,
+    /// every decoded frame's presentation time equals the reference's
+    same_times: bool,
+    report: String,
+}
+
+/// Compares the decode of `file` with the reference `reference_name`, frame by frame.
+fn compare_file(file: &Path, label: &str, reference_name: &str) -> Comparison {
     let refs = references(reference_name);
-    let (frames, error) = decode_all(&file);
+    let (frames, error) = decode_all(file);
     let got: Vec<Reference> = frames.iter().map(|(pts, data)| Reference { pts: *pts, size: data.len(), adler: adler32(data) }).collect();
-    let matching = got.iter().zip(&refs).take_while(|(g, r)| g == r).count();
-    let mut report = format!("{sample_name}: {matching} of {} reference frames match bit-exactly; decoded {} frames", refs.len(), got.len());
-    if let Some(i) = got.iter().zip(&refs).position(|(g, r)| g != r) {
+    // a frame matches when its size and Adler-32 do: the reference's presentation times are FFmpeg's
+    // guesses for a stream with B pictures, and only their order is required here
+    let same = |g: &Reference, r: &Reference| g.size == r.size && g.adler == r.adler;
+    let matching = got.iter().zip(&refs).take_while(|(g, r)| same(g, r)).count();
+    let increasing = frames.windows(2).all(|w| w[0].0 < w[1].0);
+    let same_times = got.len() == refs.len() && got.iter().zip(&refs).all(|(g, r)| g.pts == r.pts);
+    let mut report = format!("{label}: {matching} of {} reference frames match bit-exactly; decoded {} frames", refs.len(), got.len());
+    if let Some(i) = got.iter().zip(&refs).position(|(g, r)| !same(g, r)) {
         report.push_str(&format!("; first mismatch at frame {i}: got {:?}, want {:?}", got[i], refs[i]));
     } else if got.len() < refs.len() {
         report.push_str(&format!("; missing frame {}: want {:?}", got.len(), refs[got.len()]));
     }
+    if !increasing {
+        report.push_str("; presentation times do not increase");
+    }
     if let Some(e) = &error {
         report.push_str(&format!("; stopped with {e}"));
     }
-    Some((matching, refs.len(), got.len(), report))
+    if !same_times {
+        report.push_str("; presentation times differ from the reference's");
+    }
+    Comparison { matching, total: refs.len(), decoded: got.len(), increasing, same_times, report }
+}
+
+/// Compares the decode of the `vc1` sample `sample_name` with its reference, if the sample is there.
+fn compare_sample(sample_name: &str, reference_name: &str) -> Option<Comparison> {
+    let file = sample(sample_name)?;
+    Some(compare_file(&file, sample_name, reference_name))
 }
 
 /// The leading frames that must match. Each sample's report is printed, with the frames still to
 /// match.
 fn check_leading(sample_name: &str, reference_name: &str, leading: usize) {
-    let Some((matching, total, _, report)) = compare_sample(sample_name, reference_name) else { return };
-    eprintln!("{report}");
-    assert!(matching >= leading, "{report}");
-    assert!(total > 0, "the reference has no frames");
+    let Some(c) = compare_sample(sample_name, reference_name) else { return };
+    eprintln!("{}", c.report);
+    assert!(c.matching >= leading, "{}", c.report);
+    assert!(c.total > 0, "the reference has no frames");
 }
 
-/// Every frame of the sample matches its reference, and the decode has no more or fewer frames.
+/// Every frame of the sample matches its reference, and the decode has no more or fewer frames, with
+/// the reference's presentation times.
 fn check_full(sample_name: &str, reference_name: &str) {
-    let Some((matching, total, decoded, report)) = compare_sample(sample_name, reference_name) else { return };
-    assert!(matching == total && decoded == total, "{report}");
+    let Some(c) = compare_sample(sample_name, reference_name) else { return };
+    assert!(c.matching == c.total && c.decoded == c.total && c.increasing && c.same_times, "{}", c.report);
+}
+
+/// `check_full` for a sample at `relative` under the samples directory, with presentation times
+/// required in order only (the ism's come from its fragments, FATE's are FFmpeg's guesses).
+fn check_full_at(relative: &str, label: &str, reference_name: &str) {
+    let Some(file) = sample_at(relative) else { return };
+    let c = compare_file(&file, label, reference_name);
+    eprintln!("{}", c.report);
+    assert!(c.matching == c.total && c.decoded == c.total && c.increasing, "{}", c.report);
+}
+
+/// The Advanced profile MP4 (fragmented, with B pictures; `-an`): its 120 video frames match FATE's
+/// `vc1-ism` reference, with presentation times in order.
+#[test]
+fn ism_video_frames_match_fate() {
+    check_full_at("isom/vc1-wmapro.ism", "isom/vc1-wmapro.ism", "vc1-ism");
 }
 
 #[test]
