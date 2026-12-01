@@ -34,6 +34,7 @@ pub mod ts;
 mod blocks;
 mod wav;
 pub mod tta;
+pub mod ape;
 pub mod wv;
 mod jpeg;
 mod lossless;
@@ -348,6 +349,15 @@ pub static FORMATS: &[FormatSpec] = &[
         codecs: &[CodecId::Tta],
     },
     FormatSpec {
+        name: "ape",
+        extensions: &["ape"],
+        description: "Monkey's Audio (APE): lossless 8, 16 and 24-bit audio, mono or stereo, every file version from 3.80 to 3.99 and every compression level, decoded as FFmpeg decodes it; a frame (up to 73728 or 294912 samples) a packet through the seek table, so it seeks by frame; APEv2 and ID3 tags are not read; 32-bit and more-than-stereo files are refused; read only",
+        media: MediaType::Audio,
+        demux: true,
+        mux: false,
+        codecs: &[CodecId::Ape],
+    },
+    FormatSpec {
         name: "aiff",
         extensions: &["aiff", "aif", "aifc"],
         description: "AIFF and AIFF-C: big-endian integer PCM of 8 to 32 bits, and AIFF-C `NONE`, `sowt` (little-endian), `fl32` and `fl64` (float), read as little-endian PCM, `alaw` and `ulaw` (G.711) and `ima4` (IMA ADPCM in blocks of 64 frames); other AIFF-C compressions are refused by name; seeks to the sample or block; read only",
@@ -454,6 +464,8 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(wv::open(f)?))
     } else if tta::looks_like_tta(magic) || behind_id3.as_ref().is_some_and(|b| b.starts_with(b"TTA1")) {
         Ok(Box::new(tta::open(f)?))
+    } else if ape::looks_like_ape(magic) {
+        Ok(Box::new(ape::open(f)?))
     } else if flv::looks_like_flv(magic) {
         Ok(Box::new(flv::open(f)?))
     } else if ivf::looks_like_ivf(magic) {

@@ -20,6 +20,7 @@
 //! | WMA 1, WMA 2 | `wma::WmaDecoder` | none | none |
 //! | WavPack | `wavpack::WavPackDecoder` (lossless; the lossy part of hybrid) | none | none |
 //! | TTA | `tta::TtaDecoder` (lossless) | none | none |
+//! | Monkey's Audio (APE) | `ape::ApeDecoder` (lossless) | none | none |
 //! | ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash, Yamaha) | `adpcm::AdpcmDecoder` | none | none |
 //! | G.711 (A-law, mu-law) | `g711::G711Decoder` | none | none |
 //! | ALAC | `alac::AlacDecoder` | `alac::AlacEncoder` | `encoders::AlacEncoder` |
@@ -68,6 +69,8 @@ pub mod wma;
 pub mod wavpack;
 #[cfg(feature = "tta")]
 pub mod tta;
+#[cfg(feature = "ape")]
+pub mod ape;
 #[cfg(feature = "adpcm")]
 pub mod adpcm;
 #[cfg(feature = "adpcm")]
@@ -256,6 +259,10 @@ pub fn implemented() -> Vec<CodecImpl> {
             #[cfg(feature = "tta")]
             if c == CodecId::Tta {
                 return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-tta" });
+            }
+            #[cfg(feature = "ape")]
+            if c == CodecId::Ape {
+                return Some(CodecImpl { codec: c, decode: true, encode: false, implementation: "ironav-ape" });
             }
             #[cfg(feature = "adpcm")]
             if matches!(c, CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmImaQt | CodecId::AdpcmSwf | CodecId::AdpcmYamaha) {
@@ -547,6 +554,8 @@ pub fn new_decoder_for(s: &ironav_core::StreamInfo) -> Result<Box<dyn Decoder>> 
         CodecId::WavPack => Ok(Box::new(wavpack::WavPackDecoder::new(s)?)),
         #[cfg(feature = "tta")]
         CodecId::Tta => Ok(Box::new(tta::TtaDecoder::new(s)?)),
+        #[cfg(feature = "ape")]
+        CodecId::Ape => Ok(Box::new(ape::ApeDecoder::new(s)?)),
         #[cfg(feature = "adpcm")]
         CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmImaQt | CodecId::AdpcmSwf | CodecId::AdpcmYamaha => Ok(Box::new(adpcm::AdpcmDecoder::new(s)?)),
         #[cfg(feature = "adpcm")]

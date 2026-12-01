@@ -309,6 +309,7 @@ codecs! {
     AdpcmSwf => "adpcm_swf", Audio;
     AdpcmYamaha => "adpcm_yamaha", Audio;
     Tta => "tta", Audio;
+    Ape => "ape", Audio;
     RawVideo => "rawvideo", Video;
     H264 => "h264", Video;
     Hevc => "hevc", Video;
