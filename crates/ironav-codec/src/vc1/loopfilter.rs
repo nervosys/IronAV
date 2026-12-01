@@ -199,7 +199,8 @@ const TT_4X4: u32 = 7;
 /// The edges across the horizontal boundaries of block `b` of macroblock (`r`, `c`)
 /// (`vc1_p_v_loop_filter`): the edge at the bottom of the upper blocks, or the macroblock's bottom
 /// edge (which the next row's macroblock would otherwise own), then the 4x4 transform edges.
-fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, slice_bottom: bool) {
+#[allow(clippy::too_many_arguments)]
+fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, slice_bottom: bool, field: bool) {
     let pos = m.mb_pos(c as isize, r as isize);
     let below = m.mb_pos(c as isize, r as isize + 1);
     let (plane, dst, lin) = block_pos(m, r, c, b);
@@ -214,16 +215,18 @@ fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, 
     let tt = (m.ttblk[pos] >> (b * 4)) & 0xf;
     if !slice_bottom || b < 2 {
         let top_intra = (m.is_intra[pos] >> b) & 1 != 0;
-        let (bot_intra, bot_cbp, mv_top, mv_bot) = if b < 2 {
-            let i = m.block_index(c, r);
-            ((m.is_intra[pos] >> (b + 2)) & 1 != 0, m.cbp[pos] >> ((b + 2) * 4), mvg[i[b]], mvg[i[b + 2]])
+        let i = m.block_index(c, r);
+        // the block below: in this macroblock, the next row's, or the next row's chroma block
+        let (bot_intra, bot_cbp, mv_top, mv_bot, other) = if b < 2 {
+            ((m.is_intra[pos] >> (b + 2)) & 1 != 0, m.cbp[pos] >> ((b + 2) * 4), mvg[i[b]], mvg[i[b + 2]], i[b + 2])
         } else if b < 4 {
-            let i = m.block_index(c, r);
-            ((m.is_intra[below] >> (b - 2)) & 1 != 0, m.cbp[below] >> ((b - 2) * 4), mvg[i[b]], mvg[i[b] + m.b8])
+            ((m.is_intra[below] >> (b - 2)) & 1 != 0, m.cbp[below] >> ((b - 2) * 4), mvg[i[b]], mvg[i[b] + m.b8], i[b] + m.b8)
         } else {
-            ((m.is_intra[below] >> b) & 1 != 0, m.cbp[below] >> (b * 4), m.luma_mv[pos], m.luma_mv[below])
+            ((m.is_intra[below] >> b) & 1 != 0, m.cbp[below] >> (b * 4), m.luma_mv[pos], m.luma_mv[below], i[b] + m.mb_stride)
         };
-        if top_intra || bot_intra || mv_top != mv_bot {
+        // in a field picture, blocks predicted from fields of different parities differ too
+        let parity_differs = field && m.mv_f[0][i[b]] != m.mv_f[0][other];
+        if top_intra || bot_intra || mv_top != mv_bot || parity_differs {
             v_loop_filter(buf, dst + 8 * lin, lin, 8, pq);
         } else {
             let sel = (top_cbp | (bot_cbp >> 2)) & 3;
@@ -248,7 +251,8 @@ fn p_v_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, 
 /// The edges across the vertical boundaries of block `b` of macroblock (`r`, `c`)
 /// (`vc1_p_h_loop_filter`): the edge at the right of the block (the next macroblock's left edge
 /// for the right blocks, not filtered at the last column), then the 4x4 transform edges.
-fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) {
+#[allow(clippy::too_many_arguments)]
+fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32, field: bool) {
     let pos = m.mb_pos(c as isize, r as isize);
     let right = m.mb_pos(c as isize + 1, r as isize);
     let (plane, dst, lin) = block_pos(m, r, c, b);
@@ -272,7 +276,8 @@ fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) 
         } else {
             ((m.is_intra[pos] >> (b + 1)) & 1 != 0, m.cbp[pos] >> ((b + 1) * 4), mvg[i[b]], mvg[i[b] + 1])
         };
-        if left_intra || right_intra || mv_left != mv_right {
+        let parity_differs = field && m.mv_f[0][i[b]] != m.mv_f[0][i[b] + 1];
+        if left_intra || right_intra || mv_left != mv_right || parity_differs {
             h_loop_filter(buf, dst + 8, lin, 8, pq);
         } else {
             let sel = (left_cbp | (right_cbp >> 1)) & 5;
@@ -302,18 +307,19 @@ fn p_h_block(cur: &mut Picture, m: &Mbs, r: usize, c: usize, b: usize, pq: i32) 
 /// the first row of each slice).
 pub(super) fn p_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1, slice_top: &[bool]) {
     let pq = v.pq as i32;
+    let field = v.fcm == super::field::FCM_FIELD;
     for r in 0..m.mb_h {
         let slice_bottom = r + 1 >= m.mb_h || slice_top.get(r + 1).copied().unwrap_or(false);
         for c in 0..m.mb_w {
             for b in 0..6 {
-                p_v_block(cur, m, r, c, b, pq, slice_bottom);
+                p_v_block(cur, m, r, c, b, pq, slice_bottom, field);
             }
         }
     }
     for r in 0..m.mb_h {
         for c in 0..m.mb_w {
             for b in 0..6 {
-                p_h_block(cur, m, r, c, b, pq);
+                p_h_block(cur, m, r, c, b, pq, field);
             }
         }
     }

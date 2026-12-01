@@ -67,8 +67,13 @@ fn vlcs() -> &'static Vlcs {
     })
 }
 
+/// The transform type VLC of the inter macroblocks, by `tt_index` (`ff_vc1_ttmb_vlc`).
+pub(super) fn ttmb_vlc(tt_index: usize) -> &'static Vlc {
+    &vlcs().ttmb[tt_index]
+}
+
 /// A VLC symbol read; an invalid code is an error (the stream is damaged).
-fn sym(br: &mut Bits, vlc: &Vlc) -> Result<usize> {
+pub(super) fn sym(br: &mut Bits, vlc: &Vlc) -> Result<usize> {
     vlc.read(br).ok_or_else(|| Error::invalid_input("VC-1: invalid VLC code"))
 }
 
@@ -624,7 +629,7 @@ fn get_mvdata(ctx: &mut Ctx) -> Result<(i32, i32, bool, bool)> {
 
 /// The macroblock quantiser of a macroblock whose DQUANT applies (`GET_MQUANT`): updates `mquant`
 /// from the stream and the edges of the picture.
-fn get_mquant(ctx: &mut Ctx, mquant: &mut i32) {
+pub(super) fn get_mquant(ctx: &mut Ctx, mquant: &mut i32) {
     if !ctx.v.dquantfrm {
         return;
     }
@@ -663,7 +668,7 @@ fn get_mquant(ctx: &mut Ctx, mquant: &mut i32) {
 
 /// The codingsets of the intra and inter blocks of a P picture (`vc1_decode_p_blocks`), from the
 /// chroma AC table index.
-fn p_codingsets(v: &mut Vc1) -> Result<()> {
+pub(super) fn p_codingsets(v: &mut Vc1) -> Result<()> {
     v.codingset = match v.c_ac_table_index {
         0 => {
             if v.pqindex <= 8 {
@@ -806,7 +811,15 @@ fn decode_p_intra_block(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usi
     };
 
     if coded {
-        let zz = ctx.v.zz_8x8[0];
+        // the scan: progressive, or the interlaced one of field and frame pictures (an interlaced
+        // frame's predicted block keeps the scan of its prediction direction)
+        let zz: [u8; 64] = if ctx.v.fcm == 0 {
+            ctx.v.zz_8x8[0]
+        } else if use_pred && ctx.v.fcm == super::field::FCM_FRAME {
+            ctx.v.zz_8x8[if dir_left { 3 } else { 2 }]
+        } else {
+            ctx.v.zzi_8x8
+        };
         let mut last = false;
         let mut i: usize = 1;
         while !last {
@@ -941,7 +954,12 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
     }
     let cs = v.codingset2;
     // the 8x4 and 4x8 scans of the Advanced profile differ from the WMV2 ones (FFmpeg zz_8x4/zz_4x8)
-    let (scan8x4, scan4x8): (&[u8], &[u8]) = if v.profile == PROFILE_ADVANCED {
+    // and the pictures of an interlaced sequence coded as fields or interlaced frames use the
+    // interlaced scans
+    let interlaced = v.fcm != 0;
+    let (scan8x4, scan4x8): (&[u8], &[u8]) = if interlaced {
+        (&ADV_INTERLACED_8X4_ZZ, &ADV_INTERLACED_4X8_ZZ)
+    } else if v.profile == PROFILE_ADVANCED {
         (&ADV_PROGRESSIVE_8X4_ZZ, &ADV_PROGRESSIVE_4X8_ZZ)
     } else {
         (&WMV2_SCANTABLE_A, &WMV2_SCANTABLE_B)
@@ -953,7 +971,8 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
         }
         block[idx] = x as i16;
     };
-    let zz8 = v.zz_8x8[0];
+    let zz8 = if interlaced { v.zzi_8x8 } else { v.zz_8x8[0] };
+    let scan4x4: &[u8; 16] = if interlaced { &ADV_INTERLACED_4X4_ZZ } else { &VC1_SIMPLE_PROGRESSIVE_4X4_ZZ };
     let pat: i32;
     match ttblk {
         TT_8X8 => {
@@ -990,7 +1009,7 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
                     if i > 15 {
                         break;
                     }
-                    let idx = VC1_SIMPLE_PROGRESSIVE_4X4_ZZ[i] as usize;
+                    let idx = scan4x4[i] as usize;
                     i += 1;
                     set(&mut block, idx + off, value);
                 }
@@ -1066,7 +1085,7 @@ fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride
 /// The residual of one macroblock's blocks (the loop over the six blocks of `vc1_decode_p_mb`):
 /// the intra blocks are kept for the put, the coded inter blocks are added to the prediction.
 /// Returns the coded block pattern, the transform types and the intra blocks' mask.
-fn p_residual(ctx: &mut Ctx, mb_idx: usize, idx: &[usize; 6], intra: &[bool; 6], coded: &[bool; 6], mquant: i32, mut ttmb: i32) -> Result<(u32, u32, u8)> {
+pub(super) fn p_residual(ctx: &mut Ctx, mb_idx: usize, idx: &[usize; 6], intra: &[bool; 6], coded: &[bool; 6], mquant: i32, mut ttmb: i32) -> Result<(u32, u32, u8)> {
     let (mb_x, mb_y) = (ctx.mb_x, ctx.mb_y);
     let (ys, cs) = (ctx.m.mb_w * 16, ctx.m.mb_w * 8);
     let mut first_block = true;

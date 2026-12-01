@@ -286,13 +286,99 @@ fn header_only_and_end_of_sequence_packets_decode_the_same() {
     assert!(got == want, "the frames differ");
 }
 
+/// Whether a packet's frame is a B or BI picture, from the bits after its FRAME start code: for a
+/// field-coded frame the FPTYPE (bit 2 of the three set for B fields); for a progressive or frame
+/// picture the PTYPE, unary (a run of one bits: 1 B, 3 BI). `None` when the packet has no frame.
+fn is_b_packet(data: &[u8]) -> Option<bool> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0x0D])? + 4;
+    let mut pos = 0usize;
+    let mut bit = || {
+        let byte = *data.get(at + pos / 8)?;
+        let b = (byte >> (7 - pos % 8)) & 1;
+        pos += 1;
+        Some(b as u32)
+    };
+    // FCM: 0 progressive, 1 frame, 2 field (the bits 0, 10 and 11)
+    let fcm = if bit()? == 0 { 0 } else { bit()? + 1 };
+    if fcm == 2 {
+        let fptype = (bit()? << 2) | (bit()? << 1) | bit()?;
+        return Some(fptype & 4 != 0);
+    }
+    let mut ones = 0;
+    while ones < 4 && bit()? == 1 {
+        ones += 1;
+    }
+    Some(ones == 1 || ones == 3)
+}
+
+/// The anchor frames (I and P) of SA10143, the sample of frames coded as two field pictures: every
+/// frame's B fields are left out, as FFmpeg's `-skip_frame noref` leaves them, and the 16 anchor
+/// frames must match FFmpeg's Adler-32s, in order. The presentation times are not compared.
+#[test]
+fn sa10143_anchor_frames_match_ffmpeg() {
+    let Some(file) = sample("SA10143.vc1") else { return };
+    let refs = references("vc1_sa10143_anchors");
+    let mut demux = ironav_formats::open_demuxer(&file).expect("open");
+    let stream = demux.streams().iter().find(|s| s.codec.media_type() == ironav_core::MediaType::Video).cloned().expect("a video stream");
+    let index = stream.index;
+    let mut dec = ironav_codec::new_decoder_for(&stream).expect("decoder");
+    let mut got: Vec<Reference> = Vec::new();
+    let mut skipped = 0usize;
+    let mut error: Option<String> = None;
+    let take = |frames: Vec<Frame>, got: &mut Vec<Reference>| {
+        for f in frames {
+            if let Frame::Video(v) = f {
+                let data = v.planes.concat();
+                got.push(Reference { pts: v.pts, size: data.len(), adler: adler32(&data) });
+            }
+        }
+    };
+    while let Some(p) = demux.read_packet().expect("packet") {
+        if p.stream != index {
+            continue;
+        }
+        if is_b_packet(&p.data) == Some(true) {
+            skipped += 1;
+            continue;
+        }
+        match dec.decode(&p) {
+            Ok(frames) => take(frames, &mut got),
+            Err(e) => {
+                error = Some(format!("decode: {e}"));
+                break;
+            }
+        }
+    }
+    if error.is_none() {
+        match dec.flush() {
+            Ok(frames) => take(frames, &mut got),
+            Err(e) => error = Some(format!("flush: {e}")),
+        }
+    }
+    let matching = got.iter().zip(&refs).take_while(|(g, r)| g.size == r.size && g.adler == r.adler).count();
+    let mut report = format!("SA10143: {matching} of {} anchor frames match bit-exactly; decoded {} anchor frames; {skipped} B packets skipped", refs.len(), got.len());
+    if let Some(i) = got.iter().zip(&refs).position(|(g, r)| !(g.size == r.size && g.adler == r.adler)) {
+        report.push_str(&format!("; first mismatch at frame {i}: got {:?}, want {:?}", got[i], refs[i]));
+    } else if got.len() < refs.len() {
+        report.push_str(&format!("; missing frame {}: want {:?}", got.len(), refs[got.len()]));
+    }
+    if let Some(e) = &error {
+        report.push_str(&format!("; stopped with {e}"));
+    }
+    eprintln!("{report}");
+    assert_eq!(refs.len(), 16, "the reference has 16 anchor frames");
+    assert!(matching == refs.len() && got.len() == refs.len(), "{report}");
+}
+
 #[test]
 fn interlaced_samples_are_refused() {
     for name in ["SA10143.vc1", "ilaced_twomv.vc1"] {
         let Some(file) = sample(name) else { continue };
         let (frames, error) = decode_all(&file);
         let error = error.unwrap_or_else(|| panic!("{name}: decoded {} frames without an error", frames.len()));
-        assert!(error.contains("interlaced"), "{name}: {error}");
+        // SA10143 decodes its anchor frames, then refuses its first B field pair
+        let want = if name == "SA10143.vc1" { "B field" } else { "interlaced" };
+        assert!(error.contains(want), "{name}: {error}");
     }
 }
 

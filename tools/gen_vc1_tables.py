@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the VC-1 (WMV3 Simple and Main profile) decoder tables from FFmpeg's libavcodec sources.
+"""Generate the VC-1 (WMV3 Simple and Main, and Advanced profile) decoder tables from FFmpeg's libavcodec sources.
 
 Sources (LGPL-2.1 or later): `vc1_vlc_data.h`, `vc1acdata.h`, `vc1data.c`, `msmpeg4_vc1_data.c`
 and `wmv2data.c` from FFmpeg's libavcodec. Run with the path of that directory; the output has
@@ -7,8 +7,8 @@ CRLF line ends:
 
     python tools/gen_vc1_tables.py /path/to/ffmpeg/libavcodec > crates/ironav-codec/src/vc1/tables.rs
 
-Only the tables the progressive Simple and Main profile path uses are emitted: the interlaced
-(field and frame) code tables are left out.
+The tables of the progressive pictures and of interlaced field pictures are emitted; the code
+tables of interlaced frame pictures are left out.
 """
 
 import re
@@ -178,6 +178,26 @@ def main():
     emit(out, "vc1_mv_pmode_table", "u8", data, [2, 5], c="ff_vc1_mv_pmode_table")
     emit(out, "vc1_mv_pmode_table2", "u8", data, [2, 4], c="ff_vc1_mv_pmode_table2")
     emit(out, "vc1_simple_progressive_4x4_zz", "u8", data, [16], c="ff_vc1_simple_progressive_4x4_zz")
+    emit(out, "adv_progressive_8x4_zz", "u8", data, [32], c="ff_vc1_adv_progressive_8x4_zz")
+    emit(out, "adv_progressive_4x8_zz", "u8", data, [32], c="ff_vc1_adv_progressive_4x8_zz")
+    emit(out, "adv_interlaced_8x8_zz", "u8", data, [64], c="ff_vc1_adv_interlaced_8x8_zz")
+    emit(out, "adv_interlaced_8x4_zz", "u8", data, [32], c="ff_vc1_adv_interlaced_8x4_zz")
+    emit(out, "adv_interlaced_4x8_zz", "u8", data, [32], c="ff_vc1_adv_interlaced_4x8_zz")
+    emit(out, "adv_interlaced_4x4_zz", "u8", data, [16], c="ff_vc1_adv_interlaced_4x4_zz")
+
+    # The interlaced field tables: the macroblock modes, the motion vector data (one and two
+    # reference fields), the coded block pattern of P fields and the field motion vector scales
+    emit(out, "vc1_if_mmv_mbmode_codes", "u8", vlc, [8, 8])
+    emit(out, "vc1_if_mmv_mbmode_bits", "u8", vlc, [8, 8])
+    emit(out, "vc1_if_1mv_mbmode_codes", "u8", vlc, [8, 6])
+    emit(out, "vc1_if_1mv_mbmode_bits", "u8", vlc, [8, 6])
+    emit(out, "vc1_1ref_mvdata_codes", "u32", vlc, [4, 72])
+    emit(out, "vc1_1ref_mvdata_bits", "u8", vlc, [4, 72])
+    emit(out, "vc1_2ref_mvdata_codes", "u32", vlc, [8, 126])
+    emit(out, "vc1_2ref_mvdata_bits", "u8", vlc, [8, 126])
+    emit(out, "vc1_icbpcy_p_codes", "u16", vlc, [8, 63])
+    emit(out, "vc1_icbpcy_p_bits", "u8", vlc, [8, 63])
+    emit(out, "vc1_field_mvpred_scales", "u16", data, [2, 7, 4], c="ff_vc1_field_mvpred_scales")
 
     # The B-frame fraction LUT with the base of 256 (the branch of vc1data.c that is compiled
     # with B_FRACTION_DEN 256): the second definition in the file

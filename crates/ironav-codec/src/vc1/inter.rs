@@ -22,7 +22,7 @@ pub(super) fn median3(a: i32, b: i32, c: i32) -> i32 {
 }
 
 /// The median of four values as FFmpeg's `median4` computes it (its integer halves truncate).
-fn median4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+pub(super) fn median4(a: i32, b: i32, c: i32, d: i32) -> i32 {
     if a < b {
         if c < d {
             (b.min(d) + a.max(c)) / 2
@@ -349,7 +349,7 @@ fn chroma_edges(v: &Vc1, mb_w: usize, mb_h: usize) -> (usize, usize) {
 
 /// The source position of a luma block at (`bx`, `by`) displaced by the vector (`mx`, `my`), clamped
 /// as FFmpeg's `ff_vc1_mc_*` clamp it: the Advanced profile may read up to the coded size.
-fn luma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
+pub(super) fn luma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
     let (x, y) = (bx + (mx >> 2), by + (my >> 2));
     let (x, y) = if v.profile == PROFILE_ADVANCED {
         (x.clamp(-17, v.coded_width as i32), y.clamp(-18, v.coded_height as i32 + 1))
@@ -361,7 +361,7 @@ fn luma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my:
 
 /// The source position of a chroma block at (`bx`, `by`) displaced by the chroma vector (`mx`, `my`),
 /// clamped as FFmpeg's `ff_vc1_mc_*` clamp it.
-fn chroma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
+pub(super) fn chroma_origin(v: &Vc1, mb_w: usize, mb_h: usize, bx: i32, by: i32, mx: i32, my: i32) -> (isize, isize) {
     let (x, y) = (bx + (mx >> 2), by + (my >> 2));
     let (x, y) = if v.profile == PROFILE_ADVANCED {
         let (cw, ch) = chroma_edges(v, mb_w, mb_h);

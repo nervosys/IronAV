@@ -298,7 +298,7 @@ fn norm6_vlc() -> crate::mpeg4::bits::Vlc {
 }
 
 /// The DQUANT fields of a picture (`vop_dquant_decoding`).
-fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
+pub(super) fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
     if v.dquant != 2 {
         v.dquantfrm = br.bit();
         if !v.dquantfrm {
@@ -323,7 +323,7 @@ fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
 
 /// Builds the intensity compensation look-up tables for a scale and shift (`INIT_LUT`): the luma
 /// table `luty` and the chroma table `lutuv`, each chained on its current contents when `chain`.
-fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8; 256], chain: bool) {
+pub(super) fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8; 256], chain: bool) {
     let (scale, shift): (i64, i64);
     if lumscale == 0 {
         scale = -64;
@@ -345,7 +345,7 @@ fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8;
 }
 
 /// Rotates the intensity compensation tables for the picture about to be decoded (`rotate_luts`).
-fn rotate_luts(v: &mut Vc1) {
+pub(super) fn rotate_luts(v: &mut Vc1) {
     if v.pict == Pict::B || v.pict == Pict::BI {
         v.curr_slot = 2;
     } else {
@@ -649,8 +649,13 @@ pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     v.field_mode = false;
     v.p_frame_skipped = false;
     v.rangeredfrm = false;
-    if v.interlace && decode012(br) != 0 {
-        return Err(unsupported("interlaced frames and fields are not supported by this decoder"));
+    v.second_field = false;
+    v.fcm = if v.interlace { decode012(br) as u8 } else { 0 };
+    if v.fcm == super::field::FCM_FRAME {
+        return Err(unsupported("interlaced frames are not supported by this decoder"));
+    }
+    if v.fcm == super::field::FCM_FIELD {
+        return super::field::parse_field_header(v, br, false);
     }
     // the picture type: P 0, B 10, I 110, BI 1110, a skipped P picture 1111
     v.pict = match get_unary(br, false, 4) {
