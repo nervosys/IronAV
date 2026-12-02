@@ -361,7 +361,7 @@ pub(super) fn decode_i_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
             // the overlap smoothing and the range reduction of this macroblock (the order of
             // vc1_decode_i_blocks: overlap first, then the scaling of the range reduced blocks)
             if ctx.v.overlap && ctx.v.pq >= 9 {
-                i_overlap_filter(ctx.m, ctx.mb_x, ctx.mb_y, mb_idx, true, None);
+                i_overlap_filter(ctx.m, ctx.mb_x, ctx.mb_y, mb_idx, true, None, None);
                 if ctx.v.rangeredfrm {
                     for slot in 0..6 {
                         for j in 0..64 {
@@ -414,12 +414,17 @@ fn decode_i_block_adv(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usize
     // the AC prediction is used when a neighbour exists; the scan follows the prediction direction
     let use_pred = ctx.v.ac_pred && (a_avail || c_avail);
     let zz = &ctx.v.zz_8x8;
+    let is_intfr = ctx.v.fcm == super::field::FCM_FRAME;
     let scan = if ctx.v.ac_pred {
-        if dir_left {
+        if !use_pred && is_intfr {
+            ctx.v.zzi_8x8
+        } else if dir_left {
             zz[3]
         } else {
             zz[2]
         }
+    } else if is_intfr {
+        ctx.v.zzi_8x8
     } else {
         zz[1]
     };
@@ -532,6 +537,9 @@ fn clear_coded_row_above(m: &mut Mbs, start_row: usize) {
 fn decode_i_mb_adv(ctx: &mut Ctx, mb_idx: usize) -> Result<()> {
     let (x, y) = (ctx.mb_x, ctx.mb_y);
     let pos = ctx.m.mb_pos(x as isize, y as isize);
+    if ctx.v.fieldtx_is_raw {
+        ctx.v.fieldtx_plane[mb_idx] = ctx.br.bit() as u8;
+    }
     let mut cbp = sym(ctx.br, &vlcs().mb_i)? as u32;
     ctx.v.ac_pred = if ctx.v.acpred_is_raw { ctx.br.bit() } else { ctx.v.acpred_plane[mb_idx] != 0 };
     if ctx.v.condover == CONDOVER_SELECT && ctx.v.overflg_is_raw {
@@ -561,7 +569,8 @@ fn decode_i_mb_adv(ctx: &mut Ctx, mb_idx: usize) -> Result<()> {
     if ctx.v.overlap && (ctx.v.pq >= 9 || ctx.v.condover != CONDOVER_NONE) {
         let pq9 = ctx.v.pq >= 9;
         let all = ctx.v.condover == CONDOVER_ALL;
-        i_overlap_filter(ctx.m, x, y, mb_idx, pq9, Some((all, &ctx.v.over_flags_plane)));
+        let fieldtx = if ctx.v.fcm == super::field::FCM_FRAME { Some(ctx.v.fieldtx_plane.as_slice()) } else { None };
+        i_overlap_filter(ctx.m, x, y, mb_idx, pq9, Some((all, &ctx.v.over_flags_plane)), fieldtx);
     }
     Ok(())
 }
@@ -744,7 +753,7 @@ fn pred_dc_p(ctx: &Ctx, n: usize, idx: usize, a_avail: bool, c_avail: bool) -> (
 /// One intra block of an inter picture (`vc1_decode_intra_block`): its DC and AC prediction with
 /// the quantiser of the macroblock, into `block` (the transform is applied by the caller).
 #[allow(clippy::too_many_arguments)]
-fn decode_p_intra_block(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usize, coded: bool, mquant: i32, codingset: usize, a_avail: bool, c_avail: bool) -> Result<()> {
+pub(super) fn decode_p_intra_block(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usize, coded: bool, mquant: i32, codingset: usize, a_avail: bool, c_avail: bool) -> Result<()> {
     let quant = mquant.abs().min(31);
     let pquantizer = ctx.v.pquantizer;
     let halfpq = ctx.v.halfpq as i32;
@@ -907,7 +916,7 @@ fn decode_p_intra_block(ctx: &mut Ctx, block: &mut [i16; 64], n: usize, idx: usi
 /// One coded inter block (`vc1_decode_p_block`): its coefficients are added to the prediction at
 /// `dst`. Returns the coded subblock pattern and the transform type of the block.
 #[allow(clippy::too_many_arguments)]
-fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride: usize, mquant: i32, ttmb: i32, first_block: bool) -> Result<(u32, u32)> {
+pub(super) fn decode_p_block(v: &mut Vc1, br: &mut Bits, dst: &mut [u8], pos: usize, stride: usize, mquant: i32, ttmb: i32, first_block: bool) -> Result<(u32, u32)> {
     const TT_8X8: i32 = 0;
     const TT_8X4_BOTTOM: i32 = 1;
     const TT_8X4_TOP: i32 = 2;
@@ -1308,7 +1317,7 @@ pub(super) fn decode_p_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
             let mb_idx = mb_y * ctx.m.mb_w + mb_x;
             decode_p_mb(ctx, mb_idx, &rf)?;
             if ctx.v.overlap && ctx.v.pq >= 9 {
-                super::loopfilter::p_overlap_filter(ctx.m, mb_x, mb_y);
+                super::loopfilter::p_overlap_filter(ctx.m, mb_x, mb_y, None);
             }
             if ctx.br.overrun() {
                 return Err(Error::invalid_input("VC-1: the P picture runs past its data"));
@@ -1486,27 +1495,35 @@ pub(super) fn decode_b_blocks(ctx: &mut Ctx, rows: Range<usize>) -> Result<()> {
 }
 
 /// Puts every intra block of the picture into its place (`vc1_put_blocks_clamped`, whole picture):
-/// the blocks flagged intra in the macroblock's mask, the others keep their prediction.
-pub(super) fn put_intra_blocks(cur: &mut Picture, m: &mut Mbs, put_signed: bool) {
+/// the blocks flagged intra in the macroblock's mask, the others keep their prediction. When
+/// `fieldtx` is given (interlaced frame pictures), macroblocks with `fieldtx[mb] != 0` place their
+/// luma blocks in field order (stride `2 * ys`).
+pub(super) fn put_intra_blocks(cur: &mut Picture, m: &mut Mbs, put_signed: bool, fieldtx: Option<&[u8]>) {
     let ys = m.mb_w * 16;
     let cs = m.mb_w * 8;
     for mb_y in 0..m.mb_h {
         for mb_x in 0..m.mb_w {
-            let blocks = &m.blocks[mb_y * m.mb_w + mb_x];
+            let mb_idx = mb_y * m.mb_w + mb_x;
+            let blocks = &m.blocks[mb_idx];
             let mask = m.is_intra[m.mb_pos(mb_x as isize, mb_y as isize)];
+            let ftx = fieldtx.is_some_and(|f| f[mb_idx] != 0);
             for k in 0..6 {
                 if (mask >> k) & 1 == 0 {
                     continue;
                 }
                 let (plane, stride, px, py) = if k < 4 {
-                    (&mut cur.y, ys, mb_x * 16 + (k & 1) * 8, mb_y * 16 + (k & 2) * 4)
+                    if ftx {
+                        (&mut cur.y, ys * 2, mb_x * 16 + (k & 1) * 8, mb_y * 16 + ((k & 2) >> 1))
+                    } else {
+                        (&mut cur.y, ys, mb_x * 16 + (k & 1) * 8, mb_y * 16 + (k & 2) * 4)
+                    }
                 } else if k == 4 {
                     (&mut cur.u, cs, mb_x * 8, mb_y * 8)
                 } else {
                     (&mut cur.v, cs, mb_x * 8, mb_y * 8)
                 };
                 let block = &blocks[BLOCK_MAP[k]];
-                let pos = py * stride + px;
+                let pos = if k < 4 && ftx { py * ys + px } else { py * stride + px };
                 if put_signed {
                     put_signed_pixels_clamped(block, plane, pos, stride);
                 } else {

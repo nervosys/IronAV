@@ -13,7 +13,7 @@
 //! refers to the other field of its own frame, or to a field of an anchor frame, reads it as a
 //! picture of the field's rows, which is what FFmpeg's field-stride addressing reads.
 //!
-//! Not supported here: interlaced frames (refused by the caller).
+//! Interlaced frame pictures (FCM FRAME) live in `intfr`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -445,9 +445,9 @@ fn field_luts(v: &Vc1, slot: usize, ref_type: u8) -> (Option<[u8; 256]>, Option<
     }
 }
 
-/// Reads one motion vector data element of a field block (`get_mvdata_interlaced`): the differential
-/// and, with two reference fields, the predictor selection bit.
-fn get_mvdata_interlaced(v: &Vc1, br: &mut Bits) -> Result<(i32, i32, bool)> {
+/// Reads one motion vector data element of an interlaced block (`get_mvdata_interlaced`): the
+/// differential and, with two reference fields, the predictor selection bit.
+pub(super) fn get_mvdata_interlaced(v: &Vc1, br: &mut Bits) -> Result<(i32, i32, bool)> {
     const OFFSET_TABLE: [[i32; 9]; 2] = [[0, 1, 2, 4, 8, 16, 32, 64, 128], [0, 1, 3, 7, 15, 31, 63, 127, 255]];
     let numref = v.numref as usize;
     let (vlc, esc) = if numref != 0 { (&fvlcs().mv2[v.imvtab], 125) } else { (&fvlcs().mv1[v.imvtab], 71) };
@@ -852,15 +852,15 @@ fn fast_uv_interp(t: i32) -> i32 {
     t + if t < 0 { -(t & 1) } else { t & 1 }
 }
 
-/// The luma edge sizes of a field plane (`h_edge_pos`, `v_edge_pos >> 1`): the coded width and the
-/// field's height.
+/// The luma edge sizes of a field plane (`h_edge_pos`, `v_edge_pos >> 1`): the coded width and half
+/// the coded height (clamped to the field buffer height).
 fn field_edges(v: &Vc1, mb_h: usize) -> (usize, usize) {
-    (v.coded_width as usize, mb_h * 16)
+    (v.coded_width as usize, (v.coded_height as usize >> 1).min(mb_h * 16).max(1))
 }
 
-/// The chroma edge sizes of a field plane.
+/// The chroma edge sizes of a field plane (`h_edge_pos >> 1`, `v_edge_pos >> 2`).
 fn field_chroma_edges(v: &Vc1, mb_h: usize) -> (usize, usize) {
-    (v.coded_width as usize >> 1, mb_h * 8)
+    ((v.coded_width as usize >> 1).max(1), (v.coded_height as usize >> 2).min(mb_h * 8).max(1))
 }
 
 /// The motion compensation of a one-vector field macroblock (`ff_vc1_mc_1mv`, field pictures), or with
@@ -1160,7 +1160,7 @@ fn decode_inter_field_blocks(ctx: &mut Ctx, rows: std::ops::Range<usize>, fref: 
             let mb_idx = mb_y * ctx.m.mb_w + mb_x;
             decode_inter_field_mb(ctx, mb_idx, fref)?;
             if ctx.v.overlap && ctx.v.pq >= 9 && ctx.v.pict == Pict::P {
-                loopfilter::p_overlap_filter(ctx.m, mb_x, mb_y);
+                loopfilter::p_overlap_filter(ctx.m, mb_x, mb_y, None);
             }
             if ctx.br.overrun() {
                 return Err(bad("the field runs past its data"));
@@ -1195,7 +1195,7 @@ pub(super) fn decode_field(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, m: &mu
         Pict::I | Pict::BI => v.profile == PROFILE_ADVANCED || (v.overlap && v.pq >= 9),
         _ => true,
     };
-    block::put_intra_blocks(cur, m, put_signed);
+    block::put_intra_blocks(cur, m, put_signed, None);
     if v.loop_filter {
         let mut slice_top = vec![false; mb_h];
         slice_top[0] = true;

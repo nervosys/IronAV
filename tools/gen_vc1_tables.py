@@ -7,8 +7,8 @@ CRLF line ends:
 
     python tools/gen_vc1_tables.py /path/to/ffmpeg/libavcodec > crates/ironav-codec/src/vc1/tables.rs
 
-The tables of the progressive pictures and of interlaced field pictures are emitted; the code
-tables of interlaced frame pictures are left out.
+The tables of the progressive pictures, interlaced field pictures and interlaced frame pictures
+are emitted.
 """
 
 import re
@@ -21,6 +21,8 @@ NAMES = {
     "TT_4X8_RIGHT": 4, "TT_4X8_LEFT": 5, "TT_4X8": 6, "TT_4X4": 7,
     "MV_PMODE_1MV_HPEL_BILIN": 0, "MV_PMODE_1MV": 1, "MV_PMODE_1MV_HPEL": 2,
     "MV_PMODE_MIXED_MV": 3, "MV_PMODE_INTENSITY_COMP": 4,
+    "MV_PMODE_INTFR_1MV": 0, "MV_PMODE_INTFR_2MV_FIELD": 1, "MV_PMODE_INTFR_2MV": 2,
+    "MV_PMODE_INTFR_4MV_FIELD": 3, "MV_PMODE_INTFR_4MV": 4, "MV_PMODE_INTFR_INTRA": 5,
 }
 
 
@@ -199,6 +201,15 @@ def main():
     emit(out, "vc1_icbpcy_p_bits", "u8", vlc, [8, 63])
     emit(out, "vc1_field_mvpred_scales", "u16", data, [2, 7, 4], c="ff_vc1_field_mvpred_scales")
     emit(out, "vc1_b_field_mvpred_scales", "u16", data, [7, 4], c="ff_vc1_b_field_mvpred_scales")
+
+    # The interlaced frame tables: 2-MV block pattern, 4-MV and non-4-MV macroblock modes
+    emit(out, "vc1_2mv_block_pattern_codes", "u8", vlc, [4, 4])
+    emit(out, "vc1_2mv_block_pattern_bits", "u8", vlc, [4, 4])
+    emit(out, "vc1_intfr_4mv_mbmode_codes", "u16", vlc, [4, 15])
+    emit(out, "vc1_intfr_4mv_mbmode_bits", "u8", vlc, [4, 15])
+    emit(out, "vc1_intfr_non4mv_mbmode_codes", "u8", vlc, [4, 9])
+    emit(out, "vc1_intfr_non4mv_mbmode_bits", "u8", vlc, [4, 9])
+    emit(out, "vc1_mbmode_intfrp", "u8", data, [2, 15, 4], c="ff_vc1_mbmode_intfrp")
 
     # The B-frame fraction LUT with the base of 256 (the branch of vc1data.c that is compiled
     # with B_FRACTION_DEN 256): the second definition in the file

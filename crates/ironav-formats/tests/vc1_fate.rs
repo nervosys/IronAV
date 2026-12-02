@@ -336,13 +336,11 @@ fn is_b_packet(data: &[u8]) -> Option<bool> {
     Some(ones == 1 || ones == 3)
 }
 
-/// The anchor frames (I and P) of SA10143, the sample of frames coded as two field pictures: every
-/// frame's B fields are left out, as FFmpeg's `-skip_frame noref` leaves them, and the 16 anchor
-/// frames must match FFmpeg's Adler-32s, in order. The presentation times are not compared.
-#[test]
-fn sa10143_anchor_frames_match_ffmpeg() {
-    let Some(file) = sample("SA10143.vc1") else { return };
-    let refs = references("vc1_sa10143_anchors");
+/// The anchor frames (I and P) of an interlaced sample: B packets are skipped, as FFmpeg's
+/// `-skip_frame noref` skips them, and every decoded anchor frame must match FFmpeg's Adler-32s.
+fn check_anchors(sample_name: &str, reference_name: &str, expected_count: usize) {
+    let Some(file) = sample(sample_name) else { return };
+    let refs = references(reference_name);
     let mut demux = ironav_formats::open_demuxer(&file).expect("open");
     let stream = demux.streams().iter().find(|s| s.codec.media_type() == ironav_core::MediaType::Video).cloned().expect("a video stream");
     let index = stream.index;
@@ -381,7 +379,7 @@ fn sa10143_anchor_frames_match_ffmpeg() {
         }
     }
     let matching = got.iter().zip(&refs).take_while(|(g, r)| g.size == r.size && g.adler == r.adler).count();
-    let mut report = format!("SA10143: {matching} of {} anchor frames match bit-exactly; decoded {} anchor frames; {skipped} B packets skipped", refs.len(), got.len());
+    let mut report = format!("{sample_name}: {matching} of {} anchor frames match bit-exactly; decoded {} anchor frames; {skipped} B packets skipped", refs.len(), got.len());
     if let Some(i) = got.iter().zip(&refs).position(|(g, r)| !(g.size == r.size && g.adler == r.adler)) {
         report.push_str(&format!("; first mismatch at frame {i}: got {:?}, want {:?}", got[i], refs[i]));
     } else if got.len() < refs.len() {
@@ -391,17 +389,33 @@ fn sa10143_anchor_frames_match_ffmpeg() {
         report.push_str(&format!("; stopped with {e}"));
     }
     eprintln!("{report}");
-    assert_eq!(refs.len(), 16, "the reference has 16 anchor frames");
+    assert_eq!(refs.len(), expected_count, "the reference has {expected_count} anchor frames");
     assert!(matching == refs.len() && got.len() == refs.len(), "{report}");
 }
 
+/// The anchor frames (I and P) of SA10143, the sample of frames coded as two field pictures: every
+/// frame's B fields are left out, as FFmpeg's `-skip_frame noref` leaves them, and the 16 anchor
+/// frames must match FFmpeg's Adler-32s, in order. The presentation times are not compared.
 #[test]
-fn interlaced_frame_pictures_are_refused() {
-    // ilaced_twomv starts with an interlaced frame picture (FCM 1).
-    let Some(file) = sample("ilaced_twomv.vc1") else { return };
-    let (frames, error) = decode_all(&file);
-    let error = error.unwrap_or_else(|| panic!("ilaced_twomv: decoded {} frames without an error", frames.len()));
-    assert!(error.contains("interlaced frames"), "ilaced_twomv: {error}");
+fn sa10143_anchor_frames_match_ffmpeg() {
+    check_anchors("SA10143.vc1", "vc1_sa10143_anchors", 16);
+}
+
+/// Interlaced frame pictures mixed with field pictures: I, P and B interlaced frames (FCM FRAME)
+/// and P/P, B/B field pairs (FCM FIELD) at 1920x1080. All 13 frames match FATE's reference
+/// bit-exactly, with its presentation times and top-field-first metadata.
+#[test]
+fn ilaced_twomv_frames_match_fate() {
+    let Some(c) = compare_sample("ilaced_twomv.vc1", "vc1_ilaced_twomv") else { return };
+    c.assert_full();
+    assert_eq!(c.field_orders, vec![FieldOrder::TopFirst; 13]);
+}
+
+/// The anchor frames (I and P, mixing FCM FRAME and FCM FIELD) of `ilaced_twomv.vc1` match
+/// FFmpeg's `-skip_frame noref` reference bit-exactly.
+#[test]
+fn ilaced_twomv_anchor_frames_match_ffmpeg() {
+    check_anchors("ilaced_twomv.vc1", "vc1_ilaced_twomv_anchors", 5);
 }
 
 /// A truncated or damaged file is read and decoded without a panic: the decode stops or continues
@@ -410,7 +424,7 @@ fn interlaced_frame_pictures_are_refused() {
 fn truncated_and_damaged_samples_do_not_panic() {
     let dir = std::env::temp_dir().join(format!("ironav-vc1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["SMM0005.rcv", "SA00040.vc1", "SA20021.vc1"] {
+    for name in ["SMM0005.rcv", "SA00040.vc1", "SA20021.vc1", "SA10143.vc1", "ilaced_twomv.vc1"] {
         let Some(file) = sample(name) else { continue };
         let bytes = std::fs::read(&file).expect("reading the sample");
         let ext = name.rsplit('.').next().unwrap_or("bin");

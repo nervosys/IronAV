@@ -277,27 +277,44 @@ pub(super) fn v_s_overlap(top: &mut [i16; 64], bottom: &mut [i16; 64]) {
     }
 }
 
-/// `vc1_h_s_overlap_c` with the 8-sample row stride of progressive blocks and `flags` 1: the
-/// smoothing of the right two columns of `left` with the left two of `right`, row by row.
-pub(super) fn h_s_overlap(left: &mut [i16; 64], right: &mut [i16; 64], flags: u32) {
+/// `vc1_h_s_overlap_c`: horizontal overlap smoothing of 8 rows of two blocks with arbitrary row
+/// strides (`left_stride`, `right_stride`) and starting offsets (`loff`, `roff`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn h_s_overlap_strided(
+    left: &mut [i16],
+    loff: usize,
+    right: &mut [i16],
+    roff: usize,
+    left_stride: usize,
+    right_stride: usize,
+    flags: u32,
+) {
     let mut rnd1 = if flags & 2 != 0 { 3 } else { 4 };
     let mut rnd2 = 7 - rnd1;
     for i in 0..8 {
-        let a = left[i * 8 + 6] as i32;
-        let b = left[i * 8 + 7] as i32;
-        let c = right[i * 8] as i32;
-        let d = right[i * 8 + 1] as i32;
+        let lp = loff + i * left_stride;
+        let rp = roff + i * right_stride;
+        let a = left[lp + 6] as i32;
+        let b = left[lp + 7] as i32;
+        let c = right[rp] as i32;
+        let d = right[rp + 1] as i32;
         let d1 = a - d;
         let d2 = a - d + b - c;
-        left[i * 8 + 6] = (((a * 8) - d1 + rnd1) >> 3) as i16;
-        left[i * 8 + 7] = (((b * 8) - d2 + rnd2) >> 3) as i16;
-        right[i * 8] = (((c * 8) + d2 + rnd1) >> 3) as i16;
-        right[i * 8 + 1] = (((d * 8) + d1 + rnd2) >> 3) as i16;
+        left[lp + 6] = (((a * 8) - d1 + rnd1) >> 3) as i16;
+        left[lp + 7] = (((b * 8) - d2 + rnd2) >> 3) as i16;
+        right[rp] = (((c * 8) + d2 + rnd1) >> 3) as i16;
+        right[rp + 1] = (((d * 8) + d1 + rnd2) >> 3) as i16;
         if flags & 1 != 0 {
             rnd2 = 7 - rnd2;
             rnd1 = 7 - rnd1;
         }
     }
+}
+
+/// `vc1_h_s_overlap_c` with the 8-sample row stride of progressive blocks: the smoothing of the
+/// right two columns of `left` with the left two of `right`, row by row.
+pub(super) fn h_s_overlap(left: &mut [i16; 64], right: &mut [i16; 64], flags: u32) {
+    h_s_overlap_strided(left, 0, right, 0, 8, 8, flags);
 }
 
 /// `vc1_filter_line`: one line of the in-loop filter across the edge between `src[-stride]` and

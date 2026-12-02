@@ -1,8 +1,9 @@
 //! The VC-1 decoder for the Simple and Main profiles (WMV3) and the Advanced profile (VC-1, WVC1),
-//! progressive and field pictures: I, P and B pictures with motion compensation, the in-loop filter and
-//! the overlap smoothing of those profiles. A translation of FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`,
-//! `vc1_mc.c` and `vc1_loopfilter.c` (LGPL-2.1 or later; Copyright (c) 2006-2011 Konstantin
-//! Shishkov, Mashiat Sarker Shakkhar, Anonymous, Alex Beregszaszi, Michael Niedermayer).
+//! progressive, interlaced frame and interlaced field pictures: I, P and B pictures with motion
+//! compensation, the in-loop filter and the overlap smoothing of those profiles. A translation of
+//! FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`, `vc1_mc.c` and `vc1_loopfilter.c`
+//! (LGPL-2.1 or later; Copyright (c) 2006-2011 Konstantin Shishkov, Mashiat Sarker Shakkhar,
+//! Anonymous, Alex Beregszaszi, Michael Niedermayer).
 //!
 //! The decoder is bit-exact with FFmpeg's decode of the same stream, with two structural changes
 //! that do not change the output. The macroblock layer writes the intra blocks of a picture into
@@ -14,15 +15,16 @@
 //!
 //! Covered: Simple and Main profile sequence headers with `RES_FASTTX` set (the only transform
 //! FFmpeg's VC-1 path implements exactly), Advanced profile sequence headers and entry points with
-//! slices, progressive frames, and field pictures (I, P and B fields, FCM FIELD; see `field`), no
-//! interlaced frames (FCM FRAME), no sprites, no intra X8, 8-bit 4:2:0 output. Anything else is
-//! reported as an error.
+//! slices, progressive frames, interlaced frames (I, P and B frames, FCM FRAME; see `intfr`) and
+//! field pictures (I, P and B fields, FCM FIELD; see `field`), no sprites, no intra X8, 8-bit 4:2:0
+//! output. Anything else is reported as an error.
 
 mod block;
 pub(crate) mod dsp;
 mod field;
 mod header;
 mod inter;
+mod intfr;
 mod loopfilter;
 mod tables;
 
@@ -185,6 +187,12 @@ pub(super) struct Vc1 {
     /// The forward-MB flags of a B field (FFmpeg's forward_mb_plane) and whether they are raw.
     pub forward_plane: Vec<u8>,
     pub fmb_is_raw: bool,
+    // the interlaced frame pictures (FCM FRAME)
+    pub fieldtx_plane: Vec<u8>,
+    pub fieldtx_is_raw: bool,
+    pub fourmvswitch: bool,
+    pub intcomp: bool,
+    pub twomvbptab: usize,
 }
 
 impl Vc1 {
@@ -307,6 +315,11 @@ impl Vc1 {
             brfd: 0,
             forward_plane: vec![0; mbs],
             fmb_is_raw: false,
+            fieldtx_plane: vec![0; mbs],
+            fieldtx_is_raw: false,
+            fourmvswitch: false,
+            intcomp: false,
+            twomvbptab: 0,
         }
     }
 }
@@ -348,6 +361,8 @@ pub(super) struct Mbs {
     pub luma_mv: Vec<[i16; 2]>,
     /// The opposite-parity flags of the blocks of the two vector predictions of a field picture.
     pub mv_f: [Vec<u8>; 2],
+    /// Per-block field-MV flag of an interlaced frame picture (`blk_mv_type`).
+    pub blk_mv_type: Vec<u8>,
     /// The intra blocks of each macroblock in storage order (FFmpeg's `block_map`), by `mb_y * mb_w + mb_x`.
     pub blocks: Vec<[[i16; 64]; 6]>,
 }
@@ -377,6 +392,7 @@ impl Mbs {
             is_intra: vec![0; mb_len],
             luma_mv: vec![[0; 2]; mb_len],
             mv_f: [vec![0; blk_len], vec![0; blk_len]],
+            blk_mv_type: vec![0; blk_len],
             blocks: vec![[[0; 64]; 6]; mb_w * mb_h],
         }
     }
@@ -455,15 +471,27 @@ const SLICE: u8 = 0x0B;
 const END_OF_SEQ: u8 = 0x0A;
 
 /// A start-code segment of a packet: the code's last byte (`None` when the packet does not begin
-/// with a start code, so that the whole packet is the frame) and the escaped payload after it, up to
-/// the next start code. Empty payloads are dropped.
-fn segments(data: &[u8]) -> Vec<(Option<u8>, &[u8])> {
+/// with a start code, so that the leading bytes are the frame) and the escaped payload after it, up
+/// to the next start code. For the Advanced profile (`split_embedded`), start codes inside a packet
+/// that lacks a leading FRAME start code (such as container-wrapped WVC1 interlaced frames with a
+/// FIELD divider) are also split out. Empty payloads are dropped.
+fn segments(data: &[u8], split_embedded: bool) -> Vec<(Option<u8>, &[u8])> {
     let is_start = |i: usize| i + 4 <= data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
-    if !is_start(0) {
-        return vec![(None, data)];
-    }
     let mut out = Vec::new();
-    let mut start = 0;
+    let mut start = if is_start(0) {
+        0
+    } else if split_embedded {
+        let first = (1..data.len()).find(|&i| is_start(i)).unwrap_or(data.len());
+        if first > 0 {
+            out.push((None, &data[..first]));
+        }
+        if first >= data.len() {
+            return out;
+        }
+        first
+    } else {
+        return vec![(None, data)];
+    };
     loop {
         let next = (start + 4..data.len()).find(|&i| is_start(i)).unwrap_or(data.len());
         if next > start + 4 {
@@ -502,7 +530,7 @@ fn unescape(src: &[u8]) -> Vec<u8> {
 /// a start code). A sequence header is required.
 fn decode_extradata_segments(v: &mut Vc1, data: &[u8]) -> Result<()> {
     let mut seq = false;
-    for (code, payload) in segments(data) {
+    for (code, payload) in segments(data, false) {
         let bytes = unescape(payload);
         match code {
             Some(SEQ_HDR) => {
@@ -522,9 +550,9 @@ fn decode_extradata_segments(v: &mut Vc1, data: &[u8]) -> Result<()> {
 }
 
 /// Parses a picture header with the header of the stream's profile.
-fn parse_picture_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+fn parse_picture_header(v: &mut Vc1, br: &mut Bits, first_pic_header: bool) -> Result<()> {
     if v.profile == PROFILE_ADVANCED {
-        parse_frame_header_adv(v, br)
+        parse_frame_header_adv(v, br, first_pic_header)
     } else {
         parse_frame_header(v, br)
     }
@@ -533,7 +561,7 @@ fn parse_picture_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
 /// Decodes the macroblock rows `rows` of the picture being built, with the bit reader of the frame
 /// or of a slice: the intra, P or B macroblocks of the picture type.
 fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc<Picture>>, &Option<Arc<Picture>>), m: &mut Mbs, rows: Range<usize>) -> Result<()> {
-    let (pict, adv, bi_type) = (v.pict, v.profile == PROFILE_ADVANCED, v.bi_type);
+    let (pict, adv, bi_type, intfr_mode) = (v.pict, v.profile == PROFILE_ADVANCED, v.bi_type, v.fcm == field::FCM_FRAME);
     // the escape-3 lengths are read afresh in every frame or slice (ff_vc1_decode_blocks)
     v.esc3_level_length = 0;
     let mut ctx = Ctx {
@@ -555,7 +583,13 @@ fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc
                 block::decode_i_blocks(&mut ctx, rows)
             }
         }
-        Pict::P => block::decode_p_blocks(&mut ctx, rows),
+        Pict::P => {
+            if intfr_mode {
+                intfr::decode_p_blocks_intfr(&mut ctx, rows)
+            } else {
+                block::decode_p_blocks(&mut ctx, rows)
+            }
+        }
         Pict::B => {
             if bi_type {
                 if adv {
@@ -563,6 +597,8 @@ fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc
                 } else {
                     block::decode_i_blocks(&mut ctx, rows)
                 }
+            } else if intfr_mode {
+                intfr::decode_b_blocks_intfr(&mut ctx, rows)
             } else {
                 block::decode_b_blocks(&mut ctx, rows)
             }
@@ -737,7 +773,7 @@ impl Vc1Decoder {
         let mut frame: Option<Vec<u8>> = None;
         let mut slices: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut field2: Option<Vec<u8>> = None;
-        for (code, payload) in segments(data) {
+        for (code, payload) in segments(data, self.v.profile == PROFILE_ADVANCED) {
             match code {
                 None | Some(FRAME) => frame = Some(unescape(payload)),
                 Some(SEQ_HDR) => decode_sequence_header(&mut self.v, &mut Bits::new(&unescape(payload)))?,
@@ -763,7 +799,7 @@ impl Vc1Decoder {
             None => return Err(Error::invalid_input("VC-1: slices with no frame")),
         };
         let mut br = Bits::new(&frame);
-        parse_picture_header(&mut self.v, &mut br)?;
+        parse_picture_header(&mut self.v, &mut br, true)?;
         if self.v.fcm == field::FCM_FIELD {
             return self.decode_field_pair(&mut br, field2, pts);
         }
@@ -773,12 +809,21 @@ impl Vc1Decoder {
         }
         self.pts.push(Reverse(pts));
         let mv_len = self.mbs.blk_len();
+        let field_order = if self.v.fcm == field::FCM_FRAME {
+            if self.v.tff {
+                FieldOrder::TopFirst
+            } else {
+                FieldOrder::BottomFirst
+            }
+        } else {
+            FieldOrder::Progressive
+        };
         let mut cur = Picture {
             y: vec![0; self.v.mb_width * 16 * self.v.mb_height * 16],
             u: vec![0; self.v.mb_width * 8 * self.v.mb_height * 8],
             v: vec![0; self.v.mb_width * 8 * self.v.mb_height * 8],
             mv: [vec![[0; 2]; mv_len], vec![[0; 2]; mv_len]],
-            field_order: FieldOrder::Progressive,
+            field_order,
             colo: None,
         };
         // the references (ff_mpv_frame_start): a P picture predicts from the next picture of the
@@ -793,6 +838,7 @@ impl Vc1Decoder {
         self.mbs.ttblk.iter_mut().for_each(|x| *x = 0);
         self.mbs.is_intra.iter_mut().for_each(|x| *x = 0);
         self.mbs.luma_mv.iter_mut().for_each(|x| *x = [0; 2]);
+        self.mbs.blk_mv_type.iter_mut().for_each(|x| *x = 0);
         let mb_h = self.v.mb_height;
         if self.v.p_frame_skipped {
             // a skipped picture is a copy of the picture it predicts from (vc1_decode_skip_blocks)
@@ -809,7 +855,7 @@ impl Vc1Decoder {
                 let mut sbr = Bits::new(bytes);
                 sbr.skip(9);
                 if sbr.bit() {
-                    parse_frame_header_adv(&mut self.v, &mut sbr)?;
+                    parse_frame_header_adv(&mut self.v, &mut sbr, false)?;
                 }
                 if row < end {
                     decode_rows(&mut self.v, &mut sbr, &mut cur, (&last_ref, &next_ref), &mut self.mbs, row..end)?;
@@ -823,7 +869,8 @@ impl Vc1Decoder {
             Pict::B if self.v.bi_type => self.v.profile == PROFILE_ADVANCED || (self.v.overlap && self.v.pq >= 9),
             _ => true,
         };
-        block::put_intra_blocks(&mut cur, &mut self.mbs, put_signed);
+        let fieldtx = if self.v.fcm == field::FCM_FRAME { Some(self.v.fieldtx_plane.as_slice()) } else { None };
+        block::put_intra_blocks(&mut cur, &mut self.mbs, put_signed, fieldtx);
         if self.v.loop_filter {
             // the first macroblock row of each slice: the edge above it is never filtered
             let mut slice_top = vec![false; mb_h];
@@ -833,7 +880,10 @@ impl Vc1Decoder {
                     slice_top[*row] = true;
                 }
             }
+            let is_intfr = self.v.fcm == field::FCM_FRAME;
             match pict {
+                Pict::P if is_intfr => loopfilter::p_intfr_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
+                Pict::B if is_intfr && !self.v.bi_type => loopfilter::p_intfr_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
                 Pict::P => loopfilter::p_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
                 _ => loopfilter::i_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
             }
