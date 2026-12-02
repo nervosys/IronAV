@@ -132,6 +132,101 @@ pub(super) fn i_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1, slice_top: &[bo
     }
 }
 
+/// The in-loop filter of a B field (`ff_vc1_b_intfi_loop_filter`) over the whole picture, in FFmpeg's
+/// order: the macroblocks of a row run their horizontal-edge pass one row behind (the row above's
+/// top edge included), and their vertical-edge pass one column behind. Every 8x8 block edge is
+/// filtered (the right edge of the last column is not), and the 4x4 edges of the transformed blocks
+/// by their coded pattern; the pattern of an intra macroblock is zero.
+pub(super) fn b_loop_filter(cur: &mut Picture, m: &Mbs, v: &Vc1) {
+    let (last_r, last_c) = (m.mb_h - 1, m.mb_w - 1);
+    for r in 0..m.mb_h {
+        for c in 0..m.mb_w {
+            if r > 0 {
+                b_v_mb(cur, m, v, c, r - 1, false);
+            }
+            if r == last_r {
+                b_v_mb(cur, m, v, c, r, true);
+            }
+            if r > 0 && c > 0 {
+                b_h_mb(cur, m, v, c - 1, r - 1, false);
+            }
+            if r > 0 && c == last_c {
+                b_h_mb(cur, m, v, c, r - 1, true);
+            }
+            if r == last_r && c > 0 {
+                b_h_mb(cur, m, v, c - 1, r, false);
+            }
+            if r == last_r && c == last_c {
+                b_h_mb(cur, m, v, c, r, true);
+            }
+        }
+    }
+}
+
+/// The plane buffer of block `i` of a macroblock (0 to 3 luma, 4 and 5 the chroma planes) and the
+/// position of the block's top-left sample, with the plane's stride.
+fn b_block<'a>(cur: &'a mut Picture, m: &Mbs, c: usize, r: usize, i: usize) -> (&'a mut Vec<u8>, usize, usize) {
+    let (ys, cs) = (m.mb_w * 16, m.mb_w * 8);
+    if i < 4 {
+        (&mut cur.y, r * 16 * ys + c * 16 + (i & 2) * 4 * ys + (i & 1) * 8, ys)
+    } else {
+        let buf = if i == 4 { &mut cur.u } else { &mut cur.v };
+        (buf, r * 8 * cs + c * 8, cs)
+    }
+}
+
+/// The horizontal-edge pass of macroblock (`c`, `r`) of a B field (`vc1_b_v_intfi_loop_filter`): the
+/// edge below each block (the bottom edges of a picture's last row are left, `bottom`), then the 4x4
+/// edge of a transformed block.
+fn b_v_mb(cur: &mut Picture, m: &Mbs, v: &Vc1, c: usize, r: usize, bottom: bool) {
+    let pq = v.pq as i32;
+    let pos = m.mb_pos(c as isize, r as isize);
+    let (cbp, ttb) = (m.cbp[pos], m.ttblk[pos]);
+    for i in 0..6 {
+        let (buf, dst, lin) = b_block(cur, m, c, r, i);
+        if !bottom || i < 2 {
+            v_loop_filter(buf, dst + 8 * lin, lin, 8, pq);
+        }
+        let tt = (ttb >> (i * 4)) & 0xf;
+        if tt == TT_4X4 || tt == TT_8X4 {
+            let bc = cbp >> (i * 4);
+            let idx = (bc | (bc >> 2)) & 3;
+            if idx & 1 != 0 {
+                v_loop_filter(buf, dst + 4 * lin + 4, lin, 4, pq);
+            }
+            if idx & 2 != 0 {
+                v_loop_filter(buf, dst + 4 * lin, lin, 4, pq);
+            }
+        }
+    }
+}
+
+/// The vertical-edge pass of macroblock (`c`, `r`) of a B field (`vc1_b_h_intfi_loop_filter`): the edge
+/// at the right of each block (the right edge of the last column, `right`, is left), then the 4x4
+/// edges of a transformed block.
+fn b_h_mb(cur: &mut Picture, m: &Mbs, v: &Vc1, c: usize, r: usize, right: bool) {
+    let pq = v.pq as i32;
+    let pos = m.mb_pos(c as isize, r as isize);
+    let (cbp, ttb) = (m.cbp[pos], m.ttblk[pos]);
+    for i in 0..6 {
+        let (buf, dst, lin) = b_block(cur, m, c, r, i);
+        if !right || (i & 5) == 0 {
+            h_loop_filter(buf, dst + 8, lin, 8, pq);
+        }
+        let tt = (ttb >> (i * 4)) & 0xf;
+        if tt == TT_4X4 || tt == TT_4X8 {
+            let bc = cbp >> (i * 4);
+            let idx = (bc | (bc >> 1)) & 5;
+            if idx & 1 != 0 {
+                h_loop_filter(buf, dst + 4 * lin + 4, lin, 4, pq);
+            }
+            if idx & 4 != 0 {
+                h_loop_filter(buf, dst + 4, lin, 4, pq);
+            }
+        }
+    }
+}
+
 /// The overlap smoothing of the intra blocks of a P picture at macroblock (`x`, `y`)
 /// (`ff_vc1_p_overlap_filter`): a neighbouring block takes part only when it is intra as well.
 /// The blocks are the stored intra blocks; the order is FFmpeg's: the horizontal smoothing, then

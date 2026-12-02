@@ -198,6 +198,7 @@ def main():
     emit(out, "vc1_icbpcy_p_codes", "u16", vlc, [8, 63])
     emit(out, "vc1_icbpcy_p_bits", "u8", vlc, [8, 63])
     emit(out, "vc1_field_mvpred_scales", "u16", data, [2, 7, 4], c="ff_vc1_field_mvpred_scales")
+    emit(out, "vc1_b_field_mvpred_scales", "u16", data, [7, 4], c="ff_vc1_b_field_mvpred_scales")
 
     # The B-frame fraction LUT with the base of 256 (the branch of vc1data.c that is compiled
     # with B_FRACTION_DEN 256): the second definition in the file

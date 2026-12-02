@@ -43,7 +43,7 @@ fn at(i: usize, d: isize) -> usize {
 
 /// The scaled co-located vector of a B macroblock (`scale_mv`): the forward (`inv` false) or the
 /// backward part of the B fraction `bfrac` (in 256ths), for quarter-sample or half-sample vectors.
-fn scale_mv(value: i32, bfrac: i32, inv: bool, qs: bool) -> i32 {
+pub(super) fn scale_mv(value: i32, bfrac: i32, inv: bool, qs: bool) -> i32 {
     let n = if inv { bfrac - 256 } else { bfrac };
     if !qs {
         return 2 * ((value * n + 255) >> 9);
