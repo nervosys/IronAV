@@ -37,7 +37,7 @@
 //! | Opus | `opus::OpusDecoder` | `opus::OpusEncoder` | `encoders::OpusEncoder` |
 //! | DNxHD, DNxHR | `dnxhd::DnxhdDecoder` | none | none |
 //! | DV (DV25, DV50, DVCPRO HD) | `dv::DvDecoder` | none | none |
-//! | VC-1 progressive (WMV3: Simple and Main profiles; WVC1: Advanced profile), I, P and B pictures | `vc1::Vc1Decoder` | none | none |
+//! | VC-1 (WMV3: Simple and Main profiles, progressive; WVC1: Advanced profile, progressive, interlaced frame and field pictures), I, P and B pictures | `vc1::Vc1Decoder` | none | none |
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |

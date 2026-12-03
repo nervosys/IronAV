@@ -1,8 +1,9 @@
 //! The VC-1 decoder for the Simple and Main profiles (WMV3) and the Advanced profile (VC-1, WVC1),
-//! progressive pictures: I, P and B pictures with the motion compensation, the in-loop filter and
-//! the overlap smoothing of those profiles. A translation of FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`,
-//! `vc1_mc.c` and `vc1_loopfilter.c` (LGPL-2.1 or later; Copyright (c) 2006-2011 Konstantin
-//! Shishkov, Mashiat Sarker Shakkhar, Anonymous, Alex Beregszaszi, Michael Niedermayer).
+//! progressive, interlaced frame and interlaced field pictures: I, P and B pictures with motion
+//! compensation, the in-loop filter and the overlap smoothing of those profiles. A translation of
+//! FFmpeg's `vc1.c`, `vc1dec.c`, `vc1_block.c`, `vc1_pred.c`, `vc1_mc.c` and `vc1_loopfilter.c`
+//! (LGPL-2.1 or later; Copyright (c) 2006-2011 Konstantin Shishkov, Mashiat Sarker Shakkhar,
+//! Anonymous, Alex Beregszaszi, Michael Niedermayer).
 //!
 //! The decoder is bit-exact with FFmpeg's decode of the same stream, with two structural changes
 //! that do not change the output. The macroblock layer writes the intra blocks of a picture into
@@ -14,13 +15,16 @@
 //!
 //! Covered: Simple and Main profile sequence headers with `RES_FASTTX` set (the only transform
 //! FFmpeg's VC-1 path implements exactly), Advanced profile sequence headers and entry points with
-//! slices, progressive frames (no field or frame interlacing, no sprites, no intra X8), 8-bit 4:2:0
+//! slices, progressive frames, interlaced frames (I, P and B frames, FCM FRAME; see `intfr`) and
+//! field pictures (I, P and B fields, FCM FIELD; see `field`), no sprites, no intra X8, 8-bit 4:2:0
 //! output. Anything else is reported as an error.
 
 mod block;
 pub(crate) mod dsp;
+mod field;
 mod header;
 mod inter;
+mod intfr;
 mod loopfilter;
 mod tables;
 
@@ -30,10 +34,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::mpeg4::bits::Bits;
-use ironav_core::{CodecId, Decoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{CodecId, Decoder, Error, ErrorCode, FieldOrder, Frame, Packet, PixelFormat, Result, VideoFrame};
 
 use header::*;
-use tables::WMV1_SCANTABLE;
+use tables::{ADV_INTERLACED_8X8_ZZ, WMV1_SCANTABLE};
 
 /// The picture types of the progressive path: `BI` is an intra picture coded in a B slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +137,8 @@ pub(super) struct Vc1 {
     pub ac_pred: bool,
     pub y_dc_scale: i32,
     pub zz_8x8: [[u8; 64]; 4],
+    /// the interlaced 8x8 scan, transposed (FFmpeg `zzi_8x8`)
+    pub zzi_8x8: [u8; 64],
     // the Advanced profile
     pub postprocflag: bool,
     pub max_coded_width: u32,
@@ -157,6 +163,36 @@ pub(super) struct Vc1 {
     pub condover: u8,
     pub over_flags_plane: Vec<u8>,
     pub overflg_is_raw: bool,
+    // the field pictures
+    pub fcm: u8,
+    pub second_field: bool,
+    pub tff: bool,
+    pub fptype: u8,
+    pub numref: u8,
+    pub reffield: u8,
+    pub ref_field_type: [u8; 2],
+    pub cur_field_type: u8,
+    pub refdist: u32,
+    pub dmvrange: u8,
+    pub intcompfield: u8,
+    pub lumscale2: u8,
+    pub lumshift2: u8,
+    pub mbmodetab: usize,
+    pub imvtab: usize,
+    pub icbptab: usize,
+    pub fourmvbptab: usize,
+    /// The forward and backward field fractions of a B field (FFmpeg's FRFD and BRFD).
+    pub frfd: u32,
+    pub brfd: u32,
+    /// The forward-MB flags of a B field (FFmpeg's forward_mb_plane) and whether they are raw.
+    pub forward_plane: Vec<u8>,
+    pub fmb_is_raw: bool,
+    // the interlaced frame pictures (FCM FRAME)
+    pub fieldtx_plane: Vec<u8>,
+    pub fieldtx_is_raw: bool,
+    pub fourmvswitch: bool,
+    pub intcomp: bool,
+    pub twomvbptab: usize,
 }
 
 impl Vc1 {
@@ -238,6 +274,7 @@ impl Vc1 {
             ac_pred: false,
             y_dc_scale: 0,
             zz_8x8: [[0; 64]; 4],
+            zzi_8x8: [0; 64],
             postprocflag: false,
             max_coded_width: 0,
             max_coded_height: 0,
@@ -257,6 +294,32 @@ impl Vc1 {
             condover: 0,
             over_flags_plane: vec![0; mbs],
             overflg_is_raw: false,
+            fcm: 0,
+            second_field: false,
+            tff: true,
+            fptype: 0,
+            numref: 0,
+            reffield: 0,
+            ref_field_type: [0; 2],
+            cur_field_type: 0,
+            refdist: 0,
+            dmvrange: 0,
+            intcompfield: 0,
+            lumscale2: 0,
+            lumshift2: 0,
+            mbmodetab: 0,
+            imvtab: 0,
+            icbptab: 0,
+            fourmvbptab: 0,
+            frfd: 0,
+            brfd: 0,
+            forward_plane: vec![0; mbs],
+            fmb_is_raw: false,
+            fieldtx_plane: vec![0; mbs],
+            fieldtx_is_raw: false,
+            fourmvswitch: false,
+            intcomp: false,
+            twomvbptab: 0,
         }
     }
 }
@@ -264,11 +327,15 @@ impl Vc1 {
 /// A decoded picture: the planes at macroblock-aligned size, and the motion vectors of its 4x4
 /// blocks in the flat grid of the macroblock layer (`motion_val[0]` is the forward vector,
 /// `motion_val[1]` the vector a later B picture takes as its co-located one).
+#[derive(Clone)]
 pub(super) struct Picture {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    pub field_order: FieldOrder,
     pub mv: [Vec<[i16; 2]>; 2],
+    /// The motion of the two fields of an anchor frame, which the direct mode of later B fields reads.
+    pub(super) colo: Option<Arc<[field::FieldMotion; 2]>>,
 }
 
 /// The per-picture macroblock arrays of the macroblock layer: the flat block grid (with the
@@ -292,6 +359,10 @@ pub(super) struct Mbs {
     pub ttblk: Vec<u32>,
     pub is_intra: Vec<u8>,
     pub luma_mv: Vec<[i16; 2]>,
+    /// The opposite-parity flags of the blocks of the two vector predictions of a field picture.
+    pub mv_f: [Vec<u8>; 2],
+    /// Per-block field-MV flag of an interlaced frame picture (`blk_mv_type`).
+    pub blk_mv_type: Vec<u8>,
     /// The intra blocks of each macroblock in storage order (FFmpeg's `block_map`), by `mb_y * mb_w + mb_x`.
     pub blocks: Vec<[[i16; 64]; 6]>,
 }
@@ -320,6 +391,8 @@ impl Mbs {
             ttblk: vec![0; mb_len],
             is_intra: vec![0; mb_len],
             luma_mv: vec![[0; 2]; mb_len],
+            mv_f: [vec![0; blk_len], vec![0; blk_len]],
+            blk_mv_type: vec![0; blk_len],
             blocks: vec![[[0; 64]; 6]; mb_w * mb_h],
         }
     }
@@ -377,6 +450,7 @@ pub struct Vc1Decoder {
     next: Option<Arc<Picture>>,
     low_delay: bool,
     pending: VecDeque<Arc<Picture>>,
+    orders: Vec<FieldOrder>,
     /// The presentation times of the decoded pictures that are not output yet. A picture is output
     /// with the least of them: the packets of a stream with B pictures come in decode order, and
     /// this gives each output picture its place in presentation order (FFmpeg's guess when the
@@ -397,15 +471,27 @@ const SLICE: u8 = 0x0B;
 const END_OF_SEQ: u8 = 0x0A;
 
 /// A start-code segment of a packet: the code's last byte (`None` when the packet does not begin
-/// with a start code, so that the whole packet is the frame) and the escaped payload after it, up to
-/// the next start code. Empty payloads are dropped.
-fn segments(data: &[u8]) -> Vec<(Option<u8>, &[u8])> {
+/// with a start code, so that the leading bytes are the frame) and the escaped payload after it, up
+/// to the next start code. For the Advanced profile (`split_embedded`), start codes inside a packet
+/// that lacks a leading FRAME start code (such as container-wrapped WVC1 interlaced frames with a
+/// FIELD divider) are also split out. Empty payloads are dropped.
+fn segments(data: &[u8], split_embedded: bool) -> Vec<(Option<u8>, &[u8])> {
     let is_start = |i: usize| i + 4 <= data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
-    if !is_start(0) {
-        return vec![(None, data)];
-    }
     let mut out = Vec::new();
-    let mut start = 0;
+    let mut start = if is_start(0) {
+        0
+    } else if split_embedded {
+        let first = (1..data.len()).find(|&i| is_start(i)).unwrap_or(data.len());
+        if first > 0 {
+            out.push((None, &data[..first]));
+        }
+        if first >= data.len() {
+            return out;
+        }
+        first
+    } else {
+        return vec![(None, data)];
+    };
     loop {
         let next = (start + 4..data.len()).find(|&i| is_start(i)).unwrap_or(data.len());
         if next > start + 4 {
@@ -444,7 +530,7 @@ fn unescape(src: &[u8]) -> Vec<u8> {
 /// a start code). A sequence header is required.
 fn decode_extradata_segments(v: &mut Vc1, data: &[u8]) -> Result<()> {
     let mut seq = false;
-    for (code, payload) in segments(data) {
+    for (code, payload) in segments(data, false) {
         let bytes = unescape(payload);
         match code {
             Some(SEQ_HDR) => {
@@ -464,9 +550,9 @@ fn decode_extradata_segments(v: &mut Vc1, data: &[u8]) -> Result<()> {
 }
 
 /// Parses a picture header with the header of the stream's profile.
-fn parse_picture_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+fn parse_picture_header(v: &mut Vc1, br: &mut Bits, first_pic_header: bool) -> Result<()> {
     if v.profile == PROFILE_ADVANCED {
-        parse_frame_header_adv(v, br)
+        parse_frame_header_adv(v, br, first_pic_header)
     } else {
         parse_frame_header(v, br)
     }
@@ -475,7 +561,7 @@ fn parse_picture_header(v: &mut Vc1, br: &mut Bits) -> Result<()> {
 /// Decodes the macroblock rows `rows` of the picture being built, with the bit reader of the frame
 /// or of a slice: the intra, P or B macroblocks of the picture type.
 fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc<Picture>>, &Option<Arc<Picture>>), m: &mut Mbs, rows: Range<usize>) -> Result<()> {
-    let (pict, adv, bi_type) = (v.pict, v.profile == PROFILE_ADVANCED, v.bi_type);
+    let (pict, adv, bi_type, intfr_mode) = (v.pict, v.profile == PROFILE_ADVANCED, v.bi_type, v.fcm == field::FCM_FRAME);
     // the escape-3 lengths are read afresh in every frame or slice (ff_vc1_decode_blocks)
     v.esc3_level_length = 0;
     let mut ctx = Ctx {
@@ -497,7 +583,13 @@ fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc
                 block::decode_i_blocks(&mut ctx, rows)
             }
         }
-        Pict::P => block::decode_p_blocks(&mut ctx, rows),
+        Pict::P => {
+            if intfr_mode {
+                intfr::decode_p_blocks_intfr(&mut ctx, rows)
+            } else {
+                block::decode_p_blocks(&mut ctx, rows)
+            }
+        }
         Pict::B => {
             if bi_type {
                 if adv {
@@ -505,6 +597,8 @@ fn decode_rows(v: &mut Vc1, br: &mut Bits, cur: &mut Picture, refs: (&Option<Arc
                 } else {
                     block::decode_i_blocks(&mut ctx, rows)
                 }
+            } else if intfr_mode {
+                intfr::decode_b_blocks_intfr(&mut ctx, rows)
             } else {
                 block::decode_b_blocks(&mut ctx, rows)
             }
@@ -544,6 +638,9 @@ impl Vc1Decoder {
                 v.zz_8x8[i][k] = ((x >> 3) | ((x & 7) << 3)) as u8;
             }
         }
+        for (k, &x) in ADV_INTERLACED_8X8_ZZ.iter().enumerate() {
+            v.zzi_8x8[k] = (x >> 3) | ((x & 7) << 3);
+        }
         if v.profile != PROFILE_ADVANCED && !v.res_fasttx {
             return Err(unsupported("RES_FASTTX 0 (the FFmpeg simple IDCT path) is not supported by this decoder"));
         }
@@ -557,6 +654,7 @@ impl Vc1Decoder {
             next: None,
             low_delay,
             pending: VecDeque::new(),
+            orders: Vec::new(),
             pts: BinaryHeap::new(),
         })
     }
@@ -585,12 +683,97 @@ impl Vc1Decoder {
         VideoFrame { width: self.width, height: self.height, pix_fmt: PixelFormat::Yuv420p, pts, planes: vec![data] }
     }
 
+    /// Emits a picture and its field order together, after presentation reordering.
+    fn output_picture(&mut self, picture: &Picture) -> Frame {
+        let pts = self.next_pts();
+        self.orders.push(picture.field_order);
+        Frame::Video(self.picture_frame(picture, pts))
+    }
+
+    /// Decodes a frame coded as two fields: the first field is the frame packet's (its header is
+    /// read into `br`), the second the field packet's. Each field is decoded as a picture of its own
+    /// (`field::decode_field`), and the two make the frame, which is a reference and an output
+    /// picture as a frame is.
+    fn decode_field_pair(&mut self, br: &mut Bits, second: Option<Vec<u8>>, pts: i64) -> Result<()> {
+        let second = second.ok_or_else(|| Error::invalid_input("VC-1: a field frame without its second field"))?;
+        let (mb_w, mb_h) = (self.v.mb_width, self.v.mb_height);
+        if mb_h % 2 != 0 {
+            return Err(unsupported("field pictures need an even number of macroblock rows"));
+        }
+        let fh = mb_h / 2;
+        let pict = self.v.pict;
+        // the references of the first field: a P field predicts from the last anchor (`next`, which
+        // becomes its last); a B field from the anchors around it (`last` forward, `next` backward)
+        let (fwd, bwd) = match pict {
+            Pict::P => (self.next.clone(), None),
+            Pict::B => (self.last.clone(), self.next.clone()),
+            _ => (None, None),
+        };
+        if pict == Pict::B && (fwd.is_none() || bwd.is_none()) {
+            return Ok(());
+        }
+        self.pts.push(Reverse(pts));
+        let fields_of = |p: &Option<Arc<Picture>>| -> [Option<Arc<Picture>>; 2] {
+            match p {
+                Some(p) => [Some(Arc::new(field::field_of(p, mb_w, mb_h, 0))), Some(Arc::new(field::field_of(p, mb_w, mb_h, 1)))],
+                None => [None, None],
+            }
+        };
+        let last_fields = fields_of(&fwd);
+        let next_fields = fields_of(&bwd);
+        let colo = bwd.as_ref().and_then(|n| n.colo.clone());
+        let blank = || {
+            let m = Mbs::new(mb_w, fh);
+            let mv_len = m.blk_len();
+            let pic = Picture {
+                y: vec![0; mb_w * 16 * fh * 16],
+                u: vec![0; mb_w * 8 * fh * 8],
+                v: vec![0; mb_w * 8 * fh * 8],
+                mv: [vec![[0; 2]; mv_len], vec![[0; 2]; mv_len]],
+                field_order: FieldOrder::Unknown,
+                colo: None,
+            };
+            (pic, m)
+        };
+        let (mut cur1, mut m1) = blank();
+        let refs1 = Arc::new(field::FieldRefs { last: last_fields.clone(), next: next_fields.clone(), first: None, colo: colo.clone() });
+        field::decode_field(&mut self.v, br, &mut cur1, &mut m1, &refs1)?;
+        let first_parity = self.v.cur_field_type as usize;
+        let mut br2 = Bits::new(&second);
+        field::parse_field_header(&mut self.v, &mut br2, true)?;
+        let second_parity = self.v.cur_field_type as usize;
+        let (mut cur2, mut m2) = blank();
+        let refs2 = Arc::new(field::FieldRefs { last: last_fields, next: next_fields, first: Some(Arc::new(cur1.clone())), colo: colo.clone() });
+        field::decode_field(&mut self.v, &mut br2, &mut cur2, &mut m2, &refs2)?;
+        debug_assert!(first_parity != second_parity);
+        let fields = if first_parity == 0 { [&cur1, &cur2] } else { [&cur2, &cur1] };
+        let order = if first_parity == 0 { FieldOrder::TopFirst } else { FieldOrder::BottomFirst };
+        let mut frame = field::interleave(fields, mb_w, mb_h, order);
+        // B pictures (B or BI) are not references; an anchor keeps the motion of its two fields
+        let is_b = matches!(self.v.pict, Pict::B | Pict::BI);
+        if !is_b {
+            frame.colo = Some(Arc::new([field::FieldMotion::of(&m1, &cur1), field::FieldMotion::of(&m2, &cur2)]));
+        }
+        let cur = Arc::new(frame);
+        if !is_b {
+            self.last = self.next.take();
+            self.next = Some(cur.clone());
+        }
+        if is_b || self.low_delay {
+            self.pending.push_back(cur);
+        } else if let Some(prev) = self.last.clone() {
+            self.pending.push_back(prev);
+        }
+        Ok(())
+    }
+
     /// Decodes one packet: its frame, the slices of the frame and any sequence or entry point headers
     /// in it, and the picture they make. Output follows the rules of `vc1dec.c` (see `decode`).
     fn decode_packet(&mut self, data: &[u8], pts: i64) -> Result<()> {
         let mut frame: Option<Vec<u8>> = None;
         let mut slices: Vec<(usize, Vec<u8>)> = Vec::new();
-        for (code, payload) in segments(data) {
+        let mut field2: Option<Vec<u8>> = None;
+        for (code, payload) in segments(data, self.v.profile == PROFILE_ADVANCED) {
             match code {
                 None | Some(FRAME) => frame = Some(unescape(payload)),
                 Some(SEQ_HDR) => decode_sequence_header(&mut self.v, &mut Bits::new(&unescape(payload)))?,
@@ -605,7 +788,7 @@ impl Vc1Decoder {
                     let row = Bits::new(&bytes).read(9) as usize;
                     slices.push((row, bytes));
                 }
-                Some(FIELD) => return Err(unsupported("interlaced fields are not supported by this decoder")),
+                Some(FIELD) => field2 = Some(unescape(payload)),
                 Some(_) => {}
             }
         }
@@ -616,18 +799,32 @@ impl Vc1Decoder {
             None => return Err(Error::invalid_input("VC-1: slices with no frame")),
         };
         let mut br = Bits::new(&frame);
-        parse_picture_header(&mut self.v, &mut br)?;
+        parse_picture_header(&mut self.v, &mut br, true)?;
+        if self.v.fcm == field::FCM_FIELD {
+            return self.decode_field_pair(&mut br, field2, pts);
+        }
         let pict = self.v.pict;
         if pict == Pict::B && !self.v.bi_type && (self.last.is_none() || self.next.is_none()) {
             return Ok(());
         }
         self.pts.push(Reverse(pts));
         let mv_len = self.mbs.blk_len();
+        let field_order = if self.v.fcm == field::FCM_FRAME {
+            if self.v.tff {
+                FieldOrder::TopFirst
+            } else {
+                FieldOrder::BottomFirst
+            }
+        } else {
+            FieldOrder::Progressive
+        };
         let mut cur = Picture {
             y: vec![0; self.v.mb_width * 16 * self.v.mb_height * 16],
             u: vec![0; self.v.mb_width * 8 * self.v.mb_height * 8],
             v: vec![0; self.v.mb_width * 8 * self.v.mb_height * 8],
             mv: [vec![[0; 2]; mv_len], vec![[0; 2]; mv_len]],
+            field_order,
+            colo: None,
         };
         // the references (ff_mpv_frame_start): a P picture predicts from the next picture of the
         // previous anchor, which becomes its last; a B picture predicts from both anchors
@@ -641,6 +838,7 @@ impl Vc1Decoder {
         self.mbs.ttblk.iter_mut().for_each(|x| *x = 0);
         self.mbs.is_intra.iter_mut().for_each(|x| *x = 0);
         self.mbs.luma_mv.iter_mut().for_each(|x| *x = [0; 2]);
+        self.mbs.blk_mv_type.iter_mut().for_each(|x| *x = 0);
         let mb_h = self.v.mb_height;
         if self.v.p_frame_skipped {
             // a skipped picture is a copy of the picture it predicts from (vc1_decode_skip_blocks)
@@ -657,7 +855,7 @@ impl Vc1Decoder {
                 let mut sbr = Bits::new(bytes);
                 sbr.skip(9);
                 if sbr.bit() {
-                    parse_frame_header_adv(&mut self.v, &mut sbr)?;
+                    parse_frame_header_adv(&mut self.v, &mut sbr, false)?;
                 }
                 if row < end {
                     decode_rows(&mut self.v, &mut sbr, &mut cur, (&last_ref, &next_ref), &mut self.mbs, row..end)?;
@@ -671,7 +869,8 @@ impl Vc1Decoder {
             Pict::B if self.v.bi_type => self.v.profile == PROFILE_ADVANCED || (self.v.overlap && self.v.pq >= 9),
             _ => true,
         };
-        block::put_intra_blocks(&mut cur, &mut self.mbs, put_signed);
+        let fieldtx = if self.v.fcm == field::FCM_FRAME { Some(self.v.fieldtx_plane.as_slice()) } else { None };
+        block::put_intra_blocks(&mut cur, &mut self.mbs, put_signed, fieldtx);
         if self.v.loop_filter {
             // the first macroblock row of each slice: the edge above it is never filtered
             let mut slice_top = vec![false; mb_h];
@@ -681,7 +880,10 @@ impl Vc1Decoder {
                     slice_top[*row] = true;
                 }
             }
+            let is_intfr = self.v.fcm == field::FCM_FRAME;
             match pict {
+                Pict::P if is_intfr => loopfilter::p_intfr_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
+                Pict::B if is_intfr && !self.v.bi_type => loopfilter::p_intfr_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
                 Pict::P => loopfilter::p_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
                 _ => loopfilter::i_loop_filter(&mut cur, &self.mbs, &self.v, &slice_top),
             }
@@ -706,6 +908,7 @@ impl Vc1Decoder {
 
 impl Decoder for Vc1Decoder {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+        self.orders.clear();
         if packet.data.is_empty() {
             return Ok(Vec::new());
         }
@@ -719,8 +922,7 @@ impl Decoder for Vc1Decoder {
             let mut out = Vec::new();
             if !self.low_delay {
                 if let Some(n) = self.next.take() {
-                    let pts = self.next_pts();
-                    out.push(Frame::Video(self.picture_frame(&n, pts)));
+                    out.push(self.output_picture(&n));
                 }
             }
             return Ok(out);
@@ -728,28 +930,31 @@ impl Decoder for Vc1Decoder {
         self.decode_packet(data, packet.pts)?;
         let mut out = Vec::new();
         while let Some(p) = self.pending.pop_front() {
-            let pts = self.next_pts();
-            out.push(Frame::Video(self.picture_frame(&p, pts)));
+            out.push(self.output_picture(&p));
         }
         Ok(out)
     }
 
     fn flush(&mut self) -> Result<Vec<Frame>> {
+        self.orders.clear();
         let mut out = Vec::new();
         while let Some(p) = self.pending.pop_front() {
-            let pts = self.next_pts();
-            out.push(Frame::Video(self.picture_frame(&p, pts)));
+            out.push(self.output_picture(&p));
         }
         if !self.low_delay {
             if let Some(n) = self.next.take() {
-                let pts = self.next_pts();
-                out.push(Frame::Video(self.picture_frame(&n, pts)));
+                out.push(self.output_picture(&n));
             }
         }
         Ok(out)
     }
 
+    fn field_orders(&self) -> Vec<FieldOrder> {
+        self.orders.clone()
+    }
+
     fn reset(&mut self) -> bool {
+        self.orders.clear();
         self.last = None;
         self.next = None;
         self.pending.clear();

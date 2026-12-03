@@ -213,3 +213,9 @@ fn sa00050_advanced_profile_decodes_from_asf_avi_matroska_and_mp4() {
 fn sa10091_advanced_profile_slices_decode_from_asf_avi_matroska_and_mp4() {
     check_containers("sa10091", "SA10091.vc1", "vc1_sa10091", &["asf", "avi", "mkv", "mp4"]);
 }
+
+/// The Advanced profile interlaced (mixed frame and field pictures), from ASF, AVI, Matroska and MP4.
+#[test]
+fn ilaced_twomv_decodes_from_asf_avi_matroska_and_mp4() {
+    check_containers("ilaced_twomv", "ilaced_twomv.vc1", "vc1_ilaced_twomv", &["asf", "avi", "mkv", "mp4"]);
+}
