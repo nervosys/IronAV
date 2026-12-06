@@ -86,6 +86,13 @@ impl RowFilter {
             let d_k = if k == 0 { d } else { d >> sy };
             tails[k][(a - d_k) * pw..(b - d_k) * pw].copy_from_slice(&pic.frame.planes[k][a * pw..b * pw]);
         }
+        // CTBs no slice decoded are grey; their samples in `pic` may be an earlier picture's
+        for rs in r * sps.ctb_w..(r + 1) * sps.ctb_w {
+            if pic.ctb_slice_addr[rs] < 0 {
+                let [ty, tcb, tcr] = &mut tails;
+                super::frame::grey_ctb(sps, rs, [ty, tcb, tcr], [d, d >> sy, d >> sy]);
+            }
+        }
         if pic.slices.iter().any(|s| !s.deblocking_disabled) {
             let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, w4, .. } = pic;
             let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, slices, ctb_slice_idx, ctb_slice_addr, w4: *w4, width: frame.width, cwidth: frame.cwidth };

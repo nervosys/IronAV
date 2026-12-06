@@ -103,6 +103,7 @@ impl CurPic {
     }
 
     /// A new picture, reusing the buffers of `spare`, a finished picture of the same size and format.
+    /// Its samples are grey only once `grey_ctb` or `grey_missing` has covered them.
     pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>) -> Self {
         let (w, h) = (sps.width, sps.height);
         let (cw, ch) = match sps.chroma_format_idc {
@@ -120,10 +121,10 @@ impl CurPic {
             f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc
         };
         if let Some(mut pic) = spare.filter(fits) {
+            // The samples keep the last picture's: each CTB is greyed as its decoding starts
+            // (`grey_ctb`), and those no slice decodes before the loop filters read them
+            // (`grey_missing`). Greying whole planes here would stream them through memory twice.
             let f = &mut pic.frame;
-            f.planes[0].fill(mid(sps.bit_depth_luma));
-            f.planes[1].fill(mid(sps.bit_depth_chroma));
-            f.planes[2].fill(mid(sps.bit_depth_chroma));
             f.mv.fill(MvField::default());
             f.poc = poc;
             f.pts = pts;
@@ -178,6 +179,39 @@ impl CurPic {
             slices: Vec::new(),
             sao: vec![Sao::default(); nctb],
             ctbs_done: 0,
+        }
+    }
+
+    /// Greys CTB `rs` (raster scan) before it is decoded, so that a CTB an error cuts short is grey
+    /// where it was not reconstructed.
+    pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
+        let [y, cb, cr] = &mut self.frame.planes;
+        grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
+    }
+
+    /// Greys the CTBs that no slice started to decode.
+    pub fn grey_missing(&mut self, sps: &Sps) {
+        for rs in 0..self.ctb_slice_addr.len() {
+            if self.ctb_slice_addr[rs] < 0 {
+                self.grey_ctb(sps, rs);
+            }
+        }
+    }
+}
+
+/// Fills the samples of CTB `rs` (raster scan) with mid-grey in `planes`, picture-wide planes that
+/// begin at sample row `top[c]` of component `c`.
+pub fn grey_ctb(sps: &Sps, rs: usize, planes: [&mut [u16]; 3], top: [usize; 3]) {
+    let size = 1usize << sps.log2_ctb;
+    let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+    let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+    let components = if sps.chroma_format_idc == 0 { 1 } else { 3 };
+    for (c, plane) in planes.into_iter().enumerate().take(components) {
+        let ((sx, sy), depth) = if c == 0 { ((0, 0), sps.bit_depth_luma) } else { (sps.chroma_shift(), sps.bit_depth_chroma) };
+        let width = sps.width >> sx;
+        for y in y0 >> sy..y1 >> sy {
+            let row = (y - top[c]) * width;
+            plane[row + (x0 >> sx)..row + (x1 >> sx)].fill(1 << (depth - 1));
         }
     }
 }
@@ -329,8 +363,37 @@ mod tests {
         assert_eq!(recycled.sao, fresh.sao);
         assert!(recycled.slices.is_empty());
         assert_eq!(recycled.ctbs_done, fresh.ctbs_done);
-        assert_eq!(recycled.frame.planes, fresh.frame.planes);
         assert_eq!(recycled.frame.mv, fresh.frame.mv);
         assert_eq!((recycled.frame.pts, recycled.frame.poc, recycled.frame.crop), (19, 8, sps.crop));
+
+        // the samples are greyed CTB by CTB: decoded ones as they start, the rest before filtering
+        let mut recycled = recycled;
+        assert!(recycled.frame.planes[0].contains(&32));
+        recycled.grey_ctb(&sps, 0);
+        recycled.ctb_slice_addr[0] = 0;
+        recycled.grey_missing(&sps);
+        assert_eq!(recycled.frame.planes, fresh.frame.planes);
+    }
+
+    #[test]
+    fn grey_ctb_covers_its_clipped_area_in_every_chroma_format() {
+        for (chroma, width, height) in [(0, 72, 40), (1, 72, 40), (2, 72, 40), (3, 72, 40)] {
+            let mut sps = parse_sps(&syntax::sps(width, height, [0; 4], 93, 0)).unwrap();
+            sps.chroma_format_idc = chroma;
+            let (cw, ch) = match chroma {
+                0 => (0, 0),
+                1 => (width / 2, height / 2),
+                2 => (width / 2, height),
+                _ => (width, height),
+            };
+            let mut planes = [vec![7u16; width * height], vec![7u16; cw * ch], vec![7u16; cw * ch]];
+            let [y, cb, cr] = &mut planes;
+            for rs in 0..sps.ctb_w * sps.ctb_h {
+                grey_ctb(&sps, rs, [y, cb, cr], [0; 3]);
+            }
+            let mid = |bd: u32| 1u16 << (bd - 1);
+            assert!(planes[0].iter().all(|&s| s == mid(sps.bit_depth_luma)), "luma, chroma format {chroma}");
+            assert!(planes[1..].iter().flatten().all(|&s| s == mid(sps.bit_depth_chroma)), "chroma, format {chroma}");
+        }
     }
 }

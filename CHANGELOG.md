@@ -77,6 +77,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - ironav-formats: a raw file of E-AC-3 frames is read as E-AC-3 instead of being refused as AC-3, whatever its extension. `ac3::frame_info` still reports an E-AC-3 frame as an `unsupported_codec` error: use `any_frame_info` for either.
 - Player: the decoder and its CUDA context are kept across seeks and the probe demuxer is reused at start-up; the video and audio threads wait on condition variables instead of sleeping 5 ms; the audio ring buffer is lock-free.
 - MP4 seeks find the sample by bisection instead of a linear scan, and land on the key frame by display time.
+- The software HEVC decoder no longer greys a reused picture buffer's planes in full before each picture. Each CTB is greyed as its decoding starts, while it is in cache, and CTBs that no slice decodes are greyed before the loop filters read them, so damaged streams decode exactly as before. With four threads, 1080p Main and Main 10 decode 9 to 14% faster with 11 to 16% less CPU time, and 4K Main 10 9% faster.
 
 ### Fixed
 

@@ -302,6 +302,9 @@ impl<'a> Dec<'a> {
                 self.parse_sao(rs)?;
             }
             let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
+            // a reused picture buffer holds an earlier picture's samples; greying the CTB here, while
+            // the decoding is about to write it, keeps it in cache
+            self.pic.grey_ctb(sps, rs);
             self.coding_quadtree(x0, y0, sps.log2_ctb, 0)?;
             self.pic.ctbs_done += 1;
             if self.ctb_x + 1 == sps.ctb_w {

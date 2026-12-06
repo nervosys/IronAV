@@ -145,6 +145,7 @@ impl Work {
                 pic.frame.snap = rf.into_snap();
             }
             Out::Whole(mut publ) => {
+                pic.grey_missing(&sps);
                 filter::run(&mut pic, &sps, &pps, &geo);
                 for (t, p) in publ.tails().into_iter().zip(&pic.frame.planes) {
                     t.copy_from_slice(p);
