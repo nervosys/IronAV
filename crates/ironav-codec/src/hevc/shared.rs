@@ -4,6 +4,7 @@
 
 use super::frame::{CurPic, MvField};
 use super::ps::Sps;
+use crate::plane_copy::PlanePool;
 use ironav_core::VideoFrame;
 use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
@@ -61,6 +62,8 @@ struct Spare {
 pub(super) struct BufPool {
     shared: Mutex<Vec<Spare>>,
     work: Mutex<Vec<CurPic>>,
+    /// Output frame planes handed back by the caller.
+    pub(super) planes: PlanePool,
 }
 
 const MAX_SPARE: usize = 40;
@@ -238,6 +241,11 @@ impl SharedFrame {
 
     pub fn set_output(&self, v: VideoFrame) {
         *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Some(v);
+    }
+
+    /// Where the output frame's planes come from.
+    pub(super) fn plane_pool(&self) -> &PlanePool {
+        &self.pool.planes
     }
 }
 

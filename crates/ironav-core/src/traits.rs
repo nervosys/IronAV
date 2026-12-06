@@ -118,6 +118,11 @@ pub trait Decoder: Send {
     /// Callers must also handle the original format from this or other decoders.
     fn set_video_rgb_output(&mut self, _output: VideoRgbOutput) {}
 
+    /// Hands back a frame this decoder returned once the caller is done with it, so that a later
+    /// frame can be written into its buffers instead of freshly allocated memory. Optional: a
+    /// decoder that does not reuse buffers drops the frame.
+    fn recycle(&mut self, _frame: Frame) {}
+
     /// The field order of each frame the last `decode` or `flush` call returned, in the same order.
     /// A decoder that does not track interlacing returns an empty list (every frame is then `Unknown`).
     fn field_orders(&self) -> Vec<FieldOrder> {

@@ -26,7 +26,8 @@ mod shared;
 pub(crate) mod tables;
 
 use bits::{split_annexb, unescape};
-use crate::{picture_workers::PictureWorkers, plane_copy::copy_u16_window};
+use crate::picture_workers::PictureWorkers;
+use crate::plane_copy::{copy_u16_window, PlanePool};
 pub use enc::H264Encoder;
 use dpb::{DecodedPic, Pending, RefList};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
@@ -57,6 +58,8 @@ pub struct H264Decoder {
     color: Option<ColorInfo>,
     /// HDR metadata from the SEI messages seen so far.
     hdr: HdrMetadata,
+    /// Output frame planes handed back by the caller.
+    planes: Arc<PlanePool>,
 }
 
 struct Current {
@@ -139,11 +142,14 @@ fn output(pic: &DecodedPic, planes: [&[u16]; 3]) -> VideoFrame {
     let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
     let wide = pic.bit_depth > 8;
     let gray = pic.cf == 0 && !wide;
-    let mut out = vec![copy_u16_window(planes[0], pic.mb_w * 16, (cl, ct), (w, h), wide)];
+    let copy = |src: &[u16], stride: usize, at: (usize, usize), (w, h): (usize, usize)| {
+        copy_u16_window(pic.planes.take((w * h) << usize::from(wide)), src, stride, at, (w, h), wide)
+    };
+    let mut out = vec![copy(planes[0], pic.mb_w * 16, (cl, ct), (w, h))];
     let cs = pic.mb_w * pic.cw;
     let (cx, cy) = (if c444 { cl } else { cl / 2 }, if c422 || c444 { ct } else { ct / 2 });
     for pl in 1..if gray { 1 } else { 3 } {
-        out.push(copy_u16_window(planes[pl], cs, (cx, cy), (cw, ch), wide));
+        out.push(copy(planes[pl], cs, (cx, cy), (cw, ch)));
     }
     let pix_fmt = match (c422, wide) {
         _ if gray => PixelFormat::Gray8,
@@ -174,7 +180,7 @@ impl H264Decoder {
         let mut dpb = Dpb::default();
         // a picture in flight holds two buffers: the one it is decoded in and the one it is shared in
         dpb.spare_extra = if n > 1 { n } else { 0 };
-        H264Decoder { sps: vec![None; 32], pps: vec![None; 256], cur: None, dpb, out: Vec::new(), threads: n, running: PictureWorkers::new(n, "h264", None), ready: VecDeque::new(), failed: None, out_orders: Vec::new(), last_orders: Vec::new(), color: None, hdr: HdrMetadata::default() }
+        H264Decoder { sps: vec![None; 32], pps: vec![None; 256], cur: None, dpb, out: Vec::new(), threads: n, running: PictureWorkers::new(n, "h264", None), ready: VecDeque::new(), failed: None, out_orders: Vec::new(), last_orders: Vec::new(), color: None, hdr: HdrMetadata::default(), planes: Arc::default() }
     }
 
     /// For live sources: when the stream does not declare how deep its reordering goes (VUI
@@ -232,7 +238,8 @@ impl H264Decoder {
             (false, std::cmp::Ordering::Greater) => FieldOrder::BottomFirst,
             (false, std::cmp::Ordering::Equal) => FieldOrder::Interlaced,
         };
-        let decoded = |data| DecodedPic { data, frame: Mutex::new(None), mb_w, mb_h, cf, cw: if cf == 3 { 16 } else { 8 }, poc, field_poc, id, crop, bit_depth: bd, order };
+        let planes = self.planes.clone();
+        let decoded = |data| DecodedPic { data, frame: Mutex::new(None), planes: planes.clone(), mb_w, mb_h, cf, cw: if cf == 3 { 16 } else { 8 }, poc, field_poc, id, crop, bit_depth: bd, order };
         let pic = match c.pic.take() {
             Some(mut p) => {
                 deblock::deblock_picture(&mut p, bd);
@@ -426,5 +433,11 @@ impl Decoder for H264Decoder {
 
     fn color_info(&self) -> Option<ColorInfo> {
         self.color
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let Frame::Video(v) = frame {
+            self.planes.give(v.planes);
+        }
     }
 }

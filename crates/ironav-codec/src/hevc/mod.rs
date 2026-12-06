@@ -181,6 +181,9 @@ fn output(f: &SharedFrame) -> VideoFrame {
     let [cl, cr, ct, cb] = f.crop;
     let (w, h) = (f.width - cl - cr, f.height - ct - cb);
     let wide = f.bit_depth > 8;
+    let copy = |src: &[u16], stride: usize, at: (usize, usize), (w, h): (usize, usize)| {
+        copy_u16_window(f.plane_pool().take((w * h) << usize::from(wide)), src, stride, at, (w, h), wide)
+    };
     let (sx, sy) = match f.chroma_format {
         1 => (1, 1),
         2 => (1, 0),
@@ -188,7 +191,7 @@ fn output(f: &SharedFrame) -> VideoFrame {
     };
     let gray = f.chroma_format == 0 && !wide;
     let mut planes = Vec::with_capacity(3);
-    planes.push(copy_u16_window(f.full_plane(0), f.width, (cl, ct), (w, h), wide));
+    planes.push(copy(f.full_plane(0), f.width, (cl, ct), (w, h)));
     if f.chroma_format == 0 {
         if !gray {
             // monochrome deeper than 8 bits goes out as 4:2:0 with flat chroma
@@ -201,7 +204,7 @@ fn output(f: &SharedFrame) -> VideoFrame {
     } else {
         let (cw, ch) = (w >> sx, h >> sy);
         for pl in 1..3 {
-            planes.push(copy_u16_window(f.full_plane(pl), f.cwidth, (cl >> sx, ct >> sy), (cw, ch), wide));
+            planes.push(copy(f.full_plane(pl), f.cwidth, (cl >> sx, ct >> sy), (cw, ch)));
         }
     }
     let layout = match f.chroma_format {
@@ -705,5 +708,11 @@ impl Decoder for HevcDecoder {
 
     fn hdr_metadata(&self) -> Option<HdrMetadata> {
         Some(self.hdr).filter(|h| !h.is_empty())
+    }
+
+    fn recycle(&mut self, frame: OutFrame) {
+        if let OutFrame::Video(v) = frame {
+            self.bufs.planes.give(v.planes);
+        }
     }
 }

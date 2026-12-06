@@ -672,6 +672,8 @@ pub(crate) fn capture(
                 break 'input;
             }
             if !sampling.keep(frame.pts) {
+                // a skipped frame's buffers can hold a later one
+                decoder.recycle(Frame::Video(frame));
                 continue;
             }
             let (width, height, rgb) = ironav_player::into_rgb_frame_with(

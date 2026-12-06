@@ -10,7 +10,7 @@
 
 use crate::analyze::{analyze, AnalyzeJob};
 use crate::tools::Ctx;
-use ironav_core::{Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
+use ironav_core::{Decoder, Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
 use ironav_formats::open_demuxer;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -1038,7 +1038,8 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
     let tb = info.time_base.as_f64();
     let mut before: Option<(f64, VideoFrame)> = None;
     let mut packets = 0;
-    let pick = |frames: Vec<Frame>, before: &mut Option<(f64, VideoFrame)>| -> Option<(f64, VideoFrame)> {
+    // the frames passed over go back to the decoder, whose later frames can reuse their buffers
+    let pick = |frames: Vec<Frame>, before: &mut Option<(f64, VideoFrame)>, dec: &mut dyn Decoder| -> Option<(f64, VideoFrame)> {
         for f in frames {
             let Frame::Video(v) = f else { continue };
             let ft = v.pts as f64 * tb;
@@ -1048,7 +1049,9 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
                     _ => (ft, v),
                 });
             }
-            *before = Some((ft, v));
+            if let Some((_, passed)) = before.replace((ft, v)) {
+                dec.recycle(Frame::Video(passed));
+            }
         }
         None
     };
@@ -1065,12 +1068,12 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
         }
         // a decoder started mid-stream may miss references for a few pictures: keep going
         let frames = dec.decode(&p).unwrap_or_default();
-        if let Some(found) = pick(frames, &mut before) {
+        if let Some(found) = pick(frames, &mut before, dec.as_mut()) {
             return Ok(Some(found));
         }
     }
     let rest = dec.flush().unwrap_or_default();
-    Ok(pick(rest, &mut before).or(before))
+    Ok(pick(rest, &mut before, dec.as_mut()).or(before))
 }
 
 /// A WAV of `t..t_end` (at most `seconds` and `max_bytes` of it), mixed down to mono 16-bit.

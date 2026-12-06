@@ -91,7 +91,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let opening = profile.then(|| start.elapsed());
     let mut conversion = Duration::ZERO;
-    let mut consume = |frames: Vec<Frame>, decoder: &dyn Decoder| {
+    let mut consume = |frames: Vec<Frame>, decoder: &mut dyn Decoder| {
         for frame in frames {
             let Frame::Video(video) = frame else { continue };
             let pts = video.pts;
@@ -109,6 +109,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "crc32": video.planes.iter().map(|plane| crc32fast::hash(plane)).collect::<Vec<_>>(),
                     }));
                 }
+                // done with the frame: its buffers can hold a later one
+                decoder.recycle(Frame::Video(video));
                 continue;
             }
             if device == "cuda" && video.pix_fmt == PixelFormat::Rgb24 {
@@ -142,10 +144,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     while let Some(packet) = demuxer.read_packet()? {
         if packet.stream == stream.index {
-            consume(decoder.decode(&packet)?, &*decoder);
+            consume(decoder.decode(&packet)?, &mut *decoder);
         }
     }
-    consume(decoder.flush()?, &*decoder);
+    consume(decoder.flush()?, &mut *decoder);
     let elapsed = start.elapsed();
     println!(
         "{}",
