@@ -677,8 +677,7 @@ impl State {
 
     fn copy_rgb_readback(&mut self, bytes: &[u8]) -> Vec<u8> {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.codec == CodecId::Hevc
-            && bytes.len() >= rgb::UHD_RGB_BYTES
+        if bytes.len() >= rgb::PREPARED_RGB_BYTES
             && std::is_x86_feature_detected!("avx2")
         {
             self.rgb_preparation.get_or_init(rgb::ReadbackPreparation::new);

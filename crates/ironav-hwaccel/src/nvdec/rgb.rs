@@ -47,6 +47,10 @@ const CUDA_ERROR_NOT_READY: i32 = 600;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) const UHD_RGB_BYTES: usize = 3840 * 2160 * 3;
 
+/// Frames from this size up (720p RGB) are copied into buffers a worker thread faulted in ahead.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) const PREPARED_RGB_BYTES: usize = 1280 * 720 * 3;
+
 pub(super) fn copy_readback(bytes: &[u8]) -> Vec<u8> {
     // On Windows x86-64, a wide cached copy helps UHD frames and leaves the
     // destination cached for its next consumer.
