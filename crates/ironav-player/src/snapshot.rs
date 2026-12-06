@@ -2,7 +2,7 @@
 
 use crate::color::{Colorimetry, ToneMap, YuvToRgb};
 use ironav_codec::resize_frame;
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, HdrMetadata, PixelFormat, Result, VideoFrame, VideoRgbOutput};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, PixelFormat, Result, VideoFrame, VideoRgbOutput};
 use std::borrow::Cow;
 
 /// RGB24 pixels of `v`, resized to fit inside `max_w` x `max_h` (aspect kept) when given.
@@ -33,7 +33,7 @@ pub fn request_rgb_output(decoder: &mut dyn Decoder, max_side: u32, container_co
 /// As [`rgb_frame_with`], using the decoded allocation when it already contains the final RGB.
 pub fn into_rgb_frame_with(v: VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
     let (w, h) = (v.width, v.height);
-    if v.pix_fmt == PixelFormat::Rgb24 && w != 0 && h != 0 && fit(w, h, max_w, max_h).is_none() {
+    if rgb_in_place(&v, max_w, max_h) {
         let mut rgb = v.planes.into_iter().next().expect("RGB24 plane");
         let bytes = w as usize * h as usize * 3;
         assert!(rgb.len() >= bytes, "incomplete RGB24 plane");
@@ -41,6 +41,22 @@ pub fn into_rgb_frame_with(v: VideoFrame, info: Option<ColorInfo>, hdr: Option<H
         return (w, h, rgb);
     }
     rgb_frame_with(&v, info, hdr, max_w, max_h)
+}
+
+/// As [`into_rgb_frame_with`], then hands the frame to `decoder` (`Decoder::recycle`) when the RGB did
+/// not take its allocation, so that a later picture can be decoded into its buffers.
+pub fn into_rgb_frame_recycling(v: VideoFrame, decoder: &mut dyn Decoder, info: Option<ColorInfo>, hdr: Option<HdrMetadata>, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
+    if rgb_in_place(&v, max_w, max_h) {
+        return into_rgb_frame_with(v, info, hdr, max_w, max_h);
+    }
+    let rgb = rgb_frame_with(&v, info, hdr, max_w, max_h);
+    decoder.recycle(Frame::Video(v));
+    rgb
+}
+
+/// Whether `v` already holds the RGB24 picture wanted, so that its plane can be the result.
+fn rgb_in_place(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> bool {
+    v.pix_fmt == PixelFormat::Rgb24 && v.width != 0 && v.height != 0 && fit(v.width, v.height, max_w, max_h).is_none()
 }
 
 /// [`rgb_frame`] with the decoder's colour description: the signalled matrix and range are used,

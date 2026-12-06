@@ -3,7 +3,7 @@
 use ironav_codec::{h264::H264Decoder, hevc::HevcDecoder};
 use ironav_core::{CodecId, Decoder, Frame, PixelFormat, StreamParams};
 use ironav_formats::open_demuxer_lazy;
-use ironav_player::{into_rgb_frame_with, open_video_decoder, request_rgb_output};
+use ironav_player::{into_rgb_frame_recycling, open_video_decoder, request_rgb_output};
 use serde_json::json;
 use std::hint::black_box;
 use std::path::Path;
@@ -119,7 +119,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let color = decoder.color_info().or(container_color);
             let hdr = decoder.hdr_metadata().or(container_hdr);
             let before_conversion = profile.then(Instant::now);
-            let (width, height, rgb) = into_rgb_frame_with(video, color, hdr, None, None);
+            let (width, height, rgb) = into_rgb_frame_recycling(video, decoder, color, hdr, None, None);
             black_box(&rgb);
             if let Some(before) = before_conversion {
                 conversion += before.elapsed();

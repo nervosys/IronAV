@@ -676,10 +676,12 @@ pub(crate) fn capture(
                 decoder.recycle(Frame::Video(frame));
                 continue;
             }
-            let (width, height, rgb) = ironav_player::into_rgb_frame_with(
+            let (frame_color, frame_hdr) = (decoder.color_info().or(color), decoder.hdr_metadata().or(hdr));
+            let (width, height, rgb) = ironav_player::into_rgb_frame_recycling(
                 frame,
-                decoder.color_info().or(color),
-                decoder.hdr_metadata().or(hdr),
+                decoder.as_mut(),
+                frame_color,
+                frame_hdr,
                 Some(max_side),
                 Some(max_side),
             );
