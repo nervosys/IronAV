@@ -103,7 +103,7 @@ impl CurPic {
     }
 
     /// A new picture, reusing the buffers of `spare`, a finished picture of the same size and format.
-    pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Frame>) -> Self {
+    pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>) -> Self {
         let (w, h) = (sps.width, sps.height);
         let (cw, ch) = match sps.chroma_format_idc {
             0 => (0, 0),
@@ -115,17 +115,40 @@ impl CurPic {
         let n4 = w4 * h4;
         let nctb = sps.ctb_w * sps.ctb_h;
         let mid = |bd: u32| 1u16 << (bd - 1);
-        let fits = |f: &Frame| f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc;
-        let frame = match spare.filter(fits) {
-            // a buffer in use before is faster than a fresh allocation, which costs page faults
-            Some(mut f) => {
-                f.planes[0].fill(mid(sps.bit_depth_luma));
-                f.planes[1].fill(mid(sps.bit_depth_chroma));
-                f.planes[2].fill(mid(sps.bit_depth_chroma));
-                f.mv.fill(MvField::default());
-                Frame { poc, pts, crop: sps.crop, ..f }
-            }
-            None => Frame {
+        let fits = |pic: &Self| {
+            let f = &pic.frame;
+            f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc
+        };
+        if let Some(mut pic) = spare.filter(fits) {
+            let f = &mut pic.frame;
+            f.planes[0].fill(mid(sps.bit_depth_luma));
+            f.planes[1].fill(mid(sps.bit_depth_chroma));
+            f.planes[2].fill(mid(sps.bit_depth_chroma));
+            f.mv.fill(MvField::default());
+            f.poc = poc;
+            f.pts = pts;
+            f.crop = sps.crop;
+            pic.pred_mode.fill(PRED_NONE);
+            pic.skip.fill(0);
+            pic.ct_depth.fill(0);
+            pic.ipm.fill(1);
+            pic.qp.fill(0);
+            pic.nz.fill(0);
+            pic.edges.fill(0);
+            pic.nofilter.fill(0);
+            // CTB size can change without changing the picture dimensions.
+            pic.ctb_slice_addr.clear();
+            pic.ctb_slice_addr.resize(nctb, -1);
+            pic.ctb_slice_idx.clear();
+            pic.ctb_slice_idx.resize(nctb, 0);
+            pic.sao.clear();
+            pic.sao.resize(nctb, Sao::default());
+            pic.slices.clear();
+            pic.ctbs_done = 0;
+            return pic;
+        }
+        CurPic {
+            frame: Frame {
                 planes: [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]],
                 snap: [Vec::new(), Vec::new(), Vec::new()],
                 width: w,
@@ -140,9 +163,6 @@ impl CurPic {
                 bit_depth: sps.bit_depth_luma,
                 chroma_format: sps.chroma_format_idc,
             },
-        };
-        CurPic {
-            frame,
             w4,
             h4,
             pred_mode: vec![PRED_NONE; n4],
@@ -249,5 +269,68 @@ impl Geometry {
             }
         }
         Geometry { rs_to_ts, ts_to_rs, tile_id, zs, w4, h4 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{enc::syntax, ps::parse_sps};
+
+    #[test]
+    fn recycled_picture_resets_metadata_for_a_new_ctb_grid() {
+        let mut sps = parse_sps(&syntax::sps(128, 96, [0; 4], 93, 0)).unwrap();
+        let mut pic = CurPic::new(&sps, 0, 0);
+        let pred_buffer = pic.pred_mode.as_ptr();
+        pic.pred_mode.fill(PRED_INTER);
+        pic.skip.fill(1);
+        pic.ct_depth.fill(1);
+        pic.ipm.fill(12);
+        pic.qp.fill(20);
+        pic.nz.fill(1);
+        pic.edges.fill(EDGE_TU_V);
+        pic.nofilter.fill(1);
+        pic.ctb_slice_addr.fill(3);
+        pic.ctb_slice_idx.fill(2);
+        pic.sao.fill(Sao { kind: [1; 3], ..Sao::default() });
+        pic.slices.push(SliceInfo {
+            deblocking_disabled: true,
+            beta_offset_div2: 1,
+            tc_offset_div2: 1,
+            loop_filter_across_slices: false,
+            cb_qp_offset: 1,
+            cr_qp_offset: 1,
+        });
+        pic.ctbs_done = 3;
+        pic.frame.mv.fill(MvField { pred: 1, ..MvField::default() });
+        for plane in &mut pic.frame.planes {
+            plane.fill(32);
+        }
+
+        sps.log2_ctb -= 1;
+        let ctb = 1 << sps.log2_ctb;
+        sps.ctb_w = sps.width.div_ceil(ctb);
+        sps.ctb_h = sps.height.div_ceil(ctb);
+        sps.crop = [0, 2, 0, 0];
+        let fresh = CurPic::new(&sps, 19, 8);
+        let recycled = CurPic::reusing(&sps, 19, 8, Some(pic));
+
+        assert_eq!(recycled.pred_mode.as_ptr(), pred_buffer);
+        assert_eq!(recycled.pred_mode, fresh.pred_mode);
+        assert_eq!(recycled.skip, fresh.skip);
+        assert_eq!(recycled.ct_depth, fresh.ct_depth);
+        assert_eq!(recycled.ipm, fresh.ipm);
+        assert_eq!(recycled.qp, fresh.qp);
+        assert_eq!(recycled.nz, fresh.nz);
+        assert_eq!(recycled.edges, fresh.edges);
+        assert_eq!(recycled.nofilter, fresh.nofilter);
+        assert_eq!(recycled.ctb_slice_addr, fresh.ctb_slice_addr);
+        assert_eq!(recycled.ctb_slice_idx, fresh.ctb_slice_idx);
+        assert_eq!(recycled.sao, fresh.sao);
+        assert!(recycled.slices.is_empty());
+        assert_eq!(recycled.ctbs_done, fresh.ctbs_done);
+        assert_eq!(recycled.frame.planes, fresh.frame.planes);
+        assert_eq!(recycled.frame.mv, fresh.frame.mv);
+        assert_eq!((recycled.frame.pts, recycled.frame.poc, recycled.frame.crop), (19, 8, sps.crop));
     }
 }

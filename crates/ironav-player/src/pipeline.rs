@@ -29,7 +29,7 @@ const REVERSE_WINDOW: f64 = 1.0;
 const REVERSE_FRAMES: usize = 96;
 const REVERSE_BYTES: usize = 128 << 20;
 
-/// A decoder for the video stream: software if one exists, otherwise a GPU decoder.
+/// A decoder for the video stream, selected using the hardware policy and stream format.
 pub fn open_video_decoder(s: &StreamInfo, hwaccel: &str) -> Result<(Box<dyn Decoder>, &'static str)> {
     open_video_decoder_with(s, hwaccel, &ironav_codec::DecoderOptions::default())
 }
@@ -38,7 +38,9 @@ pub fn open_video_decoder(s: &StreamInfo, hwaccel: &str) -> Result<(Box<dyn Deco
 pub fn open_video_decoder_with(s: &StreamInfo, hwaccel: &str, o: &ironav_codec::DecoderOptions) -> Result<(Box<dyn Decoder>, &'static str)> {
     let soft = is_implemented(s.codec, false);
     let policy = HwPolicy::parse(hwaccel)?;
-    if soft && (!ironav_codec::prefers_hardware_decode(s.codec, &s.params) || matches!(policy, HwPolicy::Off)) {
+    let software_first = matches!(policy, HwPolicy::Off)
+        || matches!(policy, HwPolicy::Auto) && !ironav_codec::prefers_hardware_decode(s.codec, &s.params);
+    if soft && software_first {
         return Ok((ironav_codec::new_decoder_with(s, o)?, "software"));
     }
     let sel = select(s.codec, Direction::Decode, policy, &probe_all())?;
@@ -614,6 +616,30 @@ fn media_of(s: &StreamInfo) -> MediaType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_hardware_never_uses_the_software_decoder() {
+        let stream = StreamInfo {
+            index: 0,
+            codec: ironav_core::CodecId::RawVideo,
+            time_base: ironav_core::Rational::new(1, 25),
+            duration: None,
+            bits: None,
+            extradata: Vec::new(),
+            lead_in: 0,
+            params: ironav_core::StreamParams::Video {
+                width: 64,
+                height: 48,
+                pix_fmt: ironav_core::PixelFormat::Yuv420p,
+                frame_rate: ironav_core::Rational::new(25, 1),
+            },
+        };
+        assert_eq!(open_video_decoder(&stream, "off").unwrap().1, "software");
+        for policy in ["cuda", "require"] {
+            let error = open_video_decoder(&stream, policy).err().expect("raw video has no hardware decoder");
+            assert_eq!(error.code, ErrorCode::HardwareUnavailable);
+        }
+    }
 
     fn info(transfer: u8, primaries: u8) -> Option<ColorInfo> {
         Some(ColorInfo { primaries, transfer, matrix: primaries, full_range: false })

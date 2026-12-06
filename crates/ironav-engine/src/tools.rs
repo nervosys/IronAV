@@ -418,12 +418,24 @@ pub fn chunk_media_schema() -> Value {
             "t": { "type": "number", "minimum": 0, "description": "Start of the range, in seconds (with t_end, instead of id)." },
             "t_end": { "type": "number", "description": "End of the range, in seconds." },
             "frames": { "type": "integer", "minimum": 0, "maximum": 16, "description": "How many evenly spaced pictures to return (4 when nothing else is asked for)." },
+            "codecmem": {
+                "type": "object", "additionalProperties": false,
+                "description": "Return a full reference image and motion-selected video patches as PNGs, with source coordinates, scales and timestamps. Set {} for defaults. If the memory budget is reached, next_t is the start of the next range.",
+                "properties": {
+                    "sample_fps": { "type": "number", "minimum": 0.5, "maximum": 30, "default": 8, "description": "Maximum sample rate when selecting tubelets from the decoded video." },
+                    "quality_db": { "type": "number", "minimum": 15, "maximum": 60, "default": 28, "description": "Skip regions whose motion prediction already reaches this PSNR." },
+                    "tubelets_per_window": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Tubelet budget per window of up to four sampled frames." },
+                    "max_tubelets": { "type": "integer", "minimum": 1, "maximum": 64, "default": 16, "description": "Total tubelet budget for this response." },
+                    "sidecar": { "type": "string", "minLength": 1, "maxLength": 32, "description": "Operator-configured model sidecar to run on this CodecMem segment. Returns typed observations whose data is untrusted." },
+                    "include_images": { "type": "boolean", "default": true, "description": "Include the PNGs in the response. A named sidecar receives the PNGs either way." }
+                }
+            },
             "audio": { "type": "boolean", "default": false, "description": "Return a mono 16-bit WAV of the start of the range." },
             "clip": { "type": "boolean", "default": false, "description": "Return the range as a small fragmented MP4, copied without re-encoding." },
             "max_side": { "type": "integer", "minimum": 16, "maximum": 1024, "default": 320, "description": "The longest side of each picture, at most (and at most the operator's limit)." },
             "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
             "audio_seconds": { "type": "number", "minimum": 0.1, "maximum": 60, "default": 10, "description": "The most sound to return." },
-            "max_bytes": { "type": "integer", "minimum": 4096, "maximum": 8388608, "default": 1048576, "description": "The most bytes the audio or the clip may be." },
+            "max_bytes": { "type": "integer", "minimum": 4096, "maximum": 8388608, "default": 1048576, "description": "Byte limit for each of audio, clip and the combined CodecMem PNGs, before base64 encoding." },
             "hwaccel": { "type": "string", "default": "auto" }
         }),
         &[],

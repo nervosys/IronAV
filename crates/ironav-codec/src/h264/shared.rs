@@ -43,6 +43,7 @@ impl<T: Copy> Cells<T> {
 /// The samples and macroblock info of a picture, and how many of its macroblock rows are final.
 pub struct Published {
     planes: [Cells<u16>; 3],
+    plane_row_lengths: [usize; 3],
     mbs: Cells<MbInfo>,
     mb_w: usize,
     mb_h: usize,
@@ -57,7 +58,8 @@ impl Published {
     pub fn new((planes, mbs): Spare, mb_w: usize, mb_h: usize) -> Self {
         let [a, b, c] = planes;
         let mb_h = mb_h.max(1);
-        Published { planes: [Cells::new(a), Cells::new(b), Cells::new(c)], mbs: Cells::new(mbs), mb_w: mb_w.max(1), mb_h, done: AtomicUsize::new(mb_h), lock: Mutex::new(()), cv: Condvar::new() }
+        let plane_row_lengths = [&a, &b, &c].map(|p| p.len() / mb_h);
+        Published { planes: [Cells::new(a), Cells::new(b), Cells::new(c)], plane_row_lengths, mbs: Cells::new(mbs), mb_w: mb_w.max(1), mb_h, done: AtomicUsize::new(mb_h), lock: Mutex::new(()), cv: Condvar::new() }
     }
 
     pub fn is_complete(&self) -> bool {
@@ -88,7 +90,14 @@ impl Published {
         let c = &self.planes[pl];
         // SAFETY: the publisher wrote these rows before its release store of `done`, which `wait`
         // loaded with acquire, and from then on it writes only rows past them
-        unsafe { c.prefix(c.0.len() / self.mb_h * d) }
+        unsafe { c.prefix(self.plane_row_lengths[pl] * d) }
+    }
+
+    /// Gets the final rows of all three planes with a single wait on their shared progress.
+    pub fn planes(&self, rows: usize) -> [&[u16]; 3] {
+        let d = self.wait(rows);
+        // SAFETY: every plane was published before the same release store of `done`.
+        [0, 1, 2].map(|pl| unsafe { self.planes[pl].prefix(self.plane_row_lengths[pl] * d) })
     }
 
     /// The info of macroblock `i`, once its row is final.
@@ -134,9 +143,8 @@ impl Publisher {
         if rows <= self.n {
             return;
         }
-        for (c, s) in p.planes.iter().zip(&src.planes) {
+        for ((c, s), r) in p.planes.iter().zip(&src.planes).zip(p.plane_row_lengths) {
             assert_eq!(c.0.len(), s.len(), "a picture is published into buffers of its size");
-            let r = s.len() / p.mb_h;
             // SAFETY: only this publisher writes, and only rows at or past `done`, to which no
             // reader has a reference
             unsafe { c.write(self.n * r, &s[self.n * r..rows * r]) }

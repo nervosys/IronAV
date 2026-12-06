@@ -50,20 +50,40 @@ impl ScalingFactors {
 
 /// Scales the coefficient levels in `c` (row-major, `n * n`) in place (8.6.4.2). `m` holds the
 /// scaling factors, or `None` for the flat 16.
+/// Encoder and decoder levels are signed 16-bit values. `qp` includes the bit-depth offset.
 pub fn dequantise(c: &mut [i32], log2: u32, qp: i32, bd: u32, m: Option<&[u8]>, max_x: usize, max_y: usize) {
     let n = 1usize << log2;
     let shift = bd + log2 + 10 - 15;
     let scale = LEVEL_SCALE[(qp % 6) as usize];
     let up = (qp / 6) as u32;
+    if max_x >= 7 && m.is_none() {
+        return dequantise_flat(&mut c[..(max_y + 1) * n], n, max_x + 1, scale, shift as i32 - up as i32 - 4);
+    }
     let rnd = 1i64 << (shift - 1);
+    let scale = (scale as i64) << up;
     for y in 0..=max_y {
         for x in 0..=max_x {
             let v = c[y * n + x];
             if v != 0 {
                 let f = m.map_or(16, |m| m[y * n + x] as i64);
-                let s = ((v as i64 * f * ((scale as i64) << up)) + rnd) >> shift;
+                let s = ((v as i64 * f * scale) + rnd) >> shift;
                 c[y * n + x] = s.clamp(-32768, 32767) as i32;
             }
+        }
+    }
+}
+
+/// Wide rows amortize the setup and let the compiler vectorize the arithmetic.
+#[inline(never)]
+fn dequantise_flat(c: &mut [i32], stride: usize, width: usize, scale: i32, exponent: i32) {
+    // Cancel the flat factor (16) and QP's power of two before rounding. The
+    // resulting multiplier is at most 72 * 128 for supported depths and QPs.
+    let multiplier = scale << (-exponent).max(0);
+    let shift = exponent.max(0) as u32;
+    let rnd = (1 << shift) >> 1;
+    for row in c.chunks_exact_mut(stride) {
+        for v in &mut row[..width] {
+            *v = ((*v * multiplier + rnd) >> shift).clamp(-32768, 32767);
         }
     }
 }
@@ -71,11 +91,12 @@ pub fn dequantise(c: &mut [i32], log2: u32, qp: i32, bd: u32, m: Option<&[u8]>, 
 /// The inverse transform of an `n` x `n` block in place (8.6.4.2): a column pass, a row pass and the
 /// final rounding. `max_x` and `max_y` bound the non-zero coefficients.
 pub fn inverse(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y: usize) {
+    let shift = 20 - bd;
     if dst {
-        return inverse_matrix(c, log2, true, bd, max_x, max_y);
+        debug_assert_eq!(log2, 2);
+        return inverse_block(c, shift, max_x, max_y, transform4::<true>);
     }
     let n = 1usize << log2;
-    let shift = 20 - bd;
     let rnd = 1i32 << (shift - 1);
     if max_x == 0 && max_y == 0 {
         // only the DC coefficient: every sample gets the same value
@@ -84,10 +105,60 @@ pub fn inverse(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y
         return;
     }
     match log2 {
-        2 => inverse_fast::<16>(c, 2, shift, max_x, max_y),
-        3 => inverse_fast::<64>(c, 3, shift, max_x, max_y),
+        2 => inverse_block(c, shift, max_x, max_y, transform4::<false>),
+        3 => inverse_block(c, shift, max_x, max_y, transform8),
         4 => inverse_fast::<256>(c, 4, shift, max_x, max_y),
         _ => inverse_fast::<1024>(c, 5, shift, max_x, max_y),
+    }
+}
+
+/// The two 4-point transforms, factored from the DST4 and DCT matrices.
+#[inline(always)]
+fn transform4<const DST: bool>([a, b, c, d]: [i32; 4]) -> [i32; 4] {
+    if DST {
+        let ac = a + c;
+        let cd = c + d;
+        let ad = a - d;
+        let b = 74 * b;
+        [29 * ac + 55 * cd + b, 55 * ad - 29 * cd + b, 74 * (a - c + d), 55 * ac + 29 * ad - b]
+    } else {
+        let e0 = 64 * (a + c);
+        let e1 = 64 * (a - c);
+        let o0 = 83 * b + 36 * d;
+        let o1 = 36 * b - 83 * d;
+        [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+    }
+}
+
+/// The 8-point inverse DCT combines an even 4-point DCT with four odd matrix terms.
+#[inline(always)]
+fn transform8([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
+    let [e0, e1, e2, e3] = transform4::<false>([a, c, e, g]);
+    let [o0, o1, o2, o3] = std::array::from_fn(|i| {
+        b * i32::from(TRANSFORM[4][i]) + d * i32::from(TRANSFORM[12][i])
+            + f * i32::from(TRANSFORM[20][i]) + h * i32::from(TRANSFORM[28][i])
+    });
+    [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
+}
+
+fn inverse_block<const N: usize>(
+    c: &mut [i32], shift: u32, max_x: usize, max_y: usize,
+    transform: impl Fn([i32; N]) -> [i32; N],
+) {
+    let (block, _) = c[..N * N].as_chunks_mut::<N>();
+    let mut tmp = [[0i32; N]; N];
+    let mut column = [0i32; N];
+    for x in 0..=max_x {
+        for (sample, row) in column[..=max_y].iter_mut().zip(block.iter()) {
+            *sample = row[x];
+        }
+        for (row, value) in tmp.iter_mut().zip(transform(column)) {
+            row[x] = ((value + 64) >> 7).clamp(-32768, 32767);
+        }
+    }
+    let rnd = 1 << (shift - 1);
+    for (row, values) in block.iter_mut().zip(tmp) {
+        *row = transform(values).map(|v| (v + rnd) >> shift);
     }
 }
 
@@ -153,6 +224,7 @@ fn inverse_fast<const NN: usize>(c: &mut [i32], log2: u32, shift: u32, max_x: us
 }
 
 /// The inverse transform as plain matrix products (also the reference the fast one is tested against).
+#[cfg(test)]
 fn inverse_matrix(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y: usize) {
     let n = 1usize << log2;
     let step = 32 >> log2;
@@ -229,6 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn flat_scaling_matches_an_explicit_matrix() {
+        let factors = [16; 32 * 32];
+        let values = [-32768, -2049, -257, -33, -9, -3, -2, -1, 0, 1, 2, 3, 9, 32, 256, 2048, 32767];
+        for log2 in 2..=5 {
+            let n = 1 << log2;
+            let input: Vec<_> = values.into_iter().cycle().take(n * n).collect();
+            for bd in 8..=12 {
+                for qp in 0..=51 + 6 * (bd as i32 - 8) {
+                    for (max_x, max_y) in [(0, 0), (n / 2, n - 2), (n - 1, n - 1)] {
+                        let mut flat = input.clone();
+                        let mut explicit = input.clone();
+                        dequantise(&mut flat, log2, qp, bd, None, max_x, max_y);
+                        dequantise(&mut explicit, log2, qp, bd, Some(&factors), max_x, max_y);
+                        assert_eq!(flat, explicit, "size {n}, depth {bd}, QP {qp}, end ({max_x}, {max_y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fast_inverse_matches_the_matrix_products() {
         let mut seed = 12345u32;
         let mut rnd = move || {
@@ -248,6 +341,13 @@ mod tests {
                         }
                     }
                     a[0] = (rnd() % 4000) as i32 - 2000;
+                    if log2 == 2 {
+                        let mut sine = a.clone();
+                        let mut reference = a.clone();
+                        inverse(&mut sine, 2, true, bd, max_x, max_y);
+                        inverse_matrix(&mut reference, 2, true, bd, max_x, max_y);
+                        assert_eq!(sine, reference, "DST4, {bd} bits, case {case}");
+                    }
                     let mut b = a.clone();
                     inverse(&mut a, log2, false, bd, max_x, max_y);
                     inverse_matrix(&mut b, log2, false, bd, max_x, max_y);

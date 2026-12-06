@@ -1,4 +1,4 @@
-use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Result, StreamInfo, StreamParams};
+use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Rational, Result, StreamInfo, StreamParams};
 
 // All stage traits are `Send` so the engine can run each stage on its own thread and
 // move packets/frames between stages without copying.
@@ -47,6 +47,57 @@ pub trait Muxer: Send {
     fn finish(&mut self) -> Result<()>;
 }
 
+/// Selects the first picture at or after each sample time in a display-ordered stream.
+#[derive(Clone, Copy)]
+pub struct VideoSampling {
+    time_base: f64,
+    start: f64,
+    end: f64,
+    fps: f64,
+    next: f64,
+}
+
+impl VideoSampling {
+    const TIME_TOLERANCE: f64 = 1e-9;
+
+    pub fn new(time_base: Rational, start: f64, end: f64, fps: f64) -> Self {
+        Self { time_base: time_base.as_f64(), start, end, fps, next: start }
+    }
+
+    pub fn seconds(&self, pts: i64) -> f64 {
+        pts as f64 * self.time_base
+    }
+
+    /// Whether no further picture before the range's end can pass the sample schedule.
+    pub fn exhausted(&self) -> bool {
+        self.next > self.end + Self::TIME_TOLERANCE
+    }
+
+    /// Pictures at and beyond the end are kept so the caller can stop reading at the boundary.
+    pub fn keep(&mut self, pts: i64) -> bool {
+        let at = self.seconds(pts);
+        if at >= self.end {
+            return true;
+        }
+        if at < self.start || at + Self::TIME_TOLERANCE < self.next {
+            return false;
+        }
+        let tick = ((at - self.start) * self.fps + 1e-9).floor();
+        self.next = self.start + (tick + 1.0) / self.fps;
+        true
+    }
+}
+
+/// Allows a video decoder to return RGB24 for unscaled pictures. The callback returns
+/// the limited-range SDR Q16 matrix coefficients (Y, RV, GU, GV, BU), or `None` when
+/// the caller needs the original planes for colour conversion.
+#[derive(Clone, Copy)]
+pub struct VideoRgbOutput {
+    pub max_side: u32,
+    pub container_color: Option<ColorInfo>,
+    pub coefficients: fn(u32, Option<ColorInfo>) -> Option<[i32; 5]>,
+}
+
 pub trait Decoder: Send {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>>;
     fn flush(&mut self) -> Result<Vec<Frame>> {
@@ -58,6 +109,14 @@ pub trait Decoder: Send {
     fn reset(&mut self) -> bool {
         false
     }
+
+    /// Allow a decoder to skip moving unused pictures into host memory for this decode run.
+    /// The caller applies the same schedule to output from backends that ignore this hint.
+    fn set_video_sampling(&mut self, _sampling: Option<VideoSampling>) {}
+
+    /// Enable RGB24 output where the decoder can produce exactly the requested colours.
+    /// Callers must also handle the original format from this or other decoders.
+    fn set_video_rgb_output(&mut self, _output: VideoRgbOutput) {}
 
     /// The field order of each frame the last `decode` or `flush` call returned, in the same order.
     /// A decoder that does not track interlacing returns an empty list (every frame is then `Unknown`).
@@ -111,5 +170,33 @@ pub trait Filter: Send {
     /// Frames still held back when the stream ends (a filter with look-ahead).
     fn flush(&mut self) -> Result<Vec<Frame>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_sampling_keeps_boundaries_and_skips_duplicate_samples() {
+        let mut sample = VideoSampling::new(Rational::new(1, 1000), 0.2, 0.8, 8.0);
+        let pts = [199, 201, 201, 324, 325, 551, 574, 575, 790, 801];
+        let kept: Vec<_> = pts.into_iter().filter(|&pts| sample.keep(pts)).collect();
+        assert_eq!(kept, [201, 325, 551, 575, 790, 801]);
+    }
+
+    #[test]
+    fn video_sampling_exhaustion_preserves_the_timestamp_tolerance() {
+        let mut sample = VideoSampling::new(Rational::new(1, 1000), 0.0, 0.55, 8.0);
+        for pts in [0, 125, 250, 375, 500] {
+            assert!(!sample.exhausted());
+            assert!(sample.keep(pts));
+        }
+        assert!(sample.exhausted());
+
+        let mut boundary = VideoSampling::new(Rational::new(1, 2_000_000_000), 0.0, 0.125, 8.0);
+        assert!(boundary.keep(0));
+        assert!(!boundary.exhausted());
+        assert!(boundary.keep(249_999_999));
     }
 }

@@ -109,6 +109,7 @@ ironav chunk talk.mp4 --seconds 60 --limit 10 --include thumbnail,audio,stats
 ironav chunk talk.mp4 --mode scene --min-seconds 2 --max-seconds 90 --budget-tokens 2000
 ironav chunk talk.mp4 --seconds 60 --cursor 3f2a91c4.10          # the next_cursor of the last page
 ironav chunk-media talk.mp4 --id 9c1e...-5d7a03b1-3-180000-240000 --frames 4
+ironav chunk-media talk.mp4 --t 0 --t-end 60 --codecmem --hwaccel auto
 ```
 
 `mode` is `time` (windows of `seconds`, 30 by default) or `scene` (cut to cut, from the `scene` analyzer; a cut that
@@ -148,6 +149,15 @@ fingerprint is refused); a changed file has new ids.
 - `frames` (4 when nothing else is asked for, at most 16): evenly spaced pictures, `format` `jpeg` (the default) or
   `png`, each at most `max_side` (320 by default; never above the operator's limits) on a side. Over MCP each is an
   image block with its own mimeType, and the entry says which (`image`).
+- `codecmem: {}` (CLI `--codecmem`): a reference image and multi-scale RGB tubelets from one decode pass. The
+  encoder keeps up to four samples per window and spends its tubelet budget where motion prediction misses new detail.
+  Each tubelet gives the region in reference-image pixels, its scale, and timestamped PNGs up to 32 pixels on a side.
+  MCP returns the PNGs as image blocks, referenced by `image`. Defaults are `sample_fps: 8`, `quality_db: 28`,
+  `tubelets_per_window: 4`, and `max_tubelets: 16`. The PNGs share one `max_bytes` allowance. When the result has
+  `next_t`, use it to start another range with a fresh reference image. Selection uses native CPU block matching,
+  and `hwaccel` controls video decoding. Set `codecmem.sidecar` (CLI `--codecmem-sidecar NAME`) to run a
+  configured model on the segment. Set `include_images: false` (CLI `--codecmem-metadata-only`) to return
+  metadata and observations while still feeding the model the PNGs. See [CodecMem sidecars](docs/sidecars.md#codecmem-input).
 - `audio: true`: a mono 16-bit WAV of the start of the range, at most `audio_seconds` (10) and `max_bytes` (1 MiB; at
   most 8 MiB); `truncated` says when it was cut. Over MCP it is an audio block.
 - `clip: true`: the range's packets copied, without re-encoding, into a fragmented MP4 held in memory (from the keyframe

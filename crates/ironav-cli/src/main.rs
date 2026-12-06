@@ -60,7 +60,7 @@ fn help() -> Value {
             "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--progress]": "convert, handbrake/ffmpeg style",
             "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
             "chunk FILE [--mode time|scene] [--seconds N] [--min-seconds N] [--max-seconds N] [--from S] [--to S] [--cursor C] [--limit N] [--budget-tokens N] [--include thumbnail,audio,transcript,stats] [--sidecars a,b] [--thumbnail-width N] [--hwaccel P]": "cut a file into stable, addressable chunks (fixed windows or scenes), each with an id, a time range and optional thumbnail, audio figures, stats and transcript; page with --cursor",
-            "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, sound (WAV) or a small MP4 clip of one chunk or time range, inline as base64; nothing is written (an id carries its range, so it works in a later run, while the file is unchanged)",
+            "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--codecmem [--sample-fps N] [--quality-db N] [--tubelets-per-window N] [--max-tubelets N] [--codecmem-sidecar NAME] [--codecmem-metadata-only]] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, CodecMem tubelets, model observations, WAV audio or a small MP4 clip of a chunk or time range",
             "watch SOURCE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--format F] [--fps N] [--pace realtime] [--retain S] [--duration S] [--hwaccel P] [--keyframes-only] [--record OUT.ts|OUT.m3u8 [--segment-seconds S] [--keep-segments N] [-y]] [--transcode OUT.ts|OUT.m3u8 [--width N] [--qp N | --vbitrate KBPS]] [--publish srt://HOST:PORT | srt://:PORT?mode=listener [?latency=MS&streamid=S&passphrase=P&pbkeylen=16|24|32&reconnect=0] | whip://HOST:PORT/PATH | whips://HOST:PORT/PATH [?token=T&reconnect=0]] [--commands]": "follow a live source (path, path?follow, -, tcp://host:port, tcp://:port, udp://:port, srt://host:port, srt://:port?mode=listener, whip://:port[/path][?token=T], whips://:port[/path]?cert=CHAIN.pem&key=KEY.pem[&token=T], device://video[/N]?size=1280x720&fps=30, device://audio, device://screen[/N]?fps=30&size=1280x720&cursor=0): every observation as a JSON line as it happens, then a summary; with --commands, stdin takes one command per line (status, query kinds=speech_end newest_first=true, configure add=silence, configure stop_recording=true record=next.ts, snapshot, clip from=1 to=5 output=c.ts, close, or the same as JSON) and each reply is a line {\"reply\":...}. --publish also sends the media out live (what --transcode writes, else what --record would): as MPEG-TS over SRT, srt://host:port calls a receiver that listens and srt://:port?mode=listener waits for one; or to a WHIP endpoint (RFC 9725), whip://host:port/path (whips:// over TLS, with ?token=T for its bearer token), which takes H.264 video and Opus audio: the video must be H.264 (add --transcode for other video), and other audio is not sent (a publish_audio_skipped event). A caller that is lost is opened again unless ?reconnect=0, and a failure is a publish_lost or publish_failed event, not the end of the watch. A keyframe the WHIP server asks for (a PLI or FIR) is made into an IDR picture when --transcode encodes the output, at most one per 500 ms (keyframes_forced in the status counts them); without --transcode nothing can be forced, and the request is only counted (keyframe_requests, with keyframes_forced at 0)",
             "plan <job.json|->": "validate a JSON job without writing",
             "run <job.json|->": "execute a JSON job",
@@ -381,6 +381,26 @@ fn chunk_media(mut a: Args, progress: bool) -> Result<Value> {
             args[key] = json!(true);
         }
     }
+    if a.switch(&["--codecmem"]) {
+        let mut options = json!({});
+        for (flag, key) in [("--sample-fps", "sample_fps"), ("--quality-db", "quality_db")] {
+            if let Some(v) = num_flag(&mut a, flag)? {
+                options[key] = json!(v);
+            }
+        }
+        for (flag, key) in [("--tubelets-per-window", "tubelets_per_window"), ("--max-tubelets", "max_tubelets")] {
+            if let Some(v) = whole_flag(&mut a, flag)? {
+                options[key] = json!(v);
+            }
+        }
+        if let Some(name) = a.flag(&["--codecmem-sidecar"])? {
+            options["sidecar"] = json!(name);
+        }
+        if a.switch(&["--codecmem-metadata-only"]) {
+            options["include_images"] = json!(false);
+        }
+        args["codecmem"] = options;
+    }
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
     }
@@ -651,5 +671,6 @@ fn main() {
     };
     let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
     println!("{}", text.unwrap_or_default());
+    ironav_engine::sidecar::shutdown_codecmem_workers();
     std::process::exit(code);
 }

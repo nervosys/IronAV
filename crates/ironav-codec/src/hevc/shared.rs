@@ -2,7 +2,7 @@
 //! of a picture in order as they become final, and readers (motion compensation and temporal motion
 //! vector prediction in the pictures that refer to it) wait for the rows they need.
 
-use super::frame::{Frame, MvField};
+use super::frame::{CurPic, MvField};
 use super::ps::Sps;
 use ironav_core::VideoFrame;
 use std::cell::UnsafeCell;
@@ -60,27 +60,21 @@ struct Spare {
 #[derive(Default)]
 pub(super) struct BufPool {
     shared: Mutex<Vec<Spare>>,
-    work: Mutex<Vec<Frame>>,
+    work: Mutex<Vec<CurPic>>,
 }
 
 const MAX_SPARE: usize = 40;
 
 impl BufPool {
-    /// A buffer of a picture being decoded, if one of the same size and format is kept.
-    pub(super) fn take_work(&self, fits: impl Fn(&Frame) -> bool) -> Option<Frame> {
-        let mut w = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(f) = w.pop() {
-            if fits(&f) {
-                return Some(f);
-            }
-        }
-        None
+    /// Scratch buffers from a finished picture, including its decoding metadata.
+    pub(super) fn take_work(&self) -> Option<CurPic> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner).pop()
     }
 
-    pub(super) fn give_work(&self, f: Frame) {
+    pub(super) fn give_work(&self, pic: CurPic) {
         let mut w = self.work.lock().unwrap_or_else(PoisonError::into_inner);
         if w.len() < MAX_SPARE {
-            w.push(f);
+            w.push(pic);
         }
     }
 

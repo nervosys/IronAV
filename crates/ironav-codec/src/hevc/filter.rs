@@ -28,20 +28,22 @@ pub(super) fn can_follow(sps: &Sps, pps: &Pps) -> bool {
 /// next row still reads the originals) into the published picture's unpublished rows; its vertical edges
 /// are deblocked, then its horizontal ones, which change up to three rows of the row above. Rows more than
 /// three above the next CTB row are final after deblocking. SAO of row `r - 1` follows: it reads the
-/// deblocked rows around it, kept in `snap`, and writes its own rows in place, which are then final.
+/// deblocked rows around it, kept in a CTB-height `snap` with one sample row above and below, and writes
+/// its own rows in place, which are then final.
 pub(super) struct RowFilter {
     out: Publisher,
-    /// CTB rows decoded and deblocked so far, and CTB rows that SAO has been applied to.
+    /// CTB rows decoded and deblocked so far.
     decoded: usize,
-    saoed: usize,
-    /// Rows of each plane copied into `snap`.
-    snapped: [usize; 3],
     snap: [Vec<u16>; 3],
 }
 
 impl RowFilter {
-    pub(super) fn new(out: Publisher, snap: [Vec<u16>; 3]) -> Self {
-        RowFilter { out, decoded: 0, saoed: 0, snapped: [0; 3], snap }
+    pub(super) fn new(out: Publisher) -> Self {
+        RowFilter { out, decoded: 0, snap: Default::default() }
+    }
+
+    pub(super) fn reuse_snap(&mut self, snap: [Vec<u16>; 3]) {
+        self.snap = snap;
     }
 
     pub(super) fn into_snap(self) -> [Vec<u16>; 3] {
@@ -63,18 +65,9 @@ impl RowFilter {
     /// All of `pic` is decoded: filters what is left and publishes it all.
     pub(super) fn finish(&mut self, pic: &CurPic, sps: &Sps, pps: &Pps, geo: &Geometry) {
         self.rows_decoded(pic, sps, pps, geo, sps.ctb_h);
-        let d = self.out.rows();
-        let ncomp = if sps.chroma_format_idc == 0 { 1 } else { 3 };
-        let mut tails = self.out.tails();
-        if sps.sao {
-            for c in 0..ncomp {
-                let (s, ph, pw) = plane_dims(pic, sps, c);
-                copy_snap(&mut self.snap[c], &mut self.snapped[c], tails[c], d >> s, pw, ph, ph);
-            }
-            while self.saoed < sps.ctb_h {
-                Self::sao_row(&self.snap, pic, sps, pps, geo, &mut tails, d, self.saoed);
-                self.saoed += 1;
-            }
+        if sps.sao && sps.ctb_h != 0 {
+            let last = sps.ctb_h - 1;
+            Self::sao_row(&mut self.snap, pic, sps, pps, geo, &mut self.out.tails(), last);
         }
         self.out.advance(sps.height, &pic.frame.mv);
     }
@@ -97,20 +90,12 @@ impl RowFilter {
             let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, w4, .. } = pic;
             let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, slices, ctb_slice_idx, ctb_slice_addr, w4: *w4, width: frame.width, cwidth: frame.cwidth };
             let [ty, tcb, tcr] = &mut tails;
-            for vertical in [true, false] {
-                db.pass(vertical, y0 / 4..y1 / 4, &mut [&mut **ty, &mut **tcb, &mut **tcr], d, d >> sy);
-            }
+            let planes = &mut [&mut **ty, &mut **tcb, &mut **tcr];
+            db.pass::<true>(y0 / 4..y1 / 4, planes, d, d >> sy);
+            db.pass::<false>(y0 / 4..y1 / 4, planes, d, d >> sy);
         }
-        if sps.sao {
-            for k in 0..ncomp {
-                let (s, ph, pw) = plane_dims(pic, sps, k);
-                // deblocked for good up to and including the first row of this CTB row
-                copy_snap(&mut self.snap[k], &mut self.snapped[k], tails[k], d >> s, pw, ph, (y0 >> s) + 1);
-            }
-            if r >= 1 {
-                Self::sao_row(&self.snap, pic, sps, pps, geo, &mut tails, d, r - 1);
-                self.saoed = r;
-            }
+        if sps.sao && r >= 1 {
+            Self::sao_row(&mut self.snap, pic, sps, pps, geo, &mut tails, r - 1);
         }
         // what is final: with SAO the rows above this CTB row; without, the rows of this one less the
         // few that the next row's top edge may change
@@ -118,12 +103,13 @@ impl RowFilter {
         self.out.advance(done, &pic.frame.mv);
     }
 
-    /// SAO of CTB row `ry`, on the unpublished rows `tails` (which start at luma row `d`).
-    #[allow(clippy::too_many_arguments)]
-    fn sao_row(snap: &[Vec<u16>; 3], pic: &CurPic, sps: &Sps, pps: &Pps, geo: &Geometry, tails: &mut [&mut [u16]; 3], d: usize, ry: usize) {
+    /// SAO of CTB row `ry`, at the start of the unpublished rows in `tails`.
+    fn sao_row(snap: &mut [Vec<u16>; 3], pic: &CurPic, sps: &Sps, pps: &Pps, geo: &Geometry, tails: &mut [&mut [u16]; 3], ry: usize) {
         let ncomp = if sps.chroma_format_idc == 0 { 1 } else { 3 };
         let CurPic { sao, slices, ctb_slice_addr, ctb_slice_idx, .. } = pic;
         let meta = SaoMeta { sao, slices, ctb_slice_addr, ctb_slice_idx };
+        let ctbs = &sao[ry * sps.ctb_w..(ry + 1) * sps.ctb_w];
+        let has_next = ry + 1 < sps.ctb_h;
         for c in 0..ncomp {
             let (sx, sy) = if c == 0 { (0, 0) } else { sps.chroma_shift() };
             let (pw, ph) = if c == 0 { (pic.frame.width, pic.frame.height) } else { (pic.frame.cwidth, pic.frame.cheight) };
@@ -131,34 +117,39 @@ impl RowFilter {
             let maxv = (1i32 << bd) - 1;
             let ch_ctb = (1usize << sps.log2_ctb) >> sy;
             let cw_ctb = (1usize << sps.log2_ctb) >> sx;
-            let row0 = d >> sy;
-            for rx in 0..sps.ctb_w {
-                let s = meta.sao[ry * sps.ctb_w + rx];
+            let y0 = ry * ch_ctb;
+            let y1 = (y0 + ch_ctb).min(ph);
+            let rows = y1 - y0;
+            let scratch = &mut snap[c];
+            if ctbs.iter().all(|s| s.kind[c] == 0) {
+                if has_next {
+                    scratch.resize(scratch.len().max(pw), 0);
+                    scratch[..pw].copy_from_slice(&tails[c][(rows - 1) * pw..rows * pw]);
+                }
+                continue;
+            }
+            // Slot zero holds the preceding CTB row's last sample row before SAO.
+            // Copy this row and at most one deblocked sample row below it.
+            scratch.resize((ch_ctb + 2) * pw, 0);
+            let copy = (rows + usize::from(has_next)) * pw;
+            let end = pw + copy;
+            scratch[pw..end].copy_from_slice(&tails[c][..copy]);
+            let source = if y0 == 0 { (&scratch[pw..end], 0) } else { (&scratch[..end], y0 - 1) };
+            for (rx, &s) in ctbs.iter().enumerate() {
                 if s.kind[c] == 0 {
                     continue;
                 }
-                let (x0, y0) = (rx * cw_ctb, ry * ch_ctb);
-                let (x1, y1) = ((x0 + cw_ctb).min(pw), (y0 + ch_ctb).min(ph));
+                let x0 = rx * cw_ctb;
+                let x1 = (x0 + cw_ctb).min(pw);
                 // log2_sao_offset_scale is 0: the range extension that sets it is refused
                 let offs: [i32; 4] = std::array::from_fn(|i| s.offset[c][i] as i32);
-                sao_ctb(&meta, sps, pps, geo, c, rx, ry, (x0, y0, x1, y1), pw, &snap[c], tails[c], row0, offs, maxv, bd);
+                sao_ctb(&meta, sps, pps, geo, c, rx, ry, (x0, y0, x1, y1), pw, source, tails[c], y0, offs, maxv, bd);
+            }
+            if has_next {
+                scratch.copy_within(rows * pw..(rows + 1) * pw, 0);
             }
         }
     }
-}
-
-/// Copies the rows of a plane (`pw` wide, `ph` high) up to row `upto` from the unpublished rows `tail`,
-/// which start at row `tail_row`, into `snap`, of which the first `*snapped` rows are copied already.
-fn copy_snap(snap: &mut Vec<u16>, snapped: &mut usize, tail: &[u16], tail_row: usize, pw: usize, ph: usize, upto: usize) {
-    let from = *snapped;
-    if snap.len() != pw * ph {
-        snap.resize(pw * ph, 0);
-    }
-    if upto <= from {
-        return;
-    }
-    snap[from * pw..upto * pw].copy_from_slice(&tail[(from - tail_row) * pw..(upto - tail_row) * pw]);
-    *snapped = upto;
 }
 
 /// The vertical shift, height and width of component `c` of `pic`.
@@ -325,30 +316,36 @@ struct Deblock<'a> {
 impl Deblock<'_> {
     /// Filters the edges of one direction whose second block lies in rows `y4s` of the 4x4 grid. `planes`
     /// hold the samples from luma row `row0` and chroma row `crow0` on.
-    fn pass(&self, vertical: bool, y4s: std::ops::Range<usize>, planes: &mut [&mut [u16]; 3], row0: usize, crow0: usize) {
+    fn pass<const VERTICAL: bool>(&self, y4s: std::ops::Range<usize>, planes: &mut [&mut [u16]; 3], row0: usize, crow0: usize) {
         let (sps, pps, geo) = (self.sps, self.pps, self.geo);
         let (w4, l) = (self.w4, sps.log2_ctb);
         let (bd_y, bd_c) = (sps.bit_depth_luma, sps.bit_depth_chroma);
         let chroma = sps.chroma_format_idc != 0;
         let (sx, sy) = sps.chroma_shift();
         let (width, cwidth) = (self.width, self.cwidth);
-        for y4 in y4s {
-            for x4 in 0..w4 {
-                let (x, y) = (x4 * 4, y4 * 4);
-                let on_grid = if vertical { x % 8 == 0 && x > 0 } else { y % 8 == 0 && y > 0 };
-                if !on_grid {
-                    continue;
-                }
+        let (first_x, step_x, first_y, step_y) = if VERTICAL {
+            (2, 2, y4s.start, 1)
+        } else {
+            (0, 1, y4s.start.max(2).next_multiple_of(2), 2)
+        };
+        let (tu_flag, pu_flag, neighbour) = if VERTICAL { (EDGE_TU_V, EDGE_PU_V, 1) } else { (EDGE_TU_H, EDGE_PU_H, w4) };
+        let (across, along) = if VERTICAL { (1isize, width as isize) } else { (width as isize, 1isize) };
+        let (chroma_across, chroma_along) = if VERTICAL { (1isize, cwidth as isize) } else { (cwidth as isize, 1isize) };
+        for y4 in (first_y..y4s.end).step_by(step_y) {
+            let y = y4 * 4;
+            let q_ctb_row = (y >> l) * sps.ctb_w;
+            let p_ctb_row = if VERTICAL { q_ctb_row } else { ((y - 1) >> l) * sps.ctb_w };
+            for x4 in (first_x..w4).step_by(step_x) {
                 let iq = y4 * w4 + x4;
                 let flags = self.edges[iq];
-                let (tu_flag, pu_flag) = if vertical { (EDGE_TU_V, EDGE_PU_V) } else { (EDGE_TU_H, EDGE_PU_H) };
                 if flags & (tu_flag | pu_flag) == 0 {
                     continue;
                 }
-                let ip = if vertical { iq - 1 } else { iq - w4 };
-                let (xp, yp) = if vertical { (x - 1, y) } else { (x, y - 1) };
-                let crs_q = (y >> l) * sps.ctb_w + (x >> l);
-                let crs_p = (yp >> l) * sps.ctb_w + (xp >> l);
+                let x = x4 * 4;
+                let ip = iq - neighbour;
+                let xp = if VERTICAL { x - 1 } else { x };
+                let crs_q = q_ctb_row + (x >> l);
+                let crs_p = p_ctb_row + (xp >> l);
                 let sq = &self.slices[self.ctb_slice_idx[crs_q] as usize];
                 if sq.deblocking_disabled {
                     continue;
@@ -373,18 +370,16 @@ impl Deblock<'_> {
                 }
                 let (no_p, no_q) = (self.nofilter[ip] != 0, self.nofilter[iq] != 0);
                 let qpl = (self.qp[ip] as i32 + self.qp[iq] as i32 + 1) >> 1;
-                let (across, along) = if vertical { (1isize, width as isize) } else { (width as isize, 1isize) };
                 luma_segment(planes[0], (y - row0) * width + x, across, along, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
                 if bs == 2 && chroma {
                     // chroma edges lie on an 8-sample chroma grid; this luma segment covers 4 luma lines of it
-                    let on_chroma_grid = if vertical { x % (8 << sx) == 0 } else { y % (8 << sy) == 0 };
+                    let on_chroma_grid = if VERTICAL { x % (8 << sx) == 0 } else { y % (8 << sy) == 0 };
                     if on_chroma_grid {
-                        let (across, along) = if vertical { (1isize, cwidth as isize) } else { (cwidth as isize, 1isize) };
-                        let lines = 4 >> if vertical { sy } else { sx };
+                        let lines = 4 >> if VERTICAL { sy } else { sx };
                         for c in 1..3 {
                             let off = if c == 1 { pps.cb_qp_offset } else { pps.cr_qp_offset };
                             let qpc = chroma_qp(qpl + off, sps.chroma_format_idc);
-                            chroma_segment(planes[c], ((y >> sy) - crow0) * cwidth + (x >> sx), across, along, lines, qpc, sq.tc_offset_div2, bd_c, no_p, no_q);
+                            chroma_segment(planes[c], ((y >> sy) - crow0) * cwidth + (x >> sx), chroma_across, chroma_along, lines, qpc, sq.tc_offset_div2, bd_c, no_p, no_q);
                         }
                     }
                 }
@@ -401,9 +396,9 @@ pub(super) fn deblock(pic: &mut CurPic, sps: &Sps, pps: &Pps, geo: &Geometry) {
     let [pl_y, pl_cb, pl_cr] = &mut frame.planes;
     let (width, cwidth) = (frame.width, frame.cwidth);
     let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, slices, ctb_slice_idx, ctb_slice_addr, w4, width, cwidth };
-    for vertical in [true, false] {
-        db.pass(vertical, 0..h4, &mut [&mut pl_y[..], &mut pl_cb[..], &mut pl_cr[..]], 0, 0);
-    }
+    let planes = &mut [&mut pl_y[..], &mut pl_cb[..], &mut pl_cr[..]];
+    db.pass::<true>(0..h4, planes, 0, 0);
+    db.pass::<false>(0..h4, planes, 0, 0);
 }
 
 /// Sample adaptive offset over a whole picture, in place.
@@ -606,22 +601,25 @@ fn sao_plane(pic: &mut CurPic, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, s
             let (x1, y1) = ((x0 + cw_ctb).min(pw), (y0 + ch_ctb).min(ph));
             // log2_sao_offset_scale is 0: the range extension that sets it is refused
             let offs: [i32; 4] = std::array::from_fn(|i| s.offset[c][i] as i32);
-            sao_ctb(&meta, sps, pps, geo, c, rx, ry, (x0, y0, x1, y1), pw, src, dst, 0, offs, maxv, bd);
+            sao_ctb(&meta, sps, pps, geo, c, rx, ry, (x0, y0, x1, y1), pw, (src, 0), dst, 0, offs, maxv, bd);
         }
     }
 }
 
 /// Sample adaptive offset of one CTB of component `c`, for a picture with no exempt samples. `region` is
-/// the CTB's (x0, y0, x1, y1) in samples of the plane and `src` the plane before SAO.
+/// the CTB's (x0, y0, x1, y1) in samples of the plane. `source` holds the pre-SAO samples
+/// and the plane row corresponding to the first row of that slice.
 #[allow(clippy::too_many_arguments)]
-fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usize, ry: usize, region: (usize, usize, usize, usize), pw: usize, src: &[u16], dst: &mut [u16], row0: usize, offs: [i32; 4], maxv: i32, bd: u32) {
+fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usize, ry: usize, region: (usize, usize, usize, usize), pw: usize, source: (&[u16], usize), dst: &mut [u16], row0: usize, offs: [i32; 4], maxv: i32, bd: u32) {
     let (x0, y0, x1, y1) = region;
+    let (src, src_row0) = source;
     let rs = ry * sps.ctb_w + rx;
     let s = m.sao[rs];
     if s.kind[c] == 1 {
         let shift = bd - 5;
         for y in y0..y1 {
-            band_row(&mut dst[(y - row0) * pw + x0..(y - row0) * pw + x1], &src[y * pw + x0..y * pw + x1], offs, s.band_pos[c] as i32, shift, maxv);
+            let srow = (y - src_row0) * pw;
+            band_row(&mut dst[(y - row0) * pw + x0..(y - row0) * pw + x1], &src[srow + x0..srow + x1], offs, s.band_pos[c] as i32, shift, maxv);
         }
         return;
     }
@@ -689,11 +687,14 @@ fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usiz
     for y in y0..y1 {
         let (ay, by) = (y as isize + na.1, y as isize + nb.1);
         let (cya, cyb) = (cat(ay, y0, y1), cat(by, y0, y1));
+        let srow = (y - src_row0) * pw;
+        let arow = (ay - src_row0 as isize) * pw as isize;
+        let brow = (by - src_row0 as isize) * pw as isize;
         let one = |x: usize, dst: &mut [u16]| {
             let (ax, bx) = (x as isize + na.0, x as isize + nb.0);
             if avail[cya][cat(ax, x0, x1)] && avail[cyb][cat(bx, x0, x1)] {
-                let v = src[y * pw + x] as i32;
-                let sum = (v - src[ay as usize * pw + ax as usize] as i32).signum() + (v - src[by as usize * pw + bx as usize] as i32).signum();
+                let v = src[srow + x] as i32;
+                let sum = (v - src[(arow + ax) as usize] as i32).signum() + (v - src[(brow + bx) as usize] as i32).signum();
                 dst[(y - row0) * pw + x] = (v + off_of(sum)).clamp(0, maxv) as u16;
             }
         };
@@ -701,9 +702,9 @@ fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usiz
         let usable = |x: usize| avail[cya][cat(x as isize + na.0, x0, x1)] && avail[cyb][cat(x as isize + nb.0, x0, x1)];
         if usable(x0) && usable(x1 - 1) && avail[cya][1] && avail[cyb][1] {
             let n = x1 - x0;
-            let a0 = ((ay as usize * pw) as isize + na.0 + x0 as isize) as usize;
-            let b0 = ((by as usize * pw) as isize + nb.0 + x0 as isize) as usize;
-            edge_row(&mut dst[(y - row0) * pw + x0..(y - row0) * pw + x1], &src[y * pw + x0..y * pw + x1], &src[a0..a0 + n], &src[b0..b0 + n], offs, maxv);
+            let a0 = (arow + na.0 + x0 as isize) as usize;
+            let b0 = (brow + nb.0 + x0 as isize) as usize;
+            edge_row(&mut dst[(y - row0) * pw + x0..(y - row0) * pw + x1], &src[srow + x0..srow + x1], &src[a0..a0 + n], &src[b0..b0 + n], offs, maxv);
             continue;
         }
         // the first and last columns may reach into the CTBs beside this one; the columns between cannot
@@ -714,10 +715,9 @@ fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usiz
         if mx0 < mx1 {
             if avail[cya][1] && avail[cyb][1] {
                 let n = mx1 - mx0;
-                let a0 = (ay as usize * pw) as isize + na.0 + mx0 as isize;
-                let b0 = (by as usize * pw) as isize + nb.0 + mx0 as isize;
-                let (a0, b0) = (a0 as usize, b0 as usize);
-                edge_row(&mut dst[(y - row0) * pw + mx0..(y - row0) * pw + mx1], &src[y * pw + mx0..y * pw + mx1], &src[a0..a0 + n], &src[b0..b0 + n], offs, maxv);
+                let a0 = (arow + na.0 + mx0 as isize) as usize;
+                let b0 = (brow + nb.0 + mx0 as isize) as usize;
+                edge_row(&mut dst[(y - row0) * pw + mx0..(y - row0) * pw + mx1], &src[srow + mx0..srow + mx1], &src[a0..a0 + n], &src[b0..b0 + n], offs, maxv);
             }
             for x in mx1..x1 {
                 one(x, dst);

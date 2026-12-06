@@ -109,7 +109,9 @@ pub fn serve(attach: bool) -> Result<()> {
     // (or IRONAV_ROOTS), no cameras or microphones, no browser cookies.
     ironav_engine::policy::set_mcp_mode();
     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::Mcp);
-    serve_on(&mut std::io::stdin().lock(), Out(Arc::new(Mutex::new(Box::new(std::io::stdout())))), MAX_LINE, MAX_IN_FLIGHT, client)
+    let result = serve_on(&mut std::io::stdin().lock(), Out(Arc::new(Mutex::new(Box::new(std::io::stdout())))), MAX_LINE, MAX_IN_FLIGHT, client);
+    ironav_engine::sidecar::shutdown_codecmem_workers();
+    result
 }
 
 fn serve_on(input: &mut impl BufRead, out: Out, max_line: usize, max_calls: usize, client: Option<Client>) -> Result<()> {
@@ -232,10 +234,18 @@ fn take_image(o: &mut serde_json::Map<String, Value>, blocks: &mut Vec<Value>) -
     false
 }
 
+fn take_indexed_image(entry: &mut Value, blocks: &mut Vec<Value>) {
+    let Some(o) = entry.as_object_mut() else { return };
+    let at = blocks.len();
+    if take_image(o, blocks) {
+        o.insert("image".into(), json!(at));
+    }
+}
+
 /// Takes the media out of a tool result and returns it as MCP content blocks, in this order: a player's
 /// `snapshot`, the `images` list (thumbnails: the list goes, and `image_count` stays), the pictures of
 /// `keyframes` and `frames` (each entry then says which image block is its own, counting from 0, in
-/// `image`), a WAV in `audio` (an audio block) and an MP4 in `clip` (an embedded resource).
+/// `image`), the CodecMem reference and tubelet frames, a WAV in `audio` and an MP4 in `clip`.
 fn media_blocks(v: &mut Value) -> Vec<Value> {
     let mut blocks = Vec::new();
     if let Some(s) = v.get_mut("snapshot").and_then(Value::as_object_mut) {
@@ -252,10 +262,18 @@ fn media_blocks(v: &mut Value) -> Vec<Value> {
     for key in ["keyframes", "frames"] {
         let Some(list) = v.get_mut(key).and_then(Value::as_array_mut) else { continue };
         for entry in list {
-            let Some(o) = entry.as_object_mut() else { continue };
-            let at = blocks.len();
-            if take_image(o, &mut blocks) {
-                o.insert("image".into(), json!(at));
+            take_indexed_image(entry, &mut blocks);
+        }
+    }
+    if let Some(memory) = v.get_mut("codecmem") {
+        take_indexed_image(&mut memory["anchor"], &mut blocks);
+        if let Some(tubelets) = memory["tubelets"].as_array_mut() {
+            for tubelet in tubelets {
+                if let Some(frames) = tubelet["frames"].as_array_mut() {
+                    for frame in frames {
+                        take_indexed_image(frame, &mut blocks);
+                    }
+                }
             }
         }
     }
@@ -538,6 +556,69 @@ mod tests {
     }
 
     #[test]
+    fn hevc_pictures_are_returned_as_mcp_image_blocks() {
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ironav-engine/tests/data/hevc_b.mp4");
+        let request = tool_call(1, "chunk_media", json!({
+            "input": input,
+            "t": 0.0,
+            "t_end": 0.4,
+            "frames": 3,
+            "format": "png",
+            "max_side": 64,
+            "hwaccel": "off",
+        }));
+        let replies = run(&request, 1 << 20, 4);
+        let result = &replies[0]["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        let pictures = result["structuredContent"]["frames"].as_array().unwrap();
+        assert_eq!(pictures.len(), 3);
+        for (i, picture) in pictures.iter().enumerate() {
+            assert_eq!(picture["image"], i);
+            let block = &result["content"][i + 1];
+            assert_eq!(block["type"], "image");
+            assert_eq!(block["mimeType"], "image/png");
+            assert!(block["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        }
+    }
+
+    #[test]
+    fn hevc_codecmem_mcp_results_match_on_software_and_nvdec() {
+        if std::env::var_os("IRONAV_TEST_NVDEC").is_none() {
+            return;
+        }
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ironav-engine/tests/data/hevc_ctu16_sao.mp4");
+        let capture = |hwaccel, decoder| {
+            let request = tool_call(1, "chunk_media", json!({
+                "input": input,
+                "t": 0.0,
+                "t_end": 0.6,
+                "max_side": 352,
+                "hwaccel": hwaccel,
+                "codecmem": {},
+            }));
+            let replies = run(&request, 1 << 20, 4);
+            let result = &replies[0]["result"];
+            assert_eq!(result["isError"], false, "{result}");
+            let mut metadata = result["structuredContent"].clone();
+            let memory = metadata["codecmem"].as_object_mut().unwrap();
+            assert_eq!(memory.remove("decoder"), Some(json!(decoder)));
+            assert_eq!(memory["anchor"]["image"], 0);
+            let images = &result["content"].as_array().unwrap()[1..];
+            assert!(!images.is_empty());
+            assert!(images.iter().all(|image| {
+                image["type"] == "image" && image["mimeType"] == "image/png"
+            }));
+            (metadata, images.to_vec())
+        };
+
+        let (software_metadata, software_images) = capture("off", "software");
+        let (cuda_metadata, cuda_images) = capture("cuda", "cuda");
+        assert_eq!(cuda_metadata, software_metadata);
+        assert!(cuda_images == software_images, "CodecMem image blocks differ");
+    }
+
+    #[test]
     fn chunk_media_over_mcp_returns_n_jpeg_image_blocks_and_a_chunk_resource_reads_back() {
         let dir = std::env::temp_dir().join(format!("ironav-mcp-chunk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -556,6 +637,33 @@ mod tests {
         assert!(images.iter().all(|b| b["mimeType"] == "image/jpeg" && b["data"].as_str().unwrap().starts_with("/9j/")));
         assert!(!content[0]["text"].as_str().unwrap().contains("jpeg_base64"), "the pictures are blocks, not text");
         assert_eq!(result["structuredContent"]["frames"][2]["image"], 2);
+
+        // CodecMem exposes the reference image and each tubelet frame with its coordinates.
+        let r = run(&tool_call(7, "chunk_media", json!({
+            "input": input, "t": 0.8, "t_end": 3.0, "codecmem": { "max_tubelets": 1 }, "hwaccel": "off",
+        })), 1 << 20, 4);
+        let result = &r[0]["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        let structured = &result["structuredContent"];
+        let memory = &structured["codecmem"];
+        assert!(structured.get("frames").is_none());
+        assert_eq!(memory["anchor"]["image"], 0);
+        assert_eq!(memory["stop_reason"], "tubelet_limit");
+        assert!(memory["next_t"].as_f64().unwrap() > memory["last_t"].as_f64().unwrap());
+        let patches = memory["tubelets"].as_array().unwrap();
+        assert_eq!(patches.len(), 1);
+        let frames = patches[0]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 4);
+        assert!(patches[0]["x"].as_u64().unwrap() + patches[0]["width"].as_u64().unwrap() <= 64);
+        assert!(patches[0]["y"].as_u64().unwrap() + patches[0]["height"].as_u64().unwrap() <= 48);
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["image"], i + 1);
+            let block = &result["content"][i + 2];
+            assert_eq!(block["mimeType"], "image/png");
+            assert!(block["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        }
+        assert!(!structured.to_string().contains("png_base64"));
 
         // the chunk tool, then its resource
         let r = run(&tool_call(2, "chunk", json!({ "input": input, "seconds": 1, "include": ["thumbnail", "stats"] })), 1 << 20, 4);

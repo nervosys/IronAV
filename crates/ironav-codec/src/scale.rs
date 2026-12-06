@@ -81,6 +81,15 @@ struct Taps {
     weights: Vec<Vec<i32>>,
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Taps {
+    fn shared_interior_weights(&self) -> Option<&[i32; 24]> {
+        let interior = self.weights.get(1..self.weights.len().saturating_sub(1))?;
+        let shared: &[i32; 24] = interior.first()?.as_slice().try_into().ok()?;
+        interior.iter().all(|weights| weights.as_slice() == shared).then_some(shared)
+    }
+}
+
 fn taps(src: usize, dst: usize) -> Taps {
     let ratio = src as f64 / dst as f64;
     // Enlarging uses the plain triangle; shrinking widens it to cover the source pixels.
@@ -108,24 +117,82 @@ fn taps(src: usize, dst: usize) -> Taps {
     Taps { start, weights }
 }
 
+fn filter_sample16(row: &[u8], start: usize, weights: &[i32]) -> u16 {
+    let start = start * 2;
+    let samples = row[start..start + weights.len() * 2].as_chunks::<2>().0;
+    let acc: i32 = samples.iter().zip(weights)
+        .map(|(&sample, &weight)| i32::from(u16::from_le_bytes(sample)) * weight)
+        .sum();
+    ((acc + ONE / 2) >> BITS).clamp(0, 65535) as u16
+}
+
+fn horizontal16(src: &[u8], sw: usize, dw: usize, hx: &Taps, mid: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(weights) = hx.shared_interior_weights().filter(|_| std::is_x86_feature_detected!("avx2")) {
+        // SAFETY: The CPU supports AVX2. All interior columns use the verified 24-tap filter.
+        unsafe { horizontal16_shared_avx2(src, sw, dw, hx, weights, mid) };
+        return;
+    }
+    for (row, out) in src.chunks_exact(sw * 2).zip(mid.chunks_exact_mut(dw)) {
+        for (x, out) in out.iter_mut().enumerate() {
+            *out = filter_sample16(row, hx.start[x], &hx.weights[x]);
+        }
+    }
+}
+
+/// Reuse the coefficients across interior columns in a large, integer-ratio downscale.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn horizontal16_shared_avx2(src: &[u8], sw: usize, dw: usize, hx: &Taps, weights: &[i32; 24], mid: &mut [u16]) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: The tap array has three complete eight-weight vectors.
+    let (w0, w1, w2) = unsafe {
+        let p = weights.as_ptr();
+        (_mm256_loadu_si256(p.cast()), _mm256_loadu_si256(p.add(8).cast()), _mm256_loadu_si256(p.add(16).cast()))
+    };
+    for (row, out) in src.chunks_exact(sw * 2).zip(mid.chunks_exact_mut(dw)) {
+        for x in [0, dw - 1] {
+            out[x] = filter_sample16(row, hx.start[x], &hx.weights[x]);
+        }
+        for (&start, pixel) in hx.start[1..dw - 1].iter().zip(&mut out[1..dw - 1]) {
+            let bytes = &row[start * 2..][..48];
+            // SAFETY: The slice contains all 24 little-endian samples. Unsigned widening
+            // preserves the full range of u16 samples before multiplying by the i32 weights.
+            let (s0, s1, s2) = unsafe {
+                let p = bytes.as_ptr();
+                (_mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast())),
+                 _mm256_cvtepu16_epi32(_mm_loadu_si128(p.add(16).cast())),
+                 _mm256_cvtepu16_epi32(_mm_loadu_si128(p.add(32).cast())))
+            };
+            let a = _mm256_add_epi32(_mm256_mullo_epi32(s0, w0), _mm256_mullo_epi32(s1, w1));
+            let sum = _mm256_add_epi32(a, _mm256_mullo_epi32(s2, w2));
+            let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+            let sum = _mm_add_epi32(sum, _mm_srli_si128::<8>(sum));
+            let acc = _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<4>(sum)));
+            *pixel = ((acc + ONE / 2) >> BITS).clamp(0, 65535) as u16;
+        }
+    }
+}
+
 /// Resize one plane of little-endian 16-bit samples (10-bit video), keeping the same filter.
 pub(crate) fn resize_plane16(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     let (hx, vy) = (taps(sw, dw), taps(sh, dh));
-    let px = |i: usize| u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as i32;
     let mut mid = vec![0u16; dw * sh];
-    for y in 0..sh {
-        for x in 0..dw {
-            let (s, w) = (hx.start[x], &hx.weights[x]);
-            let acc: i32 = w.iter().enumerate().map(|(k, &wk)| wk * px(y * sw + (s + k).min(sw - 1))).sum();
-            mid[y * dw + x] = ((acc + ONE / 2) >> BITS).clamp(0, 65535) as u16;
+    horizontal16(&src[..sw * sh * 2], sw, dw, &hx, &mut mid);
+    let mut out = vec![0u8; dw * dh * 2];
+    let mut acc = vec![0i32; dw];
+    for (y, out_row) in out.chunks_exact_mut(dw * 2).enumerate() {
+        acc.fill(0);
+        let start = vy.start[y];
+        for (offset, &weight) in vy.weights[y].iter().enumerate() {
+            let row = &mid[(start + offset).min(sh - 1) * dw..][..dw];
+            for (sum, &sample) in acc.iter_mut().zip(row) {
+                *sum += weight * i32::from(sample);
+            }
         }
-    }
-    let mut out = Vec::with_capacity(dw * dh * 2);
-    for y in 0..dh {
-        let (s, w) = (vy.start[y], &vy.weights[y]);
-        for x in 0..dw {
-            let acc: i32 = w.iter().enumerate().map(|(k, &wk)| wk * mid[(s + k).min(sh - 1) * dw + x] as i32).sum();
-            out.extend_from_slice(&(((acc + ONE / 2) >> BITS).clamp(0, 65535) as u16).to_le_bytes());
+        for (pixel, &sum) in out_row.as_chunks_mut::<2>().0.iter_mut().zip(&acc) {
+            *pixel = (((sum + ONE / 2) >> BITS).clamp(0, 65535) as u16).to_le_bytes();
         }
     }
     out
@@ -140,14 +207,27 @@ pub(crate) fn resize_plane(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usiz
     for y in 0..sh {
         let row = &src[y * src_stride..(y + 1) * src_stride];
         let out = &mut mid[y * dw * bpp..(y + 1) * dw * bpp];
-        for x in 0..dw {
-            let (s, w) = (hx.start[x], &hx.weights[x]);
-            for c in 0..bpp {
-                let mut acc = 0i32;
-                for (k, &wk) in w.iter().enumerate() {
-                    acc += wk * row[(s + k).min(sw - 1) * bpp + c] as i32;
+        if bpp == 1 {
+            // Tap construction clips the filter to the source row.
+            for (x, pixel) in out.iter_mut().enumerate() {
+                let start = hx.start[x];
+                let weights = &hx.weights[x];
+                let samples = &row[start..start + weights.len()];
+                let acc: i32 = samples.iter().zip(weights)
+                    .map(|(&sample, &weight)| i32::from(sample) * weight)
+                    .sum();
+                *pixel = ((acc + ONE / 2) >> BITS).clamp(0, 255) as u8;
+            }
+        } else {
+            for x in 0..dw {
+                let (s, w) = (hx.start[x], &hx.weights[x]);
+                for c in 0..bpp {
+                    let mut acc = 0i32;
+                    for (k, &wk) in w.iter().enumerate() {
+                        acc += wk * row[(s + k).min(sw - 1) * bpp + c] as i32;
+                    }
+                    out[x * bpp + c] = ((acc + ONE / 2) >> BITS).clamp(0, 255) as u8;
                 }
-                out[x * bpp + c] = ((acc + ONE / 2) >> BITS).clamp(0, 255) as u8;
             }
         }
     }
@@ -208,6 +288,46 @@ mod tests {
         // Interior pixels average a 2x2 block of 0/255, which is 127.5.
         let mid = &o.planes[0][8 * 32 + 8..8 * 32 + 24];
         assert!(mid.iter().all(|&x| (126..=129).contains(&x)), "{mid:?}");
+    }
+
+    #[test]
+    fn single_channel_resize_matches_an_interleaved_channel() {
+        let (sw, sh) = (17, 11);
+        let source: Vec<u8> = (0..sw * sh).map(|i| (i * 197 + 53) as u8).collect();
+        let packed: Vec<u8> = source.iter().flat_map(|&x| [x, 255 - x]).collect();
+        for (dw, dh) in [(5, 3), (11, 7), (31, 19)] {
+            let planar = resize_plane(&source, sw, sh, dw, dh, 1);
+            let interleaved = resize_plane(&packed, sw, sh, dw, dh, 2);
+            assert_eq!(planar, interleaved.into_iter().step_by(2).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_resize_preserves_both_rounding_steps() {
+        for (sw, sh, dw, dh) in [
+            (17, 11, 5, 3), (3, 4, 11, 15), (1, 7, 1, 2), (7, 1, 3, 1),
+            (120, 7, 10, 3), (121, 7, 10, 3),
+        ] {
+            let source: Vec<u16> = (0..sw * sh).map(|i| (i * 19753 + 49151) as u16).collect();
+            let bytes: Vec<u8> = source.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let (hx, vy) = (taps(sw, dw), taps(sh, dh));
+            let round = |acc: i32| ((acc + ONE / 2) >> BITS).clamp(0, 65535) as u16;
+            let mut expected = Vec::new();
+            for y in 0..dh {
+                for x in 0..dw {
+                    let acc = vy.weights[y].iter().enumerate().map(|(ty, &wy)| {
+                        let sy = (vy.start[y] + ty).min(sh - 1);
+                        let horizontal = hx.weights[x].iter().enumerate().map(|(tx, &wx)| {
+                            let sx = (hx.start[x] + tx).min(sw - 1);
+                            i32::from(source[sy * sw + sx]) * wx
+                        }).sum();
+                        i32::from(round(horizontal)) * wy
+                    }).sum();
+                    expected.extend_from_slice(&round(acc).to_le_bytes());
+                }
+            }
+            assert_eq!(resize_plane16(&bytes, sw, sh, dw, dh), expected);
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub enum PartMode {
 /// Scan orders: `scan(log2_block, scan_idx)` lists (x, y) positions of a `1 << log2_block` square.
 pub struct Scans {
     t: [[Vec<(u8, u8)>; 3]; 4],
+    indices: [[[u8; 64]; 3]; 4],
 }
 
 impl Scans {
@@ -49,7 +50,16 @@ impl Scans {
             let n = 1usize << l;
             [diag(n), horiz(n), vert(n)]
         });
-        Scans { t }
+        let indices = std::array::from_fn(|log2| {
+            std::array::from_fn(|scan| {
+                let mut indices = [0; 64];
+                for (i, &(x, y)) in t[log2][scan].iter().enumerate() {
+                    indices[(usize::from(y) << log2) + usize::from(x)] = i as u8;
+                }
+                indices
+            })
+        });
+        Scans { t, indices }
     }
 
     pub fn get() -> &'static Scans {
@@ -59,6 +69,10 @@ impl Scans {
 
     pub fn scan(&self, log2_block: u32, idx: usize) -> &[(u8, u8)] {
         &self.t[log2_block as usize][idx]
+    }
+
+    fn index(&self, log2_block: u32, scan: usize, x: usize, y: usize) -> usize {
+        usize::from(self.indices[log2_block as usize][scan][(y << log2_block) + x])
     }
 }
 
@@ -132,6 +146,14 @@ pub struct Dec<'a> {
 }
 
 const CTX_IDX_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 0];
+
+/// Significant coefficient context contributions within a group, in raster order.
+const SIG_NEIGHBOUR_CONTEXT: [[u8; 16]; 4] = [
+    [2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], // neither neighbour is coded
+    [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], // right
+    [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0], // below
+    [2; 16],
+];
 
 impl<'a> Dec<'a> {
     pub fn new(ctx: &SliceCtx<'a>, pic: &'a mut CurPic, rbsp: &'a [u8], carry: &Carry) -> Result<Self> {
@@ -971,12 +993,20 @@ impl<'a> Dec<'a> {
         let nsbw = 1usize << sb_log2;
         let sb_scan = self.scans.scan(sb_log2, scan_idx);
         let pos_scan = self.scans.scan(2, scan_idx);
-        let last_sb = sb_scan.iter().position(|&p| p == ((last_x >> 2) as u8, (last_y >> 2) as u8)).ok_or_else(|| bad("bad last sub-block"))?;
-        let last_pos = pos_scan.iter().position(|&p| p == ((last_x & 3) as u8, (last_y & 3) as u8)).ok_or_else(|| bad("bad last position"))?;
+        let last_sb = self.scans.index(sb_log2, scan_idx, last_x >> 2, last_y >> 2);
+        let last_pos = self.scans.index(2, scan_idx, last_x & 3, last_y & 3);
         let mut csbf = [[false; 8]; 8];
         let mut greater1_ctx = 1usize;
         let (mut max_x, mut max_y) = (0usize, 0usize);
         let sign_hiding = self.pps.sign_data_hiding && !self.cu_bypass;
+        let component_offset = if luma { 0 } else { 27 };
+        let size_offset = match (log2, luma, scan_idx) {
+            (2, _, _) => 0,
+            (3, true, 0) | (3, false, _) => 9,
+            (3, true, _) => 15,
+            (_, true, _) => 21,
+            (_, false, _) => 12,
+        };
         for i in (0..=last_sb).rev() {
             let (xs, ys) = (sb_scan[i].0 as usize, sb_scan[i].1 as usize);
             let mut infer_dc = false;
@@ -994,6 +1024,8 @@ impl<'a> Dec<'a> {
                 continue;
             }
             let prev_csbf = right as usize | ((below as usize) << 1);
+            let sig_context = if log2 == 2 { &CTX_IDX_MAP_4X4 } else { &SIG_NEIGHBOUR_CONTEXT[prev_csbf] };
+            let group_offset = component_offset + size_offset + if luma && i != 0 { 3 } else { 0 };
             // significant positions in decreasing scan order
             let mut sig = [0u8; 16];
             let mut nsig = 0;
@@ -1005,62 +1037,13 @@ impl<'a> Dec<'a> {
                 15
             };
             for pos in (0..=start).rev() {
-                let (xp, yp) = (pos_scan[pos as usize].0 as usize, pos_scan[pos as usize].1 as usize);
                 let is_sig = if pos > 0 || !infer_dc {
-                    let sig_ctx = if log2 == 2 {
-                        CTX_IDX_MAP_4X4[(yp << 2) + xp] as usize
-                    } else if xs == 0 && ys == 0 && pos == 0 {
-                        0
+                    let (xp, yp) = pos_scan[pos as usize];
+                    let inc = if log2 > 2 && i == 0 && pos == 0 {
+                        component_offset
                     } else {
-                        let mut s = match prev_csbf {
-                            0 => {
-                                if xp + yp == 0 {
-                                    2
-                                } else if xp + yp < 3 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            1 => {
-                                if yp == 0 {
-                                    2
-                                } else if yp == 1 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            2 => {
-                                if xp == 0 {
-                                    2
-                                } else if xp == 1 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            _ => 2,
-                        };
-                        if luma {
-                            if xs > 0 || ys > 0 {
-                                s += 3;
-                            }
-                            s += if log2 == 3 {
-                                if scan_idx == 0 {
-                                    9
-                                } else {
-                                    15
-                                }
-                            } else {
-                                21
-                            };
-                        } else {
-                            s += if log2 == 3 { 9 } else { 12 };
-                        }
-                        s
+                        group_offset + usize::from(sig_context[usize::from(yp * 4 + xp)])
                     };
-                    let inc = if luma { sig_ctx } else { 27 + sig_ctx };
                     let v = self.cab.decision(SIGNIFICANT_COEFF_FLAG_OFFSET + inc) == 1;
                     if v {
                         infer_dc = false;

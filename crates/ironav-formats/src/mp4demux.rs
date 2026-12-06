@@ -1079,9 +1079,23 @@ fn esds_parts(esds: &[u8]) -> Result<(u8, Option<Vec<u8>>)> {
     Ok((object, Some(info)))
 }
 
+const NAL_START_CODE: [u8; 4] = [0, 0, 0, 1];
+
 fn push_start_coded(out: &mut Vec<u8>, nal: &[u8]) {
-    out.extend_from_slice(&[0, 0, 0, 1]);
+    out.extend_from_slice(&NAL_START_CODE);
     out.extend_from_slice(nal);
+}
+
+fn replace_nal_lengths(mut sample: &mut [u8]) -> Result<()> {
+    while !sample.is_empty() {
+        let (length, payload) = sample.split_first_chunk_mut::<4>()
+            .ok_or_else(|| corrupt("video sample ends inside a NAL length"))?;
+        let size = u32::from_be_bytes(*length) as usize;
+        sample = payload.get_mut(size..)
+            .ok_or_else(|| corrupt("video sample ends inside a NAL unit"))?;
+        *length = NAL_START_CODE;
+    }
+    Ok(())
 }
 
 /// Bit depth and chroma layout from a VP9 `vpcC` box (version 1); 8-bit 4:2:0 without one.
@@ -1267,18 +1281,22 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
             let mut raw = if t.unwrap.is_empty() { raw } else { unwrap_frame(&t.unwrap, raw)? };
             let data = if t.convert {
                 let n = t.config.nal_length;
-                let mut out = Vec::with_capacity(raw.len() + t.config.prefix.len() + 16);
-                if s.sync || self.seen[st] == 0 {
-                    out.extend_from_slice(&t.config.prefix);
+                let prefix = if s.sync || self.seen[st] == 0 { t.config.prefix.as_slice() } else { &[] };
+                if n == NAL_START_CODE.len() && prefix.is_empty() {
+                    replace_nal_lengths(&mut raw)?;
+                    raw
+                } else {
+                    let mut out = Vec::with_capacity(raw.len() + prefix.len() + 16);
+                    out.extend_from_slice(prefix);
+                    let mut at = 0;
+                    while at < raw.len() {
+                        let len = raw.get(at..at + n).ok_or_else(|| corrupt("video sample ends inside a NAL length"))?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+                        at += n;
+                        push_start_coded(&mut out, raw.get(at..at + len).ok_or_else(|| corrupt("video sample ends inside a NAL unit"))?);
+                        at += len;
+                    }
+                    out
                 }
-                let mut at = 0;
-                while at < raw.len() {
-                    let len = raw.get(at..at + n).ok_or_else(|| corrupt("video sample ends inside a NAL length"))?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
-                    at += n;
-                    push_start_coded(&mut out, raw.get(at..at + len).ok_or_else(|| corrupt("video sample ends inside a NAL unit"))?);
-                    at += len;
-                }
-                out
             } else {
                 if t.swap > 0 {
                     raw.chunks_exact_mut(t.swap).for_each(<[u8]>::reverse);
@@ -1299,6 +1317,15 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_byte_nal_lengths_are_replaced_without_moving_payloads() {
+        let mut sample = [0, 0, 0, 2, 0x67, 0xa5, 0, 0, 0, 0, 0, 0, 0, 1, 0x68];
+        replace_nal_lengths(&mut sample).unwrap();
+        assert_eq!(sample, [0, 0, 0, 1, 0x67, 0xa5, 0, 0, 0, 1, 0, 0, 0, 1, 0x68]);
+        assert!(replace_nal_lengths(&mut [0, 0, 0]).is_err());
+        assert!(replace_nal_lengths(&mut [0, 0, 0, 2, 0x67]).is_err());
+    }
 
     #[test]
     fn av1c_gives_bit_depth_and_chroma_layout() {

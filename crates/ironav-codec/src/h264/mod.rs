@@ -26,6 +26,7 @@ mod shared;
 pub(crate) mod tables;
 
 use bits::{split_annexb, unescape};
+use crate::{picture_workers::PictureWorkers, plane_copy::copy_u16_window};
 pub use enc::H264Encoder;
 use dpb::{DecodedPic, Pending, RefList};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
@@ -34,7 +35,6 @@ use ps::{parse_pps, parse_slice_header, parse_sps, Pps, SliceHeader, SliceType, 
 use shared::{Published, Publisher};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 
 pub struct H264Decoder {
     sps: Vec<Option<Sps>>,
@@ -45,7 +45,7 @@ pub struct H264Decoder {
     /// Pictures decoded at once, each on its own thread; 1 decodes on the caller's thread.
     threads: usize,
     /// Pictures being decoded on other threads, in decoding order.
-    running: VecDeque<JoinHandle<(Picture, Option<Error>)>>,
+    running: PictureWorkers<(Picture, Option<Error>)>,
     /// Pictures in output order, waiting for their decoding to finish.
     ready: VecDeque<Pending>,
     /// An error of a picture decoded on another thread, for the next call to return.
@@ -130,23 +130,6 @@ fn decode_picture(sps: Sps, pps: Pps, slices: Vec<SliceJob>, poc: [i32; 2], mut 
     (pic, err)
 }
 
-/// The `w` x `h` samples at (x0, y0) of a plane `stride` samples wide, as bytes for 8-bit video and
-/// little-endian 16-bit words otherwise.
-fn window(src: &[u16], stride: usize, (x0, y0): (usize, usize), (w, h): (usize, usize), wide: bool) -> Vec<u8> {
-    let mut v = Vec::with_capacity(w * h * if wide { 2 } else { 1 });
-    for r in 0..h {
-        let row = &src[(y0 + r) * stride + x0..][..w];
-        if wide {
-            for s in row {
-                v.extend_from_slice(&s.to_le_bytes());
-            }
-        } else {
-            v.extend(row.iter().map(|&s| s as u8));
-        }
-    }
-    v
-}
-
 /// The output frame of a picture whose samples are `planes`.
 fn output(pic: &DecodedPic, planes: [&[u16]; 3]) -> VideoFrame {
     let [cl, cr, ct, cb] = pic.crop;
@@ -156,11 +139,11 @@ fn output(pic: &DecodedPic, planes: [&[u16]; 3]) -> VideoFrame {
     let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
     let wide = pic.bit_depth > 8;
     let gray = pic.cf == 0 && !wide;
-    let mut out = vec![window(planes[0], pic.mb_w * 16, (cl, ct), (w, h), wide)];
+    let mut out = vec![copy_u16_window(planes[0], pic.mb_w * 16, (cl, ct), (w, h), wide)];
     let cs = pic.mb_w * pic.cw;
     let (cx, cy) = (if c444 { cl } else { cl / 2 }, if c422 || c444 { ct } else { ct / 2 });
     for pl in 1..if gray { 1 } else { 3 } {
-        out.push(window(planes[pl], cs, (cx, cy), (cw, ch), wide));
+        out.push(copy_u16_window(planes[pl], cs, (cx, cy), (cw, ch), wide));
     }
     let pix_fmt = match (c422, wide) {
         _ if gray => PixelFormat::Gray8,
@@ -191,7 +174,7 @@ impl H264Decoder {
         let mut dpb = Dpb::default();
         // a picture in flight holds two buffers: the one it is decoded in and the one it is shared in
         dpb.spare_extra = if n > 1 { n } else { 0 };
-        H264Decoder { sps: vec![None; 32], pps: vec![None; 256], cur: None, dpb, out: Vec::new(), threads: n, running: VecDeque::new(), ready: VecDeque::new(), failed: None, out_orders: Vec::new(), last_orders: Vec::new(), color: None, hdr: HdrMetadata::default() }
+        H264Decoder { sps: vec![None; 32], pps: vec![None; 256], cur: None, dpb, out: Vec::new(), threads: n, running: PictureWorkers::new(n, "h264", None), ready: VecDeque::new(), failed: None, out_orders: Vec::new(), last_orders: Vec::new(), color: None, hdr: HdrMetadata::default() }
     }
 
     /// For live sources: when the stream does not declare how deep its reordering goes (VUI
@@ -264,11 +247,8 @@ impl H264Decoder {
                 let to = Picture::with_spare(mb_w, mb_h, cf, bd, self.dpb.spare.pop());
                 let (pic, out) = Publisher::new(decoded(Published::new((to.planes, to.mbs), mb_w, mb_h)));
                 let (sps, pps, slices, poc) = (c.sps.clone(), c.pps.clone(), std::mem::take(&mut c.slices), c.poc);
-                match std::thread::Builder::new().name("h264".into()).spawn(move || decode_picture(sps, pps, slices, poc, work, out)) {
-                    Ok(h) => self.running.push_back(h),
-                    Err(e) => {
-                        self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an H.264 decoding thread: {e}")));
-                    }
+                if let Err(e) = self.running.start(move || decode_picture(sps, pps, slices, poc, work, out)) {
+                    self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an H.264 decoding thread: {e}")));
                 }
                 pic
             }
@@ -280,15 +260,15 @@ impl H264Decoder {
 
     /// Waits for the oldest picture decoded on another thread and keeps its error and buffers.
     fn join_oldest(&mut self) {
-        let Some(h) = self.running.pop_front() else { return };
-        match h.join() {
+        let Some(result) = self.running.join_oldest() else { return };
+        match result {
             Ok((pic, err)) => {
                 if let Some(e) = err {
                     self.failed.get_or_insert(e);
                 }
                 self.dpb.keep((pic.planes, pic.mbs));
             }
-            Err(_) => {
+            Err(()) => {
                 self.failed.get_or_insert(Error::new(ErrorCode::Internal, "an H.264 decoding thread panicked"));
             }
         }
@@ -395,7 +375,7 @@ impl Decoder for H264Decoder {
                 self.finish_picture();
             }
         }
-        while self.running.front().is_some_and(|h| h.is_finished()) {
+        while self.running.oldest_is_finished() {
             self.join_oldest();
         }
         self.emit_ready(false);

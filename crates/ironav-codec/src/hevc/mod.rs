@@ -26,6 +26,7 @@ mod tables;
 mod transform;
 
 use crate::h264::bits::{split_annexb, unescape};
+use crate::picture_workers::PictureWorkers;
 use filter::RowFilter;
 use frame::{CurPic, Geometry, SliceInfo};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
@@ -34,7 +35,6 @@ use shared::{BufPool, Publisher, SharedFrame};
 use slice::{active_scaling_list, Carry, Dec, SliceCtx};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use transform::ScalingFactors;
 
 fn unsupported(msg: &str) -> Error {
@@ -80,7 +80,8 @@ type SliceJob = (SliceHeader, Vec<u8>, [Vec<RefPic>; 2]);
 /// The pixel work of one picture: slice data decoding and the loop filters. It runs on whichever thread
 /// the picture is given to.
 struct Work {
-    pic: CurPic,
+    /// Allocated and cleared by the thread that decodes this picture.
+    pic: Option<CurPic>,
     sps: Arc<Sps>,
     pps: Arc<Pps>,
     geo: Arc<Geometry>,
@@ -94,11 +95,24 @@ struct Work {
 }
 
 impl Work {
+    fn prepare(&mut self) {
+        let pts = match &self.out {
+            Out::Follow(row) => row.out().pic().pts,
+            Out::Whole(publisher) => publisher.pic().pts,
+        };
+        let mut pic = CurPic::reusing(&self.sps, pts, self.poc, self.pool.take_work());
+        if let Out::Follow(row) = &mut self.out {
+            row.reuse_snap(std::mem::take(&mut pic.frame.snap));
+        }
+        self.pic = Some(pic);
+    }
+
     fn slice(&mut self, hdr: &SliceHeader, rbsp: &[u8], refs: &[Vec<RefPic>; 2]) -> Result<()> {
+        let pic = self.pic.as_mut().expect("prepare picture before decoding its slices");
         if !hdr.dependent {
-            self.slice_idx = self.pic.slices.len() as u16;
+            self.slice_idx = pic.slices.len() as u16;
             self.slice_addr_rs = hdr.segment_address as i32;
-            self.pic.slices.push(SliceInfo {
+            pic.slices.push(SliceInfo {
                 deblocking_disabled: hdr.deblocking_disabled,
                 beta_offset_div2: hdr.beta_offset_div2,
                 tc_offset_div2: hdr.tc_offset_div2,
@@ -107,7 +121,7 @@ impl Work {
                 cr_qp_offset: hdr.cr_qp_offset,
             });
         }
-        let Work { pic, sps, pps, geo, scaling, poc, carry, slice_idx, slice_addr_rs, out, .. } = self;
+        let Work { sps, pps, geo, scaling, poc, carry, slice_idx, slice_addr_rs, out, .. } = self;
         let (sps, pps, geo) = (&**sps, &**pps, &**geo);
         let ctx = SliceCtx { sps, pps, hdr, geo, scaling: scaling.as_deref(), slice_idx: *slice_idx, slice_addr_rs: *slice_addr_rs, refs, poc: *poc };
         let mut hook = |p: &CurPic, rows: usize| {
@@ -121,7 +135,8 @@ impl Work {
 
     /// Filters what is left, publishes the whole picture and builds its output frame.
     fn finish(self) {
-        let Work { mut pic, sps, pps, geo, out, pool, .. } = self;
+        let Work { pic, sps, pps, geo, out, pool, .. } = self;
+        let mut pic = pic.expect("prepare picture before finishing it");
         match out {
             Out::Follow(mut rf) => {
                 rf.finish(&pic, &sps, &pps, &geo);
@@ -138,7 +153,7 @@ impl Work {
                 publ.pic().set_output(output(publ.pic()));
             }
         }
-        pool.give_work(pic.frame);
+        pool.give_work(pic);
     }
 }
 
@@ -146,6 +161,7 @@ impl Work {
 /// first error of a slice is returned. If this panics, the picture is published as it is (its publisher
 /// is dropped), so no reader waits for it forever.
 fn run_picture(mut work: Work, slices: Vec<SliceJob>) -> Option<Error> {
+    work.prepare();
     let mut err = None;
     for (hdr, rbsp, refs) in &slices {
         if let Err(e) = work.slice(hdr, rbsp, refs) {
@@ -159,23 +175,11 @@ fn run_picture(mut work: Work, slices: Vec<SliceJob>) -> Option<Error> {
 /// The output frame of a finished picture: the conformance window of its samples as bytes (little-endian
 /// 16-bit words above 8 bits).
 fn output(f: &SharedFrame) -> VideoFrame {
+    use crate::plane_copy::copy_u16_window;
+
     let [cl, cr, ct, cb] = f.crop;
     let (w, h) = (f.width - cl - cr, f.height - ct - cb);
     let wide = f.bit_depth > 8;
-    let put = |v: &mut Vec<u8>, src: &[u16]| {
-        let start = v.len();
-        if wide {
-            v.resize(start + src.len() * 2, 0);
-            for (d, &s) in v[start..].as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                *d = s.to_le_bytes();
-            }
-        } else {
-            v.resize(start + src.len(), 0);
-            for (d, &s) in v[start..].iter_mut().zip(src) {
-                *d = s as u8;
-            }
-        }
-    };
     let (sx, sy) = match f.chroma_format {
         1 => (1, 1),
         2 => (1, 0),
@@ -183,33 +187,20 @@ fn output(f: &SharedFrame) -> VideoFrame {
     };
     let gray = f.chroma_format == 0 && !wide;
     let mut planes = Vec::with_capacity(3);
-    let mut y = Vec::with_capacity(w * h);
-    let luma = f.full_plane(0);
-    for r in 0..h {
-        put(&mut y, &luma[(ct + r) * f.width + cl..(ct + r) * f.width + cl + w]);
-    }
-    planes.push(y);
+    planes.push(copy_u16_window(f.full_plane(0), f.width, (cl, ct), (w, h), wide));
     if f.chroma_format == 0 {
         if !gray {
             // monochrome deeper than 8 bits goes out as 4:2:0 with flat chroma
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            let flat = 1u16 << (f.bit_depth - 1);
+            let flat = (1u16 << (f.bit_depth - 1)).to_le_bytes();
             for _ in 0..2 {
-                let mut v = Vec::new();
-                put(&mut v, &vec![flat; cw * ch]);
-                planes.push(v);
+                planes.push(flat.repeat(cw * ch));
             }
         }
     } else {
         let (cw, ch) = (w >> sx, h >> sy);
         for pl in 1..3 {
-            let src = f.full_plane(pl);
-            let mut v = Vec::with_capacity(cw * ch);
-            for r in 0..ch {
-                let o = ((ct >> sy) + r) * f.cwidth + (cl >> sx);
-                put(&mut v, &src[o..o + cw]);
-            }
-            planes.push(v);
+            planes.push(copy_u16_window(f.full_plane(pl), f.cwidth, (cl >> sx, ct >> sy), (cw, ch), wide));
         }
     }
     let layout = match f.chroma_format {
@@ -242,7 +233,7 @@ pub struct HevcDecoder {
     /// Pictures decoded at once, each on a thread of its own; 1 decodes on the calling thread.
     threads: usize,
     /// Pictures being decoded on other threads, in decoding order.
-    running: VecDeque<JoinHandle<Option<Error>>>,
+    running: PictureWorkers<Option<Error>>,
     /// Pictures in output order, waiting for their decoding to finish.
     ready: VecDeque<Arc<SharedFrame>>,
     /// An error from a picture decoded on another thread, for the next call to return.
@@ -285,9 +276,10 @@ impl HevcDecoder {
 
     /// Decodes up to `threads` pictures at once, each on a thread of its own; 1 decodes on the calling thread.
     pub fn with_threads(threads: usize) -> Self {
+        let threads = threads.max(1);
         HevcDecoder {
-            threads: threads.max(1),
-            running: VecDeque::new(),
+            threads,
+            running: PictureWorkers::new(threads, "hevc", Some(8 << 20)),
             ready: VecDeque::new(),
             failed: None,
             bufs: Arc::new(BufPool::default()),
@@ -360,8 +352,8 @@ impl HevcDecoder {
 
     /// Waits for the oldest picture decoded on another thread and keeps its error.
     fn join_oldest(&mut self) {
-        let Some(h) = self.running.pop_front() else { return };
-        match h.join() {
+        let Some(result) = self.running.join_oldest() else { return };
+        match result {
             Ok(err) => {
                 if let Some(e) = err {
                     self.failed.get_or_insert(e);
@@ -384,11 +376,8 @@ impl HevcDecoder {
                 self.join_oldest();
             }
             let (work, slices) = (c.work, c.slices);
-            match std::thread::Builder::new().name("hevc".into()).stack_size(8 << 20).spawn(move || run_picture(work, slices)) {
-                Ok(h) => self.running.push_back(h),
-                Err(e) => {
-                    self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an HEVC decoding thread: {e}")));
-                }
+            if let Err(e) = self.running.start(move || run_picture(work, slices)) {
+                self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an HEVC decoding thread: {e}")));
             }
         }
         self.dpb.push(DpbEntry { frame: c.frame, marking: Marking::Short, needed_for_output: c.output });
@@ -579,10 +568,12 @@ impl HevcDecoder {
         let scaling = active_scaling_list(&sps, &pps).map(|l| Arc::new(ScalingFactors::new(&l)));
         let output = hdr.pic_output;
         self.color = sps.color;
-        let mut pic = CurPic::reusing(&sps, pts, poc, self.bufs.take_work(|_| true));
         let (frame, publisher) = Publisher::new(SharedFrame::new(&self.bufs, &sps, poc, pts, false));
-        let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher, std::mem::take(&mut pic.frame.snap))) } else { Out::Whole(publisher) };
-        let work = Work { pic, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone() };
+        let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher)) } else { Out::Whole(publisher) };
+        let mut work = Work { pic: None, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone() };
+        if self.threads <= 1 {
+            work.prepare();
+        }
         self.cur = Some(Cur { work, slices: Vec::new(), frame, sps, poc, output, refs: [Vec::new(), Vec::new()], st_before: before, st_after: after, lt_curr: lt });
         Ok(())
     }
@@ -660,12 +651,12 @@ impl Decoder for HevcDecoder {
         // threads, the picture starts when the next one does)
         if self.threads <= 1 {
             if let Some(c) = &self.cur {
-                if c.work.pic.ctbs_done == c.sps.ctb_w * c.sps.ctb_h {
+                if c.work.pic.as_ref().is_some_and(|pic| pic.ctbs_done == c.sps.ctb_w * c.sps.ctb_h) {
                     self.finish_picture();
                 }
             }
         }
-        while self.running.front().is_some_and(|h| h.is_finished()) {
+        while self.running.oldest_is_finished() {
             self.join_oldest();
         }
         self.emit_ready(false);

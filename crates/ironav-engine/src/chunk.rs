@@ -850,6 +850,7 @@ struct MediaArgs {
     t_end: Option<f64>,
     #[serde(default)]
     frames: Option<usize>,
+    codecmem: Option<crate::codecmem::Options>,
     #[serde(default)]
     audio: bool,
     #[serde(default)]
@@ -941,7 +942,7 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     let side_cap = crate::policy::current().max_side.min(1024);
     let max_side = a.max_side.unwrap_or(320).clamp(16, side_cap.max(16));
     let max_bytes = a.max_bytes.unwrap_or(1 << 20).clamp(4096, MAX_INLINE_BYTES);
-    let frames = a.frames.unwrap_or(if a.audio || a.clip { 0 } else { 4 });
+    let frames = a.frames.unwrap_or(if a.audio || a.clip || a.codecmem.is_some() { 0 } else { 4 });
     if frames > MAX_FRAMES {
         return Err(Error::invalid_arg(format!("frames is at most {MAX_FRAMES}")));
     }
@@ -949,6 +950,9 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     let mut warnings = Vec::new();
     if frames > 0 {
         r["frames"] = Value::Array(grab_frames(open, t, t_end, frames, max_side, png, &hwaccel, ctx)?);
+    }
+    if let Some(options) = &a.codecmem {
+        r["codecmem"] = crate::codecmem::capture(open, t..t_end, max_side, max_bytes, &hwaccel, options, ctx)?;
     }
     if a.audio {
         let secs = a.audio_seconds.unwrap_or(10.0).clamp(0.1, MAX_AUDIO_SECONDS);
@@ -970,11 +974,11 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     Ok(())
 }
 
-fn video_stream(d: &dyn Demuxer) -> Result<StreamInfo> {
+pub(crate) fn video_stream(d: &dyn Demuxer) -> Result<StreamInfo> {
     d.streams().iter().find(|s| s.params.media_type() == MediaType::Video).cloned().ok_or_else(|| Error::invalid_arg("the file has no video stream").hint("ask for audio instead, or use another file"))
 }
 
-fn cancelled(ctx: &Ctx) -> Result<()> {
+pub(crate) fn cancelled(ctx: &Ctx) -> Result<()> {
     if ctx.cancelled() {
         return Err(Error::new(ErrorCode::Cancelled, "chunk_media cancelled"));
     }

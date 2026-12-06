@@ -2,7 +2,7 @@
 
 use crate::color::{Colorimetry, ToneMap, YuvToRgb};
 use ironav_codec::resize_frame;
-use ironav_core::{ColorInfo, Error, ErrorCode, HdrMetadata, PixelFormat, Result, VideoFrame};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, HdrMetadata, PixelFormat, Result, VideoFrame, VideoRgbOutput};
 use std::borrow::Cow;
 
 /// RGB24 pixels of `v`, resized to fit inside `max_w` x `max_h` (aspect kept) when given.
@@ -12,6 +12,35 @@ use std::borrow::Cow;
 /// once per chroma sample; it matches [`rgb_frame_reference`] to within 1 per channel.
 pub fn rgb_frame(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
     rgb_frame_with(v, None, None, max_w, max_h)
+}
+
+/// Tell the decoder that the caller consumes RGB24 with the snapshot colour conversion.
+pub fn request_rgb_output(decoder: &mut dyn Decoder, max_side: u32, container_color: Option<ColorInfo>) {
+    decoder.set_video_rgb_output(VideoRgbOutput {
+        max_side,
+        container_color,
+        coefficients: |height, info| {
+            let c = Colorimetry::for_video(height, 8, info, None);
+            if c.is_hdr() || c.full_range {
+                return None;
+            }
+            let Fixed { y, rv, gu, gv, bu } = Fixed::new(c);
+            Some([y, rv, gu, gv, bu])
+        },
+    });
+}
+
+/// As [`rgb_frame_with`], using the decoded allocation when it already contains the final RGB.
+pub fn into_rgb_frame_with(v: VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>, max_w: Option<u32>, max_h: Option<u32>) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (v.width, v.height);
+    if v.pix_fmt == PixelFormat::Rgb24 && w != 0 && h != 0 && fit(w, h, max_w, max_h).is_none() {
+        let mut rgb = v.planes.into_iter().next().expect("RGB24 plane");
+        let bytes = w as usize * h as usize * 3;
+        assert!(rgb.len() >= bytes, "incomplete RGB24 plane");
+        rgb.truncate(bytes);
+        return (w, h, rgb);
+    }
+    rgb_frame_with(&v, info, hdr, max_w, max_h)
 }
 
 /// [`rgb_frame`] with the decoder's colour description: the signalled matrix and range are used,
@@ -37,13 +66,24 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
         convert_f32(&src, c, &mut out);
         return (src.width, src.height, out);
     }
+    let (w, h) = (src.width as usize, src.height as usize);
+    let k = Fixed::new(Colorimetry { bits: 8, ..c });
+    #[cfg(target_arch = "x86_64")]
+    if src.pix_fmt == PixelFormat::Yuv420p10 && w >= 16 && w.is_multiple_of(16) && is_x86_feature_detected!("avx2") {
+        let mut out = vec![0u8; w * h * 3];
+        // SAFETY: AVX2 is present, and whole 16-pixel blocks cover each row.
+        unsafe { avx2::convert_420p10(&src, &k, &mut out) };
+        return (src.width, src.height, out);
+    }
     // High-bit-depth pictures are narrowed to 8 bits first; a screen shows 8 bits anyway.
     if src.pix_fmt.bit_depth() > 8 {
-        src = Cow::Owned(ironav_codec::convert_pixel_format(src.into_owned(), PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709));
+        src = Cow::Owned(match src {
+            Cow::Borrowed(v) => ironav_codec::convert_pixel_format_ref(v, PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709),
+            Cow::Owned(v) => ironav_codec::convert_pixel_format(v, PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709),
+        });
     }
-    let (w, h) = (src.width as usize, src.height as usize);
     let mut out = vec![0u8; w * h * 3];
-    convert_8bit(&src, &Fixed::new(Colorimetry { bits: 8, ..c }), &mut out);
+    convert_8bit(&src, &k, &mut out);
     (w as u32, h as u32, out)
 }
 
@@ -111,6 +151,109 @@ fn put(o: &mut [u8], k: &Fixed, y: u8, rv: i32, g: i32, bu: i32) {
     o[2] = clamp8(yy + bu);
 }
 
+fn convert_pairs(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+    for ((o, ys), (&u, &v)) in out.chunks_mut(6).zip(y.chunks(2)).zip(u.iter().zip(v)) {
+        let (cb, cr) = (i32::from(u) - 128, i32::from(v) - 128);
+        let (rv, g, bu) = (k.rv * cr, k.gu * cb + k.gv * cr, k.bu * cb);
+        for (op, &yv) in o.as_chunks_mut::<3>().0.iter_mut().zip(ys) {
+            put(op, k, yv, rv, g, bu);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Fixed, HALF, Q, VideoFrame};
+    use std::arch::x86_64::*;
+
+    // Three 16-byte chunks of RGB24 span 16 pixels. Each mask selects one channel's
+    // contributions to a chunk, with the other byte positions zeroed by PSHUFB.
+    const fn rgb_masks() -> [[[i8; 16]; 3]; 3] {
+        let mut masks = [[[-1; 16]; 3]; 3];
+        let mut byte = 0;
+        while byte < 48 {
+            masks[byte / 16][byte % 3][byte % 16] = (byte / 3) as i8;
+            byte += 1;
+        }
+        masks
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn channels(k: &Fixed, y: __m128i, u: __m128i, v: __m128i) -> [__m256i; 3] {
+        let y = _mm256_sub_epi32(_mm256_cvtepu8_epi32(y), _mm256_set1_epi32(16));
+        let u = _mm256_sub_epi32(_mm256_cvtepu8_epi32(u), _mm256_set1_epi32(128));
+        let v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(v), _mm256_set1_epi32(128));
+        let y = _mm256_add_epi32(_mm256_mullo_epi32(y, _mm256_set1_epi32(k.y)), _mm256_set1_epi32(HALF));
+        let r = _mm256_mullo_epi32(v, _mm256_set1_epi32(k.rv));
+        let g = _mm256_add_epi32(_mm256_mullo_epi32(u, _mm256_set1_epi32(k.gu)), _mm256_mullo_epi32(v, _mm256_set1_epi32(k.gv)));
+        let b = _mm256_mullo_epi32(u, _mm256_set1_epi32(k.bu));
+        [
+            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, r)),
+            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, g)),
+            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, b)),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn pack(lo: __m256i, hi: __m256i) -> __m128i {
+        // The 32-to-16 bit pack interleaves the 128-bit lanes. Restore pixel order
+        // before saturating to u8. The shifted Q16 values fit in a signed i16.
+        let words = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi32(lo, hi));
+        _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256::<1>(words))
+    }
+
+    // The scalar narrowing is min(255, (word + 2) >> 2). Saturating the addition
+    // only affects words that already clamp to 255 in the final pack.
+    #[target_feature(enable = "avx2")]
+    fn round_10bit(samples: __m128i) -> __m128i {
+        _mm_srli_epi16::<2>(_mm_adds_epu16(samples, _mm_set1_epi16(2)))
+    }
+
+    /// The caller has checked AVX2. All reads and writes stay inside exact-sized chunks.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn convert_pairs<const MAIN10: bool>(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+        const MASKS: [[[i8; 16]; 3]; 3] = rgb_masks();
+        let sample_bytes = if MAIN10 { 2 } else { 1 };
+        for (((y, u), v), rgb) in y.chunks_exact(16 * sample_bytes).zip(u.chunks_exact(8 * sample_bytes)).zip(v.chunks_exact(8 * sample_bytes)).zip(out.as_chunks_mut::<48>().0) {
+            // SAFETY: The chunk sizes match these unaligned loads and stores exactly.
+            unsafe {
+                let (y, u, v) = if MAIN10 {
+                    let y = _mm256_loadu_si256(y.as_ptr().cast());
+                    let y = _mm256_srli_epi16::<2>(_mm256_adds_epu16(y, _mm256_set1_epi16(2)));
+                    let u = round_10bit(_mm_loadu_si128(u.as_ptr().cast()));
+                    let v = round_10bit(_mm_loadu_si128(v.as_ptr().cast()));
+                    (_mm_packus_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y)), _mm_packus_epi16(u, u), _mm_packus_epi16(v, v))
+                } else {
+                    (_mm_loadu_si128(y.as_ptr().cast()), _mm_loadl_epi64(u.as_ptr().cast()), _mm_loadl_epi64(v.as_ptr().cast()))
+                };
+                let (u, v) = (_mm_unpacklo_epi8(u, u), _mm_unpacklo_epi8(v, v));
+                let [r0, g0, b0] = channels(k, y, u, v);
+                let [r1, g1, b1] = channels(k, _mm_srli_si128::<8>(y), _mm_srli_si128::<8>(u), _mm_srli_si128::<8>(v));
+                let (r, g, b) = (pack(r0, r1), pack(g0, g1), pack(b0, b1));
+                for (part, [rm, gm, bm]) in rgb.as_chunks_mut::<16>().0.iter_mut().zip(&MASKS) {
+                    let r = _mm_shuffle_epi8(r, _mm_loadu_si128(rm.as_ptr().cast()));
+                    let g = _mm_shuffle_epi8(g, _mm_loadu_si128(gm.as_ptr().cast()));
+                    let b = _mm_shuffle_epi8(b, _mm_loadu_si128(bm.as_ptr().cast()));
+                    _mm_storeu_si128(part.as_mut_ptr().cast(), _mm_or_si128(_mm_or_si128(r, g), b));
+                }
+            }
+        }
+    }
+
+    /// The caller has checked AVX2 and a YUV420p10 width divisible by 16.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn convert_420p10(src: &VideoFrame, k: &Fixed, out: &mut [u8]) {
+        let w = src.width as usize;
+        let (luma, cb, cr) = (&src.planes[0], &src.planes[1], &src.planes[2]);
+        // Each chroma row has w/2 two-byte samples and serves two luma rows.
+        for (row, (rgb, y)) in out.chunks_exact_mut(w * 3).zip(luma.chunks_exact(w * 2)).enumerate() {
+            let uv = (row / 2) * w..(row / 2 + 1) * w;
+            // SAFETY: The caller checked AVX2 and the slices contain complete blocks.
+            unsafe { convert_pairs::<true>(k, y, &cb[uv.clone()], &cr[uv], rgb) };
+        }
+    }
+}
+
 fn convert_8bit(src: &VideoFrame, k: &Fixed, out: &mut [u8]) {
     let (w, h) = (src.width as usize, src.height as usize);
     if w == 0 || h == 0 {
@@ -134,18 +277,22 @@ fn convert_8bit(src: &VideoFrame, k: &Fixed, out: &mut [u8]) {
             };
             let cw = w.div_ceil(sx);
             let (py, pu, pv) = (&src.planes[0], &src.planes[1], &src.planes[2]);
+            #[cfg(target_arch = "x86_64")]
+            let vector_width = if sx == 2 && is_x86_feature_detected!("avx2") { w / 16 * 16 } else { 0 };
+            #[cfg(not(target_arch = "x86_64"))]
+            let vector_width = 0;
             for (y, (orow, yrow)) in out.chunks_exact_mut(w * 3).zip(py.chunks_exact(w)).enumerate() {
                 let cy = (y / sy) * cw;
                 let (urow, vrow) = (&pu[cy..cy + cw], &pv[cy..cy + cw]);
                 if sx == 2 {
                     // Two pixels share each chroma sample.
-                    for ((o, ys), (&u, &v)) in orow.chunks_mut(6).zip(yrow.chunks(2)).zip(urow.iter().zip(vrow)) {
-                        let (cb, cr) = (i32::from(u) - 128, i32::from(v) - 128);
-                        let (rv, g, bu) = (k.rv * cr, k.gu * cb + k.gv * cr, k.bu * cb);
-                        for (op, &yv) in o.as_chunks_mut::<3>().0.iter_mut().zip(ys) {
-                            put(op, k, yv, rv, g, bu);
-                        }
+                    let chroma = vector_width / 2;
+                    #[cfg(target_arch = "x86_64")]
+                    if vector_width != 0 {
+                        // SAFETY: vector_width is nonzero only when AVX2 was detected.
+                        unsafe { avx2::convert_pairs::<false>(k, &yrow[..vector_width], &urow[..chroma], &vrow[..chroma], &mut orow[..3 * vector_width]) };
                     }
+                    convert_pairs(k, &yrow[vector_width..], &urow[chroma..], &vrow[chroma..], &mut orow[3 * vector_width..]);
                 } else {
                     for ((op, &yv), (&u, &v)) in orow.as_chunks_mut::<3>().0.iter_mut().zip(yrow).zip(urow.iter().zip(vrow)) {
                         let (cb, cr) = (i32::from(u) - 128, i32::from(v) - 128);
@@ -376,6 +523,28 @@ mod tests {
     }
 
     #[test]
+    fn subsampled_conversion_preserves_fixed_point_rounding() {
+        for (format, vertical_subsampling) in [(PixelFormat::Yuv420p, 2), (PixelFormat::Yuv422p, 1)] {
+            for width in [15, 16, 31, 32, 33, 192] {
+                let frame = noise(width, 5, format);
+                let chroma_width = width.div_ceil(2) as usize;
+                let width = width as usize;
+                for matrix in [1, 6, 9] {
+                    let info = ColorInfo { primaries: matrix, transfer: 1, matrix, full_range: false };
+                    let fixed = Fixed::new(Colorimetry::with_info(&frame, Some(info)));
+                    let mut scalar = vec![0; width * 5 * 3];
+                    for (row, rgb) in scalar.chunks_exact_mut(width * 3).enumerate() {
+                        let start = row / vertical_subsampling * chroma_width;
+                        let chroma = start..start + chroma_width;
+                        convert_pairs(&fixed, &frame.planes[0][row * width..(row + 1) * width], &frame.planes[1][chroma.clone()], &frame.planes[2][chroma], rgb);
+                    }
+                    assert_eq!(rgb_frame_with(&frame, Some(info), None, None, None).2, scalar, "{format:?}, width {width}, matrix {matrix}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn high_bit_depth_still_matches_the_scalar_converter() {
         let mut f = noise(32, 32, PixelFormat::Yuv420p10);
         for p in &mut f.planes {
@@ -386,6 +555,25 @@ mod tests {
         let (_, _, new) = rgb_frame(&f, None, None);
         let (_, _, old) = rgb_frame_reference(&f, None, None);
         assert!(new.iter().zip(&old).all(|(a, b)| (i32::from(*a) - i32::from(*b)).abs() <= 1));
+    }
+
+    #[test]
+    fn main10_rounding_matches_narrow_then_convert() {
+        let edges = [0u16, 1, 2, 3, 63, 64, 65, 1019, 1021, 1022, 1023, u16::MAX];
+        for (width, height) in [(16, 5), (32, 7), (33, 5), (1920, 3)] {
+            let mut frame = noise(width, height, PixelFormat::Yuv420p10);
+            for plane in &mut frame.planes {
+                for (i, w) in plane.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let sample = if i.is_multiple_of(3) { edges[(i / 3) % edges.len()] } else { u16::from_le_bytes(*w) & 1023 };
+                    *w = sample.to_le_bytes();
+                }
+            }
+            let eight = ironav_codec::convert_pixel_format_ref(&frame, PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709);
+            for matrix in [1, 6, 9] {
+                let info = ColorInfo { primaries: matrix, transfer: 1, matrix, full_range: false };
+                assert_eq!(rgb_frame_with(&frame, Some(info), None, None, None), rgb_frame_with(&eight, Some(info), None, None, None), "{width}x{height}, matrix {matrix}");
+            }
+        }
     }
 
     fn grey10(y: u16, c: u16) -> VideoFrame {

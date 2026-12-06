@@ -2344,6 +2344,7 @@ name = "ironav-player"
 version = "0.1.10"
 dependencies = [
  "cpal",
+ "crc32fast",
  "ironav-codec",
  "ironav-core",
  "ironav-formats",

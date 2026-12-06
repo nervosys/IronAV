@@ -31,3 +31,6 @@ ironav-formats.workspace = true
 ironav-hwaccel.workspace = true
 png = "0.17"
 cpal = { version = "0.15", optional = true }
+
+[dev-dependencies]
+crc32fast = "1"
