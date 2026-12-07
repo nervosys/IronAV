@@ -2001,12 +2001,12 @@ impl<'a> SliceDec<'a> {
         let o = usize::from(pics[0].is_none());
         for row in 0..bh {
             let d = self.org[0] + (by * 4 + row) * self.rs[0] + bx * 4;
-            self.pic.planes[0][d..d + bw].copy_from_slice(&self.mcl[o][row * bw..row * bw + bw]);
+            inter::copy_row(&mut self.pic.planes[0][d..d + bw], &self.mcl[o][row * bw..row * bw + bw]);
         }
         for c in 0..if self.pic.cf != 0 { 2usize } else { 0 } {
             for row in 0..ch {
                 let d = self.org[1] + (cby + row) * self.rs[1] + cbx;
-                self.pic.planes[1 + c][d..d + cw].copy_from_slice(&self.mcc[o][c][row * cw..row * cw + cw]);
+                inter::copy_row(&mut self.pic.planes[1 + c][d..d + cw], &self.mcc[o][c][row * cw..row * cw + cw]);
             }
         }
         Ok(())
