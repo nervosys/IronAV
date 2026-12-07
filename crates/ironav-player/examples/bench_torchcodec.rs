@@ -68,14 +68,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut decoder: Box<dyn Decoder> = match (device, stream.codec) {
         ("cpu", CodecId::H264) => Box::new(H264Decoder::with_threads(threads)),
         ("cpu", CodecId::Hevc) => Box::new(HevcDecoder::with_threads(threads)),
-        ("cuda", CodecId::H264 | CodecId::Hevc) => {
+        ("cuda", CodecId::H264 | CodecId::Hevc | CodecId::Av1) => {
             let (decoder, backend) = open_video_decoder(&stream, "cuda")?;
             if backend != "cuda" {
                 return Err(format!("expected the CUDA backend, got {backend}").into());
             }
             decoder
         }
-        ("cpu" | "cuda", _) => return Err("the benchmark supports H.264 and HEVC".into()),
+        ("cpu" | "cuda", _) => return Err("the benchmark supports H.264 and HEVC, and AV1 on CUDA".into()),
         _ => return Err("expected cpu or cuda".into()),
     };
     let mut first = None;

@@ -438,10 +438,15 @@ impl State {
             self.decoder = ptr::null_mut();
         }
         // A queued RGB download keeps the last displayed picture mapped while the parser decodes
-        // on. The H.264 parser's minimum often hands that surface straight back (287 of 600 pictures
-        // of a 720p High profile clip), and decoding into it has to wait for the download first.
-        // Two spare surfaces stop that; HEVC's minimum already leaves room.
-        let spare = if self.codec == CodecId::H264 { 2 } else { 0 };
+        // on. The parser's minimum often hands that surface straight back, and decoding into it has
+        // to wait for the download first: 287 of 600 pictures of a 720p High profile H.264 clip,
+        // 274 of 600 of a 1080p AV1 clip (two spares still left 127). These spares stop that;
+        // HEVC's minimum already leaves room.
+        let spare = match self.codec {
+            CodecId::H264 => 2,
+            CodecId::Av1 => 3,
+            _ => 0,
+        };
         let surfaces = (f.min_num_decode_surfaces as u32).max(1) + spare;
         let mut info = CreateInfo {
             width: f.coded_width.into(),

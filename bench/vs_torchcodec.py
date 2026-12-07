@@ -6,7 +6,8 @@ Build IronAV with `cargo build --release --locked -p ironav-player --no-default-
 
     python bench/vs_torchcodec.py --ironav PATH_TO_WORKER clip.mp4 another.mp4
 
-Use single-video-stream H.264 or HEVC SDR clips. Both workers open, demux, decode,
+Use single-video-stream H.264 or HEVC SDR clips (AV1 too with `--device cuda`).
+Both workers open, demux, decode,
 drain, and materialize RGB8 frames in host memory. CPU runs use the same decoder
 thread budget. With CUDA-enabled PyTorch and TorchCodec and compatible NVIDIA
 drivers and FFmpeg, use `--device cuda`. Both decoders must use CUDA device 0.
