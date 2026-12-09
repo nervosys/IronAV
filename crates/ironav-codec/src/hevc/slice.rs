@@ -238,29 +238,32 @@ impl<'a> Dec<'a> {
     }
 
     /// Z-scan order availability of the block at (`xn`, `yn`) for the block at (`xc`, `yc`) (6.4.1).
+    #[inline]
     pub(super) fn avail(&self, xc: usize, yc: usize, xn: i32, yn: i32) -> bool {
-        if xn < 0 || yn < 0 || xn as usize >= self.sps.width || yn as usize >= self.sps.height {
-            return false;
-        }
-        let (xn, yn) = (xn as usize, yn as usize);
-        let g = self.geo;
-        if g.zs[(yn >> 2) * g.w4 + (xn >> 2)] > g.zs[(yc >> 2) * g.w4 + (xc >> 2)] {
-            return false;
-        }
-        let l = self.sps.log2_ctb;
-        let nrs = (yn >> l) * self.sps.ctb_w + (xn >> l);
-        let crs = (yc >> l) * self.sps.ctb_w + (xc >> l);
-        if self.pic.ctb_slice_addr[nrs] != self.slice_addr_rs {
-            return false;
-        }
-        g.tile_id[g.rs_to_ts[nrs]] == g.tile_id[g.rs_to_ts[crs]]
+        self.geo.avail(self.sps, &self.pic.ctb_slice_addr, self.slice_addr_rs, (xc, yc), (xn, yn))
     }
 
+    #[inline(always)]
     fn fill4<T: Copy>(v: &mut [T], w4: usize, x: usize, y: usize, w: usize, h: usize, val: T) {
-        for yy in (y >> 2)..((y + h) >> 2) {
-            let row = yy * w4;
-            for e in &mut v[row + (x >> 2)..row + ((x + w) >> 2)] {
-                *e = val;
+        #[inline(always)]
+        fn rows<T: Copy, const N: usize>(v: &mut [T], w4: usize, x4: usize, y0: usize, y1: usize, val: T) {
+            let fill = [val; N];
+            for yy in y0..y1 {
+                let d: &mut [T; N] = (&mut v[yy * w4 + x4..yy * w4 + x4 + N]).try_into().expect("in bounds");
+                *d = fill;
+            }
+        }
+        let (x4, y0, y1) = (x >> 2, y >> 2, (y + h) >> 2);
+        match w >> 2 {
+            1 => rows::<T, 1>(v, w4, x4, y0, y1, val),
+            2 => rows::<T, 2>(v, w4, x4, y0, y1, val),
+            4 => rows::<T, 4>(v, w4, x4, y0, y1, val),
+            8 => rows::<T, 8>(v, w4, x4, y0, y1, val),
+            16 => rows::<T, 16>(v, w4, x4, y0, y1, val),
+            n => {
+                for yy in y0..y1 {
+                    v[yy * w4 + x4..yy * w4 + x4 + n].fill(val);
+                }
             }
         }
     }

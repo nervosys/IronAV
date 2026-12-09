@@ -223,10 +223,6 @@ pub struct Geometry {
     pub ts_to_rs: Vec<usize>,
     /// Tile index per CTB in tile scan.
     pub tile_id: Vec<usize>,
-    /// Z-scan order address on the 4x4 grid.
-    pub zs: Vec<u32>,
-    pub w4: usize,
-    pub h4: usize,
 }
 
 impl Geometry {
@@ -288,22 +284,39 @@ impl Geometry {
             ts_to_rs[rs_to_ts[rs]] = rs;
             tile_id[rs_to_ts[rs]] = tile_of_rs[rs];
         }
-        let per = 1usize << (sps.log2_ctb - 2);
-        let (w4, h4) = (sps.width.div_ceil(4), sps.height.div_ceil(4));
-        let mut zs = vec![0u32; w4 * h4];
-        for y in 0..h4 {
-            for x in 0..w4 {
-                let rs = (y / per) * wc + x / per;
-                let mut z = 0u32;
-                let (lx, ly) = (x % per, y % per);
-                for b in 0..sps.log2_ctb - 2 {
-                    z |= (((lx >> b) & 1) as u32) << (2 * b);
-                    z |= (((ly >> b) & 1) as u32) << (2 * b + 1);
-                }
-                zs[y * w4 + x] = ((rs_to_ts[rs] as u32) << (2 * (sps.log2_ctb - 2))) + z;
-            }
+        Geometry { rs_to_ts, ts_to_rs, tile_id }
+    }
+
+    /// Z-scan order availability of the block at (`xn`, `yn`) for the block at (`xc`, `yc`) (6.4.1).
+    #[inline(always)]
+    pub(super) fn avail(&self, sps: &Sps, ctb_slice_addr: &[i32], slice_addr: i32, (xc, yc): (usize, usize), (xn, yn): (i32, i32)) -> bool {
+        if xn < 0 || yn < 0 {
+            return false;
         }
-        Geometry { rs_to_ts, ts_to_rs, tile_id, zs, w4, h4 }
+        let (xn, yn) = (xn as usize, yn as usize);
+        if xn >= sps.width || yn >= sps.height {
+            return false;
+        }
+        let l = sps.log2_ctb;
+        let (nx, ny) = (xn >> l, yn >> l);
+        let (cx, cy) = (xc >> l, yc >> l);
+        if nx == cx && ny == cy {
+            // Same CTB: same slice and tile by construction; compare Morton Z-scan order within
+            // the CTB instead of indexing a picture-wide table. Any bits at or above `l - 2` are
+            // already equal because `nx == cx` and `ny == cy`, so masking to 4 bits works for every
+            // valid CTB size (16, 32, 64) with no bounds check on `SPREAD`.
+            const SPREAD: [u8; 16] = [0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55];
+            let zn = SPREAD[(xn >> 2) & 15] | (SPREAD[(yn >> 2) & 15] << 1);
+            let zc = SPREAD[(xc >> 2) & 15] | (SPREAD[(yc >> 2) & 15] << 1);
+            return zn <= zc;
+        }
+        let nrs = ny * sps.ctb_w + nx;
+        if ctb_slice_addr[nrs] != slice_addr {
+            return false;
+        }
+        let nts = self.rs_to_ts[nrs];
+        let cts = self.rs_to_ts[cy * sps.ctb_w + cx];
+        nts < cts && self.tile_id[nts] == self.tile_id[cts]
     }
 }
 
@@ -395,6 +408,58 @@ mod tests {
             let mid = |bd: u32| 1u16 << (bd - 1);
             assert!(planes[0].iter().all(|&s| s == mid(sps.bit_depth_luma)), "luma, chroma format {chroma}");
             assert!(planes[1..].iter().flatten().all(|&s| s == mid(sps.bit_depth_chroma)), "chroma, format {chroma}");
+        }
+    }
+
+    #[test]
+    fn morton_avail_matches_z_scan_table_across_ctb_sizes_and_tiles() {
+        for log2_ctb in 4..=6u32 {
+            let mut sps = parse_sps(&syntax::sps(128, 128, [0; 4], 93, 0)).unwrap();
+            sps.log2_ctb = log2_ctb;
+            let ctb = 1usize << log2_ctb;
+            sps.ctb_w = sps.width.div_ceil(ctb);
+            sps.ctb_h = sps.height.div_ceil(ctb);
+            let mut pps = super::super::ps::parse_pps(&syntax::pps()).unwrap();
+            if sps.ctb_w >= 2 && sps.ctb_h >= 2 {
+                pps.tiles = true;
+                pps.num_tile_cols = 2;
+                pps.num_tile_rows = 2;
+                pps.uniform_spacing = true;
+            }
+            let geo = Geometry::new(&sps, &pps);
+            let per = 1usize << (log2_ctb - 2);
+            let (w4, h4) = (sps.width / 4, sps.height / 4);
+            let mut zs = vec![0u32; w4 * h4];
+            for y in 0..h4 {
+                for x in 0..w4 {
+                    let rs = (y / per) * sps.ctb_w + x / per;
+                    let mut z = 0u32;
+                    let (lx, ly) = (x % per, y % per);
+                    for b in 0..log2_ctb - 2 {
+                        z |= (((lx >> b) & 1) as u32) << (2 * b);
+                        z |= (((ly >> b) & 1) as u32) << (2 * b + 1);
+                    }
+                    zs[y * w4 + x] = ((geo.rs_to_ts[rs] as u32) << (2 * (log2_ctb - 2))) + z;
+                }
+            }
+            let slice_addr = vec![0i32; sps.ctb_w * sps.ctb_h];
+            for yc in (0..sps.height).step_by(4) {
+                for xc in (0..sps.width).step_by(4) {
+                    for &(dx, dy) in &[(-4i32, 0), (0, -4), (4, -4), (-4, 4), (4, 0), (0, 4), (-4, -4), (ctb as i32, -(ctb as i32))] {
+                        let (xn, yn) = (xc as i32 + dx, yc as i32 + dy);
+                        let want = if xn < 0 || yn < 0 || xn as usize >= sps.width || yn as usize >= sps.height {
+                            false
+                        } else {
+                            let (xnu, ynu) = (xn as usize, yn as usize);
+                            let nrs = (ynu >> log2_ctb) * sps.ctb_w + (xnu >> log2_ctb);
+                            let crs = (yc >> log2_ctb) * sps.ctb_w + (xc >> log2_ctb);
+                            zs[(ynu >> 2) * w4 + (xnu >> 2)] <= zs[(yc >> 2) * w4 + (xc >> 2)]
+                                && geo.tile_id[geo.rs_to_ts[nrs]] == geo.tile_id[geo.rs_to_ts[crs]]
+                        };
+                        assert_eq!(geo.avail(&sps, &slice_addr, 0, (xc, yc), (xn, yn)), want, "log2_ctb={log2_ctb} cur=({xc},{yc}) nbr=({xn},{yn})");
+                    }
+                }
+            }
         }
     }
 }
