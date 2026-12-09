@@ -32,6 +32,9 @@ pub enum PartMode {
 pub struct Scans {
     t: [[Vec<(u8, u8)>; 3]; 4],
     indices: [[[u8; 64]; 3]; 4],
+    /// Pre-scanned 4x4 significant_coeff_flag context increments indexed by
+    /// `[kind (0..4 = prev_csbf, 4 = 4x4)][scan_idx][pos]`.
+    sig_ctx: [[[u8; 16]; 3]; 5],
 }
 
 impl Scans {
@@ -59,7 +62,17 @@ impl Scans {
                 indices
             })
         });
-        Scans { t, indices }
+        let sig_ctx = std::array::from_fn(|kind| {
+            let map = if kind == 4 { &CTX_IDX_MAP_4X4 } else { &SIG_NEIGHBOUR_CONTEXT[kind] };
+            std::array::from_fn(|scan| {
+                let mut out = [0u8; 16];
+                for (pos, &(xp, yp)) in t[2][scan].iter().enumerate() {
+                    out[pos] = map[usize::from(yp * 4 + xp)];
+                }
+                out
+            })
+        });
+        Scans { t, indices, sig_ctx }
     }
 
     pub fn get() -> &'static Scans {
@@ -895,13 +908,9 @@ impl<'a> Dec<'a> {
         }
         let len = 4 * n + 1;
         intra::substitute(&mut line[..len], &av[..len], bd);
-        let mut out = [0u16; 32 * 32];
         let filter = c == 0 || self.sps.chroma_format_idc == 3;
-        intra::predict(&line[..len], log2, mode, filter, c == 0, c == 0 && self.sps.strong_intra_smoothing, bd, &mut out);
         let p = &mut self.pic.frame.planes[plane];
-        for yy in 0..n {
-            p[(y + yy) * stride + x..(y + yy) * stride + x + n].copy_from_slice(&out[yy * n..yy * n + n]);
-        }
+        intra::predict_strided(&line[..len], log2, mode, filter, c == 0, c == 0 && self.sps.strong_intra_smoothing, bd, &mut p[y * stride + x..], stride);
     }
 
     // ---------------------------------------------------------------- residual
@@ -920,6 +929,20 @@ impl<'a> Dec<'a> {
         };
         let (skip, max_x, max_y) = self.residual_coding(log2, c, scan_idx)?;
         let bd = if c == 0 { self.bd_y } else { self.bd_c };
+        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
+        let maxv = (1i32 << bd) - 1;
+        let dst_tx = intra && c == 0 && log2 == 2;
+        if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
+            let qp = self.block_qp(c);
+            let m: Option<&[u8]> = self.scaling.map(|s| s.get(log2, if intra { c } else { 3 + c }));
+            transform::dequantise(&mut self.coef, log2, qp, bd, m, 0, 0);
+            let shift = 20 - bd;
+            let rnd = 1i32 << (shift - 1);
+            let t = ((64 * self.coef[0] + 64) >> 7).clamp(-32768, 32767);
+            let dc = (64 * t + rnd) >> shift;
+            add_dc_block(&mut self.pic.frame.planes[plane][y * stride + x..], stride, n, dc, maxv);
+            return Ok(());
+        }
         if !self.cu_bypass {
             let qp = self.block_qp(c);
             let m: Option<&[u8]> = match self.scaling {
@@ -930,19 +953,11 @@ impl<'a> Dec<'a> {
             if skip {
                 transform::skip(&mut self.coef, log2, bd);
             } else {
-                let dst = intra && c == 0 && log2 == 2;
-                transform::inverse(&mut self.coef, log2, dst, bd, max_x, max_y);
+                transform::inverse(&mut self.coef, log2, dst_tx, bd, max_x, max_y);
             }
         }
-        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
-        let maxv = (1i32 << bd) - 1;
         let p = &mut self.pic.frame.planes[plane];
-        for yy in 0..n {
-            let row = &mut p[(y + yy) * stride + x..(y + yy) * stride + x + n];
-            for (d, &r) in row.iter_mut().zip(&self.coef[yy * n..yy * n + n]) {
-                *d = (*d as i32 + r).clamp(0, maxv) as u16;
-            }
-        }
+        add_residual_block(&mut p[y * stride + x..], stride, &self.coef[..n * n], n, maxv);
         Ok(())
     }
 
@@ -972,7 +987,6 @@ impl<'a> Dec<'a> {
     /// block and returns (transform_skip, max_x, max_y).
     fn residual_coding(&mut self, log2: u32, c: usize, scan_idx: usize) -> Result<(bool, usize, usize)> {
         let n = 1usize << log2;
-        self.coef[..n * n].fill(0);
         let luma = c == 0;
         let skip = self.pps.transform_skip && !self.cu_bypass && log2 <= 2 && self.cab.decision(TRANSFORM_SKIP_FLAG_OFFSET + if luma { 0 } else { 1 }) == 1;
         let (ctx_off, ctx_shift) = if luma { (3 * (log2 as usize - 2) + ((log2 as usize - 1) >> 2), (log2 as usize + 1) >> 2) } else { (15, log2 as usize - 2) };
@@ -1007,6 +1021,17 @@ impl<'a> Dec<'a> {
         let pos_scan = self.scans.scan(2, scan_idx);
         let last_sb = self.scans.index(sb_log2, scan_idx, last_x >> 2, last_y >> 2);
         let last_pos = self.scans.index(2, scan_idx, last_x & 3, last_y & 3);
+        if last_sb == 0 && !skip && !self.cu_bypass {
+            // Only the top-left 4x4 sub-block is reachable; DC-only (last_pos == 0) writes and
+            // reads only `coef[0]`, so no zeroing is needed at all.
+            if last_pos != 0 {
+                for row in 0..4 {
+                    self.coef[row * n..row * n + 4].fill(0);
+                }
+            }
+        } else {
+            self.coef[..n * n].fill(0);
+        }
         let mut csbf = [[false; 8]; 8];
         let mut greater1_ctx = 1usize;
         let (mut max_x, mut max_y) = (0usize, 0usize);
@@ -1036,9 +1061,11 @@ impl<'a> Dec<'a> {
                 continue;
             }
             let prev_csbf = right as usize | ((below as usize) << 1);
-            let sig_context = if log2 == 2 { &CTX_IDX_MAP_4X4 } else { &SIG_NEIGHBOUR_CONTEXT[prev_csbf] };
+            let ctx_scan = &self.scans.sig_ctx[if log2 == 2 { 4 } else { prev_csbf }][scan_idx];
             let group_offset = component_offset + size_offset + if luma && i != 0 { 3 } else { 0 };
-            // significant positions in decreasing scan order
+            let base = SIGNIFICANT_COEFF_FLAG_OFFSET + group_offset;
+            // significant positions in decreasing scan order; pos == 0 is peeled so the inner loop
+            // has no DC-inference or DC-context branches
             let mut sig = [0u8; 16];
             let mut nsig = 0;
             let start = if i == last_sb {
@@ -1048,25 +1075,25 @@ impl<'a> Dec<'a> {
             } else {
                 15
             };
-            for pos in (0..=start).rev() {
-                let is_sig = if pos > 0 || !infer_dc {
-                    let (xp, yp) = pos_scan[pos as usize];
-                    let inc = if log2 > 2 && i == 0 && pos == 0 {
-                        component_offset
-                    } else {
-                        group_offset + usize::from(sig_context[usize::from(yp * 4 + xp)])
-                    };
-                    let v = self.cab.decision(SIGNIFICANT_COEFF_FLAG_OFFSET + inc) == 1;
-                    if v {
-                        infer_dc = false;
-                    }
-                    v
-                } else {
-                    // position 0 with no other significant coefficient in a coded sub-block
-                    true
-                };
-                if is_sig {
+            for pos in (1..=start).rev() {
+                if self.cab.decision(base + usize::from(ctx_scan[pos as usize])) == 1 {
                     sig[nsig] = pos as u8;
+                    nsig += 1;
+                }
+            }
+            if start >= 0 {
+                let dc_sig = if infer_dc && nsig == 0 {
+                    true
+                } else {
+                    let dc_ctx = if log2 > 2 && i == 0 {
+                        SIGNIFICANT_COEFF_FLAG_OFFSET + component_offset
+                    } else {
+                        base + usize::from(ctx_scan[0])
+                    };
+                    self.cab.decision(dc_ctx) == 1
+                };
+                if dc_sig {
+                    sig[nsig] = 0;
                     nsig += 1;
                 }
             }
@@ -1149,5 +1176,200 @@ impl<'a> Dec<'a> {
             }
         }
         Ok((skip, max_x, max_y))
+    }
+}
+
+/// Adds a constant DC residual `dc` to an `n` x `n` block in `dst` (row stride `stride`), clamping
+/// samples to `0..=maxv`.
+fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+    if dc == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if maxv <= 4095 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above and `maxv <= 4095` keeps `p + dc` within `i16`.
+        return unsafe { x86::add_dc_block(dst, stride, n, dc, maxv) };
+    }
+    add_dc_block_scalar(dst, stride, n, dc, maxv);
+}
+
+fn add_dc_block_scalar(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+    for yy in 0..n {
+        for d in &mut dst[yy * stride..yy * stride + n] {
+            *d = (*d as i32 + dc).clamp(0, maxv) as u16;
+        }
+    }
+}
+
+/// Adds an `n` x `n` residual block `coef` to `dst` (row stride `stride`), clamping to `0..=maxv`.
+fn add_residual_block(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above.
+        return unsafe { x86::add_residual_block(dst, stride, coef, n, maxv) };
+    }
+    add_residual_block_scalar(dst, stride, coef, n, maxv);
+}
+
+fn add_residual_block_scalar(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+    for yy in 0..n {
+        let row = &mut dst[yy * stride..yy * stride + n];
+        for (d, &r) in row.iter_mut().zip(&coef[yy * n..yy * n + n]) {
+            *d = (*d as i32 + r).clamp(0, maxv) as u16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// SAFETY: AVX2 must be available and `maxv <= 4095` (so `p + dc.clamp(-maxv, maxv)` fits in `i16`).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+        if n == 0 {
+            return;
+        }
+        assert!(dst.len() >= (n - 1) * stride + n);
+        let dc_clamped = dc.clamp(-maxv, maxv) as i16;
+        let dp = dst.as_mut_ptr();
+        let vdc256 = _mm256_set1_epi16(dc_clamped);
+        let zero256 = _mm256_setzero_si256();
+        let vmax256 = _mm256_set1_epi16(maxv as i16);
+        let vdc128 = _mm256_castsi256_si128(vdc256);
+        let zero128 = _mm256_castsi256_si128(zero256);
+        let vmax128 = _mm256_castsi256_si128(vmax256);
+        // SAFETY: each row r < n stays within (n - 1) * stride + n <= dst.len().
+        match n {
+            32 => {
+                for r in 0..32 {
+                    let p = dp.add(r * stride);
+                    let v0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.cast()), vdc256), zero256), vmax256);
+                    let v1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.add(16).cast()), vdc256), zero256), vmax256);
+                    _mm256_storeu_si256(p.cast(), v0);
+                    _mm256_storeu_si256(p.add(16).cast(), v1);
+                }
+            }
+            16 => {
+                for r in 0..16 {
+                    let p = dp.add(r * stride);
+                    let v = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.cast()), vdc256), zero256), vmax256);
+                    _mm256_storeu_si256(p.cast(), v);
+                }
+            }
+            8 => {
+                for r in 0..8 {
+                    let p = dp.add(r * stride);
+                    let v = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(_mm_loadu_si128(p.cast()), vdc128), zero128), vmax128);
+                    _mm_storeu_si128(p.cast(), v);
+                }
+            }
+            4 => {
+                for r in 0..4 {
+                    let p = dp.add(r * stride);
+                    let v = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(_mm_loadl_epi64(p.cast()), vdc128), zero128), vmax128);
+                    _mm_storel_epi64(p.cast(), v);
+                }
+            }
+            _ => super::add_dc_block_scalar(dst, stride, n, dc, maxv),
+        }
+    }
+
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_residual_block(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+        if n == 0 {
+            return;
+        }
+        assert!(dst.len() >= (n - 1) * stride + n);
+        assert!(coef.len() >= n * n);
+        let (dp, rp) = (dst.as_mut_ptr(), coef.as_ptr());
+        let zero256 = _mm256_setzero_si256();
+        let vmax256 = _mm256_set1_epi32(maxv);
+        let zero128 = _mm256_castsi256_si128(zero256);
+        let vmax128 = _mm256_castsi256_si128(vmax256);
+
+        #[inline(always)]
+        unsafe fn add16(d: *mut u16, r: *const i32, zero: __m256i, vmax: __m256i) {
+            let p0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.cast()));
+            let p1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.add(8).cast()));
+            let r0 = _mm256_loadu_si256(r.cast());
+            let r1 = _mm256_loadu_si256(r.add(8).cast());
+            let s0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p0, r0), zero), vmax);
+            let s1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p1, r1), zero), vmax);
+            let packed = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi32(s0, s1));
+            _mm256_storeu_si256(d.cast(), packed);
+        }
+
+        // SAFETY: each row r < n stays within bounds verified above.
+        match n {
+            32 => {
+                for row in 0..32 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 32));
+                    add16(d, r, zero256, vmax256);
+                    add16(d.add(16), r.add(16), zero256, vmax256);
+                }
+            }
+            16 => {
+                for row in 0..16 {
+                    add16(dp.add(row * stride), rp.add(row * 16), zero256, vmax256);
+                }
+            }
+            8 => {
+                for row in 0..8 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 8));
+                    let p = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.cast()));
+                    let rv = _mm256_loadu_si256(r.cast());
+                    let s = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p, rv), zero256), vmax256);
+                    let out = _mm_packus_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+                    _mm_storeu_si128(d.cast(), out);
+                }
+            }
+            4 => {
+                for row in 0..4 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 4));
+                    let p = _mm_cvtepu16_epi32(_mm_loadl_epi64(d.cast()));
+                    let rv = _mm_loadu_si128(r.cast());
+                    let s = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p, rv), zero128), vmax128);
+                    _mm_storel_epi64(d.cast(), _mm_packus_epi32(s, s));
+                }
+            }
+            _ => super::add_residual_block_scalar(dst, stride, coef, n, maxv),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_and_dc_add_match_scalar_across_sizes_and_depths() {
+        let stride = 73usize;
+        let mut seed = 42u32;
+        let mut next = || -> u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for bd in [8u32, 10, 12] {
+            let maxv = (1i32 << bd) - 1;
+            for n in [4usize, 8, 16, 32] {
+                let init: Vec<u16> = (0..stride * n).map(|_| (next() as i32 % (maxv + 1)) as u16).collect();
+                let coef: Vec<i32> = (0..n * n).map(|_| (next() % 65536) as i32 - 32768).collect();
+                let mut got = init.clone();
+                let mut want = init.clone();
+                add_residual_block(&mut got, stride, &coef, n, maxv);
+                add_residual_block_scalar(&mut want, stride, &coef, n, maxv);
+                assert_eq!(got, want, "add_residual_block bd={bd} n={n}");
+
+                for dc in [-50000i32, -maxv, -37, 0, 19, maxv, 50000] {
+                    let mut got = init.clone();
+                    let mut want = init.clone();
+                    add_dc_block(&mut got, stride, n, dc, maxv);
+                    add_dc_block_scalar(&mut want, stride, n, dc, maxv);
+                    assert_eq!(got, want, "add_dc_block bd={bd} n={n} dc={dc}");
+                }
+            }
+        }
     }
 }

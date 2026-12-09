@@ -24,13 +24,21 @@ pub fn substitute(p: &mut [u16], avail: &[bool], bd: u32) {
     }
 }
 
-/// Predicts an `n` x `n` block (`n = 1 << log2`) into `out` (row-major).
+/// Predicts an `n` x `n` block (`n = 1 << log2`) into `out` (row-major, stride `n`).
 ///
 /// `filter` allows reference smoothing (luma, or chroma in 4:4:4), `edges` the DC and the pure
 /// horizontal/vertical boundary smoothing (luma only), `strong` the strong 32x32 smoothing.
+#[allow(clippy::too_many_arguments)]
 pub fn predict(p: &[u16], log2: u32, mode: u32, filter: bool, edges: bool, strong: bool, bd: u32, out: &mut [u16]) {
+    predict_strided(p, log2, mode, filter, edges, strong, bd, out, 1usize << log2);
+}
+
+/// Predicts an `n` x `n` block (`n = 1 << log2`) directly into `out` with row stride `stride`.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: bool, strong: bool, bd: u32, out: &mut [u16], stride: usize) {
     let n = 1usize << log2;
     debug_assert_eq!(p.len(), 4 * n + 1);
+    debug_assert!(stride >= n);
     let mut f = [0i32; 129];
     for (d, &s) in f.iter_mut().zip(p) {
         *d = s as i32;
@@ -73,10 +81,16 @@ pub fn predict(p: &[u16], log2: u32, mode: u32, filter: bool, edges: bool, stron
     let ni = n as i32;
     match mode {
         0 => {
-            for y in 0..ni {
-                for x in 0..ni {
-                    let v = ((ni - 1 - x) * left(y) + (x + 1) * top(ni) + (ni - 1 - y) * top(x) + (y + 1) * left(ni) + ni) >> (log2 + 1);
-                    out[(y * ni + x) as usize] = v as u16;
+            for y in 0..n {
+                let row = &mut out[y * stride..y * stride + n];
+                let yi = y as i32;
+                let ly = left(yi);
+                let tn = top(ni);
+                let ln = left(ni);
+                for (x, dst) in row.iter_mut().enumerate() {
+                    let xi = x as i32;
+                    let v = ((ni - 1 - xi) * ly + (xi + 1) * tn + (ni - 1 - yi) * top(xi) + (yi + 1) * ln + ni) >> (log2 + 1);
+                    *dst = v as u16;
                 }
             }
         }
@@ -86,14 +100,16 @@ pub fn predict(p: &[u16], log2: u32, mode: u32, filter: bool, edges: bool, stron
                 sum += left(i) + top(i);
             }
             let dc = sum >> (log2 + 1);
-            out[..n * n].fill(dc as u16);
+            for y in 0..n {
+                out[y * stride..y * stride + n].fill(dc as u16);
+            }
             if edges && n < 32 {
                 out[0] = ((left(0) + 2 * dc + top(0) + 2) >> 2) as u16;
-                for x in 1..ni {
-                    out[x as usize] = ((top(x) + 3 * dc + 2) >> 2) as u16;
+                for x in 1..n {
+                    out[x] = ((top(x as i32) + 3 * dc + 2) >> 2) as u16;
                 }
-                for y in 1..ni {
-                    out[(y * ni) as usize] = ((left(y) + 3 * dc + 2) >> 2) as u16;
+                for y in 1..n {
+                    out[y * stride] = ((left(y as i32) + 3 * dc + 2) >> 2) as u16;
                 }
             }
         }
@@ -122,25 +138,48 @@ pub fn predict(p: &[u16], log2: u32, mode: u32, filter: bool, edges: bool, stron
                     r[o + k as usize] = main(k - 1);
                 }
             }
-            for a in 0..ni {
-                // a runs along the prediction direction (y for vertical modes), b across it
-                let idx = ((a + 1) * angle) >> 5;
-                let fact = ((a + 1) * angle) & 31;
-                for b in 0..ni {
-                    let base = (o as i32 + b + idx + 1) as usize;
-                    let v = if fact != 0 { ((32 - fact) * r[base] + fact * r[base + 1] + 16) >> 5 } else { r[base] };
-                    let (x, y) = if vertical { (b, a) } else { (a, b) };
-                    out[(y * ni + x) as usize] = v as u16;
+            if vertical {
+                for y in 0..n {
+                    let idx = ((y as i32 + 1) * angle) >> 5;
+                    let fact = ((y as i32 + 1) * angle) & 31;
+                    let row = &mut out[y * stride..y * stride + n];
+                    let base0 = (o as i32 + idx + 1) as usize;
+                    if fact != 0 {
+                        let c0 = 32 - fact;
+                        for (x, dst) in row.iter_mut().enumerate() {
+                            *dst = ((c0 * r[base0 + x] + fact * r[base0 + x + 1] + 16) >> 5) as u16;
+                        }
+                    } else {
+                        for (x, dst) in row.iter_mut().enumerate() {
+                            *dst = r[base0 + x] as u16;
+                        }
+                    }
+                }
+            } else {
+                for a in 0..n {
+                    let idx = ((a as i32 + 1) * angle) >> 5;
+                    let fact = ((a as i32 + 1) * angle) & 31;
+                    let base0 = (o as i32 + idx + 1) as usize;
+                    if fact != 0 {
+                        let c0 = 32 - fact;
+                        for b in 0..n {
+                            out[b * stride + a] = ((c0 * r[base0 + b] + fact * r[base0 + b + 1] + 16) >> 5) as u16;
+                        }
+                    } else {
+                        for b in 0..n {
+                            out[b * stride + a] = r[base0 + b] as u16;
+                        }
+                    }
                 }
             }
             if edges && n < 32 {
                 if mode == 26 {
-                    for y in 0..ni {
-                        out[(y * ni) as usize] = (top(0) + ((left(y) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
+                    for y in 0..n {
+                        out[y * stride] = (top(0) + ((left(y as i32) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
                     }
                 } else if mode == 10 {
-                    for x in 0..ni {
-                        out[x as usize] = (left(0) + ((top(x) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
+                    for x in 0..n {
+                        out[x] = (left(0) + ((top(x as i32) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
                     }
                 }
             }
@@ -188,6 +227,25 @@ mod tests {
         for y in 0..n {
             for x in 0..n {
                 assert_eq!(out[y * n + x], (11 + x) as u16);
+            }
+        }
+    }
+
+    #[test]
+    fn strided_prediction_matches_packed_across_all_modes() {
+        let stride = 73usize;
+        for log2 in 2..=5u32 {
+            let n = 1usize << log2;
+            let p = line(n, |i| ((i * 37 + 13) % 1024) as u16);
+            for mode in 0..35u32 {
+                let mut packed = vec![0u16; n * n];
+                let mut strided = vec![0xbeefu16; stride * n];
+                predict(&p, log2, mode, true, true, true, 10, &mut packed);
+                predict_strided(&p, log2, mode, true, true, true, 10, &mut strided, stride);
+                for y in 0..n {
+                    assert_eq!(&strided[y * stride..y * stride + n], &packed[y * n..y * n + n], "mode {mode} size {n} row {y}");
+                    assert!(strided[y * stride + n..(y + 1) * stride].iter().all(|&v| v == 0xbeef));
+                }
             }
         }
     }
