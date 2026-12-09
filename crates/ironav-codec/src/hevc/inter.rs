@@ -470,20 +470,11 @@ impl<'a> Dec<'a> {
                 if let Some((a, sa)) = block(l0) {
                     let dst = &mut self.pic.frame.planes[c][by * cw + bx..];
                     if !bi {
-                        for row in 0..bh {
-                            dst[row * cw..][..bw].copy_from_slice(&a[row * sa..][..bw]);
-                        }
+                        copy_block(dst, cw, a, sa, bw, bh);
                         continue;
                     }
                     if let Some((b, sb)) = block(1) {
-                        for row in 0..bh {
-                            let d = &mut dst[row * cw..][..bw];
-                            let a = &a[row * sa..][..bw];
-                            let b = &b[row * sb..][..bw];
-                            for ((d, &a), &b) in d.iter_mut().zip(a).zip(b) {
-                                *d = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
-                            }
-                        }
+                        avg_block(dst, cw, a, sa, b, sb, (bw, bh));
                         continue;
                     }
                 }
@@ -523,6 +514,87 @@ fn required_reference_rows(y: usize, height: usize, plane_height: usize, mv_y: i
     let fractional = mv_y & ((1 << shift) - 1) != 0;
     let end = integer_y + height as i32 + i32::from(fractional) * below;
     (end.max(1) as usize).min(plane_height)
+}
+
+/// Copies a `bw` x `bh` block from `src` (row stride `src_stride`) into `dst` (row stride
+/// `dst_stride`) without per-row `memcpy` calls for HEVC prediction block widths.
+fn copy_block(dst: &mut [u16], dst_stride: usize, src: &[u16], src_stride: usize, bw: usize, bh: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above.
+        return unsafe { x86::copy_block(dst, dst_stride, src, src_stride, bw, bh) };
+    }
+    copy_block_scalar(dst, dst_stride, src, src_stride, bw, bh);
+}
+
+fn copy_block_scalar(dst: &mut [u16], dst_stride: usize, src: &[u16], src_stride: usize, bw: usize, bh: usize) {
+    #[inline(always)]
+    fn rows_fixed<const N: usize>(dst: &mut [u16], ds: usize, src: &[u16], ss: usize, bh: usize) {
+        for row in 0..bh {
+            let d: &mut [u16; N] = (&mut dst[row * ds..row * ds + N]).try_into().expect("rows of equal length");
+            *d = *<&[u16; N]>::try_from(&src[row * ss..row * ss + N]).expect("rows of equal length");
+        }
+    }
+    #[inline(always)]
+    fn fixed<const N: usize>(dst: &mut [u16], src: &[u16], at: usize) {
+        let d: &mut [u16; N] = (&mut dst[at..at + N]).try_into().expect("rows of equal length");
+        *d = *<&[u16; N]>::try_from(&src[at..at + N]).expect("rows of equal length");
+    }
+    if bh == 0 || bw == 0 {
+        return;
+    }
+    match bw {
+        2 => rows_fixed::<2>(dst, dst_stride, src, src_stride, bh),
+        4 => rows_fixed::<4>(dst, dst_stride, src, src_stride, bh),
+        6 => rows_fixed::<6>(dst, dst_stride, src, src_stride, bh),
+        8 => rows_fixed::<8>(dst, dst_stride, src, src_stride, bh),
+        12 => rows_fixed::<12>(dst, dst_stride, src, src_stride, bh),
+        16 => rows_fixed::<16>(dst, dst_stride, src, src_stride, bh),
+        24 => rows_fixed::<24>(dst, dst_stride, src, src_stride, bh),
+        32 => rows_fixed::<32>(dst, dst_stride, src, src_stride, bh),
+        48 => {
+            for row in 0..bh {
+                let (d, s) = (&mut dst[row * dst_stride..][..48], &src[row * src_stride..][..48]);
+                fixed::<32>(d, s, 0);
+                fixed::<16>(d, s, 32);
+            }
+        }
+        64 => {
+            // Split 128-byte rows into two 64-byte copies so LLVM does not fold them into memcpy.
+            for row in 0..bh {
+                let (d, s) = (&mut dst[row * dst_stride..][..64], &src[row * src_stride..][..64]);
+                fixed::<32>(d, s, 0);
+                fixed::<32>(d, s, 32);
+            }
+        }
+        _ => {
+            for row in 0..bh {
+                dst[row * dst_stride..][..bw].copy_from_slice(&src[row * src_stride..][..bw]);
+            }
+        }
+    }
+}
+
+/// Averages two `bw` x `bh` integer-position prediction blocks with HEVC's rounding
+/// `((a + b + 1) >> 1)` into `dst`.
+fn avg_block(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, (bw, bh): (usize, usize)) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above.
+        return unsafe { x86::avg_block(dst, dst_stride, a, a_stride, b, b_stride, (bw, bh)) };
+    }
+    avg_block_scalar(dst, dst_stride, a, a_stride, b, b_stride, (bw, bh));
+}
+
+fn avg_block_scalar(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, (bw, bh): (usize, usize)) {
+    for row in 0..bh {
+        let d = &mut dst[row * dst_stride..][..bw];
+        let a = &a[row * a_stride..][..bw];
+        let b = &b[row * b_stride..][..bw];
+        for ((d, &a), &b) in d.iter_mut().zip(a).zip(b) {
+            *d = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
+        }
+    }
 }
 
 /// An in-bounds integer prediction has no interpolation or intermediate rounding.
@@ -925,6 +997,218 @@ mod x86 {
         }
         done
     }
+
+    /// Copies a `bw` x `bh` block with AVX2/SSE2 vector moves, dispatching once on `bw` to avoid
+    /// per-row branches and `memcpy` calls.
+    ///
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy_block(dst: &mut [u16], dst_stride: usize, src: &[u16], src_stride: usize, bw: usize, bh: usize) {
+        if bh == 0 || bw == 0 {
+            return;
+        }
+        assert!(dst.len() >= (bh - 1) * dst_stride + bw);
+        assert!(src.len() >= (bh - 1) * src_stride + bw);
+        let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+
+        #[inline(always)]
+        unsafe fn c16(d: *mut u16, s: *const u16, off: usize) {
+            let v = _mm256_loadu_si256(s.add(off).cast());
+            _mm256_storeu_si256(d.add(off).cast(), v);
+        }
+        #[inline(always)]
+        unsafe fn c8(d: *mut u16, s: *const u16, off: usize) {
+            let v = _mm_loadu_si128(s.add(off).cast());
+            _mm_storeu_si128(d.add(off).cast(), v);
+        }
+        #[inline(always)]
+        unsafe fn c4(d: *mut u16, s: *const u16, off: usize) {
+            d.add(off).cast::<u64>().write_unaligned(s.add(off).cast::<u64>().read_unaligned());
+        }
+        #[inline(always)]
+        unsafe fn c2(d: *mut u16, s: *const u16, off: usize) {
+            d.add(off).cast::<u32>().write_unaligned(s.add(off).cast::<u32>().read_unaligned());
+        }
+
+        // SAFETY: every row r < bh stays within (bh - 1) * stride + bw <= slice.len().
+        match bw {
+            64 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c16(d, s, 0);
+                    c16(d, s, 16);
+                    c16(d, s, 32);
+                    c16(d, s, 48);
+                }
+            }
+            48 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c16(d, s, 0);
+                    c16(d, s, 16);
+                    c16(d, s, 32);
+                }
+            }
+            32 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c16(d, s, 0);
+                    c16(d, s, 16);
+                }
+            }
+            24 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c16(d, s, 0);
+                    c8(d, s, 16);
+                }
+            }
+            16 => {
+                for r in 0..bh {
+                    c16(dp.add(r * dst_stride), sp.add(r * src_stride), 0);
+                }
+            }
+            12 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c8(d, s, 0);
+                    c4(d, s, 8);
+                }
+            }
+            8 => {
+                for r in 0..bh {
+                    c8(dp.add(r * dst_stride), sp.add(r * src_stride), 0);
+                }
+            }
+            6 => {
+                for r in 0..bh {
+                    let (d, s) = (dp.add(r * dst_stride), sp.add(r * src_stride));
+                    c4(d, s, 0);
+                    c2(d, s, 4);
+                }
+            }
+            4 => {
+                for r in 0..bh {
+                    c4(dp.add(r * dst_stride), sp.add(r * src_stride), 0);
+                }
+            }
+            2 => {
+                for r in 0..bh {
+                    c2(dp.add(r * dst_stride), sp.add(r * src_stride), 0);
+                }
+            }
+            _ => super::copy_block_scalar(dst, dst_stride, src, src_stride, bw, bh),
+        }
+    }
+
+    /// Averages two `bw` x `bh` blocks with `vpavgw`/`pavgw` (`((a + b + 1) >> 1)`).
+    ///
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avg_block(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, (bw, bh): (usize, usize)) {
+        if bh == 0 || bw == 0 {
+            return;
+        }
+        assert!(dst.len() >= (bh - 1) * dst_stride + bw);
+        assert!(a.len() >= (bh - 1) * a_stride + bw);
+        assert!(b.len() >= (bh - 1) * b_stride + bw);
+        let (dp, ap, bp) = (dst.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+
+        #[inline(always)]
+        unsafe fn a16(d: *mut u16, a: *const u16, b: *const u16, off: usize) {
+            let va = _mm256_loadu_si256(a.add(off).cast());
+            let vb = _mm256_loadu_si256(b.add(off).cast());
+            _mm256_storeu_si256(d.add(off).cast(), _mm256_avg_epu16(va, vb));
+        }
+        #[inline(always)]
+        unsafe fn a8(d: *mut u16, a: *const u16, b: *const u16, off: usize) {
+            let va = _mm_loadu_si128(a.add(off).cast());
+            let vb = _mm_loadu_si128(b.add(off).cast());
+            _mm_storeu_si128(d.add(off).cast(), _mm_avg_epu16(va, vb));
+        }
+        #[inline(always)]
+        unsafe fn a4(d: *mut u16, a: *const u16, b: *const u16, off: usize) {
+            let va = _mm_loadl_epi64(a.add(off).cast());
+            let vb = _mm_loadl_epi64(b.add(off).cast());
+            _mm_storel_epi64(d.add(off).cast(), _mm_avg_epu16(va, vb));
+        }
+        #[inline(always)]
+        unsafe fn a2(d: *mut u16, a: *const u16, b: *const u16, off: usize) {
+            let va = _mm_cvtsi32_si128(a.add(off).cast::<i32>().read_unaligned());
+            let vb = _mm_cvtsi32_si128(b.add(off).cast::<i32>().read_unaligned());
+            d.add(off).cast::<i32>().write_unaligned(_mm_cvtsi128_si32(_mm_avg_epu16(va, vb)));
+        }
+
+        // SAFETY: every row r < bh stays within (bh - 1) * stride + bw <= slice.len().
+        match bw {
+            64 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a16(d, a, b, 0);
+                    a16(d, a, b, 16);
+                    a16(d, a, b, 32);
+                    a16(d, a, b, 48);
+                }
+            }
+            48 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a16(d, a, b, 0);
+                    a16(d, a, b, 16);
+                    a16(d, a, b, 32);
+                }
+            }
+            32 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a16(d, a, b, 0);
+                    a16(d, a, b, 16);
+                }
+            }
+            24 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a16(d, a, b, 0);
+                    a8(d, a, b, 16);
+                }
+            }
+            16 => {
+                for r in 0..bh {
+                    a16(dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride), 0);
+                }
+            }
+            12 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a8(d, a, b, 0);
+                    a4(d, a, b, 8);
+                }
+            }
+            8 => {
+                for r in 0..bh {
+                    a8(dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride), 0);
+                }
+            }
+            6 => {
+                for r in 0..bh {
+                    let (d, a, b) = (dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride));
+                    a4(d, a, b, 0);
+                    a2(d, a, b, 4);
+                }
+            }
+            4 => {
+                for r in 0..bh {
+                    a4(dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride), 0);
+                }
+            }
+            2 => {
+                for r in 0..bh {
+                    a2(dp.add(r * dst_stride), ap.add(r * a_stride), bp.add(r * b_stride), 0);
+                }
+            }
+            _ => super::avg_block_scalar(dst, dst_stride, a, a_stride, b, b_stride, (bw, bh)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -971,6 +1255,39 @@ mod tests {
                 interpolate4(&src, pw, ph, ix, iy, e(ex), e(ey), bw, bh, bd, &mut a, &mut pad, &mut tmp);
                 interpolate_impl::<4, false>(&src, pw, ph, ix, iy, e(ex), e(ey), bw, bh, bd, &mut b, &mut pad, &mut tmp);
                 assert_eq!(a, b, "chroma {bw}x{bh} at {ix},{iy} frac {ex},{ey}, {bd} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn integer_block_copy_and_average_match_scalar_across_widths() {
+        let mut seed = 1337u32;
+        let (ds, sa, sb) = (73usize, 79usize, 83usize);
+        let bh_max = 17usize;
+        let mut a: Vec<u16> = (0..sa * bh_max).map(|_| (rng(&mut seed) & 0xffff) as u16).collect();
+        let mut b: Vec<u16> = (0..sb * bh_max).map(|_| (rng(&mut seed) & 0xffff) as u16).collect();
+        // Exercise extreme u16 values including overflow boundaries of a + b + 1.
+        a[0] = 0;
+        b[0] = 0;
+        a[1] = u16::MAX;
+        b[1] = u16::MAX;
+        a[2] = u16::MAX;
+        b[2] = u16::MAX - 1;
+        a[3] = 1023;
+        b[3] = 1022;
+        for bw in [1usize, 2, 3, 4, 6, 7, 8, 12, 15, 16, 24, 32, 48, 64, 65] {
+            for bh in [1usize, 2, 4, 17] {
+                let mut got = vec![0xbeefu16; (bh - 1) * ds + bw];
+                let mut want = got.clone();
+                copy_block(&mut got, ds, &a, sa, bw, bh);
+                copy_block_scalar(&mut want, ds, &a, sa, bw, bh);
+                assert_eq!(got, want, "copy_block mismatch for {bw}x{bh}");
+
+                got.fill(0xcafe);
+                want.fill(0xcafe);
+                avg_block(&mut got, ds, &a, sa, &b, sb, (bw, bh));
+                avg_block_scalar(&mut want, ds, &a, sa, &b, sb, (bw, bh));
+                assert_eq!(got, want, "avg_block mismatch for {bw}x{bh}");
             }
         }
     }
