@@ -47,8 +47,11 @@ const CUDA_ERROR_NOT_READY: i32 = 600;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) const UHD_RGB_BYTES: usize = 3840 * 2160 * 3;
 
-/// Frames from this size up (720p RGB) are copied into buffers a worker thread faulted in ahead.
-#[cfg(all(windows, target_arch = "x86_64"))]
+/// Number of pinned staging slots and completion events rotated for asynchronous RGB readback
+/// (one on the GPU and up to two being copied into host buffers in parallel).
+pub(super) const DOWNLOAD_SLOTS: usize = 3;
+
+/// Frames from this size up (720p RGB) are copied out of pinned staging on background threads.
 pub(super) const PREPARED_RGB_BYTES: usize = 1280 * 720 * 3;
 
 pub(super) fn copy_readback(bytes: &[u8]) -> Vec<u8> {
@@ -96,36 +99,25 @@ unsafe fn copy_readback_avx2_into(bytes: &[u8], mut rgb: Vec<u8>) -> Vec<u8> {
     rgb
 }
 
-/// Prepares at most one upcoming UHD frame while the decoder and consumer run.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(super) struct ReadbackPreparation {
-    request: Option<std::sync::mpsc::SyncSender<usize>>,
-    ready: std::sync::mpsc::Receiver<Vec<u8>>,
+struct CopyLane {
+    request: Option<std::sync::mpsc::SyncSender<(usize, usize)>>,
+    ready: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     worker: Option<std::thread::JoinHandle<()>>,
-    pending: bool,
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-impl ReadbackPreparation {
-    pub(super) fn new() -> Option<Self> {
-        let (request, requests) = std::sync::mpsc::sync_channel(1);
-        let (output, ready) = std::sync::mpsc::sync_channel(1);
+impl CopyLane {
+    fn new(name: &str) -> Option<Self> {
+        let (request, requests) = std::sync::mpsc::sync_channel::<(usize, usize)>(1);
+        let (output, ready) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
         let worker = std::thread::Builder::new()
-            .name("ironav-rgb-readback".into())
+            .name(name.into())
             .spawn(move || {
-                while let Ok(size) = requests.recv() {
-                    let mut buffer = Vec::<u8>::new();
-                    if buffer.try_reserve_exact(size).is_ok() {
-                        // Touch each page, including a possible partial page at the end.
-                        // SAFETY: The vector has at least `size` bytes of capacity.
-                        unsafe {
-                            let data = buffer.as_mut_ptr();
-                            for offset in (0..size).step_by(4096).chain(size.checked_sub(1)) {
-                                data.add(offset).write_volatile(0);
-                            }
-                        }
-                    }
-                    if output.send(buffer).is_err() {
+                while let Ok((addr, len)) = requests.recv() {
+                    // SAFETY: The decoder keeps the staging slot valid and unmodified until
+                    // `finish` or `try_finish` receives the vector sent below.
+                    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                    let rgb = copy_readback(bytes);
+                    if output.send(rgb).is_err() {
                         break;
                     }
                 }
@@ -133,47 +125,65 @@ impl ReadbackPreparation {
             .ok()?;
         Some(Self {
             request: Some(request),
-            ready,
+            ready: Some(ready),
             worker: Some(worker),
-            pending: false,
         })
-    }
-
-    pub(super) fn copy(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let buffer = self.ready.try_recv().ok();
-        if buffer.is_some() {
-            self.pending = false;
-        }
-        if !self.pending {
-            self.pending = self
-                .request
-                .as_ref()
-                .is_some_and(|request| request.try_send(bytes.len()).is_ok());
-        }
-        match buffer {
-            Some(buffer) if std::is_x86_feature_detected!("avx2") => {
-                // SAFETY: The runtime AVX2 check passed.
-                unsafe { copy_readback_avx2_into(bytes, buffer) }
-            }
-            _ => copy_readback(bytes),
-        }
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-impl Drop for ReadbackPreparation {
+impl Drop for CopyLane {
     fn drop(&mut self) {
-        // Closing the request channel wakes the worker. At most one result can be pending,
-        // so the worker can finish without waiting for the decoder to receive it.
+        // Closing both channels wakes the worker cleanly after any in-flight copy is drained.
         self.request.take();
+        self.ready.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+/// Copies completed page-locked staging buffers into owned RGB vectors across two independent
+/// background threads while the main thread and GPU work on the next frame.
+pub(super) struct ReadbackCopier {
+    lanes: [CopyLane; 2],
+    next_lane: usize,
+}
+
+impl ReadbackCopier {
+    pub(super) fn new() -> Option<Self> {
+        let lane0 = CopyLane::new("ironav-rgb-readback-0")?;
+        let lane1 = CopyLane::new("ironav-rgb-readback-1")?;
+        Some(Self {
+            lanes: [lane0, lane1],
+            next_lane: 0,
+        })
+    }
+
+    /// SAFETY: `ptr` must remain valid and unmodified for `len` bytes until `finish` or
+    /// `try_finish` returns `Some` for the returned lane index.
+    pub(super) unsafe fn start(&mut self, ptr: *const u8, len: usize) -> Option<usize> {
+        let lane = self.next_lane;
+        self.lanes[lane]
+            .request
+            .as_ref()?
+            .send((ptr as usize, len))
+            .ok()?;
+        self.next_lane ^= 1;
+        Some(lane)
+    }
+
+    pub(super) fn try_finish(&self, lane: usize) -> Option<Vec<u8>> {
+        self.lanes[lane].ready.as_ref()?.try_recv().ok()
+    }
+
+    pub(super) fn finish(&self, lane: usize) -> Option<Vec<u8>> {
+        self.lanes[lane].ready.as_ref()?.recv().ok()
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn avx2_readback_copies_unaligned_source_and_tail() {
         if std::is_x86_feature_detected!("avx2") {
@@ -184,6 +194,20 @@ mod tests {
                 bytes[1..138]
             );
         }
+    }
+
+    #[test]
+    fn readback_copier_copies_two_in_flight_buffers_in_order() {
+        let len = super::PREPARED_RGB_BYTES + 137;
+        let src0: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8).collect();
+        let src1: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(17) ^ (i >> 7)) as u8).collect();
+        let mut copier = super::ReadbackCopier::new().expect("spawn readback copier");
+        // SAFETY: `src0` and `src1` stay alive and unmodified until their respective `finish` calls return.
+        let lane0 = unsafe { copier.start(src0.as_ptr(), src0.len()) }.expect("start lane 0");
+        let lane1 = unsafe { copier.start(src1.as_ptr(), src1.len()) }.expect("start lane 1");
+        assert_ne!(lane0, lane1);
+        assert_eq!(copier.finish(lane0).expect("copied buffer 0"), src0);
+        assert_eq!(copier.finish(lane1).expect("copied buffer 1"), src1);
     }
 }
 
@@ -197,9 +221,9 @@ pub(super) struct Surface {
     pub sample_bytes: u32,
 }
 
-/// Marks one download so retiring it does not wait for later maps on the stream.
-struct CompletionEvent {
-    handle: *mut c_void,
+/// Marks each slot's download so retiring one does not wait for the next frame queued on the stream.
+struct CompletionEvents {
+    handles: [*mut c_void; DOWNLOAD_SLOTS],
     create: StreamCreate,
     destroy: StreamCall,
     record: EventRecord,
@@ -207,12 +231,12 @@ struct CompletionEvent {
     wait: StreamCall,
 }
 
-impl CompletionEvent {
+impl CompletionEvents {
     fn new(driver: &Library) -> Option<Self> {
         // SAFETY: These signatures match CUDA's driver ABI. The decoder retains the library.
         unsafe {
             Some(Self {
-                handle: ptr::null_mut(),
+                handles: [ptr::null_mut(); DOWNLOAD_SLOTS],
                 create: *driver.get::<StreamCreate>(b"cuEventCreate\0").ok()?,
                 destroy: *driver.get::<StreamCall>(b"cuEventDestroy_v2\0").ok()?,
                 record: *driver.get::<EventRecord>(b"cuEventRecord\0").ok()?,
@@ -223,11 +247,13 @@ impl CompletionEvent {
     }
 }
 
-impl Drop for CompletionEvent {
+impl Drop for CompletionEvents {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: The decoder drains the stream before releasing it in this context.
-            unsafe { (self.destroy)(self.handle) };
+        for handle in self.handles {
+            if !handle.is_null() {
+                // SAFETY: The decoder drains the stream before releasing it in this context.
+                unsafe { (self.destroy)(handle) };
+            }
         }
     }
 }
@@ -239,7 +265,7 @@ struct DownloadStream {
     query: StreamCall,
     synchronize: StreamCall,
     copy: CopyAsync,
-    completion: Option<CompletionEvent>,
+    completion: Option<CompletionEvents>,
 }
 
 impl DownloadStream {
@@ -254,7 +280,7 @@ impl DownloadStream {
                 synchronize: *driver.get::<StreamCall>(b"cuStreamSynchronize\0").ok()?,
                 copy: *driver.get::<CopyAsync>(b"cuMemcpyDtoHAsync_v2\0").ok()?,
                 completion: completion_event
-                    .then(|| CompletionEvent::new(driver))
+                    .then(|| CompletionEvents::new(driver))
                     .flatten(),
             })
         }
@@ -267,10 +293,11 @@ impl DownloadStream {
         {
             return None;
         }
-        if self.completion.as_mut().is_some_and(|event| {
-            // SAFETY: The decoder has made the context current.
-            event.handle.is_null()
-                && unsafe { (event.create)(&mut event.handle, EVENT_DISABLE_TIMING) } != 0
+        if self.completion.as_mut().is_some_and(|events| {
+            events.handles.iter_mut().any(|handle| {
+                // SAFETY: The decoder has made the context current.
+                handle.is_null() && unsafe { (events.create)(handle, EVENT_DISABLE_TIMING) } != 0
+            })
         }) {
             self.completion = None;
         }
@@ -285,12 +312,12 @@ impl DownloadStream {
         )
     }
 
-    fn finish(&self, wait: bool) -> Result<bool> {
+    fn finish(&self, slot: usize, wait: bool) -> Result<bool> {
         // SAFETY: The stream is live and the decoder has made its context current.
         let status = unsafe {
             match (&self.completion, wait) {
-                (Some(event), true) => (event.wait)(event.handle),
-                (Some(event), false) => (event.query)(event.handle),
+                (Some(events), true) => (events.wait)(events.handles[slot]),
+                (Some(events), false) => (events.query)(events.handles[slot]),
                 (None, true) => (self.synchronize)(self.handle),
                 (None, false) => (self.query)(self.handle),
             }
@@ -387,13 +414,15 @@ impl RgbKernel {
         Some(rgb)
     }
 
-    /// Queue one download on the stream used for mapping. Drain that stream before
-    /// unmapping, reusing staging, or rendering again, even if submission fails.
+    /// Queue one download on the stream used for mapping into `slot`'s staging buffer and event.
+    /// Drain that slot/stream before unmapping, reusing staging, or rendering synchronously,
+    /// even if submission fails.
     pub(super) unsafe fn queue(
         &mut self,
         surface: Surface,
         matrix: [i32; 5],
         staging: &mut ReadbackBuffer,
+        slot: usize,
     ) -> Option<usize> {
         let stream = self.download.as_ref()?.handle;
         let bytes = self.prepare(&surface)?;
@@ -401,13 +430,13 @@ impl RgbKernel {
         self.launch_rgb(surface, matrix, stream)?;
         let download = self.download.as_ref()?;
         // SAFETY: The stream orders the download after the kernel, and staging is page locked
-        // and retained until the caller drains the download.
+        // and retained until the caller drains this slot's download.
         if unsafe { (download.copy)(destination, self.output, bytes, stream) } != 0 {
             return None;
         }
-        if download.completion.as_ref().is_some_and(|event| {
+        if download.completion.as_ref().is_some_and(|events| {
             // SAFETY: The live event records the download queued above on the same stream.
-            (unsafe { (event.record)(event.handle, stream) }) != 0
+            (unsafe { (events.record)(events.handles[slot], stream) }) != 0
         }) {
             return None;
         }
@@ -418,11 +447,11 @@ impl RgbKernel {
         self.download.as_ref().expect("mapped RGB stream").drain()
     }
 
-    pub(super) fn finish_download(&self, wait: bool) -> Result<bool> {
+    pub(super) fn finish_download(&self, slot: usize, wait: bool) -> Result<bool> {
         self.download
             .as_ref()
             .expect("queued RGB download")
-            .finish(wait)
+            .finish(slot, wait)
     }
 
     fn prepare(&mut self, surface: &Surface) -> Option<usize> {

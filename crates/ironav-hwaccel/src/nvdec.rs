@@ -309,6 +309,14 @@ struct PendingRgb {
     bytes: usize,
     pts: i64,
     order: FieldOrder,
+    slot: usize,
+}
+
+struct CopyingRgb {
+    lane: usize,
+    slot: usize,
+    pts: i64,
+    order: FieldOrder,
 }
 
 /// Everything the parser callbacks touch. It lives on the heap so its address, handed to the
@@ -333,12 +341,13 @@ struct State {
     out: VecDeque<(Frame, FieldOrder)>,
     /// Host copy of the interleaved chroma plane, kept between pictures.
     uv_scratch: Vec<u8>,
-    readback: Option<ReadbackBuffer>,
+    /// Declared before `readback` so its worker threads join before pinned buffers are freed.
+    rgb_copier: std::cell::OnceCell<Option<rgb::ReadbackCopier>>,
+    readback: Option<[ReadbackBuffer; rgb::DOWNLOAD_SLOTS]>,
     rgb_output: Option<VideoRgbOutput>,
     rgb_kernel: Option<rgb::RgbKernel>,
     pending_rgb: Option<PendingRgb>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    rgb_preparation: std::cell::OnceCell<Option<rgb::ReadbackPreparation>>,
+    copying_rgb: VecDeque<CopyingRgb>,
     delivered_frame: bool,
     error: Option<Error>,
 }
@@ -532,11 +541,6 @@ impl State {
 
     /// Read a displayed frame, optionally leaving its RGB download pending.
     fn fetch(&mut self, d: &DispInfo, order: FieldOrder) -> Result<Option<Frame>> {
-        let early_wait = self.codec == CodecId::H264;
-        if early_wait {
-            // Retire the preceding H.264 download before queuing the next map.
-            self.finish_rgb(true, true)?;
-        }
         let matrix = self.rgb_output.and_then(|request| {
             (request.coefficients)(self.height, self.color.or(request.container_color))
         });
@@ -569,44 +573,66 @@ impl State {
         let (mut dptr, mut pitch) = (0u64, 0u32);
         // SAFETY: This is a picture index the parser just reported.
         cu(unsafe { (self.api.map)(self.decoder, d.picture_index, &mut dptr, &mut pitch, &mut proc) }, "cuvidMapVideoFrame")?;
-        if !early_wait {
+        if let Some(matrix) = matrix {
+            let surface = self.rgb_surface(dptr, pitch);
+            if stream.is_some() && self.rgb_kernel.is_some() {
+                if self.copying_rgb.len() >= 2 {
+                    self.finish_one_copy(true, true);
+                }
+                let next_slot = (0..rgb::DOWNLOAD_SLOTS)
+                    .find(|&slot| {
+                        self.pending_rgb.as_ref().is_none_or(|pending| pending.slot != slot)
+                            && self.copying_rgb.iter().all(|copying| copying.slot != slot)
+                    })
+                    .expect("free staging slot");
+                let queued = {
+                    let kernel = self.rgb_kernel.as_mut().expect("RGB kernel");
+                    let staging = &mut self.readback.as_mut().expect("staging for RGB stream")[next_slot];
+                    // SAFETY: The mapping and staging allocation stay live until `next_slot` completes.
+                    // The FIFO stream orders this kernel after any prior download finishes reading
+                    // `kernel.output`, and writes into the disjoint staging slot.
+                    unsafe { kernel.queue(surface, matrix, staging, next_slot) }
+                };
+                if let Some(bytes) = queued {
+                    let prev = self.pending_rgb.replace(PendingRgb {
+                        picture_index: d.picture_index,
+                        mapping: dptr,
+                        bytes,
+                        pts: d.timestamp,
+                        order,
+                        slot: next_slot,
+                    });
+                    if let Some(prev) = prev {
+                        let finished = self.rgb_kernel.as_ref().expect("pending RGB kernel").finish_download(prev.slot, true);
+                        self.retire_rgb(prev, finished, true, true)?;
+                    }
+                    return Ok(None);
+                }
+                // Mapping may have queued work even if the download could not be queued.
+                if let Err(e) = self.rgb_kernel.as_ref().expect("RGB kernel").drain_downloads() {
+                    // SAFETY: This is the current mapping, which cannot yield a usable frame.
+                    unsafe { (self.api.unmap)(self.decoder, dptr) };
+                    return Err(e);
+                }
+            }
             if let Err(e) = self.finish_rgb(true, true) {
                 // SAFETY: The current mapping has not been submitted to the RGB kernel.
                 unsafe { (self.api.unmap)(self.decoder, dptr) };
                 return Err(e);
             }
-        }
-        if let Some(matrix) = matrix {
-            let surface = self.rgb_surface(dptr, pitch);
             if let Some(kernel) = self.rgb_kernel.as_mut() {
-                if stream.is_some() {
-                    let staging = self.readback.as_mut().expect("staging for RGB stream");
-                    // SAFETY: The mapping and staging allocation stay live until the stream completes.
-                    if let Some(bytes) = unsafe { kernel.queue(surface, matrix, staging) } {
-                        self.pending_rgb = Some(PendingRgb {
-                            picture_index: d.picture_index,
-                            mapping: dptr,
-                            bytes,
-                            pts: d.timestamp,
-                            order,
-                        });
-                        return Ok(None);
-                    }
-                    // Mapping may have queued work even if the download could not be queued.
-                    if let Err(e) = kernel.drain_downloads() {
-                        // SAFETY: This is the current mapping, which cannot yield a usable frame.
-                        unsafe { (self.api.unmap)(self.decoder, dptr) };
-                        return Err(e);
-                    }
-                }
                 // SAFETY: The current mapping stays live until the synchronous copy returns.
-                if let Some(rgb) = unsafe { kernel.render(surface, matrix, self.readback.as_mut()) } {
+                if let Some(rgb) = unsafe { kernel.render(surface, matrix, self.readback.as_mut().map(|buffers| &mut buffers[0])) } {
                     // SAFETY: The kernel and copy are complete.
                     unsafe { (self.api.unmap)(self.decoder, dptr) };
                     return Ok(Some(self.rgb_frame(d.timestamp, rgb)));
                 }
                 self.rgb_kernel = None;
             }
+        } else if let Err(e) = self.finish_rgb(true, true) {
+            // SAFETY: The current mapping has not been copied yet.
+            unsafe { (self.api.unmap)(self.decoder, dptr) };
+            return Err(e);
         }
         let mut uv = std::mem::take(&mut self.uv_scratch);
         let copied = self.copy_planes(dptr, pitch, &mut uv);
@@ -661,41 +687,84 @@ impl State {
         }
     }
 
+    fn finish_one_copy(&mut self, wait: bool, emit: bool) -> bool {
+        let Some(lane) = self.copying_rgb.front().map(|copying| copying.lane) else {
+            return true;
+        };
+        let copier = self
+            .rgb_copier
+            .get()
+            .and_then(|copier| copier.as_ref())
+            .expect("active RGB copier");
+        let rgb = if wait { copier.finish(lane) } else { copier.try_finish(lane) };
+        if !wait && rgb.is_none() {
+            return false;
+        }
+        let copying = self.copying_rgb.pop_front().expect("copying RGB frame");
+        if emit {
+            if let Some(rgb) = rgb {
+                self.out.push_back((self.rgb_frame(copying.pts, rgb), copying.order));
+            }
+        }
+        true
+    }
+
+    fn finish_copies(&mut self, wait: bool, emit: bool) -> bool {
+        while !self.copying_rgb.is_empty() {
+            if !self.finish_one_copy(wait, emit) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn finish_rgb(&mut self, wait: bool, emit: bool) -> Result<()> {
-        if self.pending_rgb.is_none() {
+        if !self.finish_copies(wait, emit) {
             return Ok(());
         }
-        let finished = self.rgb_kernel.as_ref().expect("pending RGB kernel").finish_download(wait);
+        let Some(slot) = self.pending_rgb.as_ref().map(|pending| pending.slot) else {
+            return Ok(());
+        };
+        let finished = self.rgb_kernel.as_ref().expect("pending RGB kernel").finish_download(slot, wait);
         if matches!(finished, Ok(false)) {
             return Ok(());
         }
         let pending = self.pending_rgb.take().expect("pending RGB frame");
-        // SAFETY: The stream has completed or reported an error. There is no further use
+        self.retire_rgb(pending, finished, emit, false)
+    }
+
+    fn retire_rgb(&mut self, pending: PendingRgb, finished: Result<bool>, emit: bool, offload: bool) -> Result<()> {
+        // SAFETY: The event/stream has completed or reported an error. There is no further use
         // of the output surface by the renderer.
         let unmap = unsafe { (self.api.unmap)(self.decoder, pending.mapping) };
         finished?;
         cu(unmap, "cuvidUnmapVideoFrame")?;
         if emit {
-            let ptr = self.readback.as_ref().expect("staging for queued RGB").ptr;
+            let ptr = self.readback.as_ref().expect("staging for queued RGB")[pending.slot].ptr.cast::<u8>();
+            if offload && pending.bytes >= rgb::PREPARED_RGB_BYTES {
+                self.rgb_copier.get_or_init(rgb::ReadbackCopier::new);
+                if let Some(Some(copier)) = self.rgb_copier.get_mut() {
+                    // SAFETY: At most one copy lane is busy here, `pending.slot` is disjoint from
+                    // the active GPU slot and any other in-flight copy, and `finish_one_copy` /
+                    // `finish_copies` always drains this lane before `readback[pending.slot]` is
+                    // reused, reallocated, or freed.
+                    if let Some(lane) = unsafe { copier.start(ptr, pending.bytes) } {
+                        self.copying_rgb.push_back(CopyingRgb {
+                            lane,
+                            slot: pending.slot,
+                            pts: pending.pts,
+                            order: pending.order,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
             // SAFETY: The completed CUDA copy initialized this many bytes of the live buffer.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), pending.bytes) };
-            let rgb = self.copy_rgb_readback(bytes);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, pending.bytes) };
+            let rgb = rgb::copy_readback(bytes);
             self.out.push_back((self.rgb_frame(pending.pts, rgb), pending.order));
         }
         Ok(())
-    }
-
-    fn copy_rgb_readback(&mut self, bytes: &[u8]) -> Vec<u8> {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        if bytes.len() >= rgb::PREPARED_RGB_BYTES
-            && std::is_x86_feature_detected!("avx2")
-        {
-            self.rgb_preparation.get_or_init(rgb::ReadbackPreparation::new);
-            if let Some(Some(preparation)) = self.rgb_preparation.get_mut() {
-                return preparation.copy(bytes);
-            }
-        }
-        rgb::copy_readback(bytes)
     }
 
     fn rgb_frame(&self, pts: i64, rgb: Vec<u8>) -> Frame {
@@ -754,7 +823,7 @@ impl State {
         // one coding block of intervening padding. Other crops use the regular copies.
         if w == cw * 2 && chroma_row.checked_sub(h).is_some_and(|padding| padding <= 64) {
             let rows = chroma_row + ch;
-            if let Some(staging) = self.readback.as_mut().and_then(|buffer| buffer.reserve(width * rows)) {
+            if let Some(staging) = self.readback.as_mut().and_then(|buffers| buffers[0].reserve(width * rows)) {
                 if copy(dptr, top, staging, width, rows).is_ok() {
                     // SAFETY: The synchronous CUDA copy filled the entire region.
                     let buffer = unsafe { std::slice::from_raw_parts(staging.cast::<u8>(), width * rows) };
@@ -863,11 +932,13 @@ impl NvdecDecoder {
             let set_ctx = sym!(cuda, "cuCtxSetCurrent", FnSetCtx);
             let readback = cuda.get::<FnAllocHost>(b"cuMemAllocHost_v2\0").ok()
                 .zip(cuda.get::<FnDestroy>(b"cuMemFreeHost\0").ok())
-                .map(|(alloc, free)| ReadbackBuffer {
-                    alloc: *alloc,
-                    free: *free,
-                    ptr: ptr::null_mut(),
-                    capacity: 0,
+                .map(|(alloc, free)| {
+                    std::array::from_fn(|_| ReadbackBuffer {
+                        alloc: *alloc,
+                        free: *free,
+                        ptr: ptr::null_mut(),
+                        capacity: 0,
+                    })
                 });
             let (mut dev, mut ctx) = (0i32, ptr::null_mut());
             let r = cu_init(0);
@@ -898,12 +969,12 @@ impl NvdecDecoder {
                 sampling: None,
                 out: VecDeque::new(),
                 uv_scratch: Vec::new(),
+                rgb_copier: std::cell::OnceCell::new(),
                 readback,
                 rgb_output: None,
                 rgb_kernel: None,
                 pending_rgb: None,
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                rgb_preparation: std::cell::OnceCell::new(),
+                copying_rgb: VecDeque::with_capacity(2),
                 delivered_frame: false,
                 error: None,
             }));
@@ -959,8 +1030,8 @@ impl NvdecDecoder {
         let parsed = st.error.take().map_or_else(|| cu(r, "cuvidParseVideoData"), Err);
         let end = flags & PKT_ENDOFSTREAM != 0;
         let ready = parsed.and_then(|()| {
-            // With H.264, skip the stream query when a picture is already ready to return.
-            if end || st.codec != CodecId::H264 || st.out.is_empty() {
+            // Skip the event/stream query when a picture is already ready to return.
+            if end || st.out.is_empty() {
                 st.finish_rgb(end, true)
             } else {
                 Ok(())
@@ -1031,8 +1102,10 @@ impl Decoder for NvdecDecoder {
             if let Some(kernel) = &mut st.rgb_kernel {
                 kernel.clear_output();
             }
-            if let Some(buffer) = &mut st.readback {
-                buffer.clear();
+            if let Some(buffers) = &mut st.readback {
+                for buffer in buffers {
+                    buffer.clear();
+                }
             }
         }
         if self.create_parser().is_err() {
@@ -1054,7 +1127,7 @@ impl Decoder for NvdecDecoder {
         let state = self.state();
         state.rgb_output = (state.width.max(state.height) <= output.max_side).then_some(output);
         if state.rgb_output.is_some() && state.rgb_kernel.is_none() {
-            let completion_event = state.codec == CodecId::Hevc && state.bits == 8 && state.sampling.is_none();
+            let completion_event = state.sampling.is_none();
             let kernel = rgb::RgbKernel::new(&self.cuda, completion_event);
             self.state().rgb_kernel = kernel;
         }
