@@ -69,7 +69,7 @@ impl RowFilter {
             let last = sps.ctb_h - 1;
             Self::sao_row(&mut self.snap, pic, sps, pps, geo, &mut self.out.tails(), last);
         }
-        self.out.advance(sps.height, &pic.frame.mv);
+        self.out.advance(sps.height, &pic.frame.mv, &pic.pred_mode, pic.w4);
     }
 
     fn step(&mut self, pic: &CurPic, sps: &Sps, pps: &Pps, geo: &Geometry, r: usize) {
@@ -107,7 +107,7 @@ impl RowFilter {
         // what is final: with SAO the rows above this CTB row; without, the rows of this one less the
         // few that the next row's top edge may change
         let done = if sps.sao { y0 } else { y1 - 4 };
-        self.out.advance(done, &pic.frame.mv);
+        self.out.advance(done, &pic.frame.mv, &pic.pred_mode, pic.w4);
     }
 
     /// SAO of CTB row `ry`, at the start of the unpublished rows in `tails`.
@@ -367,7 +367,10 @@ impl Deblock<'_> {
                 }
                 let bs = if self.pred_mode[ip] == PRED_INTRA || self.pred_mode[iq] == PRED_INTRA {
                     2
-                } else if (flags & tu_flag != 0 && (self.nz[ip] != 0 || self.nz[iq] != 0)) || motion_differs(&self.mv[ip], &self.mv[iq]) {
+                } else if (flags & tu_flag != 0 && (self.nz[ip] != 0 || self.nz[iq] != 0))
+                    || (self.pred_mode[ip] == PRED_INTER && self.pred_mode[iq] == PRED_INTER && motion_differs(&self.mv[ip], &self.mv[iq]))
+                    || self.pred_mode[ip] != self.pred_mode[iq]
+                {
                     1
                 } else {
                     0

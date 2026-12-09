@@ -347,7 +347,7 @@ impl<'a> Dec<'a> {
 
     fn col_mv(&self, col: &SharedFrame, x: usize, y: usize, ref_idx: usize, list: usize) -> Option<[i16; 2]> {
         // waits for the collocated picture to have decoded and filtered that far
-        let m = col.mv((y >> 2) * col.w4 + (x >> 2))?;
+        let m = col.mv(x, y)?;
         if m.pred & 3 == 0 {
             return None;
         }

@@ -122,11 +122,10 @@ impl CurPic {
             f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc
         };
         if let Some(mut pic) = spare.filter(fits) {
-            // The samples keep the last picture's: every intact CTB overwrites all of its samples,
-            // a CTB cut short by an error is greyed (`grey_ctb`), and CTBs no slice decodes are
-            // greyed before the loop filters read them (`grey_missing`).
+            // The samples and `frame.mv` keep the last picture's values: every intact CTB
+            // overwrites its samples, every inter PU writes `frame.mv`, and all readers guard
+            // `frame.mv` with `pred_mode == PRED_INTER` (reset here and on failed CTBs).
             let f = &mut pic.frame;
-            f.mv.fill(MvField::default());
             f.poc = poc;
             f.pts = pts;
             f.crop = sps.crop;
@@ -184,10 +183,17 @@ impl CurPic {
     }
 
     /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
-    /// reused picture buffer do not remain where reconstruction did not complete.
+    /// reused picture buffer do not remain where reconstruction did not complete, and clears its
+    /// `pred_mode` so unwritten motion entries are never read.
     pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
         let [y, cb, cr] = &mut self.frame.planes;
         grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
+        let size = 1usize << sps.log2_ctb;
+        let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+        let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+        for y4 in (y0 >> 2)..y1.div_ceil(4) {
+            self.pred_mode[y4 * self.w4 + (x0 >> 2)..y4 * self.w4 + x1.div_ceil(4)].fill(PRED_NONE);
+        }
     }
 
     /// Greys the CTBs that no slice started to decode.
@@ -377,7 +383,9 @@ mod tests {
         assert_eq!(recycled.sao, fresh.sao);
         assert!(recycled.slices.is_empty());
         assert_eq!(recycled.ctbs_done, fresh.ctbs_done);
-        assert_eq!(recycled.frame.mv, fresh.frame.mv);
+        // `frame.mv` retains the previous picture's entries until inter PUs overwrite them;
+        // `pred_mode` is reset to `PRED_NONE` so stale entries are never read.
+        assert!(recycled.frame.mv.iter().all(|m| m.pred == 1));
         assert_eq!((recycled.frame.pts, recycled.frame.poc, recycled.frame.crop), (19, 8, sps.crop));
 
         // the samples are greyed CTB by CTB: decoded ones as they start, the rest before filtering

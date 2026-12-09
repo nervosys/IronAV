@@ -150,7 +150,7 @@ impl Work {
                 for (t, p) in publ.tails().into_iter().zip(&pic.frame.planes) {
                     t.copy_from_slice(p);
                 }
-                publ.advance(sps.height, &pic.frame.mv);
+                publ.advance(sps.height, &pic.frame.mv, &pic.pred_mode, pic.w4);
                 publ.pic().set_output(output(publ.pic()));
             }
         }
