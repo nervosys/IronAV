@@ -651,6 +651,70 @@ mod tests {
         }
     }
 
+    /// A damaged picture decoded into a recycled `CurPic` buffer must produce the exact same
+    /// samples as a fresh decoder: completed CTBs overwrite all their samples, failed CTBs are
+    /// greyed on error, and unreached CTBs are greyed before loop filtering.
+    #[test]
+    fn damaged_ctb_reusing_buffer_matches_fresh_decoder() {
+        let (w, h) = (192u32, 192u32);
+        let params = StreamParams::Video { width: w, height: h, pix_fmt: PixelFormat::Yuv420p, frame_rate: Rational::new(25, 1) };
+        let bright = OutFrame::Video(VideoFrame {
+            width: w,
+            height: h,
+            pix_fmt: PixelFormat::Yuv420p,
+            planes: vec![vec![235; (w * h) as usize], vec![210; (w * h / 4) as usize], vec![45; (w * h / 4) as usize]],
+            pts: 0,
+        });
+        let mut enc0 = HevcEncoder::new(&params, Some(24), None).unwrap();
+        let mut pkts0 = enc0.encode(&bright).unwrap();
+        pkts0.extend(enc0.flush().unwrap());
+        let idr0 = pkts0.into_iter().next().unwrap();
+
+        let mut enc1 = HevcEncoder::new(&params, Some(24), None).unwrap();
+        let mut pkts1 = enc1.encode(&pattern(w, h, 7)).unwrap();
+        pkts1.extend(enc1.flush().unwrap());
+        let idr1 = pkts1.into_iter().next().unwrap();
+
+        let extract = |frames: Vec<OutFrame>| -> Vec<Vec<Vec<u8>>> {
+            frames
+                .into_iter()
+                .map(|f| match f {
+                    OutFrame::Video(v) => v.planes,
+                    _ => panic!("video"),
+                })
+                .collect()
+        };
+
+        let mut saw_error = false;
+        let len = idr1.data.len();
+        for case in 0..24usize {
+            let mut damaged = idr1.clone();
+            if case < 6 {
+                damaged.data.truncate(len * (case + 1) / 7);
+            } else {
+                let at = 16 + (case * 37) % (len - 16);
+                damaged.data[at] ^= 0xff;
+            }
+            let mut fresh = HevcDecoder::with_threads(1);
+            let f_res = fresh.decode(&damaged);
+            let f_err = f_res.is_err();
+            let mut f_out = f_res.unwrap_or_default();
+            f_out.extend(fresh.flush().unwrap_or_default());
+
+            let mut reusing = HevcDecoder::with_threads(1);
+            let _ = reusing.decode(&idr0).unwrap();
+            let _ = reusing.flush().unwrap();
+            let r_res = reusing.decode(&damaged);
+            assert_eq!(r_res.is_err(), f_err, "case {case}: error status differed");
+            saw_error |= f_err;
+            let mut r_out = r_res.unwrap_or_default();
+            r_out.extend(reusing.flush().unwrap_or_default());
+
+            assert_eq!(extract(r_out), extract(f_out), "case {case}: reused buffer leaked prior picture");
+        }
+        assert!(saw_error, "expected at least one damaged packet to trigger a decode error");
+    }
+
     /// A bit rate steers the quantiser: the stream lands within a factor of two of its target.
     #[test]
     fn bit_rate_control_lands_near_the_target() {

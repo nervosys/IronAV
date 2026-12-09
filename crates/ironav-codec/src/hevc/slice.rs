@@ -299,13 +299,19 @@ impl<'a> Dec<'a> {
                 self.last_qp_y = self.slice_qp;
             }
             if self.hdr.sao_luma || self.hdr.sao_chroma {
-                self.parse_sao(rs)?;
+                if let Err(e) = self.parse_sao(rs) {
+                    self.pic.grey_ctb(sps, rs);
+                    return Err(e);
+                }
             }
             let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
-            // a reused picture buffer holds an earlier picture's samples; greying the CTB here, while
-            // the decoding is about to write it, keeps it in cache
-            self.pic.grey_ctb(sps, rs);
-            self.coding_quadtree(x0, y0, sps.log2_ctb, 0)?;
+            // Every completed CTB overwrites all of its luma and chroma samples (via inter, intra
+            // or PCM coding units). Grey the CTB only if decoding fails part-way through, so stale
+            // samples from a reused buffer cannot leak into damaged pictures.
+            if let Err(e) = self.coding_quadtree(x0, y0, sps.log2_ctb, 0) {
+                self.pic.grey_ctb(sps, rs);
+                return Err(e);
+            }
             self.pic.ctbs_done += 1;
             if self.ctb_x + 1 == sps.ctb_w {
                 if let Some(h) = self.on_row.as_mut() {

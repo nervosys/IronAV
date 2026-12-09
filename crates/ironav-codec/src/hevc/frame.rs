@@ -103,7 +103,8 @@ impl CurPic {
     }
 
     /// A new picture, reusing the buffers of `spare`, a finished picture of the same size and format.
-    /// Its samples are grey only once `grey_ctb` or `grey_missing` has covered them.
+    /// Its samples are overwritten by decoded CTBs, or greyed by `grey_ctb` (on a failed CTB) and
+    /// `grey_missing` (for CTBs no slice starts).
     pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>) -> Self {
         let (w, h) = (sps.width, sps.height);
         let (cw, ch) = match sps.chroma_format_idc {
@@ -121,9 +122,9 @@ impl CurPic {
             f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc
         };
         if let Some(mut pic) = spare.filter(fits) {
-            // The samples keep the last picture's: each CTB is greyed as its decoding starts
-            // (`grey_ctb`), and those no slice decodes before the loop filters read them
-            // (`grey_missing`). Greying whole planes here would stream them through memory twice.
+            // The samples keep the last picture's: every intact CTB overwrites all of its samples,
+            // a CTB cut short by an error is greyed (`grey_ctb`), and CTBs no slice decodes are
+            // greyed before the loop filters read them (`grey_missing`).
             let f = &mut pic.frame;
             f.mv.fill(MvField::default());
             f.poc = poc;
@@ -182,8 +183,8 @@ impl CurPic {
         }
     }
 
-    /// Greys CTB `rs` (raster scan) before it is decoded, so that a CTB an error cuts short is grey
-    /// where it was not reconstructed.
+    /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
+    /// reused picture buffer do not remain where reconstruction did not complete.
     pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
         let [y, cb, cr] = &mut self.frame.planes;
         grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
