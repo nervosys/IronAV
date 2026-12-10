@@ -103,6 +103,7 @@ impl Work {
         let mut pic = CurPic::reusing_with_planes(&self.sps, pts, self.poc, self.pool.take_work(), need_planes);
         if let Out::Follow(row) = &mut self.out {
             row.reuse_snap(std::mem::take(&mut pic.frame.snap));
+            row.prepare_output();
         }
         self.pic = Some(pic);
     }
@@ -139,7 +140,9 @@ impl Work {
             Out::Follow(mut rf) => {
                 rf.finish(&pic, &sps, &pps, &geo);
                 // the output frame too, here rather than on the caller's thread
-                rf.out().pic().set_output(output(rf.out().pic()));
+                if let Some(frame) = rf.take_output_frame() {
+                    rf.out().pic().set_output(frame);
+                }
                 pic.frame.snap = rf.into_snap();
             }
             Out::Whole(mut publ) => {
@@ -571,7 +574,7 @@ impl HevcDecoder {
         let output = hdr.pic_output;
         self.color = sps.color;
         let (frame, publisher) = Publisher::new(SharedFrame::new(&self.bufs, &sps, poc, pts, false));
-        let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher)) } else { Out::Whole(publisher) };
+        let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher, output)) } else { Out::Whole(publisher) };
         let mut work = Work { pic: None, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone() };
         if self.threads <= 1 {
             work.prepare();

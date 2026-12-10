@@ -27,7 +27,7 @@ impl PlanePool {
             return Vec::new();
         }
         let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let best = pool.iter().enumerate().filter(|(_, p)| p.capacity() >= bytes).min_by_key(|(_, p)| p.capacity()).map(|(i, _)| i);
+        let best = pool.iter().enumerate().rev().filter(|(_, p)| p.capacity() >= bytes).min_by_key(|(_, p)| p.capacity()).map(|(i, _)| i);
         match best {
             Some(i) => {
                 let mut plane = pool.swap_remove(i);
@@ -42,10 +42,18 @@ impl PlanePool {
 /// Copies a window of decoded samples into an 8-bit or little-endian 16-bit output plane, written
 /// into `out` (emptied first, and grown only if it is too small).
 pub(crate) fn copy_u16_window(mut out: Vec<u8>, src: &[u16], stride: usize, (x, y): (usize, usize), (w, h): (usize, usize), wide: bool) -> Vec<u8> {
-    let count = w * h;
     out.clear();
-    out.reserve(count * if wide { 2 } else { 1 });
-    let rows = (y..y + h).map(|r| &src[r * stride + x..][..w]);
+    append_u16_window(&mut out, src, stride, (x, y), (w, h), wide);
+    out
+}
+
+/// Appends a window of decoded samples into an 8-bit or little-endian 16-bit output plane.
+pub(crate) fn append_u16_window(out: &mut Vec<u8>, src: &[u16], stride: usize, (x, y): (usize, usize), (w, h): (usize, usize), wide: bool) {
+    let count = w * h;
+    if count == 0 {
+        return;
+    }
+    out.reserve(count << usize::from(wide));
     if wide {
         #[cfg(target_endian = "little")]
         {
@@ -55,35 +63,48 @@ pub(crate) fn copy_u16_window(mut out: Vec<u8>, src: &[u16], stride: usize, (x, 
                 let bytes = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), std::mem::size_of_val(samples)) };
                 out.extend_from_slice(bytes);
             };
-            if h != 0 && x == 0 && w == stride {
+            if x == 0 && w == stride {
                 copy(&src[y * stride..][..count]);
             } else {
-                for row in rows {
-                    copy(row);
+                for r in y..y + h {
+                    copy(&src[r * stride + x..][..w]);
                 }
             }
         }
         #[cfg(target_endian = "big")]
-        for row in rows {
-            out.extend(row.iter().flat_map(|&v| v.to_le_bytes()));
+        for r in y..y + h {
+            out.extend(src[r * stride + x..][..w].iter().flat_map(|&v| v.to_le_bytes()));
         }
-        return out;
+        return;
     }
     #[cfg(target_arch = "x86_64")]
-    if w == stride && x == 0 && count >= 32 && is_x86_feature_detected!("avx2") {
-        let dest = &mut out.spare_capacity_mut()[..count];
-        // SAFETY: AVX2 was detected and the source and destination slices have the same length.
-        unsafe {
-            narrow_avx2(&src[y * stride..][..count], dest);
-            // `narrow_avx2` initializes every destination sample, including the scalar tail.
-            out.set_len(count);
+    if is_x86_feature_detected!("avx2") {
+        let start = out.len();
+        if x == 0 && w == stride && count >= 32 {
+            let dest = &mut out.spare_capacity_mut()[..count];
+            // SAFETY: AVX2 was detected and the source and destination slices have the same length.
+            unsafe {
+                narrow_avx2(&src[y * stride..][..count], dest);
+                // `narrow_avx2` initializes every destination sample, including the scalar tail.
+                out.set_len(start + count);
+            }
+            return;
+        } else if w >= 32 {
+            let dest = &mut out.spare_capacity_mut()[..count];
+            for (dr, r) in (y..y + h).enumerate() {
+                // SAFETY: AVX2 was detected and each row's source and destination slices have length `w`.
+                unsafe {
+                    narrow_avx2(&src[r * stride + x..][..w], &mut dest[dr * w..][..w]);
+                }
+            }
+            // SAFETY: every row `0..h` of `w` bytes in `dest` has been initialized.
+            unsafe { out.set_len(start + count) };
+            return;
         }
-        return out;
     }
-    for row in rows {
-        out.extend(row.iter().map(|&v| v as u8));
+    for r in y..y + h {
+        out.extend(src[r * stride + x..][..w].iter().map(|&v| v as u8));
     }
-    out
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -140,5 +161,37 @@ mod tests {
             assert_eq!(copy_u16_window(Vec::new(), &input, stride, (x, 1), (w, 3), true), wanted.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
         }
         assert!(copy_u16_window(Vec::new(), &[], stride, (0, 1), (stride, 0), true).is_empty());
+    }
+
+    #[test]
+    fn pool_prefers_most_recently_returned_buffer_of_equal_size() {
+        let pool = PlanePool::default();
+        let (old_y, old_c) = (vec![0u8; 256], vec![0u8; 64]);
+        let (new_y, new_c) = (vec![0u8; 256], vec![0u8; 64]);
+        let (new_y_at, new_c_at) = (new_y.as_ptr(), new_c.as_ptr());
+        pool.give(vec![old_y, old_c]);
+        pool.give(vec![new_y, new_c]);
+        let y = pool.take(256);
+        let c = pool.take(64);
+        assert_eq!(y.as_ptr(), new_y_at);
+        assert_eq!(c.as_ptr(), new_c_at);
+    }
+
+    #[test]
+    fn incremental_window_append_matches_full_copy() {
+        let stride = 73;
+        let height = 9;
+        let input: Vec<_> = (0..stride * height).map(|i| (i * 757 + 13) as u16).collect();
+        for (x, w) in [(0, stride), (5, 31), (5, 32), (5, 64), (1, 17)] {
+            for wide in [false, true] {
+                let full = copy_u16_window(Vec::new(), &input, stride, (x, 2), (w, 6), wide);
+                let mut inc = Vec::with_capacity(full.len());
+                append_u16_window(&mut inc, &input, stride, (x, 2), (w, 0), wide);
+                append_u16_window(&mut inc, &input, stride, (x, 2), (w, 2), wide);
+                append_u16_window(&mut inc, &input, stride, (x, 4), (w, 3), wide);
+                append_u16_window(&mut inc, &input, stride, (x, 7), (w, 1), wide);
+                assert_eq!(inc, full);
+            }
+        }
     }
 }

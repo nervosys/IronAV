@@ -302,6 +302,21 @@ impl Publisher {
         (unsafe { p.planes[c].tail(row0 * stride) }, stride, row0)
     }
 
+    /// Published rows of component `c` (`0..plane_rows(c, self.n)`).
+    #[inline(always)]
+    pub fn published_plane(&self, c: usize) -> &[u16] {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        // SAFETY: only this publisher writes `planes`, and rows below `self.n` are final and never written again.
+        unsafe { p.planes[c].prefix(p.plane_rows(c, self.n) * stride) }
+    }
+
+    /// Rows of component `c` that `d` final luma rows make final.
+    #[inline(always)]
+    pub fn plane_rows(&self, c: usize, d: usize) -> usize {
+        self.pic.plane_rows(c, d)
+    }
+
     /// Makes the first `rows` luma rows final, publishing the 16x16 collocated motion grid from
     /// `mv` and `pred_mode` (both on the picture's 4x4 grid of width `w4`). The samples must have
     /// been written into `tails` already.

@@ -38,11 +38,102 @@ pub(super) struct RowFilter {
     /// The unfiltered bottom sample row of CTB row `decoded - 1`, for intra prediction at the top
     /// edge of CTB row `decoded`.
     above: [Vec<u16>; 3],
+    /// Whether this picture will be emitted as an output frame.
+    want_output: bool,
+    /// Output plane buffers filled row by row as each CTB row finishes loop filtering, while its
+    /// samples are still hot in L2 cache.
+    out_planes: Option<Vec<Vec<u8>>>,
 }
 
 impl RowFilter {
-    pub(super) fn new(out: Publisher) -> Self {
-        RowFilter { out, decoded: 0, snap: Default::default(), above: Default::default() }
+    pub(super) fn new(out: Publisher, want_output: bool) -> Self {
+        RowFilter { out, decoded: 0, snap: Default::default(), above: Default::default(), want_output, out_planes: None }
+    }
+
+    /// Takes pooled output buffers on the worker thread before slice decoding starts.
+    pub(super) fn prepare_output(&mut self) {
+        if !self.want_output {
+            return;
+        }
+        let f = self.out.pic();
+        let [cl, cr, ct, cb] = f.crop;
+        let (w, h) = (f.width - cl - cr, f.height - ct - cb);
+        let wide = f.bit_depth > 8;
+        let (sx, sy) = match f.chroma_format {
+            1 => (1, 1),
+            2 => (1, 0),
+            _ => (0, 0),
+        };
+        let mut planes = Vec::with_capacity(3);
+        planes.push(f.plane_pool().take((w * h) << usize::from(wide)));
+        if f.chroma_format != 0 {
+            let (cw, ch) = (w >> sx, h >> sy);
+            let cbytes = (cw * ch) << usize::from(wide);
+            planes.push(f.plane_pool().take(cbytes));
+            planes.push(f.plane_pool().take(cbytes));
+        }
+        self.out_planes = Some(planes);
+    }
+
+    /// Packs newly finalized luma rows `from..to` (and their corresponding chroma rows) into the
+    /// output frame planes right after loop filtering, while those rows are still hot in cache.
+    fn pack_rows(&mut self, from: usize, to: usize) {
+        let Some(planes) = self.out_planes.as_mut() else {
+            return;
+        };
+        if to <= from {
+            return;
+        }
+        let f = self.out.pic();
+        let [cl, cr, ct, cb] = f.crop;
+        let (w, h) = (f.width - cl - cr, f.height - ct - cb);
+        let wide = f.bit_depth > 8;
+        let y0 = from.max(ct);
+        let y1 = to.min(ct + h);
+        if y0 < y1 {
+            crate::plane_copy::append_u16_window(&mut planes[0], self.out.published_plane(0), f.width, (cl, y0), (w, y1 - y0), wide);
+        }
+        if f.chroma_format != 0 {
+            let (sx, sy) = match f.chroma_format {
+                1 => (1, 1),
+                2 => (1, 0),
+                _ => (0, 0),
+            };
+            let (cw, ch) = (w >> sx, h >> sy);
+            let c_ct = ct >> sy;
+            let cy0 = self.out.plane_rows(1, from).max(c_ct);
+            let cy1 = self.out.plane_rows(1, to).min(c_ct + ch);
+            if cy0 < cy1 {
+                for pl in 1..3 {
+                    crate::plane_copy::append_u16_window(&mut planes[pl], self.out.published_plane(pl), f.cwidth, (cl >> sx, cy0), (cw, cy1 - cy0), wide);
+                }
+            }
+        }
+    }
+
+    /// Builds the finished output frame from the row-by-row packed planes, when output was requested.
+    pub(super) fn take_output_frame(&mut self) -> Option<ironav_core::VideoFrame> {
+        let mut planes = self.out_planes.take()?;
+        let f = self.out.pic();
+        let [cl, cr, ct, cb] = f.crop;
+        let (w, h) = (f.width - cl - cr, f.height - ct - cb);
+        let wide = f.bit_depth > 8;
+        let gray = f.chroma_format == 0 && !wide;
+        if f.chroma_format == 0 && !gray {
+            // monochrome deeper than 8 bits goes out as 4:2:0 with flat chroma
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let flat = (1u16 << (f.bit_depth - 1)).to_le_bytes();
+            for _ in 0..2 {
+                planes.push(flat.repeat(cw * ch));
+            }
+        }
+        let layout = match f.chroma_format {
+            0 | 1 => ironav_core::PixelFormat::Yuv420p,
+            2 => ironav_core::PixelFormat::Yuv422p,
+            _ => ironav_core::PixelFormat::Yuv444p,
+        };
+        let pix_fmt = if gray { ironav_core::PixelFormat::Gray8 } else { layout.with_depth(f.bit_depth as u8).expect("8, 10 or 12 bits") };
+        Some(ironav_core::VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: f.pts, planes })
     }
 
     pub(super) fn reuse_snap(&mut self, snap: [Vec<u16>; 3]) {
@@ -100,7 +191,9 @@ impl RowFilter {
             let last = sps.ctb_h - 1;
             Self::sao_row(&mut self.snap, pic, sps, pps, geo, &mut self.out.tails(), last);
         }
+        let prev = self.out.rows();
         self.out.advance(sps.height, &pic.frame.mv, &pic.pred_mode, pic.w4);
+        self.pack_rows(prev, self.out.rows());
     }
 
     fn step(&mut self, pic: &CurPic, sps: &Sps, pps: &Pps, geo: &Geometry, r: usize) {
@@ -143,7 +236,9 @@ impl RowFilter {
         // what is final: with SAO the rows above this CTB row; without, the rows of this one less the
         // few that the next row's top edge may change
         let done = if sps.sao { y0 } else { y1 - 4 };
+        let prev = self.out.rows();
         self.out.advance(done, &pic.frame.mv, &pic.pred_mode, pic.w4);
+        self.pack_rows(prev, self.out.rows());
     }
 
     /// SAO of CTB row `ry`, at the start of the unpublished rows in `tails`.
