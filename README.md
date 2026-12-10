@@ -70,7 +70,7 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   (`u` / `:sub <file.srt>`), mouse-clickable seek bar, speed/reverse control (`[`/`]`, `J`/`L`), PNG snapshots (`s`),
   and a live 64-band spectrum visualizer for audio-only media.
 - **Live MCP attach & Agent Dock** (`M` / `--mcp` / `--mcp-file PATH`, `a` to toggle dock, `J` for raw status JSON, `y`
-  on `6:Agent/MCP` to copy config via OSC 52): starts the same authenticated loopback `desktop::Link` as the native
+  on `7:Agent` to copy config via OSC 52): starts the same authenticated loopback `desktop::Link` as the native
   player so an external agent (`ironav mcp --attach`) can inspect `play_status`, seek, change `rate`, and grab inline
   snapshots while every call appears live in the TUI. `--mcp-file` writes the live attach JSON config with private
   permissions and deletes it cleanly on exit.
@@ -80,8 +80,8 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   `!capabilities`).
 - **Seven integrated tabs** (`Tab` / `F1`–`F7`): `1:Player` (with `o` policy-aware file browser and `,`/`.` frame
   stepping), `2:Analyze` (run `probe`/`analyze`/`chunk` and press `Enter` on any scene, event or chunk to seek the live
-  terminal video directly there), `3:Live` (`stream_open` / `stream_events` / `stream_chunks` / `devices` real-time
-  stream watcher), `4:Tools` (all 30 tools with filtering, annotations, JSON Schema viewer and async cancel),
+  terminal video directly there), `3:Live` (real-time `stream_open` / `stream_events` / `stream_chunks` / `devices`
+  watcher with live in-terminal video preview across all six renderers via `v`), `4:Tools` (all 30 tools with filtering, annotations, JSON Schema viewer and async cancel),
   `5:Convert` (editable `Job` JSON with live equivalent CLI preview, `plan` dry-run and `run`), `6:Ontology`
   (interactive knowledge graph browser), and `7:Agent` (ready-to-paste MCP configs with OSC 52 copy `y`, policy status,
   and unified activity log).

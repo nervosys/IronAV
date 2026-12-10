@@ -125,3 +125,69 @@ fn attached_tools_follow_the_window_player_and_are_revoked_with_the_link() {
     drop(link);
     assert_eq!(mcp.call("play_status", json!({}))["isError"], true);
 }
+
+#[test]
+fn mcp_config_handshake_drives_rate_seek_snapshot_and_records_link_activity() {
+    let link = Link::start(Arc::new(|| {})).unwrap();
+    let cfg = link.mcp_config("ironav-tui");
+    let server = &cfg["mcpServers"]["ironav-tui"];
+    let args: Vec<&str> = server["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(args, ["mcp", "--attach"]);
+    let attach_val = server["env"][CONNECTION_ENV].as_str().unwrap();
+    assert_eq!(attach_val, link.connection_value());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(&args)
+        .env(CONNECTION_ENV, attach_val)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp = Mcp { child, input, output, id: 0 };
+
+    let init = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "ironav-desktop");
+    let listed = mcp.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
+    let play_ctrl = listed.iter().find(|t| t["name"] == "play_control").unwrap();
+    let cmds: Vec<&str> = play_ctrl["inputSchema"]["properties"]["cmd"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(cmds.contains(&"rate"), "attached play_control schema must include rate: {cmds:?}");
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("desktop-mcp-rate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pl = player(&dir.join("clip.y4m"), 96);
+    link.set_player(Some(&pl));
+    wait_for_picture(&pl);
+
+    let rate = mcp.call("play_control", json!({ "cmd": "rate", "value": 2.0 }));
+    assert_ne!(rate["isError"], true, "{rate}");
+    assert_eq!(rate["structuredContent"]["rate"], 2.0);
+    assert!((pl.playback_rate() - 2.0).abs() < 1e-6);
+
+    let pause = mcp.call("play_control", json!({ "cmd": "pause" }));
+    assert_ne!(pause["isError"], true, "{pause}");
+
+    let seek = mcp.call("play_control", json!({ "cmd": "seek", "to": 0.5 }));
+    assert_ne!(seek["isError"], true, "{seek}");
+    assert!((pl.position() - 0.5).abs() < 0.05);
+    wait_for_picture(&pl);
+
+    let snap = mcp.call("play_control", json!({ "cmd": "snapshot", "max_width": 32 }));
+    assert_ne!(snap["isError"], true, "{snap}");
+    assert_eq!(snap["content"][1]["mimeType"], "image/png");
+    assert!(snap["content"][1]["data"].as_str().unwrap().starts_with("iVBORw0K"));
+
+    assert_eq!(link.call_count(), 4);
+    let events = link.recent_events();
+    assert_eq!(events.len(), 4);
+    assert!(events.iter().all(|e| e.ok && e.tool == "play_control"));
+    let details: Vec<&str> = events.iter().map(|e| e.detail.as_str()).collect();
+    assert_eq!(details, ["rate", "pause", "seek", "snapshot"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

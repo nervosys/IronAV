@@ -331,15 +331,28 @@ mod tests {
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.tab, Tab::Player);
 
-        // Live stream tab via `:watch <clip>` opens a live session, receives events, and closes cleanly
+        // Live stream tab via `:watch <clip>` opens a live session, renders live video directly in 3:Live, receives events, and closes cleanly
         app.execute_command(&format!("watch {clip}"));
         assert_eq!(app.tab, Tab::Live);
         assert!(app.live_session.is_some());
+        let mut live_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
         let t0 = Instant::now();
-        while app.live_events.len() < 2 && t0.elapsed() < Duration::from_secs(5) {
+        let mut saw_live_video = false;
+        while (!saw_live_video || app.live_events.len() < 2) && t0.elapsed() < Duration::from_secs(5) {
             app.poll_bg();
+            live_term.draw(|f| app.draw(f)).unwrap();
+            let buf = live_term.backend().buffer();
+            let reds = buf.content().iter().filter(|c| matches!(c.fg, Color::Rgb(r, g, b) if r > 200 && g < 30 && b < 30)).count();
+            let blues = buf.content().iter().filter(|c| matches!(c.fg, Color::Rgb(r, _, b) if b > 200 && r < 40)).count();
+            if reds > 30 && blues > 30 {
+                saw_live_video = true;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(saw_live_video, "3:Live must render true-color live video preview directly in the terminal");
+        let prev_renderer = app.renderer;
+        app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert_ne!(app.renderer, prev_renderer, "v cycles video renderer inside 3:Live");
         app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.live_session.is_none());
         let _ = std::fs::remove_file(&clip);

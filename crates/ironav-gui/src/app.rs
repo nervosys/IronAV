@@ -97,6 +97,7 @@ struct OntoState {
 struct AgentState {
     subtab: AgentSubTab,
     job_text: String,
+    job_dirty: bool,
     job_status: Option<(bool, String)>,
     tool_filter: String,
     selected_tool: String,
@@ -118,6 +119,7 @@ impl AgentState {
         Self {
             subtab: AgentSubTab::Job,
             job_text: serde_json::to_string_pretty(&Job::default()).unwrap_or_default(),
+            job_dirty: false,
             job_status: None,
             tool_filter: String::new(),
             selected_tool: first,
@@ -250,6 +252,7 @@ impl App {
         if let (Some(src), Some(s)) = (&self.src, &self.s) {
             let job = s.job(src);
             self.agent.job_text = serde_json::to_string_pretty(&job).unwrap_or_default();
+            self.agent.job_dirty = false;
             self.agent.job_status = Some((true, "Synced Job JSON from form.".into()));
         }
     }
@@ -260,11 +263,20 @@ impl App {
         }
         if let Some(s) = &mut self.s {
             match s.apply_job(job) {
-                Ok(()) => self.agent.job_status = Some((true, "Applied Job JSON to form settings.".into())),
-                Err(e) => self.agent.job_status = Some((false, e.message)),
+                Ok(()) => {
+                    self.agent.job_dirty = false;
+                    self.agent.job_status = Some((true, "Applied Job JSON to form settings.".into()));
+                }
+                Err(e) => {
+                    self.agent.job_dirty = true;
+                    self.agent.job_status = Some((false, e.message));
+                }
             }
         } else if self.open_error.is_none() {
+            self.agent.job_dirty = true;
             self.agent.job_status = Some((false, "Open a valid input file first to populate form controls.".into()));
+        } else {
+            self.agent.job_dirty = true;
         }
     }
 
@@ -276,6 +288,7 @@ impl App {
                     self.open_error = None;
                     let job = s.job(&src);
                     self.agent.job_text = serde_json::to_string_pretty(&job).unwrap_or_default();
+                    self.agent.job_dirty = false;
                     self.agent.tool_args = seed_tool_args(&self.agent.selected_tool, Some(&src), Some(&s));
                     self.s = Some(s);
                     self.src = Some(src);
@@ -592,9 +605,6 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 for (t, name) in TABS {
                     if ui.selectable_label(self.tab == t, name).clicked() {
-                        if t == Tab::Agent && self.src.is_some() && self.agent.job_status.is_none() {
-                            self.sync_job_from_form();
-                        }
                         self.tab = t;
                     }
                 }
@@ -953,6 +963,14 @@ impl App {
     }
 
     fn agent_job_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.agent.job_dirty {
+            if let (Some(src), Some(s)) = (&self.src, &self.s) {
+                let fresh = serde_json::to_string_pretty(&s.job(src)).unwrap_or_default();
+                if self.agent.job_text != fresh {
+                    self.agent.job_text = fresh;
+                }
+            }
+        }
         if self.src.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("Quick agent inspect:");
@@ -986,6 +1004,11 @@ impl App {
 
         ui.horizontal_wrapped(|ui| {
             ui.strong("Declarative Job (JSON)");
+            if self.agent.job_dirty {
+                ui.colored_label(WARN, "(edited)");
+            } else if self.src.is_some() {
+                ui.weak("(synced with form)");
+            }
             if ui.add_enabled(self.src.is_some(), egui::Button::new("Sync from Form").small()).clicked() {
                 self.sync_job_from_form();
             }
@@ -1041,7 +1064,9 @@ impl App {
         if let Some((ok, msg)) = &self.agent.job_status {
             ui.colored_label(if *ok { OK } else { BAD }, msg);
         }
-        ui.add(egui::TextEdit::multiline(&mut self.agent.job_text).code_editor().desired_width(f32::INFINITY).desired_rows(12));
+        if ui.add(egui::TextEdit::multiline(&mut self.agent.job_text).code_editor().desired_width(f32::INFINITY).desired_rows(12)).changed() {
+            self.agent.job_dirty = true;
+        }
     }
 
     fn agent_tools_ui(&mut self, ui: &mut egui::Ui) {

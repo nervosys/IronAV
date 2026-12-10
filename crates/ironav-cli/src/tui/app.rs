@@ -208,6 +208,7 @@ pub struct TuiApp {
     pub live_status: String,
     pub live_events: VecDeque<String>,
     pub live_scroll: u16,
+    live_frame: Option<Arc<TimedFrame>>,
     last_live_poll: Instant,
 
     // Tools tab
@@ -281,6 +282,7 @@ impl TuiApp {
             live_status: String::new(),
             live_events: VecDeque::new(),
             live_scroll: 0,
+            live_frame: None,
             last_live_poll: Instant::now(),
             tool_filter: String::new(),
             tool_selected: 0,
@@ -426,7 +428,7 @@ impl TuiApp {
     /// Emit any deferred pixel-protocol graphic (Sixel/Kitty) and OSC 52 clipboard sequence
     /// directly after Ratatui flushes its cell diff.
     pub fn flush_post_draw(&mut self, out: &mut impl Write) -> std::io::Result<()> {
-        let pending = if self.tab == Tab::Player { self.pending_graphic.as_ref() } else { None };
+        let pending = if matches!(self.tab, Tab::Player | Tab::Live) { self.pending_graphic.as_ref() } else { None };
         self.video_cache.flush_graphic(pending, out)?;
         if let Some(text) = self.pending_osc52.take() {
             let encoded = base64(text.as_bytes());
@@ -612,6 +614,7 @@ impl TuiApp {
     }
 
     pub fn close_live_stream(&mut self) {
+        self.live_frame = None;
         if let Some(id) = self.live_session.take() {
             let t0 = Instant::now();
             let res = ironav_engine::call_tool("stream_close", &json!({ "session": id }));
@@ -631,14 +634,22 @@ impl TuiApp {
 
     fn poll_live_stream(&mut self) -> bool {
         let Some(id) = self.live_session.clone() else { return false };
+        let mut changed = false;
+        if let Ok(session) = ironav_engine::live::get(&id) {
+            if let Some(fr) = session.latest_frame() {
+                if !self.live_frame.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &fr)) {
+                    self.live_frame = Some(fr);
+                    changed = true;
+                }
+            }
+        }
         if self.last_live_poll.elapsed() < Duration::from_millis(120) {
-            return false;
+            return changed;
         }
         self.last_live_poll = Instant::now();
         let Ok(v) = ironav_engine::call_tool("stream_events", &json!({ "session": id, "after": self.live_after, "level": "events", "max": 50, "wait_ms": 0 })) else {
-            return false;
+            return changed;
         };
-        let mut changed = false;
         if let Some(next) = v["next_after"].as_u64() {
             if next != self.live_after {
                 self.live_after = next;
@@ -1216,6 +1227,11 @@ impl TuiApp {
                 self.start_live_stream(&src);
             }
             KeyCode::Char('x') => self.close_live_stream(),
+            KeyCode::Char('v') => {
+                self.renderer = self.renderer.next();
+                self.video_cache.clear();
+                self.say(format!("renderer: {}", self.renderer.name()));
+            }
             KeyCode::Char('d') => {
                 let t0 = Instant::now();
                 match ironav_engine::call_tool("devices", &json!({})) {
@@ -1352,6 +1368,7 @@ impl TuiApp {
         ])
         .areas(f.area());
 
+        self.pending_graphic = None;
         self.draw_header(f, header);
         match self.tab {
             Tab::Player => self.draw_player_tab(f, body),
@@ -1515,7 +1532,7 @@ impl TuiApp {
                 Line::from(""),
                 Line::from(Span::styled("IronAV Agentic TUI", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))).centered(),
                 Line::from("No media loaded. Press `o` to browse files, `:` then `open <file>`, or pass a file to `ironav tui <file>`.").centered(),
-                Line::from("Switch tabs with `Tab` / `F1–F6` for Analyze, Tools (30), Convert, Ontology, and Agent/MCP.").centered(),
+                Line::from("Switch tabs with `Tab` / `F1–F7` for Analyze, Live, Tools (30), Convert, Ontology, and Agent/MCP.").centered(),
             ];
             f.render_widget(Paragraph::new(welcome).style(Style::new().fg(Color::Gray)), canvas);
         }
@@ -1634,12 +1651,20 @@ impl TuiApp {
         );
     }
 
-    fn draw_live_tab(&self, f: &mut Frame, area: Rect) {
+    fn draw_live_tab(&mut self, f: &mut Frame, area: Rect) {
+        if let Some(id) = &self.live_session {
+            if let Ok(session) = ironav_engine::live::get(id) {
+                if let Some(fr) = session.latest_frame() {
+                    self.live_frame = Some(fr);
+                }
+            }
+        }
         let [src_area, feed_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
         let border = if self.input_mode == InputMode::LiveSource { Color::Yellow } else if self.live_session.is_some() { Color::Green } else { Color::DarkGray };
         let header = format!(
-            "Source: {}   ([i] edit  [s/Enter] watch  [c] chunks  [d] devices  [x] close)\nStatus: {}",
+            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [c] chunks  [d] devices  [x] close)\nStatus: {}",
             if self.live_source.is_empty() { "(empty — e.g. clip.y4m?pace=realtime, rtsp://..., srt://..., device://video/0)" } else { &self.live_source },
+            self.renderer.name(),
             if self.live_status.is_empty() { "idle" } else { &self.live_status }
         );
         f.render_widget(
@@ -1648,6 +1673,19 @@ impl TuiApp {
                 .wrap(Wrap { trim: true }),
             src_area,
         );
+        let (preview_area, obs_area) = if self.live_frame.is_some() && feed_area.width >= 72 {
+            let [l, r] = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(feed_area);
+            (Some(l), r)
+        } else {
+            (None, feed_area)
+        };
+        if let (Some(p_area), Some(fr)) = (preview_area, self.live_frame.as_ref()) {
+            let title = format!(" Live Video ({:.2}s · {}) ", fr.time, self.renderer.name());
+            let block = Block::default().title(title).borders(Borders::ALL).border_style(Style::new().fg(Color::Cyan));
+            let inner = block.inner(p_area);
+            f.render_widget(block, p_area);
+            self.pending_graphic = draw_video(f, fr, &mut self.video_cache, self.renderer, inner);
+        }
         let lines: Vec<Line> = if self.live_events.is_empty() {
             vec![Line::from(Span::styled(
                 "No live stream observations yet. Press [s] to watch Source, [d] to list cameras/mics/screens, or `:watch <source>`.",
@@ -1661,7 +1699,7 @@ impl TuiApp {
                 .block(Block::default().title(format!(" Live Observations ({}) ", self.live_events.len())).borders(Borders::ALL))
                 .scroll((self.live_scroll, 0))
                 .wrap(Wrap { trim: false }),
-            feed_area,
+            obs_area,
         );
     }
 
@@ -1897,7 +1935,7 @@ impl TuiApp {
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
-            Tab::Live => " i edit source  s/Enter watch  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
+            Tab::Live => " i edit source  s/Enter watch  v render  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
