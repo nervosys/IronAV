@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //!   `ironav-gui [--agent] [--job <job.json>] [FILE]`
-//!   `ironav-gui --play [--mcp] [--agent] [--print-mcp] [FILE]`
+//!   `ironav-gui --play [--mcp] [--mcp-file <path>] [--agent] [--print-mcp] [FILE]`
 
 use ironav_core::Error;
 use ironav_gui::{GuiOptions, PlayerOptions};
@@ -49,12 +49,13 @@ fn main() {
                     "version": env!("CARGO_PKG_VERSION"),
                     "usage": [
                         "ironav-gui [--agent] [--job <job.json>] [FILE]",
-                        "ironav-gui --play [--mcp] [--agent] [--print-mcp] [FILE]"
+                        "ironav-gui --play [--mcp] [--mcp-file <path>] [--agent] [--print-mcp] [FILE]"
                     ],
                     "flags": {
                         "--play, --player": "open the native media player window instead of the converter workbench",
                         "--agent, --agent-view": "start with the Agent Control Center / Agent panel open",
                         "--mcp": "enable the authenticated loopback MCP attach listener immediately (--play)",
+                        "--mcp-file <path>": "enable MCP and write a private MCP attach JSON discovery file, removed on exit (--play)",
                         "--print-mcp": "enable MCP and print one JSON handshake line with the attach config on stdout (--play)",
                         "--job <path>": "load a declarative Job JSON file into the converter workbench"
                     }
@@ -71,6 +72,10 @@ fn main() {
     let enable_mcp = take_switch(&mut args, &["--mcp"]);
     let agent_view = take_switch(&mut args, &["--agent", "--agent-view"]);
     let print_mcp = take_switch(&mut args, &["--print-mcp"]);
+    let mcp_file = match take_flag(&mut args, &["--mcp-file"]) {
+        Ok(v) => v.map(std::path::PathBuf::from),
+        Err(e) => fail(e),
+    };
     let initial_job = match take_flag(&mut args, &["--job"]) {
         Ok(v) => v,
         Err(e) => fail(e),
@@ -80,9 +85,10 @@ fn main() {
     let result = if player {
         ironav_gui::run_player_with(PlayerOptions {
             initial_file,
-            enable_mcp: enable_mcp || print_mcp,
+            enable_mcp: enable_mcp || print_mcp || mcp_file.is_some(),
             agent_view,
             print_mcp,
+            mcp_file,
         })
     } else {
         ironav_gui::run_with(GuiOptions {

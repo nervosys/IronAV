@@ -223,6 +223,7 @@ pub struct TuiApp {
     pub convert_job: String,
     pub convert_output: String,
     pub convert_scroll: u16,
+    convert_preset_idx: usize,
 
     // Ontology tab
     pub onto_query: String,
@@ -293,6 +294,7 @@ impl TuiApp {
             convert_job: serde_json::to_string_pretty(&Job::default()).unwrap_or_default(),
             convert_output: String::new(),
             convert_scroll: 0,
+            convert_preset_idx: 0,
             onto_query: String::new(),
             onto_kind_idx: 0,
             onto_results: Vec::new(),
@@ -305,7 +307,13 @@ impl TuiApp {
         };
         app.refresh_ontology();
         if let Some(path) = cfg.file {
-            app.open_media(&path)?;
+            if is_live_source(&path) || cfg.initial_tab == Tab::Live {
+                app.start_live_stream(&path);
+                app.tab = Tab::Live;
+                app.reseed_tool_args();
+            } else {
+                app.open_media(&path)?;
+            }
         } else {
             app.reseed_tool_args();
         }
@@ -522,6 +530,68 @@ impl TuiApp {
             ..Job::default()
         };
         self.convert_job = serde_json::to_string_pretty(&job).unwrap_or_default();
+    }
+
+    fn apply_convert_preset(&mut self) {
+        let path = self.active_path.as_deref().unwrap_or("input.mp4");
+        let p = Path::new(path);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+        let out_with = |suffix: &str| p.with_file_name(format!("{stem}{suffix}")).display().to_string();
+        let mut job = Job {
+            input: path.to_string(),
+            output: out_with("-h264.mp4"),
+            ..Job::default()
+        };
+        let label = match self.convert_preset_idx % 7 {
+            0 => {
+                job.video.codec = Some("h264".into());
+                job.video.qp = Some(23);
+                job.audio.codec = Some("aac".into());
+                "H.264 MP4 (QP 23)"
+            }
+            1 => {
+                job.output = out_with("-hevc.mp4");
+                job.video.codec = Some("hevc".into());
+                job.video.qp = Some(26);
+                job.audio.codec = Some("aac".into());
+                "HEVC MP4 (QP 26)"
+            }
+            2 => {
+                job.output = out_with("-vp9.webm");
+                job.video.codec = Some("vp9".into());
+                job.video.qp = Some(30);
+                job.audio.codec = Some("opus".into());
+                "VP9 + Opus WebM"
+            }
+            3 => {
+                job.output = out_with("-av1.mp4");
+                job.video.codec = Some("av1".into());
+                job.video.qp = Some(32);
+                job.audio.codec = Some("opus".into());
+                "AV1 + Opus MP4"
+            }
+            4 => {
+                job.output = out_with("-prores.mov");
+                job.video.codec = Some("prores".into());
+                job.video.prores_profile = Some(ProResProfile::Hq);
+                job.audio.codec = Some("pcm_s16le".into());
+                "ProRes 422 HQ MOV"
+            }
+            5 => {
+                job.output = out_with("-audio.ogg");
+                job.audio.codec = Some("opus".into());
+                job.audio.bitrate_kbps = Some(128);
+                "Opus Ogg (128 kbps)"
+            }
+            _ => {
+                job.output = out_with("-audio.flac");
+                job.audio.codec = Some("flac".into());
+                "FLAC Lossless"
+            }
+        };
+        self.convert_preset_idx = (self.convert_preset_idx + 1) % 7;
+        self.convert_job = serde_json::to_string_pretty(&job).unwrap_or_default();
+        self.say(format!("preset: {label}"));
     }
 
     fn refresh_ontology(&mut self) {
@@ -774,7 +844,10 @@ impl TuiApp {
             return;
         }
         if let Some(path) = line.strip_prefix("open ").map(str::trim).filter(|s| !s.is_empty()) {
-            if let Err(e) = self.open_media(path) {
+            if is_live_source(path) {
+                self.start_live_stream(path);
+                self.tab = Tab::Live;
+            } else if let Err(e) = self.open_media(path) {
                 self.say(format!("open failed: {}", e.message));
             }
             return;
@@ -1190,6 +1263,12 @@ impl TuiApp {
             KeyCode::Char('c') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "scene" })),
             KeyCode::Char('t') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "time", "seconds": 5 })),
             KeyCode::Char('J') => self.analyze_show_json = !self.analyze_show_json,
+            KeyCode::Char('y') => {
+                if !self.analyze_json.is_empty() {
+                    self.pending_osc52 = Some(self.analyze_json.clone());
+                    self.say("copied analysis JSON via OSC 52");
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.analyze_show_json {
                     self.analyze_scroll = self.analyze_scroll.saturating_sub(1);
@@ -1232,6 +1311,20 @@ impl TuiApp {
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", self.renderer.name()));
             }
+            KeyCode::Char('S') => {
+                if let Some(fr) = self.live_frame.as_ref() {
+                    let name = format!("ironav-live-snapshot-{}.png", fr.time as u64);
+                    match ironav_player::png_frame_with(&fr.frame, fr.color, fr.hdr, None, None) {
+                        Ok((_, _, png)) => match std::fs::write(&name, png) {
+                            Ok(()) => self.say(format!("saved {name}")),
+                            Err(e) => self.say(format!("cannot write {name}: {e}")),
+                        },
+                        Err(e) => self.say(e.message),
+                    }
+                } else {
+                    self.say("no live video frame available yet");
+                }
+            }
             KeyCode::Char('d') => {
                 let t0 = Instant::now();
                 match ironav_engine::call_tool("devices", &json!({})) {
@@ -1269,6 +1362,12 @@ impl TuiApp {
             KeyCode::Char('/') => self.input_mode = InputMode::ToolSearch,
             KeyCode::Char('i') => self.input_mode = InputMode::ToolArgs,
             KeyCode::Char('S') => self.tool_show_schema = !self.tool_show_schema,
+            KeyCode::Char('y') => {
+                if !self.tool_output.is_empty() {
+                    self.pending_osc52 = Some(self.tool_output.clone());
+                    self.say("copied tool JSON output via OSC 52");
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.tool_selected > 0 {
                     self.tool_selected -= 1;
@@ -1307,6 +1406,13 @@ impl TuiApp {
                 Ok(v) => self.spawn_tool(BgKind::ConvertRun, "run".into(), v),
                 Err(e) => self.convert_output = format!("Invalid Job JSON: {e}"),
             },
+            KeyCode::Char('P') => self.apply_convert_preset(),
+            KeyCode::Char('y') => {
+                if let Ok(j) = serde_json::from_str::<Job>(&self.convert_job) {
+                    self.pending_osc52 = Some(job_cli_line(&j));
+                    self.say("copied equivalent CLI command via OSC 52");
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => self.convert_scroll = self.convert_scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.convert_scroll = self.convert_scroll.saturating_add(1),
             KeyCode::PageUp => self.convert_scroll = self.convert_scroll.saturating_sub(10),
@@ -1474,19 +1580,36 @@ impl TuiApp {
                 if let Some(fr) = pl.frame() {
                     self.last_frame = Some(fr);
                 }
-                if let Some(fr) = &self.last_frame {
-                    self.pending_graphic = draw_video(f, fr, &mut self.video_cache, self.renderer, canvas);
-                } else {
-                    f.render_widget(Paragraph::new("Buffering video frame…").centered().style(Style::new().fg(Color::DarkGray)), canvas);
-                }
-                if !self.renderer.is_pixel_protocol() {
-                    if let Some(track) = &self.subtitles {
+                let sub_lines: Vec<String> = self
+                    .subtitles
+                    .as_ref()
+                    .map(|track| {
                         let (cue, _) = track.at(pos);
-                        if !cue.is_empty() {
-                            let lines: Vec<&str> = cue.lines().collect();
-                            draw_subtitle_overlay(f, &lines, canvas);
-                        }
-                    }
+                        cue.lines().map(str::to_string).collect()
+                    })
+                    .unwrap_or_default();
+                let (video_canvas, sub_strip) = if self.renderer.is_pixel_protocol() && !sub_lines.is_empty() && canvas.height >= 4 {
+                    let strip_h = sub_lines.len().min(2) as u16;
+                    let [vc, sc] = Layout::vertical([Constraint::Min(2), Constraint::Length(strip_h)]).areas(canvas);
+                    (vc, Some(sc))
+                } else {
+                    (canvas, None)
+                };
+                if let Some(fr) = &self.last_frame {
+                    self.pending_graphic = draw_video(f, fr, &mut self.video_cache, self.renderer, video_canvas);
+                } else {
+                    f.render_widget(Paragraph::new("Buffering video frame…").centered().style(Style::new().fg(Color::DarkGray)), video_canvas);
+                }
+                if let Some(sc) = sub_strip {
+                    let text: Vec<Line> = sub_lines
+                        .iter()
+                        .take(sc.height as usize)
+                        .map(|l| Line::from(Span::styled(format!(" {l} "), Style::new().fg(Color::Yellow).bg(Color::Black).add_modifier(Modifier::BOLD))).centered())
+                        .collect();
+                    f.render_widget(Paragraph::new(text).style(Style::new().bg(Color::Black)), sc);
+                } else if !self.renderer.is_pixel_protocol() && !sub_lines.is_empty() {
+                    let refs: Vec<&str> = sub_lines.iter().map(String::as_str).collect();
+                    draw_subtitle_overlay(f, &refs, canvas);
                 }
             } else {
                 draw_audio_visualizer(f, &pl, st, &mut self.spectrum, canvas);
@@ -1509,6 +1632,10 @@ impl TuiApp {
                 Span::raw(format!("  vol {}%{}", (pl.volume() * 100.0).round(), if pl.muted() { " (muted)" } else { "" })),
                 Span::styled(format!("  [{}]", self.renderer.name()), Style::new().fg(Color::Cyan)),
             ];
+            if let Some(lvl) = st["audio"]["level"].as_f64() {
+                let (bars, col) = audio_meter(lvl);
+                spans.push(Span::styled(format!("  {bars}"), Style::new().fg(col)));
+            }
             if !self.sub_label.is_empty() {
                 spans.push(Span::styled(format!("  sub:{}", self.sub_label), Style::new().fg(Color::Yellow)));
             }
@@ -1662,7 +1789,7 @@ impl TuiApp {
         let [src_area, feed_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
         let border = if self.input_mode == InputMode::LiveSource { Color::Yellow } else if self.live_session.is_some() { Color::Green } else { Color::DarkGray };
         let header = format!(
-            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [c] chunks  [d] devices  [x] close)\nStatus: {}",
+            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [S] snap  [c] chunks  [d] devices  [x] close)\nStatus: {}",
             if self.live_source.is_empty() { "(empty — e.g. clip.y4m?pace=realtime, rtsp://..., srt://..., device://video/0)" } else { &self.live_source },
             self.renderer.name(),
             if self.live_status.is_empty() { "idle" } else { &self.live_status }
@@ -1795,7 +1922,7 @@ impl TuiApp {
             Paragraph::new(self.convert_job.as_str())
                 .block(
                     Block::default()
-                        .title(" Declarative Job JSON  ([i] edit  [p] plan dry-run  [r] run  [x] cancel) ")
+                        .title(" Declarative Job JSON  ([i] edit  [P] preset  [p] plan  [r] run  [y] copy CLI  [x] cancel) ")
                         .borders(Borders::ALL)
                         .border_style(Style::new().fg(border)),
                 )
@@ -1934,10 +2061,10 @@ impl TuiApp {
         }
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  q quit",
-            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
-            Tab::Live => " i edit source  s/Enter watch  v render  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
-            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
-            Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  y copy  : cmd  Tab tabs  q quit",
+            Tab::Live => " i edit source  s/Enter watch  v render  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
+            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  y copy  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
         };
@@ -1950,6 +2077,38 @@ impl TuiApp {
         events.sort_by(|a, b| b.ts.cmp(&a.ts));
         events
     }
+}
+
+/// Returns `true` when `s` names a live stream URI or paced/followed source rather than a static file.
+pub fn is_live_source(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    const SCHEMES: &[&str] = &[
+        "rtsp://", "rtsps://", "srt://", "tcp://", "udp://",
+        "http://", "https://", "whip://", "whips://",
+        "device://", "screen://", "youtube://",
+    ];
+    SCHEMES.iter().any(|p| lower.starts_with(p))
+        || lower.contains("?pace=")
+        || lower.contains("&pace=")
+        || lower.contains("?follow")
+        || lower.contains("&follow")
+}
+
+fn audio_meter(level: f64) -> (&'static str, Color) {
+    let l = level.clamp(0.0, 1.0);
+    let bars = match (l * 8.0).round() as usize {
+        0 => "▁▁▁▁",
+        1 => "▂▁▁▁",
+        2 => "▃▂▁▁",
+        3 => "▄▃▂▁",
+        4 => "▅▄▃▂",
+        5 => "▆▅▄▃",
+        6 => "▇▆▅▄",
+        7 => "█▇▆▅",
+        _ => "████",
+    };
+    let col = if l > 0.9 { Color::Red } else if l > 0.65 { Color::Yellow } else { Color::Green };
+    (bars, col)
 }
 
 fn is_media_ext(path: &Path) -> bool {

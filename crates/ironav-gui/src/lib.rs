@@ -33,6 +33,8 @@ pub struct PlayerOptions {
     pub agent_view: bool,
     /// Print one JSON handshake line with the MCP attach config on stdout after binding.
     pub print_mcp: bool,
+    /// Optional path where the live MCP attach JSON config is written while MCP is active (removed on exit).
+    pub mcp_file: Option<std::path::PathBuf>,
 }
 
 /// Open the main window and block until it is closed. Must run on the main thread.

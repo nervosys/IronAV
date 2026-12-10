@@ -48,6 +48,8 @@ pub struct PlayerApp {
     /// the picture's format allows; otherwise they are converted on the CPU into `tex`.
     gpu: bool,
     link: Option<Link>,
+    mcp_file: Option<PathBuf>,
+    mcp_file_written: bool,
     player: Option<Arc<Player>>,
     subtitles: Subtitles,
     /// The file being opened; the result arrives here and replaces `player`.
@@ -142,10 +144,10 @@ impl PlayerApp {
         let audio_tools = AudioTools::new(theme_file.as_ref().map(|file| file.with_file_name("audio-visualizer")));
         player_style::install(&ctx, theme);
         let mut a = Self {
-            ctx, gpu, last: None, link: None, player: None, subtitles: Subtitles::default(),
+            ctx, gpu, last: None, link: None, mcp_file: opts.mcp_file.clone(), mcp_file_written: false, player: None, subtitles: Subtitles::default(),
             opening: None, pending: None, picker: Picker::default(), snapshot: None, path: String::new(),
             error: None, tex: None, shown: None, scrub: None, scrub_sent: None,
-            show_agent: opts.agent_view || opts.enable_mcp,
+            show_agent: opts.agent_view || opts.enable_mcp || opts.mcp_file.is_some(),
             agent_tab: AgentTab::Status,
             console_input: String::new(),
             console_output: String::new(),
@@ -153,10 +155,17 @@ impl PlayerApp {
             show_audio_tools: false, audio_tools, note: None, fullscreen: false, plot_fullscreen: false,
             theme, theme_file, theme_changed: false,
         };
-        if opts.enable_mcp {
+        if opts.enable_mcp || opts.mcp_file.is_some() {
             let wake_ctx = a.ctx.clone();
             match Link::start(Arc::new(move || wake_ctx.request_repaint())) {
                 Ok(link) => {
+                    let config = link.mcp_config("ironav-player");
+                    if let Some(path) = a.mcp_file.clone() {
+                        match write_private_mcp_file(&path, &config) {
+                            Ok(()) => a.mcp_file_written = true,
+                            Err(e) => a.say(format!("Could not write MCP file ({e})")),
+                        }
+                    }
                     if opts.print_mcp {
                         let handshake = serde_json::json!({
                             "ok": true,
@@ -165,7 +174,7 @@ impl PlayerApp {
                                 "mcp_attach": link.connection_value(),
                                 "port": link.port(),
                                 "env": CONNECTION_ENV,
-                                "mcp_config": link.mcp_config("ironav-player"),
+                                "mcp_config": config,
                             }
                         });
                         println!("{handshake}");
@@ -368,6 +377,7 @@ impl PlayerApp {
                 }
                 if ui.button("Disable MCP").clicked() {
                     self.link = None;
+                    self.cleanup_mcp_file();
                 } else {
                     ui.weak(format!("{calls} call{}", if calls == 1 { "" } else { "s" }));
                 }
@@ -376,6 +386,11 @@ impl PlayerApp {
                 match Link::start(Arc::new(move || ctx.request_repaint())) {
                     Ok(link) => {
                         link.set_player(self.player.as_ref());
+                        if let Some(path) = self.mcp_file.clone() {
+                            if write_private_mcp_file(&path, &link.mcp_config("ironav-player")).is_ok() {
+                                self.mcp_file_written = true;
+                            }
+                        }
                         self.link = Some(link);
                     }
                     Err(e) => self.say(format!("Could not enable MCP ({})", e.message)),
@@ -928,6 +943,7 @@ fn picture(f: &TimedFrame, max_w: u32, max_h: u32) -> egui::ColorImage {
 
 impl Drop for PlayerApp {
     fn drop(&mut self) {
+        self.cleanup_mcp_file();
         if self.theme_changed {
             if let Some(file) = &self.theme_file {
                 // Save once at shutdown, outside the playback and paint paths.
@@ -1104,6 +1120,27 @@ impl PlayerApp {
             ctx.request_repaint_after(w);
         }
     }
+    fn cleanup_mcp_file(&mut self) {
+        if self.mcp_file_written {
+            if let Some(path) = &self.mcp_file {
+                let _ = std::fs::remove_file(path);
+            }
+            self.mcp_file_written = false;
+        }
+    }
+}
+
+fn write_private_mcp_file(path: &std::path::Path, config: &serde_json::Value) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(text.as_bytes())
 }
 
 #[allow(dead_code)]

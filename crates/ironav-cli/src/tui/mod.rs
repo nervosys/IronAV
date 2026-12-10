@@ -411,4 +411,78 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn live_source_auto_routes_pixel_subtitles_and_convert_presets_work() {
+        assert!(app::is_live_source("rtsp://cam.local/stream"));
+        assert!(app::is_live_source("device://video/0"));
+        assert!(app::is_live_source("clip.y4m?pace=realtime"));
+        assert!(!app::is_live_source("movie.mp4"));
+
+        // Passing a live source URI directly to TuiApp auto-routes to 3:Live and plays video
+        let clip = write_split_y4m("live-auto");
+        let live_cfg = TuiConfig {
+            file: Some(format!("{clip}?pace=realtime")),
+            initial_tab: Tab::Player,
+            ..Default::default()
+        };
+        let mut live_app = TuiApp::new(live_cfg).unwrap();
+        assert_eq!(live_app.tab, Tab::Live);
+        assert!(live_app.live_session.is_some());
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let t0 = Instant::now();
+        let mut saw_live = false;
+        while !saw_live && t0.elapsed() < Duration::from_secs(5) {
+            live_app.poll_bg();
+            term.draw(|f| live_app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            if buf.content().iter().any(|c| matches!(c.fg, Color::Rgb(r, g, b) if r > 200 && g < 30 && b < 30)) {
+                saw_live = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_live, "auto-routed live source must render live terminal video");
+        drop(live_app);
+
+        // Pixel-protocol (Kitty) video + subtitles reserve a bottom strip so both render cleanly
+        let srt = std::env::temp_dir().join(format!("ironav-tui-kitty-sub-{}.srt", std::process::id()));
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nPixel Subtitle Strip\n").unwrap();
+        let mut app = TuiApp::new(TuiConfig {
+            file: Some(clip.clone()),
+            open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
+            renderer: VideoRenderer::Kitty,
+            ..Default::default()
+        })
+        .unwrap();
+        // Wait for decoder to produce a frame before asserting Kitty output + subtitle strip
+        let t0 = Instant::now();
+        while app.player().unwrap().frame().is_none() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.execute_command(&format!("sub {}", srt.display()));
+        app.execute_command("seek to=0.5");
+        term.draw(|f| app.draw(f)).unwrap();
+        let mut out = Vec::new();
+        app.flush_post_draw(&mut out).unwrap();
+        let kitty_stream = String::from_utf8(out).unwrap();
+        assert!(kitty_stream.contains("\x1b_Ga=T,f=24,"), "Kitty image should render above subtitle strip");
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Pixel Subtitle Strip"), "subtitle strip must stay visible under Kitty video");
+
+        // 5:Convert presets (`P`) and OSC 52 CLI copy (`y`)
+        app.tab = Tab::Convert;
+        app.handle_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        assert!(app.convert_job.contains("\"h264\""));
+        app.handle_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        assert!(app.convert_job.contains("\"hevc\""));
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        let mut osc = Vec::new();
+        app.flush_post_draw(&mut osc).unwrap();
+        assert!(osc.starts_with(video::KITTY_CLEAR), "leaving Kitty tab must clear graphics first");
+        let osc_str = String::from_utf8(osc).unwrap();
+        assert!(osc_str.contains("\x1b]52;c;") && osc_str.ends_with('\x07'), "OSC 52 clipboard sequence emitted: {osc_str:?}");
+
+        let _ = std::fs::remove_file(&srt);
+        let _ = std::fs::remove_file(&clip);
+    }
 }

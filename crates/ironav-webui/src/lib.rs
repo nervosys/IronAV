@@ -88,7 +88,18 @@ pub fn serve(opts: Options) -> Result<()> {
     let port = listener.local_addr()?.port();
     let state = Arc::new(State::new(port));
     let url = format!("http://127.0.0.1:{port}/?t={}", state.token);
-    println!("{}", json!({ "ok": true, "result": { "gui_url": url, "note": "serving on loopback only; press Ctrl+C to stop" } }));
+    println!(
+        "{}",
+        json!({
+            "ok": true,
+            "result": {
+                "gui_url": url,
+                "tools_count": tools().len(),
+                "mcp_config": mcp_server_config("ironav", None),
+                "note": "serving on loopback only; press Ctrl+C to stop"
+            }
+        })
+    );
     if opts.open_browser {
         if let Err(e) = open_launch_page(&url) {
             eprintln!("could not open a browser ({e}); open the gui_url printed above");

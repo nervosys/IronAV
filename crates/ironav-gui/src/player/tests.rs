@@ -472,5 +472,19 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     assert_eq!(app.local_events.len(), 3);
     assert!(app.local_events[2].ok);
 
+    // `--mcp-file` writes a live discovery file and cleans it up on Drop
+    let mcp_file = dir.join("player-mcp.json");
+    let app_file = PlayerApp::with_options(
+        PlayerOptions { mcp_file: Some(mcp_file.clone()), ..Default::default() },
+        false,
+        ctx,
+        None,
+    );
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&mcp_file).unwrap()).unwrap();
+    let expected = app_file.link.as_ref().unwrap().connection_value();
+    assert_eq!(written["mcpServers"]["ironav-player"]["env"]["IRONAV_GUI_ATTACH"], expected);
+    drop(app_file);
+    assert!(!mcp_file.exists(), "player --mcp-file must be removed on Drop");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

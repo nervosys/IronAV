@@ -61,6 +61,7 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
         assert_eq!(gh["ok"], true);
         assert_eq!(gh["result"]["name"], "ironav-gui");
         assert!(gh["result"]["flags"].get("--mcp").is_some());
+        assert!(gh["result"]["flags"].get("--mcp-file <path>").is_some());
 
         let gui_ver = Command::new(env!("CARGO_BIN_EXE_ironav-gui")).arg("--version").output().unwrap();
         assert!(gui_ver.status.success());
