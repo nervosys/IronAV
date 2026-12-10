@@ -14,6 +14,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("toggle", "switch between playing and paused"),
     ("seek", "jump to a position: {\"to\": seconds} or {\"by\": seconds} or {\"fraction\": 0..1}; optional \"mode\": \"accurate\" (default, lands on the exact frame) or \"keyframe\" (shows the keyframe at or before, fast; for scrubbing)"),
     ("volume", "set the volume: {\"value\": 0..2}"),
+    ("rate", "set playback speed: {\"value\": 0.5..4} (negative plays video backwards)"),
     ("mute", "mute or unmute: {\"on\": bool} (toggles without it)"),
     ("loop", "repeat from the start at the end: {\"on\": bool}"),
     ("snapshot", "the current picture as a PNG: {\"max_width\",\"max_height\",\"path\"}; inline base64 without a path"),
@@ -139,6 +140,10 @@ impl Player {
                     return Err(Error::invalid_arg("volume must be between 0 and 2").hint("1 is the original level"));
                 }
                 self.set_volume(v as f32);
+            }
+            "rate" => {
+                let v = num(req, "value")?.ok_or_else(|| Error::invalid_arg("missing \"value\""))?;
+                self.play_at_rate(v)?;
             }
             "mute" => {
                 let on = req.get("on").and_then(Value::as_bool).unwrap_or_else(|| !self.inner.clock.lock().unwrap().muted);

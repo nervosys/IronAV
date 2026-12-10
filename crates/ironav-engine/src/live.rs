@@ -531,7 +531,7 @@ pub fn close(id: &str) -> Result<Value> {
     Ok(v)
 }
 
-pub(crate) fn now_iso() -> String {
+pub fn now_iso() -> String {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (days, rem) = (secs / 86_400, secs % 86_400);

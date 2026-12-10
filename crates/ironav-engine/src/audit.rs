@@ -22,6 +22,8 @@ pub enum Caller {
     Cli = 0,
     Mcp = 1,
     WebUi = 2,
+    Gui = 3,
+    Tui = 4,
 }
 
 static CALLER: AtomicU8 = AtomicU8::new(0);
@@ -34,6 +36,8 @@ pub fn caller() -> &'static str {
     match CALLER.load(Ordering::Relaxed) {
         1 => "mcp",
         2 => "webui",
+        3 => "gui",
+        4 => "tui",
         _ => "cli",
     }
 }
