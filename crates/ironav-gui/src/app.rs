@@ -1,5 +1,5 @@
 use crate::model::{
-    cli_line, encodable_codecs_for, format_supports_media, writable_formats, FilterState, Settings, Source,
+    cli_line, encodable_codecs_for, format_supports_media, writable_formats, FilterState, Settings, Source, PRESETS,
 };
 use crate::GuiOptions;
 use eframe::egui::{self, Color32, RichText};
@@ -681,6 +681,21 @@ impl App {
 
     fn summary_ui(&mut self, ui: &mut egui::Ui) {
         let (Some(src), Some(s)) = (self.src.as_ref(), self.s.as_mut()) else { return };
+        let mut applied_preset = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Presets:");
+            for p in PRESETS.iter().filter(|p| p.fits(src)) {
+                if ui.small_button(p.name).clicked() {
+                    s.apply_preset(src, p);
+                    applied_preset = true;
+                }
+            }
+        });
+        if applied_preset {
+            self.plan = None;
+            self.agent.job_dirty = false;
+        }
+        ui.add_space(4.0);
         let spec = s.spec();
         egui::Grid::new("summary").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Container");

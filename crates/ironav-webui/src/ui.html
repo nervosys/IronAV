@@ -234,8 +234,29 @@ function renderSource(){
 const row=(l,c)=>h('div',{class:'row'},h('label',{},l),c);
 const sel=(opts,val,on)=>{const s=h('select',{},opts.map(o=>h('option',{value:o,selected:o===val},o)));s.addEventListener('change',()=>on(s.value));return s};
 
+const PRESETS=[
+  {name:'H.264 MP4',format:'mp4',suffix:'-h264.mp4',vcodec:'h264',qp:'23',acodec:'aac'},
+  {name:'HEVC MP4',format:'mp4',suffix:'-hevc.mp4',vcodec:'hevc',qp:'26',acodec:'aac'},
+  {name:'VP9 WebM',format:'webm',suffix:'-vp9.webm',vcodec:'vp9',qp:'30',acodec:'opus'},
+  {name:'AV1 MP4',format:'mp4',suffix:'-av1.mp4',vcodec:'av1',qp:'32',acodec:'opus'},
+  {name:'ProRes HQ MOV',format:'mov',suffix:'-prores.mov',vcodec:'prores',prores_profile:'hq',acodec:'pcm_s16le'},
+  {name:'Opus Ogg',format:'ogg',suffix:'-audio.ogg',acodec:'opus',abitrate_kbps:'128'},
+  {name:'FLAC Lossless',format:'flac',suffix:'-audio.flac',acodec:'flac'}
+];
+function applyPreset(p){
+  if(!src)return;
+  S.format=p.format;S.vbitrate_kbps='';S.qp=p.qp||'';S.latency='';S.keyint='';S.prores_profile=p.prores_profile||'';S.abitrate_kbps=p.abitrate_kbps||'';
+  if(p.vcodec)S.vcodec=p.vcodec;if(p.acodec)S.acodec=p.acodec;
+  S.output=dirOf(src.path)+stemOf(src.path)+p.suffix;
+  planOut=null;syncJobText(true);render();
+}
+
 function pSummary(){
   const f=curFmt();
+  const hasV=srcMedia().includes('video'),hasA=srcMedia().includes('audio');
+  const fitPresets=PRESETS.filter(p=>p.vcodec?hasV:hasA);
+  const presetRow=fitPresets.length?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Presets:'),
+    ...fitPresets.map(p=>h('button',{class:'small',onclick:()=>applyPreset(p)},p.name))):'';
   const fmtSel=sel(fmts().map(x=>x.name),S.format,v=>{S.format=v;const f2=curFmt();
     const pickFor=m=>{if(!fmtSupports(f2,m))return;const ok=encodableFor(f2,m);const sc=src&&src.streams.find(s=>s.type===m);S[m==='video'?'vcodec':'acodec']=sc&&f2.codecs.includes(sc.codec)?'copy':(ok[0]||'copy')};
     pickFor('video');pickFor('audio');defaultOutput();syncJobText();render()});
@@ -245,6 +266,7 @@ function pSummary(){
   const fragEl=(S.format==='mp4'||S.format==='mov')?(()=>{const i=h('input',{type:'number',step:'any',min:'0',placeholder:'off (whole file)',value:S.fragment_seconds,style:'max-width:180px'});i.addEventListener('change',()=>{S.fragment_seconds=i.value;syncJobText()});return row('Fragment (s)',h('div',{},i,' ',h('span',{class:'note'},'fragmented MP4/MOV segment duration')))})():'';
   const holds=f?(fmtSupports(f,'video')&&fmtSupports(f,'audio')?'video & audio':f.media):'';
   return h('div',{},
+    presetRow,
     row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+holds):'',
     row('Save as',h('div',{style:'display:flex;gap:6px'},out,browse)),
     fragEl,

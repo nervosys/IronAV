@@ -199,6 +199,8 @@ pub struct TuiApp {
     // Command bar
     pub command_input: String,
     pub command_output: Option<String>,
+    pub show_command_output: bool,
+    command_output_scroll: u16,
     command_history: Vec<String>,
     command_hist_idx: Option<usize>,
 
@@ -290,6 +292,8 @@ impl TuiApp {
             toast: None,
             command_input: String::new(),
             command_output: None,
+            show_command_output: false,
+            command_output_scroll: 0,
             command_history: Vec::new(),
             command_hist_idx: None,
             tx,
@@ -919,6 +923,8 @@ impl TuiApp {
                         }
                         BgKind::CommandTool => {
                             self.command_output = Some(pretty.clone());
+                            self.show_command_output = true;
+                            self.command_output_scroll = 0;
                             self.tool_output = pretty;
                             self.say(format!("!{tool} finished in {ms} ms"));
                         }
@@ -1064,6 +1070,8 @@ impl TuiApp {
                 Ok(v) => self.spawn_tool(BgKind::CommandTool, name.to_string(), v),
                 Err(e) => {
                     self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                    self.show_command_output = true;
+                    self.command_output_scroll = 0;
                     self.say(e.message);
                 }
             }
@@ -1128,11 +1136,17 @@ impl TuiApp {
             Ok(v) => {
                 self.record_event("command", &detail, true, ms, None);
                 self.command_output = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                if matches!(detail.as_str(), "status" | "help" | "snapshot") {
+                    self.show_command_output = true;
+                    self.command_output_scroll = 0;
+                }
                 self.say(format!("{detail} ok ({ms} ms)"));
             }
             Err(e) => {
                 self.record_event("command", &detail, false, ms, Some(e.message.clone()));
                 self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.show_command_output = true;
+                self.command_output_scroll = 0;
                 self.say(e.message);
             }
         }
@@ -1265,6 +1279,20 @@ impl TuiApp {
         }
         match code {
             KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.show_command_output => {
+                self.show_command_output = false;
+                self.video_cache.clear();
+                return false;
+            }
+            KeyCode::Char('O') => {
+                if self.command_output.is_some() {
+                    self.show_command_output = !self.show_command_output;
+                    self.video_cache.clear();
+                } else {
+                    self.say("no command output yet (run `:!capabilities` or `:status`)");
+                }
+                return false;
+            }
             KeyCode::Char('?') => {
                 self.show_help = true;
                 self.video_cache.clear();
@@ -1429,6 +1457,21 @@ impl TuiApp {
             KeyCode::Char('I') => {
                 self.show_stats = !self.show_stats;
                 self.video_cache.clear();
+                return;
+            }
+            KeyCode::Char('y') if self.show_command_output => {
+                if let Some(out) = self.command_output.clone() {
+                    self.pending_osc52 = Some(out);
+                    self.say("copied command output via OSC 52");
+                }
+                return;
+            }
+            KeyCode::PageUp if self.show_command_output => {
+                self.command_output_scroll = self.command_output_scroll.saturating_sub(5);
+                return;
+            }
+            KeyCode::PageDown if self.show_command_output => {
+                self.command_output_scroll = self.command_output_scroll.saturating_add(5);
                 return;
             }
             KeyCode::Char('u') => {
@@ -1791,14 +1834,35 @@ impl TuiApp {
 
         self.pending_graphic = None;
         self.draw_header(f, header);
+        let (tab_body, cmd_drawer) = if self.show_command_output && self.command_output.is_some() && body.height >= 10 {
+            let dh = (body.height / 3).clamp(6, 12);
+            let [tb, dr] = Layout::vertical([Constraint::Min(4), Constraint::Length(dh)]).areas(body);
+            (tb, Some(dr))
+        } else {
+            (body, None)
+        };
         match self.tab {
-            Tab::Player => self.draw_player_tab(f, body),
-            Tab::Analyze => self.draw_analyze_tab(f, body),
-            Tab::Live => self.draw_live_tab(f, body),
-            Tab::Tools => self.draw_tools_tab(f, body),
-            Tab::Convert => self.draw_convert_tab(f, body),
-            Tab::Ontology => self.draw_ontology_tab(f, body),
-            Tab::Agent => self.draw_agent_tab(f, body),
+            Tab::Player => self.draw_player_tab(f, tab_body),
+            Tab::Analyze => self.draw_analyze_tab(f, tab_body),
+            Tab::Live => self.draw_live_tab(f, tab_body),
+            Tab::Tools => self.draw_tools_tab(f, tab_body),
+            Tab::Convert => self.draw_convert_tab(f, tab_body),
+            Tab::Ontology => self.draw_ontology_tab(f, tab_body),
+            Tab::Agent => self.draw_agent_tab(f, tab_body),
+        }
+        if let (Some(drawer), Some(text)) = (cmd_drawer, self.command_output.as_deref()) {
+            f.render_widget(
+                Paragraph::new(text)
+                    .block(
+                        Block::default()
+                            .title(" Command Output ([Esc/O] close  [PgUp/PgDn] scroll  [y] copy) ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::new().fg(Color::Yellow)),
+                    )
+                    .scroll((self.command_output_scroll, 0))
+                    .wrap(Wrap { trim: false }),
+                drawer,
+            );
         }
         if self.picker.open {
             self.pending_graphic = None;

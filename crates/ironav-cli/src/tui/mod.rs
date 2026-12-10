@@ -292,7 +292,8 @@ mod tests {
         let osc_str = String::from_utf8(osc).unwrap();
         assert!(osc_str.starts_with("\x1b]52;c;") && osc_str.ends_with('\x07'), "{osc_str}");
 
-        // Interactive command bar: !engine tool
+        // Interactive command bar: !engine tool opens the live Command Output drawer and closes on Esc
+        app.tab = Tab::Player;
         app.execute_command("!capabilities");
         let t0 = Instant::now();
         while app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
@@ -301,6 +302,12 @@ mod tests {
         }
         app.poll_bg();
         assert!(app.command_output.as_deref().unwrap_or("").contains("\"IronAV\""));
+        assert!(app.show_command_output, "!tool execution auto-opens Command Output drawer");
+        term.draw(|f| app.draw(f)).unwrap();
+        let drawer_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(drawer_screen.contains("Command Output") && drawer_screen.contains("IronAV"), "Command Output drawer renders JSON on screen");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.show_command_output, "Esc dismisses Command Output drawer");
 
         // Dropping TuiApp automatically cleans up the private MCP discovery file
         drop(app);

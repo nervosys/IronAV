@@ -71,6 +71,40 @@ pub fn format_supports_media(f: &FormatSpec, media: MediaType) -> bool {
     f.media == media || f.codecs.iter().any(|c| c.media_type() == media)
 }
 
+/// A curated HandBrake-style conversion preset mapping directly to declarative `Job` fields.
+#[derive(Debug, Clone, Copy)]
+pub struct Preset {
+    pub name: &'static str,
+    pub format: &'static str,
+    pub suffix: &'static str,
+    pub vcodec: Option<&'static str>,
+    pub qp: Option<u8>,
+    pub prores_profile: Option<ProResProfile>,
+    pub acodec: Option<&'static str>,
+    pub abitrate_kbps: Option<u32>,
+}
+
+impl Preset {
+    /// Whether this preset applies to `src` (video presets require a video stream; audio-only require audio).
+    pub fn fits(&self, src: &Source) -> bool {
+        if self.vcodec.is_some() {
+            src.has_media(MediaType::Video)
+        } else {
+            src.has_media(MediaType::Audio)
+        }
+    }
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset { name: "H.264 MP4", format: "mp4", suffix: "-h264.mp4", vcodec: Some("h264"), qp: Some(23), prores_profile: None, acodec: Some("aac"), abitrate_kbps: None },
+    Preset { name: "HEVC MP4", format: "mp4", suffix: "-hevc.mp4", vcodec: Some("hevc"), qp: Some(26), prores_profile: None, acodec: Some("aac"), abitrate_kbps: None },
+    Preset { name: "VP9 WebM", format: "webm", suffix: "-vp9.webm", vcodec: Some("vp9"), qp: Some(30), prores_profile: None, acodec: Some("opus"), abitrate_kbps: None },
+    Preset { name: "AV1 MP4", format: "mp4", suffix: "-av1.mp4", vcodec: Some("av1"), qp: Some(32), prores_profile: None, acodec: Some("opus"), abitrate_kbps: None },
+    Preset { name: "ProRes HQ MOV", format: "mov", suffix: "-prores.mov", vcodec: Some("prores"), qp: None, prores_profile: Some(ProResProfile::Hq), acodec: Some("pcm_s16le"), abitrate_kbps: None },
+    Preset { name: "Opus Ogg", format: "ogg", suffix: "-audio.ogg", vcodec: None, qp: None, prores_profile: None, acodec: Some("opus"), abitrate_kbps: Some(128) },
+    Preset { name: "FLAC Lossless", format: "flac", suffix: "-audio.flac", vcodec: None, qp: None, prores_profile: None, acodec: Some("flac"), abitrate_kbps: None },
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct FilterState {
     pub enabled: bool,
@@ -161,6 +195,26 @@ impl Settings {
 
     pub fn spec(&self) -> &'static FormatSpec {
         find_format(self.format).expect("format name comes from the registry")
+    }
+
+    /// Apply a curated [`Preset`] cleanly, updating container, codecs, encoder params, and output path.
+    pub fn apply_preset(&mut self, src: &Source, p: &Preset) {
+        self.set_format(Some(src), p.format);
+        self.vbitrate_kbps = None;
+        self.qp = p.qp;
+        self.latency = None;
+        self.keyint = None;
+        self.prores_profile = p.prores_profile;
+        self.abitrate_kbps = p.abitrate_kbps;
+        if let Some(vc) = p.vcodec {
+            self.vcodec = vc.to_string();
+        }
+        if let Some(ac) = p.acodec {
+            self.acodec = ac.to_string();
+        }
+        let path = Path::new(&src.path);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+        self.output = path.with_file_name(format!("{stem}{}", p.suffix)).display().to_string();
     }
 
     pub fn job(&self, src: &Source) -> Job {
@@ -577,5 +631,23 @@ mod tests {
         let j = s.job(&av_src);
         assert_eq!(j.video.codec.as_deref(), Some("copy"));
         assert_eq!(j.audio.codec.as_deref(), Some("copy"));
+
+        // Curated presets fit and populate container/codecs/QP cleanly
+        let mut ps = s.clone();
+        let h264 = PRESETS.iter().find(|p| p.name == "H.264 MP4").unwrap();
+        assert!(h264.fits(&av_src));
+        ps.apply_preset(&av_src, h264);
+        let pj = ps.job(&av_src);
+        assert_eq!(pj.video.codec.as_deref(), Some("h264"));
+        assert_eq!(pj.video.qp, Some(23));
+        assert_eq!(pj.audio.codec.as_deref(), Some("aac"));
+        assert!(pj.output.ends_with("-h264.mp4"));
+
+        let flac = PRESETS.iter().find(|p| p.name == "FLAC Lossless").unwrap();
+        assert!(flac.fits(&av_src));
+        ps.apply_preset(&av_src, flac);
+        let fj = ps.job(&av_src);
+        assert_eq!(fj.format.as_deref(), Some("flac"));
+        assert_eq!(fj.audio.codec.as_deref(), Some("flac"));
     }
 }
