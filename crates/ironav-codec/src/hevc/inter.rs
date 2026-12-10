@@ -808,6 +808,20 @@ fn finish_impl(dst: &mut [u16], f: &Finish, p0: &[i16], p1: &[i16]) {
 /// output sample x is the sum of `c[k] * s[x + k]`, shifted right by `shift`.
 #[inline(always)]
 fn filter_h<const T: usize>(s: &[u16], ss: usize, c: &[i8; T], bw: usize, rows: usize, shift: i32, out: &mut [i16], xs: usize) {
+    if bw - xs <= 4 {
+        for y in 0..rows {
+            let row = &s[y * ss..y * ss + bw + T - 1];
+            let o = &mut out[y * bw..y * bw + bw];
+            for x in xs..bw {
+                let mut sum = 0i32;
+                for k in 0..T {
+                    sum += c[k] as i32 * row[x + k] as i32;
+                }
+                o[x] = (sum >> shift) as i16;
+            }
+        }
+        return;
+    }
     for y in 0..rows {
         let row = &s[y * ss..y * ss + bw + T - 1];
         let mut acc = [0i32; 64];
@@ -828,6 +842,19 @@ fn filter_h<const T: usize>(s: &[u16], ss: usize, c: &[i8; T], bw: usize, rows: 
 /// right by `shift`.
 #[inline(always)]
 fn filter_v<const T: usize, S: Copy + Into<i32>>(s: &[S], ss: usize, c: &[i8; T], bw: usize, bh: usize, shift: i32, out: &mut [i16], xs: usize) {
+    if bw - xs <= 4 {
+        for y in 0..bh {
+            let o = &mut out[y * bw..y * bw + bw];
+            for x in xs..bw {
+                let mut sum = 0i32;
+                for k in 0..T {
+                    sum += c[k] as i32 * s[(y + k) * ss + x].into();
+                }
+                o[x] = (sum >> shift) as i16;
+            }
+        }
+        return;
+    }
     for y in 0..bh {
         let mut acc = [0i32; 64];
         let acc = &mut acc[..bw - xs];
@@ -993,13 +1020,16 @@ mod x86 {
     }
 
     /// `out[y * bw + x]` is the sum over k of `c[k] * s[y * ss + x + k]`, shifted right by `shift`, for
-    /// `rows` rows and the first `bw & !7` columns. Samples must be below 2^15.
+    /// `rows` rows and the first `bw & !3` columns. Samples must be below 2^15.
     ///
     /// SAFETY: AVX2 must be available; `s` must hold `bw + T - 1` samples in each of `rows` rows `ss` apart
     /// and `out` `bw` samples per row (checked by the slicing below).
     #[target_feature(enable = "avx2")]
     pub unsafe fn filter_h<const T: usize>(s: &[u16], ss: usize, c: &[i8; T], bw: usize, rows: usize, shift: i32, out: &mut [i16]) -> usize {
-        let done = bw & !7;
+        let done = bw & !3;
+        if done == 0 {
+            return 0;
+        }
         let sh = _mm_cvtsi32_si128(shift);
         let cp: [__m256i; 4] = std::array::from_fn(|p| if p < T / 2 { _mm256_set1_epi32(pair(c, p)) } else { _mm256_setzero_si256() });
         for y in 0..rows {
@@ -1007,8 +1037,11 @@ mod x86 {
             let o = &mut out[y * bw..y * bw + bw];
             let mut x = 0;
             while x + 16 <= done {
-                let (mut lo, mut hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-                for p in 0..T / 2 {
+                let a0 = _mm256_loadu_si256(row.as_ptr().add(x) as *const __m256i);
+                let b0 = _mm256_loadu_si256(row.as_ptr().add(x + 1) as *const __m256i);
+                let mut lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(a0, b0), cp[0]);
+                let mut hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(a0, b0), cp[0]);
+                for p in 1..T / 2 {
                     // SAFETY: x + 16 <= bw, so these reads end at or before x + 2p + 1 + 16 <= bw + T - 1
                     let a = _mm256_loadu_si256(row.as_ptr().add(x + 2 * p) as *const __m256i);
                     let b = _mm256_loadu_si256(row.as_ptr().add(x + 2 * p + 1) as *const __m256i);
@@ -1019,9 +1052,13 @@ mod x86 {
                 _mm256_storeu_si256(o.as_mut_ptr().add(x) as *mut __m256i, r);
                 x += 16;
             }
-            if x < done {
-                let (mut lo, mut hi) = (_mm_setzero_si128(), _mm_setzero_si128());
-                for p in 0..T / 2 {
+            if x + 8 <= done {
+                let cq0 = _mm256_castsi256_si128(cp[0]);
+                let a0 = _mm_loadu_si128(row.as_ptr().add(x) as *const __m128i);
+                let b0 = _mm_loadu_si128(row.as_ptr().add(x + 1) as *const __m128i);
+                let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(a0, b0), cq0);
+                let mut hi = _mm_madd_epi16(_mm_unpackhi_epi16(a0, b0), cq0);
+                for p in 1..T / 2 {
                     let cq = _mm256_castsi256_si128(cp[p]);
                     // SAFETY: x + 8 <= bw, so these reads end at or before x + 2p + 1 + 8 <= bw + T - 1
                     let a = _mm_loadu_si128(row.as_ptr().add(x + 2 * p) as *const __m128i);
@@ -1031,32 +1068,245 @@ mod x86 {
                 }
                 let r = _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
                 _mm_storeu_si128(o.as_mut_ptr().add(x) as *mut __m128i, r);
+                x += 8;
+            }
+            if x < done {
+                let cq0 = _mm256_castsi256_si128(cp[0]);
+                let a0 = _mm_loadl_epi64(row.as_ptr().add(x) as *const __m128i);
+                let b0 = _mm_loadl_epi64(row.as_ptr().add(x + 1) as *const __m128i);
+                let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(a0, b0), cq0);
+                for p in 1..T / 2 {
+                    let cq = _mm256_castsi256_si128(cp[p]);
+                    // SAFETY: x + 4 == done <= bw, so these reads end at or before x + 2p + 1 + 4 <= bw + T - 1
+                    let a = _mm_loadl_epi64(row.as_ptr().add(x + 2 * p) as *const __m128i);
+                    let b = _mm_loadl_epi64(row.as_ptr().add(x + 2 * p + 1) as *const __m128i);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), cq));
+                }
+                let r = _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_setzero_si128());
+                _mm_storel_epi64(o.as_mut_ptr().add(x) as *mut __m128i, r);
             }
         }
         done
     }
 
     /// `out[y * bw + x]` is the sum over k of `c[k] * s[(y + k) * ss + x]`, shifted right by `shift`, for
-    /// `bh` rows and the first `bw & !7` columns. `s` is read as 16-bit samples below 2^15 (`u16` or `i16`).
+    /// `bh` rows and the first `bw & !3` columns. Single-stripe widths (`done` in `4, 8, 16`) use a
+    /// sliding register window (one load per row, with `r7` loaded after `r0` is dead to avoid YMM spills);
+    /// wider blocks iterate row-major so wide 4K strides stay sequential in L1 cache.
     ///
     /// SAFETY: AVX2 must be available; `s` must hold `bw` samples in each of the rows 0 to `bh + T - 2`,
     /// `ss` apart, and `out` `bw` samples per row (checked by the assertions below).
     #[target_feature(enable = "avx2")]
     pub unsafe fn filter_v<const T: usize, S: Copy>(s: &[S], ss: usize, c: &[i8; T], bw: usize, bh: usize, shift: i32, out: &mut [i16]) -> usize {
         assert_eq!(std::mem::size_of::<S>(), 2);
-        let done = bw & !7;
-        let sh = _mm_cvtsi32_si128(shift);
-        let cp: [__m256i; 4] = std::array::from_fn(|p| if p < T / 2 { _mm256_set1_epi32(pair(c, p)) } else { _mm256_setzero_si256() });
+        let done = bw & !3;
+        if done == 0 || bh == 0 {
+            return done;
+        }
         // every read below is inside this many samples of `s`, and every write inside `out`
-        assert!(bh == 0 || s.len() >= (bh + T - 2) * ss + bw);
+        assert!(s.len() >= (bh + T - 2) * ss + bw);
         assert!(out.len() >= bw * bh);
+        let sh = _mm_cvtsi32_si128(shift);
         let (sp, op) = (s.as_ptr() as *const i16, out.as_mut_ptr());
+        if done == 4 {
+            let mut rp = sp;
+            let mut dp = op;
+            let zero = _mm_setzero_si128();
+            let c0 = _mm_set1_epi32(pair(c, 0));
+            let c1 = _mm_set1_epi32(pair(c, 1));
+            if T == 8 {
+                let (c2, c3) = (_mm_set1_epi32(pair(c, 2)), _mm_set1_epi32(pair(c, 3)));
+                let mut r0 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r3 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r4 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r5 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r6 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1), c0);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), c1));
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r4, r5), c2));
+                    let r7 = _mm_loadl_epi64(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r6, r7), c3));
+                    _mm_storel_epi64(dp.cast(), _mm_packs_epi32(_mm_sra_epi32(lo, sh), zero));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                    r3 = r4;
+                    r4 = r5;
+                    r5 = r6;
+                    r6 = r7;
+                }
+            } else {
+                let mut r0 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm_loadl_epi64(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1), c0);
+                    let r3 = _mm_loadl_epi64(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), c1));
+                    _mm_storel_epi64(dp.cast(), _mm_packs_epi32(_mm_sra_epi32(lo, sh), zero));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                }
+            }
+            return 4;
+        }
+        if done == 8 {
+            let mut rp = sp;
+            let mut dp = op;
+            let c0 = _mm_set1_epi32(pair(c, 0));
+            let c1 = _mm_set1_epi32(pair(c, 1));
+            if T == 8 {
+                let (c2, c3) = (_mm_set1_epi32(pair(c, 2)), _mm_set1_epi32(pair(c, 3)));
+                let mut r0 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r3 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r4 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r5 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r6 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1), c0);
+                    let mut hi = _mm_madd_epi16(_mm_unpackhi_epi16(r0, r1), c0);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), c1));
+                    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(r2, r3), c1));
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r4, r5), c2));
+                    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(r4, r5), c2));
+                    let r7 = _mm_loadu_si128(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r6, r7), c3));
+                    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(r6, r7), c3));
+                    _mm_storeu_si128(dp.cast(), _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh)));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                    r3 = r4;
+                    r4 = r5;
+                    r5 = r6;
+                    r6 = r7;
+                }
+            } else {
+                let mut r0 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm_loadu_si128(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1), c0);
+                    let mut hi = _mm_madd_epi16(_mm_unpackhi_epi16(r0, r1), c0);
+                    let r3 = _mm_loadu_si128(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), c1));
+                    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(r2, r3), c1));
+                    _mm_storeu_si128(dp.cast(), _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh)));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                }
+            }
+            return 8;
+        }
+        if done == 16 {
+            let mut rp = sp;
+            let mut dp = op;
+            let c0 = _mm256_set1_epi32(pair(c, 0));
+            let c1 = _mm256_set1_epi32(pair(c, 1));
+            if T == 8 {
+                let (c2, c3) = (_mm256_set1_epi32(pair(c, 2)), _mm256_set1_epi32(pair(c, 3)));
+                let mut r0 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r3 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r4 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r5 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r6 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1), c0);
+                    let mut hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1), c0);
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r2, r3), c1));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r2, r3), c1));
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r4, r5), c2));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r4, r5), c2));
+                    let r7 = _mm256_loadu_si256(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r6, r7), c3));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r6, r7), c3));
+                    _mm256_storeu_si256(dp.cast(), _mm256_packs_epi32(_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh)));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                    r3 = r4;
+                    r4 = r5;
+                    r5 = r6;
+                    r6 = r7;
+                }
+            } else {
+                let mut r0 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r1 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                let mut r2 = _mm256_loadu_si256(rp.cast());
+                rp = rp.add(ss);
+                for _ in 0..bh {
+                    let mut lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1), c0);
+                    let mut hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1), c0);
+                    let r3 = _mm256_loadu_si256(rp.cast());
+                    rp = rp.add(ss);
+                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r2, r3), c1));
+                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r2, r3), c1));
+                    _mm256_storeu_si256(dp.cast(), _mm256_packs_epi32(_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh)));
+                    dp = dp.add(bw);
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                }
+            }
+            return 16;
+        }
+        let cp: [__m256i; 4] = std::array::from_fn(|p| if p < T / 2 { _mm256_set1_epi32(pair(c, p)) } else { _mm256_setzero_si256() });
         for y in 0..bh {
             let mut x = 0;
             while x + 16 <= done {
-                let (mut lo, mut hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-                for p in 0..T / 2 {
-                    // SAFETY: rows y + 2p and y + 2p + 1 are at most row bh + T - 2, and x + 16 <= bw
+                let a0 = _mm256_loadu_si256(sp.add(y * ss + x) as *const __m256i);
+                let b0 = _mm256_loadu_si256(sp.add((y + 1) * ss + x) as *const __m256i);
+                let mut lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(a0, b0), cp[0]);
+                let mut hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(a0, b0), cp[0]);
+                for p in 1..T / 2 {
                     let a = _mm256_loadu_si256(sp.add((y + 2 * p) * ss + x) as *const __m256i);
                     let b = _mm256_loadu_si256(sp.add((y + 2 * p + 1) * ss + x) as *const __m256i);
                     lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), cp[p]));
@@ -1066,11 +1316,14 @@ mod x86 {
                 _mm256_storeu_si256(op.add(y * bw + x) as *mut __m256i, r);
                 x += 16;
             }
-            if x < done {
-                let (mut lo, mut hi) = (_mm_setzero_si128(), _mm_setzero_si128());
-                for p in 0..T / 2 {
+            if x + 8 <= done {
+                let cq0 = _mm256_castsi256_si128(cp[0]);
+                let a0 = _mm_loadu_si128(sp.add(y * ss + x) as *const __m128i);
+                let b0 = _mm_loadu_si128(sp.add((y + 1) * ss + x) as *const __m128i);
+                let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(a0, b0), cq0);
+                let mut hi = _mm_madd_epi16(_mm_unpackhi_epi16(a0, b0), cq0);
+                for p in 1..T / 2 {
                     let cq = _mm256_castsi256_si128(cp[p]);
-                    // SAFETY: as above, with x + 8 <= bw
                     let a = _mm_loadu_si128(sp.add((y + 2 * p) * ss + x) as *const __m128i);
                     let b = _mm_loadu_si128(sp.add((y + 2 * p + 1) * ss + x) as *const __m128i);
                     lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), cq));
@@ -1078,6 +1331,21 @@ mod x86 {
                 }
                 let r = _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
                 _mm_storeu_si128(op.add(y * bw + x) as *mut __m128i, r);
+                x += 8;
+            }
+            if x < done {
+                let cq0 = _mm256_castsi256_si128(cp[0]);
+                let a0 = _mm_loadl_epi64(sp.add(y * ss + x) as *const __m128i);
+                let b0 = _mm_loadl_epi64(sp.add((y + 1) * ss + x) as *const __m128i);
+                let mut lo = _mm_madd_epi16(_mm_unpacklo_epi16(a0, b0), cq0);
+                for p in 1..T / 2 {
+                    let cq = _mm256_castsi256_si128(cp[p]);
+                    let a = _mm_loadl_epi64(sp.add((y + 2 * p) * ss + x) as *const __m128i);
+                    let b = _mm_loadl_epi64(sp.add((y + 2 * p + 1) * ss + x) as *const __m128i);
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), cq));
+                }
+                let r = _mm_packs_epi32(_mm_sra_epi32(lo, sh), _mm_setzero_si128());
+                _mm_storel_epi64(op.add(y * bw + x) as *mut __m128i, r);
             }
         }
         done
