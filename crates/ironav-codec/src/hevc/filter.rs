@@ -192,7 +192,7 @@ impl RowFilter {
             Self::sao_row(&mut self.snap, pic, sps, pps, geo, &mut self.out.tails(), last);
         }
         let prev = self.out.rows();
-        self.out.advance(sps.height, &pic.frame.mv, &pic.pred_mode, pic.w4);
+        self.out.advance(sps.height, &pic.frame.mv, pic.mv_row_mask, &pic.pred_mode, pic.w4);
         self.pack_rows(prev, self.out.rows());
     }
 
@@ -223,8 +223,8 @@ impl RowFilter {
             }
         }
         if pic.slices.iter().any(|s| !s.deblocking_disabled) {
-            let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, w4, .. } = pic;
-            let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, slices, ctb_slice_idx, ctb_slice_addr, w4: *w4, width: frame.width, cwidth: frame.cwidth };
+            let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, w4, mv_row_mask, .. } = pic;
+            let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, mv_row_mask: *mv_row_mask, slices, ctb_slice_idx, ctb_slice_addr, w4: *w4, width: frame.width, cwidth: frame.cwidth };
             let [ty, tcb, tcr] = &mut tails;
             let planes = &mut [&mut **ty, &mut **tcb, &mut **tcr];
             db.pass::<true>(y0 / 4..y1 / 4, planes, d, d >> sy);
@@ -237,7 +237,7 @@ impl RowFilter {
         // few that the next row's top edge may change
         let done = if sps.sao { y0 } else { y1 - 4 };
         let prev = self.out.rows();
-        self.out.advance(done, &pic.frame.mv, &pic.pred_mode, pic.w4);
+        self.out.advance(done, &pic.frame.mv, pic.mv_row_mask, &pic.pred_mode, pic.w4);
         self.pack_rows(prev, self.out.rows());
     }
 
@@ -443,6 +443,7 @@ struct Deblock<'a> {
     nofilter: &'a [u8],
     qp: &'a [i8],
     mv: &'a [MvField],
+    mv_row_mask: usize,
     slices: &'a [SliceInfo],
     ctb_slice_idx: &'a [u16],
     ctb_slice_addr: &'a [i32],
@@ -499,7 +500,15 @@ impl Deblock<'_> {
                 let bs = if self.pred_mode[ip] == PRED_INTRA || self.pred_mode[iq] == PRED_INTRA {
                     2
                 } else if (flags & tu_flag != 0 && (self.nz[ip] != 0 || self.nz[iq] != 0))
-                    || (self.pred_mode[ip] == PRED_INTER && self.pred_mode[iq] == PRED_INTER && motion_differs(&self.mv[ip], &self.mv[iq]))
+                    || (self.pred_mode[ip] == PRED_INTER && self.pred_mode[iq] == PRED_INTER && {
+                        let (ip_mv, iq_mv) = if VERTICAL {
+                            let row = (y4 & self.mv_row_mask) * w4;
+                            (row + x4 - 1, row + x4)
+                        } else {
+                            (((y4 - 1) & self.mv_row_mask) * w4 + x4, (y4 & self.mv_row_mask) * w4 + x4)
+                        };
+                        motion_differs(&self.mv[ip_mv], &self.mv[iq_mv])
+                    })
                     || self.pred_mode[ip] != self.pred_mode[iq]
                 {
                     1
@@ -533,10 +542,10 @@ impl Deblock<'_> {
 pub(super) fn deblock(pic: &mut CurPic, sps: &Sps, pps: &Pps, geo: &Geometry) {
     let h4 = pic.h4;
     let w4 = pic.w4;
-    let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, .. } = pic;
+    let CurPic { frame, edges, pred_mode, nz, nofilter, qp, slices, ctb_slice_idx, ctb_slice_addr, mv_row_mask, .. } = pic;
     let [pl_y, pl_cb, pl_cr] = &mut frame.planes;
     let (width, cwidth) = (frame.width, frame.cwidth);
-    let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, slices, ctb_slice_idx, ctb_slice_addr, w4, width, cwidth };
+    let db = Deblock { sps, pps, geo, edges, pred_mode, nz, nofilter, qp, mv: &frame.mv, mv_row_mask: *mv_row_mask, slices, ctb_slice_idx, ctb_slice_addr, w4, width, cwidth };
     let planes = &mut [&mut pl_y[..], &mut pl_cb[..], &mut pl_cr[..]];
     db.pass::<true>(0..h4, planes, 0, 0);
     db.pass::<false>(0..h4, planes, 0, 0);

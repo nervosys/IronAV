@@ -80,6 +80,9 @@ pub struct CurPic {
     pub frame: Frame,
     pub w4: usize,
     pub h4: usize,
+    /// Bitmask applied to 4x4 row indices into `frame.mv` (`usize::MAX` for whole-picture storage,
+    /// or `2 * ctb_rows - 1` when `RowFilter` follows decoding row by row).
+    pub mv_row_mask: usize,
     pub pred_mode: Vec<u8>,
     pub skip: Vec<u8>,
     pub ct_depth: Vec<u8>,
@@ -121,6 +124,8 @@ impl CurPic {
         };
         let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
         let n4 = w4 * h4;
+        let mv_rows = if need_planes { h4 } else { 2usize << (sps.log2_ctb - 2) };
+        let mv_row_mask = if need_planes { usize::MAX } else { mv_rows - 1 };
         let nctb = sps.ctb_w * sps.ctb_h;
         let mid = |bd: u32| 1u16 << (bd - 1);
         let fits = |pic: &Self| {
@@ -135,6 +140,10 @@ impl CurPic {
             if need_planes && f.planes[0].len() != w * h {
                 f.planes = [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]];
             }
+            if f.mv.len() != mv_rows * w4 {
+                f.mv.resize(mv_rows * w4, MvField::default());
+            }
+            pic.mv_row_mask = mv_row_mask;
             f.poc = poc;
             f.pts = pts;
             f.crop = sps.crop;
@@ -171,7 +180,7 @@ impl CurPic {
                 cwidth: cw,
                 cheight: ch,
                 poc,
-                mv: vec![MvField::default(); n4],
+                mv: vec![MvField::default(); mv_rows * w4],
                 w4,
                 pts,
                 crop: sps.crop,
@@ -180,6 +189,7 @@ impl CurPic {
             },
             w4,
             h4,
+            mv_row_mask,
             pred_mode: vec![PRED_NONE; n4],
             skip: vec![0; n4],
             ct_depth: vec![0; n4],
@@ -414,6 +424,29 @@ mod tests {
         recycled.ctb_slice_addr[0] = 0;
         recycled.grey_missing(&sps);
         assert_eq!(recycled.frame.planes, fresh.frame.planes);
+    }
+
+    #[test]
+    fn ring_mv_resizes_across_ctb_and_filter_mode_changes() {
+        let mut sps = parse_sps(&syntax::sps(192, 192, [0; 4], 93, 0)).unwrap();
+        let follow = CurPic::reusing_with_planes(&sps, 0, 0, None, false);
+        let ring = 2usize << (sps.log2_ctb - 2);
+        assert_eq!(follow.mv_row_mask, ring - 1);
+        assert_eq!(follow.frame.mv.len(), ring * follow.w4);
+        assert!(follow.frame.planes[0].is_empty());
+
+        // Switching to a smaller CTB size shrinks the ring and updates the mask.
+        sps.log2_ctb -= 1;
+        let small = CurPic::reusing_with_planes(&sps, 1, 1, Some(follow), false);
+        let small_ring = 2usize << (sps.log2_ctb - 2);
+        assert_eq!(small.mv_row_mask, small_ring - 1);
+        assert_eq!(small.frame.mv.len(), small_ring * small.w4);
+
+        // Switching to whole-picture filtering expands `frame.mv` back to the full grid.
+        let whole = CurPic::reusing_with_planes(&sps, 2, 2, Some(small), true);
+        assert_eq!(whole.mv_row_mask, usize::MAX);
+        assert_eq!(whole.frame.mv.len(), whole.w4 * whole.h4);
+        assert_eq!(whole.frame.planes[0].len(), sps.width * sps.height);
     }
 
     #[test]

@@ -52,8 +52,9 @@ impl<'a> Dec<'a> {
         }
     }
 
+    #[inline(always)]
     fn mv_at(&self, x: usize, y: usize) -> MvField {
-        self.pic.frame.mv[(y >> 2) * self.pic.w4 + (x >> 2)]
+        self.pic.frame.mv[((y >> 2) & self.pic.mv_row_mask) * self.pic.w4 + (x >> 2)]
     }
 
     /// Availability of the prediction block covering (`xn`, `yn`) for the one at (`xp`, `yp`) (6.4.2).
@@ -200,11 +201,11 @@ impl<'a> Dec<'a> {
             return Err(bad("prediction unit without a usable reference"));
         }
         // store the motion and mark the prediction block edges for the deblocking filter
-        let w4 = self.pic.w4;
+        let (w4, mask) = (self.pic.w4, self.pic.mv_row_mask);
+        let (x4, nw) = (x >> 2, w >> 2);
+        let mv_buf = &mut self.pic.frame.mv;
         for yy in (y >> 2)..((y + h) >> 2) {
-            for xx in (x >> 2)..((x + w) >> 2) {
-                self.pic.frame.mv[yy * w4 + xx] = m;
-            }
+            mv_buf[(yy & mask) * w4 + x4..][..nw].fill(m);
         }
         self.mark_edges(x, y, w, h, EDGE_PU_V | EDGE_PU_H);
         self.motion_compensate(x, y, w, h, &m)?;
@@ -240,13 +241,29 @@ impl<'a> Dec<'a> {
         let eq = |a: &Option<MvField>, b: &MvField| a.as_ref().is_some_and(|a| same_motion(a, b));
         // spatial candidates; the availability used for pruning ignores earlier pruning
         let a1 = if matches!(part_mode, PartMode::PNx2N | PartMode::PnLx2N | PartMode::PnRx2N) && part_idx == 1 { None } else { get(self, xi - 1, yi + hi - 1) };
-        if let Some(c) = a1.filter(|_| merge_idx == 0) {
-            return Self::strip(c);
+        if let Some(c) = a1 {
+            if merge_idx == 0 {
+                return Self::strip(c);
+            }
+            list[0] = c;
+            count = 1;
         }
         let b1 = if matches!(part_mode, PartMode::P2NxN | PartMode::P2NxnU | PartMode::P2NxnD) && part_idx == 1 { None } else { get(self, xi + wi - 1, yi - 1) };
-        let b0 = get(self, xi + wi, yi - 1);
-        let a0 = get(self, xi - 1, yi + hi);
-        for c in [a1, b1.filter(|c| !eq(&a1, c)), b0.filter(|c| !eq(&b1, c)), a0.filter(|c| !eq(&a1, c))].into_iter().flatten() {
+        if let Some(c) = b1.filter(|c| !eq(&a1, c)) {
+            if count == merge_idx {
+                return Self::strip(c);
+            }
+            list[count] = c;
+            count += 1;
+        }
+        if let Some(c) = get(self, xi + wi, yi - 1).filter(|c| !eq(&b1, c)) {
+            if count == merge_idx {
+                return Self::strip(c);
+            }
+            list[count] = c;
+            count += 1;
+        }
+        if let Some(c) = get(self, xi - 1, yi + hi).filter(|c| !eq(&a1, c)) {
             if count == merge_idx {
                 return Self::strip(c);
             }
@@ -452,57 +469,108 @@ impl<'a> Dec<'a> {
         let bi = m.uses(0) && m.uses(1);
         let l0 = usize::from(!m.uses(0));
         let wt = if weighted { self.hdr.pwt.as_ref() } else { None };
-        for c in 0..ncomp {
-            let (sx, sy) = if c == 0 { (0, 0) } else { sps.chroma_shift() };
-            let (bx, by, bw, bh) = (x >> sx, y >> sy, w >> sx, h >> sy);
-            let bd = if c == 0 { self.bd_y } else { self.bd_c };
-            let cw = if c == 0 { self.pic.frame.width } else { self.pic.frame.cwidth };
-            let denom = wt.map_or(0, |t| if c == 0 { t.luma_log2_denom } else { t.chroma_log2_denom });
+        let r0 = refs[l0].expect("active list reference checked above");
+        // Luma (c = 0)
+        {
+            let bd = self.bd_y;
+            let cw = self.pic.frame.width;
+            let denom = wt.map_or(0, |t| t.luma_log2_denom);
             let unweighted = wt.is_none_or(|t| {
                 (0..2).all(|l| {
-                    !m.uses(l) || t.l[l].get(m.ref_idx[l] as usize).is_some_and(|p| p.weight[c] == 1 << denom && p.offset[c] == 0)
+                    !m.uses(l) || t.l[l].get(m.ref_idx[l] as usize).is_some_and(|p| p.weight[0] == 1 << denom && p.offset[0] == 0)
                 })
             });
+            let mut done = false;
             if unweighted {
-                let block = |l: usize| {
-                    integer_reference(refs[l]?, c, (bx, by), (bw, bh), (sx, sy), bd, sps.chroma_format_idc, m.mv[l])
-                };
-                if let Some((a, sa)) = block(l0) {
-                    let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
-                    let dst = &mut plane[(by - row0) * stride + bx..];
+                if let Some((a, sa)) = integer_reference(r0, 0, (x, y), (w, h), (0, 0), bd, sps.chroma_format_idc, m.mv[l0]) {
                     if !bi {
-                        copy_block(dst, stride, a, sa, bw, bh);
-                        continue;
-                    }
-                    if let Some((b, sb)) = block(1) {
-                        avg_block(dst, stride, a, sa, b, sb, (bw, bh));
-                        continue;
+                        let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
+                        copy_block(&mut plane[(y - row0) * stride + x..], stride, a, sa, w, h);
+                        done = true;
+                    } else if let Some((b, sb)) = integer_reference(refs[1].expect("bi-pred list 1"), 0, (x, y), (w, h), (0, 0), bd, sps.chroma_format_idc, m.mv[1]) {
+                        let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
+                        avg_block(&mut plane[(y - row0) * stride + x..], stride, a, sa, b, sb, (w, h));
+                        done = true;
                     }
                 }
             }
-            let McScratch { pred, pad, tmp } = &mut self.mc;
+            if !done {
+                let McScratch { pred, pad, tmp } = &mut self.mc;
+                for (l, reference) in refs.into_iter().enumerate() {
+                    let Some(f) = reference else { continue };
+                    let out = &mut pred[l][..w * h];
+                    let rows = required_reference_rows(y, h, f.height, m.mv[l][1], 0, 4);
+                    let plane = f.plane(0, rows);
+                    luma_mc_with(plane, f.width, f.height, x as i32, y as i32, m.mv[l], w, h, bd, out, pad, tmp);
+                }
+                let log2wd = denom as i32 + 14 - bd as i32;
+                let params = |l: usize| -> (i32, i32) {
+                    let wp = wt.unwrap().l[l].get(m.ref_idx[l] as usize).copied().unwrap_or_default();
+                    (wp.weight[0], wp.offset[0] << (bd - 8))
+                };
+                let fin = Finish { bw: w, bh: h, stride: cw, maxv: (1i32 << bd) - 1, bd, bi, wt: wt.is_some(), log2wd, p: [params_or_zero(wt.is_some(), &params, l0), params_or_zero(wt.is_some() && bi, &params, 1)], l0 };
+                let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
+                finish(&mut plane[(y - row0) * stride + x..], &fin, &pred[0][..w * h], &pred[1][..w * h]);
+            }
+        }
+        // Chroma (c = 1, 2): share reference waits and integer coordinate checks between Cb and Cr.
+        if ncomp > 1 {
+            let (sx, sy) = sps.chroma_shift();
+            let (bx, by, bw, bh) = (x >> sx, y >> sy, w >> sx, h >> sy);
+            let bd = self.bd_c;
+            let cw = self.pic.frame.cwidth;
+            let denom = wt.map_or(0, |t| t.chroma_log2_denom);
+            let both_unweighted = wt.is_none_or(|t| {
+                (1..3).all(|c| {
+                    (0..2).all(|l| {
+                        !m.uses(l) || t.l[l].get(m.ref_idx[l] as usize).is_some_and(|p| p.weight[c] == 1 << denom && p.offset[c] == 0)
+                    })
+                })
+            });
+            if both_unweighted {
+                if let Some((off0, sa, wait0)) = integer_chroma_coords(r0, (bx, by), (bw, bh), (sx, sy), bd, sps.chroma_format_idc, m.mv[l0]) {
+                    if !bi {
+                        let (cb_src, cr_src) = r0.chroma_planes(wait0);
+                        let (p1, s1, r1) = plane_mut_target(&mut self.follow, self.pic, 1);
+                        copy_block(&mut p1[(by - r1) * s1 + bx..], s1, &cb_src[off0..], sa, bw, bh);
+                        let (p2, s2, r2) = plane_mut_target(&mut self.follow, self.pic, 2);
+                        copy_block(&mut p2[(by - r2) * s2 + bx..], s2, &cr_src[off0..], sa, bw, bh);
+                        return Ok(());
+                    } else if let Some((off1, sb, wait1)) = integer_chroma_coords(refs[1].expect("bi-pred list 1"), (bx, by), (bw, bh), (sx, sy), bd, sps.chroma_format_idc, m.mv[1]) {
+                        let (cb0, cr0) = r0.chroma_planes(wait0);
+                        let (cb1, cr1) = refs[1].expect("bi-pred list 1").chroma_planes(wait1);
+                        let (p1, s1, r1) = plane_mut_target(&mut self.follow, self.pic, 1);
+                        avg_block(&mut p1[(by - r1) * s1 + bx..], s1, &cb0[off0..], sa, &cb1[off1..], sb, (bw, bh));
+                        let (p2, s2, r2) = plane_mut_target(&mut self.follow, self.pic, 2);
+                        avg_block(&mut p2[(by - r2) * s2 + bx..], s2, &cr0[off0..], sa, &cr1[off1..], sb, (bw, bh));
+                        return Ok(());
+                    }
+                }
+            }
+            let mut ref_chroma: [Option<(&[u16], &[u16], usize, usize)>; 2] = [None; 2];
             for (l, reference) in refs.into_iter().enumerate() {
                 let Some(f) = reference else { continue };
-                let (pw, ph) = if c == 0 { (f.width, f.height) } else { (f.cwidth, f.cheight) };
-                let out = &mut pred[l][..bw * bh];
-                let below = if c == 0 { 4 } else { 2 };
-                let rows = required_reference_rows(by, bh, ph, m.mv[l][1], sy, below);
-                let plane = f.plane(c, rows << sy);
-                if c == 0 {
-                    luma_mc_with(plane, pw, ph, bx as i32, by as i32, m.mv[l], bw, bh, bd, out, pad, tmp);
-                } else {
-                    chroma_mc_with(plane, pw, ph, bx as i32, by as i32, m.mv[l], (sx, sy), bw, bh, bd, out, pad, tmp);
-                }
+                let rows = required_reference_rows(by, bh, f.cheight, m.mv[l][1], sy, 2);
+                let (cb, cr) = f.chroma_planes(rows << sy);
+                ref_chroma[l] = Some((cb, cr, f.cwidth, f.cheight));
             }
             let log2wd = denom as i32 + 14 - bd as i32;
-            let params = |l: usize| -> (i32, i32) {
-                let wp = wt.unwrap().l[l].get(m.ref_idx[l] as usize).copied().unwrap_or_default();
-                (wp.weight[c], wp.offset[c] << (bd - 8))
-            };
-            let fin = Finish { bw, bh, stride: cw, maxv: (1i32 << bd) - 1, bd, bi, wt: wt.is_some(), log2wd, p: [params_or_zero(wt.is_some(), &params, l0), params_or_zero(wt.is_some() && bi, &params, 1)], l0 };
-            let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
-            let dst = &mut plane[(by - row0) * stride + bx..];
-            finish(dst, &fin, &pred[0][..bw * bh], &pred[1][..bw * bh]);
+            for c in 1..3 {
+                let McScratch { pred, pad, tmp } = &mut self.mc;
+                for (l, rc) in ref_chroma.into_iter().enumerate() {
+                    let Some((cb, cr, pw, ph)) = rc else { continue };
+                    let plane = if c == 1 { cb } else { cr };
+                    let out = &mut pred[l][..bw * bh];
+                    chroma_mc_with(plane, pw, ph, bx as i32, by as i32, m.mv[l], (sx, sy), bw, bh, bd, out, pad, tmp);
+                }
+                let params = |l: usize| -> (i32, i32) {
+                    let wp = wt.unwrap().l[l].get(m.ref_idx[l] as usize).copied().unwrap_or_default();
+                    (wp.weight[c], wp.offset[c] << (bd - 8))
+                };
+                let fin = Finish { bw, bh, stride: cw, maxv: (1i32 << bd) - 1, bd, bi, wt: wt.is_some(), log2wd, p: [params_or_zero(wt.is_some(), &params, l0), params_or_zero(wt.is_some() && bi, &params, 1)], l0 };
+                let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+                finish(&mut plane[(by - row0) * stride + bx..], &fin, &pred[0][..bw * bh], &pred[1][..bw * bh]);
+            }
         }
         Ok(())
     }
@@ -600,6 +668,7 @@ fn avg_block_scalar(dst: &mut [u16], dst_stride: usize, a: &[u16], a_stride: usi
 }
 
 /// An in-bounds integer prediction has no interpolation or intermediate rounding.
+#[inline(always)]
 fn integer_reference(r: &SharedFrame, c: usize, (x, y): (usize, usize), (w, h): (usize, usize), (sx, sy): (usize, usize), bd: u32, chroma_format: u32, mv: [i16; 2]) -> Option<(&[u16], usize)> {
     let (stride, height) = if c == 0 {
         (r.width, r.height)
@@ -618,6 +687,20 @@ fn integer_reference(r: &SharedFrame, c: usize, (x, y): (usize, usize), (w, h): 
         return None;
     }
     Some((&r.plane(c, (y + h) << sy)[y * stride + x..], stride))
+}
+
+/// Offset, stride and required luma rows for an in-bounds integer chroma prediction shared by Cb and Cr.
+#[inline(always)]
+fn integer_chroma_coords(r: &SharedFrame, (x, y): (usize, usize), (w, h): (usize, usize), (sx, sy): (usize, usize), bd: u32, chroma_format: u32, mv: [i16; 2]) -> Option<(usize, usize, usize)> {
+    if r.chroma_format != chroma_format || r.bit_depth != bd || mv[0] & ((1 << (2 + sx)) - 1) != 0 || mv[1] & ((1 << (2 + sy)) - 1) != 0 {
+        return None;
+    }
+    let x = x.checked_add_signed((mv[0] >> (2 + sx)) as isize)?;
+    let y = y.checked_add_signed((mv[1] >> (2 + sy)) as isize)?;
+    if x + w > r.cwidth || y + h > r.cheight {
+        return None;
+    }
+    Some((y * r.cwidth + x, r.cwidth, (y + h) << sy))
 }
 
 fn params_or_zero(on: bool, params: &impl Fn(usize) -> (i32, i32), l: usize) -> (i32, i32) {

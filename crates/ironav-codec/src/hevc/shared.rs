@@ -216,6 +216,15 @@ impl SharedFrame {
         unsafe { self.planes[c].prefix(self.plane_rows(c, d) * stride) }
     }
 
+    /// The final rows of both chroma planes, waiting once for `rows` luma rows.
+    #[inline]
+    pub fn chroma_planes(&self, rows: usize) -> (&[u16], &[u16]) {
+        let d = self.wait(rows);
+        let len = self.plane_rows(1, d) * self.cwidth;
+        // SAFETY: as in `plane`, rows below `done` are final and never written again.
+        unsafe { (self.planes[1].prefix(len), self.planes[2].prefix(len)) }
+    }
+
     /// The whole plane, once the picture is final.
     pub fn full_plane(&self, c: usize) -> &[u16] {
         self.plane(c, self.height)
@@ -318,9 +327,9 @@ impl Publisher {
     }
 
     /// Makes the first `rows` luma rows final, publishing the 16x16 collocated motion grid from
-    /// `mv` and `pred_mode` (both on the picture's 4x4 grid of width `w4`). The samples must have
-    /// been written into `tails` already.
-    pub fn advance(&mut self, rows: usize, mv: &[MvField], pred_mode: &[u8], w4: usize) {
+    /// `mv` (4x4 rows masked by `mv_row_mask`) and `pred_mode` (both of width `w4`). The samples
+    /// must have been written into `tails` already.
+    pub fn advance(&mut self, rows: usize, mv: &[MvField], mv_row_mask: usize, pred_mode: &[u8], w4: usize) {
         let p = &*self.pic;
         let rows = rows.min(p.height);
         if rows <= self.n {
@@ -332,11 +341,13 @@ impl Publisher {
             // no reader has a reference.
             let dst = unsafe { p.mv.tail(from_row * p.w16) };
             for (dy, y16) in (from_row..to_row).enumerate() {
-                let row4 = (y16 * 4) * w4;
+                let y4 = y16 * 4;
+                let row4 = y4 * w4;
+                let mv_row4 = (y4 & mv_row_mask) * w4;
                 let out = &mut dst[dy * p.w16..(dy + 1) * p.w16];
                 for (x16, slot) in out.iter_mut().enumerate() {
-                    let idx = row4 + x16 * 4;
-                    *slot = if pred_mode[idx] == PRED_INTER { mv[idx] } else { MvField::default() };
+                    let x4 = x16 * 4;
+                    *slot = if pred_mode[row4 + x4] == PRED_INTER { mv[mv_row4 + x4] } else { MvField::default() };
                 }
             }
         }
@@ -393,11 +404,11 @@ mod tests {
         mv[8 * w4 + 8] = valid;
 
         // Advance incrementally (like row-following loop filters without SAO).
-        publ.advance(20, &mv, &pred_mode, w4);
+        publ.advance(20, &mv, usize::MAX, &pred_mode, w4);
         assert_eq!(frame.mv(0, 0), Some(MvField::default()));
         assert_eq!(frame.mv(16, 0), Some(valid));
         assert_eq!(frame.mv(0, 16), Some(MvField::default()));
-        publ.advance(40, &mv, &pred_mode, w4);
+        publ.advance(40, &mv, usize::MAX, &pred_mode, w4);
         assert_eq!(frame.mv(32, 32), Some(valid));
         assert_eq!(frame.mv(48, 0), None);
         assert_eq!(frame.mv(0, 48), None);

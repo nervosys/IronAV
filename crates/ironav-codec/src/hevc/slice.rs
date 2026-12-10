@@ -584,22 +584,22 @@ impl<'a> Dec<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     pub(super) fn mark_edges(&mut self, x0: usize, y0: usize, w: usize, h: usize, flags: u8) {
         let w4 = self.pic.w4;
-        for yy in (y0 >> 2)..((y0 + h) >> 2) {
-            if flags & EDGE_TU_V != 0 {
-                self.pic.edges[yy * w4 + (x0 >> 2)] |= EDGE_TU_V;
-            }
-            if flags & EDGE_PU_V != 0 {
-                self.pic.edges[yy * w4 + (x0 >> 2)] |= EDGE_PU_V;
+        let (x4, y4, nw, nh) = (x0 >> 2, y0 >> 2, w >> 2, h >> 2);
+        let edges = &mut self.pic.edges;
+        // HEVC deblocking only filters edges on the 8-sample grid inside the picture.
+        let v = flags & (EDGE_TU_V | EDGE_PU_V);
+        if v != 0 && x4 >= 2 && (x4 & 1) == 0 {
+            for yy in y4..y4 + nh {
+                edges[yy * w4 + x4] |= v;
             }
         }
-        for xx in (x0 >> 2)..((x0 + w) >> 2) {
-            if flags & EDGE_TU_H != 0 {
-                self.pic.edges[(y0 >> 2) * w4 + xx] |= EDGE_TU_H;
-            }
-            if flags & EDGE_PU_H != 0 {
-                self.pic.edges[(y0 >> 2) * w4 + xx] |= EDGE_PU_H;
+        let h_flag = flags & (EDGE_TU_H | EDGE_PU_H);
+        if h_flag != 0 && y4 >= 2 && (y4 & 1) == 0 {
+            for e in &mut edges[y4 * w4 + x4..y4 * w4 + x4 + nw] {
+                *e |= h_flag;
             }
         }
     }
