@@ -1058,12 +1058,30 @@ impl<'a> Dec<'a> {
         let pos_scan = self.scans.scan(2, scan_idx);
         let last_sb = self.scans.index(sb_log2, scan_idx, last_x >> 2, last_y >> 2);
         let last_pos = self.scans.index(2, scan_idx, last_x & 3, last_y & 3);
-        if last_sb == 0 && !skip && !self.cu_bypass {
-            // Only the top-left 4x4 sub-block is reachable; DC-only (last_pos == 0) writes and
-            // reads only `coef[0]`, so no zeroing is needed at all.
-            if last_pos != 0 {
-                for row in 0..4 {
-                    self.coef[row * n..row * n + 4].fill(0);
+        if !skip && !self.cu_bypass {
+            if last_sb == 0 {
+                // Only the top-left 4x4 sub-block is reachable; DC-only (last_pos == 0) writes and
+                // reads only `coef[0]`, so no zeroing is needed at all.
+                if last_pos != 0 {
+                    for row in 0..4 {
+                        self.coef[row * n..row * n + 4].fill(0);
+                    }
+                }
+            } else {
+                // Only sub-blocks `0..=last_sb` are reachable; `dequantise` and `transform::inverse`
+                // never read past `(max_x, max_y)`, which lies inside this bounding box.
+                let (mut mxs, mut mys) = (0usize, 0usize);
+                for &(xs, ys) in &sb_scan[..=last_sb] {
+                    mxs = mxs.max(xs as usize);
+                    mys = mys.max(ys as usize);
+                }
+                let (bw, bh) = ((mxs + 1) * 4, (mys + 1) * 4);
+                if bw == n {
+                    self.coef[..bh * n].fill(0);
+                } else {
+                    for row in 0..bh {
+                        self.coef[row * n..row * n + bw].fill(0);
+                    }
                 }
             }
         } else {

@@ -106,9 +106,30 @@ pub fn inverse(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y
     }
     match log2 {
         2 => inverse_block(c, shift, max_x, max_y, transform4::<false>),
-        3 => inverse_block(c, shift, max_x, max_y, transform8),
-        4 => inverse_fast::<256>(c, 4, shift, max_x, max_y),
-        _ => inverse_fast::<1024>(c, 5, shift, max_x, max_y),
+        3 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected just above.
+                return unsafe { x86::inverse8_avx2(c, shift, max_x, max_y) };
+            }
+            inverse_block(c, shift, max_x, max_y, transform8)
+        }
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected just above.
+                return unsafe { x86::inverse_fast_avx2::<16, 256>(c, shift, max_x, max_y) };
+            }
+            inverse_fast::<16, 256>(c, shift, max_x, max_y)
+        }
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected just above.
+                return unsafe { x86::inverse_fast_avx2::<32, 1024>(c, shift, max_x, max_y) };
+            }
+            inverse_fast::<32, 1024>(c, shift, max_x, max_y)
+        }
     }
 }
 
@@ -162,19 +183,26 @@ fn inverse_block<const N: usize>(
     }
 }
 
-/// One dimension of the inverse DCT of `n` points: `out` is the transform of `s`, whose entries from `k` on
+/// One dimension of the inverse DCT of `N` points: `out` is the transform of `s`, whose entries from `k` on
 /// are zero. It splits into even and odd parts, as the matrix is symmetric: the even part is the transform
 /// of half the size on the even inputs.
 #[inline(always)]
-fn idct_1d(s: &[i32; 32], k: usize, n: usize, out: &mut [i32; 32]) {
-    // the 2-point transform of s[0] and s[n / 2]
-    let (a, b) = (s[0], s[n / 2]);
+fn idct_1d<const N: usize>(s: &[i32; 32], k: usize, out: &mut [i32; 32]) {
+    // the 2-point transform of s[0] and s[N / 2]
+    let (a, b) = (s[0], if N / 2 < k { s[N / 2] } else { 0 });
     out[0] = 64 * (a + b);
     out[1] = 64 * (a - b);
     let mut len = 2;
-    while len < n {
+    while len < N {
         let l = len * 2;
-        let (stride, rowmul, h) = (n / l, 32 / l, len);
+        let (stride, rowmul, h) = (N / l, 32 / l, len);
+        if stride >= k {
+            for i in 0..h {
+                out[l - 1 - i] = out[i];
+            }
+            len = l;
+            continue;
+        }
         let mut o = [0i32; 16];
         // odd inputs of this level are s[(2m + 1) * stride]
         let mut j = stride;
@@ -188,37 +216,242 @@ fn idct_1d(s: &[i32; 32], k: usize, n: usize, out: &mut [i32; 32]) {
             }
             j += 2 * stride;
         }
-        let mut next = [0i32; 32];
         for i in 0..h {
-            next[i] = out[i] + o[i];
-            next[l - 1 - i] = out[i] - o[i];
+            let e = out[i];
+            out[i] = e + o[i];
+            out[l - 1 - i] = e - o[i];
         }
-        out[..l].copy_from_slice(&next[..l]);
         len = l;
     }
 }
 
-fn inverse_fast<const NN: usize>(c: &mut [i32], log2: u32, shift: u32, max_x: usize, max_y: usize) {
-    let n = 1usize << log2;
+fn inverse_fast<const N: usize, const NN: usize>(c: &mut [i32], shift: u32, max_x: usize, max_y: usize) {
+    use std::mem::MaybeUninit;
+
     let rnd = 1i32 << (shift - 1);
-    let mut tmp = [0i32; NN];
+    let mut tmp = [MaybeUninit::<i32>::uninit(); NN];
     let mut s = [0i32; 32];
     let mut o = [0i32; 32];
     for x in 0..=max_x {
         for j in 0..=max_y {
-            s[j] = c[j * n + x];
+            s[j] = c[j * N + x];
         }
-        idct_1d(&s, max_y + 1, n, &mut o);
-        for i in 0..n {
-            tmp[i * n + x] = ((o[i] + 64) >> 7).clamp(-32768, 32767);
+        idct_1d::<N>(&s, max_y + 1, &mut o);
+        for i in 0..N {
+            tmp[i * N + x].write(((o[i] + 64) >> 7).clamp(-32768, 32767));
         }
     }
-    s = [0; 32];
-    for y in 0..n {
-        s[..=max_x].copy_from_slice(&tmp[y * n..y * n + max_x + 1]);
-        idct_1d(&s, max_x + 1, n, &mut o);
-        for i in 0..n {
-            c[y * n + i] = (o[i] + rnd) >> shift;
+    for y in 0..N {
+        for x in 0..=max_x {
+            // SAFETY: every `(y, x)` for `y in 0..N, x in 0..=max_x` was initialized above.
+            s[x] = unsafe { tmp[y * N + x].assume_init() };
+        }
+        idct_1d::<N>(&s, max_x + 1, &mut o);
+        for i in 0..N {
+            c[y * N + i] = (o[i] + rnd) >> shift;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::TRANSFORM;
+    use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
+
+    #[inline(always)]
+    unsafe fn transpose8x8(r: &mut [__m256i; 8]) {
+        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+        let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+        let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+        let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+        let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+        let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+        let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+
+        let s0 = _mm256_unpacklo_epi64(t0, t2);
+        let s1 = _mm256_unpackhi_epi64(t0, t2);
+        let s2 = _mm256_unpacklo_epi64(t1, t3);
+        let s3 = _mm256_unpackhi_epi64(t1, t3);
+        let s4 = _mm256_unpacklo_epi64(t4, t6);
+        let s5 = _mm256_unpackhi_epi64(t4, t6);
+        let s6 = _mm256_unpacklo_epi64(t5, t7);
+        let s7 = _mm256_unpackhi_epi64(t5, t7);
+
+        r[0] = _mm256_permute2x128_si256::<0x20>(s0, s4);
+        r[1] = _mm256_permute2x128_si256::<0x20>(s1, s5);
+        r[2] = _mm256_permute2x128_si256::<0x20>(s2, s6);
+        r[3] = _mm256_permute2x128_si256::<0x20>(s3, s7);
+        r[4] = _mm256_permute2x128_si256::<0x31>(s0, s4);
+        r[5] = _mm256_permute2x128_si256::<0x31>(s1, s5);
+        r[6] = _mm256_permute2x128_si256::<0x31>(s2, s6);
+        r[7] = _mm256_permute2x128_si256::<0x31>(s3, s7);
+    }
+
+    /// 8-point inverse DCT across 8 lanes in parallel.
+    #[inline(always)]
+    unsafe fn idct8_8cols(r: [__m256i; 8]) -> [__m256i; 8] {
+        let [a, b, c, d, e, f, g, h] = r;
+        let e0_4 = _mm256_slli_epi32(_mm256_add_epi32(a, e), 6);
+        let e1_4 = _mm256_slli_epi32(_mm256_sub_epi32(a, e), 6);
+        let v83 = _mm256_set1_epi32(83);
+        let v36 = _mm256_set1_epi32(36);
+        let o0_4 = _mm256_add_epi32(_mm256_mullo_epi32(c, v83), _mm256_mullo_epi32(g, v36));
+        let o1_4 = _mm256_sub_epi32(_mm256_mullo_epi32(c, v36), _mm256_mullo_epi32(g, v83));
+        let e0 = _mm256_add_epi32(e0_4, o0_4);
+        let e1 = _mm256_add_epi32(e1_4, o1_4);
+        let e2 = _mm256_sub_epi32(e1_4, o1_4);
+        let e3 = _mm256_sub_epi32(e0_4, o0_4);
+
+        let odd = |i: usize| {
+            let t0 = _mm256_mullo_epi32(b, _mm256_set1_epi32(i32::from(TRANSFORM[4][i])));
+            let t1 = _mm256_mullo_epi32(d, _mm256_set1_epi32(i32::from(TRANSFORM[12][i])));
+            let t2 = _mm256_mullo_epi32(f, _mm256_set1_epi32(i32::from(TRANSFORM[20][i])));
+            let t3 = _mm256_mullo_epi32(h, _mm256_set1_epi32(i32::from(TRANSFORM[28][i])));
+            _mm256_add_epi32(_mm256_add_epi32(t0, t1), _mm256_add_epi32(t2, t3))
+        };
+        let (o0, o1, o2, o3) = (odd(0), odd(1), odd(2), odd(3));
+        [
+            _mm256_add_epi32(e0, o0),
+            _mm256_add_epi32(e1, o1),
+            _mm256_add_epi32(e2, o2),
+            _mm256_add_epi32(e3, o3),
+            _mm256_sub_epi32(e3, o3),
+            _mm256_sub_epi32(e2, o2),
+            _mm256_sub_epi32(e1, o1),
+            _mm256_sub_epi32(e0, o0),
+        ]
+    }
+
+    /// 8x8 inverse DCT in registers with AVX2. Never depends on samples outside `(0..=max_y, 0..=max_x)`.
+    ///
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn inverse8_avx2(c: &mut [i32], shift: u32, max_x: usize, max_y: usize) {
+        assert!(c.len() >= 64);
+        let ptr = c.as_mut_ptr();
+        let zero = _mm256_setzero_si256();
+        let mut r = [zero; 8];
+        for (y, slot) in r.iter_mut().enumerate().take(max_y + 1) {
+            *slot = _mm256_loadu_si256(ptr.add(y * 8).cast());
+        }
+        r = idct8_8cols(r);
+        let v64 = _mm256_set1_epi32(64);
+        let lo = _mm256_set1_epi32(-32768);
+        let hi = _mm256_set1_epi32(32767);
+        for v in &mut r {
+            let shifted = _mm256_srai_epi32::<7>(_mm256_add_epi32(*v, v64));
+            *v = _mm256_max_epi32(_mm256_min_epi32(shifted, hi), lo);
+        }
+        transpose8x8(&mut r);
+        for slot in r.iter_mut().skip(max_x + 1) {
+            *slot = zero;
+        }
+        r = idct8_8cols(r);
+        transpose8x8(&mut r);
+        let rnd = _mm256_set1_epi32(1i32 << (shift - 1));
+        let sh = _mm_cvtsi32_si128(shift as i32);
+        for (y, &v) in r.iter().enumerate() {
+            let out = _mm256_sra_epi32(_mm256_add_epi32(v, rnd), sh);
+            _mm256_storeu_si256(ptr.add(y * 8).cast(), out);
+        }
+    }
+
+    /// 1D `N`-point inverse DCT across 8 lanes in parallel (`N` is 16 or 32), reading only `s[0..k]`.
+    #[inline(always)]
+    unsafe fn idct_8cols<const N: usize>(s: &[__m256i; N], k: usize, out: &mut [__m256i; N]) {
+        let zero = _mm256_setzero_si256();
+        let a = s[0];
+        let b = if N / 2 < k { s[N / 2] } else { zero };
+        out[0] = _mm256_slli_epi32(_mm256_add_epi32(a, b), 6);
+        out[1] = _mm256_slli_epi32(_mm256_sub_epi32(a, b), 6);
+        let mut len = 2usize;
+        while len < N {
+            let l = len * 2;
+            let (stride, rowmul, h) = (N / l, 32 / l, len);
+            if stride >= k {
+                for i in 0..h {
+                    out[l - 1 - i] = out[i];
+                }
+                len = l;
+                continue;
+            }
+            let mut o = [zero; 16];
+            let mut j = stride;
+            while j < k {
+                let row = &TRANSFORM[(j / stride) * rowmul];
+                let v = s[j];
+                for i in 0..h {
+                    o[i] = _mm256_add_epi32(o[i], _mm256_mullo_epi32(v, _mm256_set1_epi32(i32::from(row[i]))));
+                }
+                j += 2 * stride;
+            }
+            for i in 0..h {
+                let e = out[i];
+                out[i] = _mm256_add_epi32(e, o[i]);
+                out[l - 1 - i] = _mm256_sub_epi32(e, o[i]);
+            }
+            len = l;
+        }
+    }
+
+    /// 16x16 or 32x32 inverse DCT using 8-wide AVX2 column and row passes with 8x8 tile transposes.
+    /// Never depends on samples outside `(0..=max_y, 0..=max_x)` and avoids zeroing the intermediate buffer.
+    ///
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn inverse_fast_avx2<const N: usize, const NN: usize>(c: &mut [i32], shift: u32, max_x: usize, max_y: usize) {
+        assert!(c.len() >= NN);
+        let ptr = c.as_mut_ptr();
+        let zero = _mm256_setzero_si256();
+        let v64 = _mm256_set1_epi32(64);
+        let lo = _mm256_set1_epi32(-32768);
+        let hi = _mm256_set1_epi32(32767);
+        let mut tmp = [MaybeUninit::<i32>::uninit(); NN];
+        let tmp_ptr = tmp.as_mut_ptr().cast::<i32>();
+        let chunks = (max_x + 1).div_ceil(8);
+
+        // Column pass: 8 columns at a time across active chunks `0..chunks`.
+        let mut s = [zero; N];
+        let mut o = [zero; N];
+        for cx in 0..chunks {
+            let bx = cx * 8;
+            for (j, slot) in s.iter_mut().enumerate().take(max_y + 1) {
+                *slot = _mm256_loadu_si256(ptr.add(j * N + bx).cast());
+            }
+            idct_8cols::<N>(&s, max_y + 1, &mut o);
+            for (i, &v) in o.iter().enumerate() {
+                let shifted = _mm256_srai_epi32::<7>(_mm256_add_epi32(v, v64));
+                let clamped = _mm256_max_epi32(_mm256_min_epi32(shifted, hi), lo);
+                _mm256_storeu_si256(tmp_ptr.add(i * N + bx).cast(), clamped);
+            }
+        }
+
+        // Row pass: 8 rows at a time via 8x8 tile transposes of the active `chunks` column blocks.
+        let rnd = _mm256_set1_epi32(1i32 << (shift - 1));
+        let sh = _mm_cvtsi32_si128(shift as i32);
+        for by in (0..N).step_by(8) {
+            for cx in 0..chunks {
+                let bx = cx * 8;
+                let mut tile = [zero; 8];
+                for (r, slot) in tile.iter_mut().enumerate() {
+                    *slot = _mm256_loadu_si256(tmp_ptr.add((by + r) * N + bx).cast());
+                }
+                transpose8x8(&mut tile);
+                s[bx..bx + 8].copy_from_slice(&tile);
+            }
+            idct_8cols::<N>(&s, max_x + 1, &mut o);
+            for ox in (0..N).step_by(8) {
+                let mut tile = [zero; 8];
+                for (i, slot) in tile.iter_mut().enumerate() {
+                    *slot = _mm256_sra_epi32(_mm256_add_epi32(o[ox + i], rnd), sh);
+                }
+                transpose8x8(&mut tile);
+                for (r, &v) in tile.iter().enumerate() {
+                    _mm256_storeu_si256(ptr.add((by + r) * N + ox).cast(), v);
+                }
+            }
         }
     }
 }
@@ -352,6 +585,26 @@ mod tests {
                     inverse(&mut a, log2, false, bd, max_x, max_y);
                     inverse_matrix(&mut b, log2, false, bd, max_x, max_y);
                     assert_eq!(a, b, "size {n}, {bd} bits, case {case}");
+                    // Also verify that stale values outside `(0..=max_y, 0..=max_x)` are ignored
+                    // by both the AVX2 and portable inverse transforms.
+                    let mut dirty = vec![0x12345i32; n * n];
+                    for y in 0..=max_y {
+                        for x in 0..=max_x {
+                            dirty[y * n + x] = if case == 0 && x == 0 && y == 0 { 123 } else { x as i32 * 37 - y as i32 * 53 };
+                        }
+                    }
+                    let mut ref_dirty = dirty.clone();
+                    let mut port_dirty = dirty.clone();
+                    inverse(&mut dirty, log2, false, bd, max_x, max_y);
+                    inverse_matrix(&mut ref_dirty, log2, false, bd, max_x, max_y);
+                    assert_eq!(dirty, ref_dirty, "dirty size {n}, {bd} bits, max ({max_x},{max_y})");
+                    if log2 == 4 {
+                        inverse_fast::<16, 256>(&mut port_dirty, 20 - bd, max_x, max_y);
+                        assert_eq!(port_dirty, ref_dirty, "portable dirty 16, {bd} bits");
+                    } else if log2 == 5 {
+                        inverse_fast::<32, 1024>(&mut port_dirty, 20 - bd, max_x, max_y);
+                        assert_eq!(port_dirty, ref_dirty, "portable dirty 32, {bd} bits");
+                    }
                 }
             }
         }
