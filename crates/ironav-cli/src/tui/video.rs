@@ -1,19 +1,22 @@
 //! Terminal video & audio rendering for the IronAV TUI.
 //!
-//! Renders decoded [`TimedFrame`]s directly inside any true-color terminal using three
-//! switchable renderers (all aspect-ratio accurate for ~1:2 terminal cells):
+//! Renders decoded [`TimedFrame`]s directly inside terminals using six switchable renderers:
 //! - [`VideoRenderer::HalfBlock`]: 1×2 vertical sub-pixels per cell via `▀` (`fg` top, `bg` bottom).
 //! - [`VideoRenderer::Quadrant`]: 2×2 sub-pixels per cell via Unicode quadrant blocks (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█`)
 //!   using exact minimum-squared-error bipartitioning of the 4 RGB quadrants.
+//! - [`VideoRenderer::Braille`]: 2×4 (8 sub-pixels per cell) via Unicode Braille (`U+2800..U+28FF`).
 //! - [`VideoRenderer::Ascii`]: true-color luminance ramp (` .:-=+*#%@`).
+//! - [`VideoRenderer::Sixel`]: pixel-exact Sixel graphics (Windows Terminal, WezTerm, xterm, foot, Konsole).
+//! - [`VideoRenderer::Kitty`]: pixel-exact Kitty Graphics Protocol (Kitty, Ghostty, WezTerm).
 
-use ironav_player::{rgb_frame_with, Player, SpectrumFrame, TimedFrame};
+use ironav_player::{base64, rgb_frame_with, Player, SpectrumFrame, TimedFrame};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::Value;
+use std::io::Write;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -21,7 +24,10 @@ pub enum VideoRenderer {
     #[default]
     HalfBlock,
     Quadrant,
+    Braille,
     Ascii,
+    Sixel,
+    Kitty,
 }
 
 impl VideoRenderer {
@@ -29,15 +35,48 @@ impl VideoRenderer {
         match self {
             Self::HalfBlock => "half-block",
             Self::Quadrant => "quadrant",
+            Self::Braille => "braille",
             Self::Ascii => "ascii",
+            Self::Sixel => "sixel",
+            Self::Kitty => "kitty",
         }
+    }
+
+    pub fn is_pixel_protocol(self) -> bool {
+        matches!(self, Self::Sixel | Self::Kitty)
+    }
+
+    /// Best-effort terminal capability detection for `--renderer auto`.
+    pub fn detect() -> Self {
+        let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+        if std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || term.contains("kitty")
+            || term.contains("ghostty")
+            || prog.contains("ghostty")
+            || prog.contains("wezterm")
+        {
+            return Self::Kitty;
+        }
+        if std::env::var_os("WT_SESSION").is_some()
+            || term.contains("sixel")
+            || term.contains("foot")
+            || term.contains("mlterm")
+        {
+            return Self::Sixel;
+        }
+        Self::Quadrant
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::detect()),
             "half" | "half-block" | "halfblock" => Some(Self::HalfBlock),
             "quad" | "quadrant" => Some(Self::Quadrant),
+            "braille" => Some(Self::Braille),
             "ascii" => Some(Self::Ascii),
+            "sixel" => Some(Self::Sixel),
+            "kitty" => Some(Self::Kitty),
             _ => None,
         }
     }
@@ -45,20 +84,33 @@ impl VideoRenderer {
     pub fn next(self) -> Self {
         match self {
             Self::HalfBlock => Self::Quadrant,
-            Self::Quadrant => Self::Ascii,
-            Self::Ascii => Self::HalfBlock,
+            Self::Quadrant => Self::Braille,
+            Self::Braille => Self::Ascii,
+            Self::Ascii => Self::Sixel,
+            Self::Sixel => Self::Kitty,
+            Self::Kitty => Self::HalfBlock,
         }
     }
 }
 
-/// Caches the last RGB-converted and scaled video frame so redraws of the same frame
-/// at the same canvas size perform zero scaling or YUV→RGB work.
+/// A deferred pixel-protocol graphic frame (Kitty or Sixel) emitted to stdout right after
+/// Ratatui flushes its cell diff.
+pub struct PendingGraphic {
+    pub renderer: VideoRenderer,
+    pub area: Rect,
+    pub frame: Arc<TimedFrame>,
+    pub frame_key: usize,
+}
+
+/// Caches the last RGB-converted and scaled video frame plus pixel-protocol overlay state.
 #[derive(Default)]
 pub struct VideoCache {
     key: Option<(usize, u32, u32)>,
     w: u32,
     h: u32,
     rgb: Vec<u8>,
+    last_graphic: Option<(usize, Rect, VideoRenderer)>,
+    kitty_active: bool,
 }
 
 impl VideoCache {
@@ -79,7 +131,203 @@ impl VideoCache {
     pub fn clear(&mut self) {
         self.key = None;
         self.rgb.clear();
+        self.last_graphic = None;
     }
+
+    /// Clear any active Kitty graphics placement from the terminal.
+    pub fn clear_terminal_graphics(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        if self.kitty_active {
+            out.write_all(KITTY_CLEAR)?;
+            out.flush()?;
+            self.kitty_active = false;
+        }
+        self.last_graphic = None;
+        Ok(())
+    }
+
+    /// Emit a deferred Sixel or Kitty image directly into `pending.area`, skipping redundant writes
+    /// if the exact same frame, area, and renderer are already on screen.
+    pub fn flush_graphic(&mut self, pending: Option<&PendingGraphic>, out: &mut impl Write) -> std::io::Result<()> {
+        let Some(p) = pending else {
+            return self.clear_terminal_graphics(out);
+        };
+        if p.area.width == 0 || p.area.height == 0 {
+            return Ok(());
+        }
+        let sig = (p.frame_key, p.area, p.renderer);
+        if self.last_graphic == Some(sig) {
+            return Ok(());
+        }
+        if self.kitty_active && p.renderer != VideoRenderer::Kitty {
+            out.write_all(KITTY_CLEAR)?;
+            self.kitty_active = false;
+        }
+        let (cell_w, cell_h) = terminal_cell_pixels();
+        let (cap_w, cap_h) = match p.renderer {
+            VideoRenderer::Sixel => (960u32, 540u32),
+            VideoRenderer::Kitty => (1280u32, 720u32),
+            _ => return Ok(()),
+        };
+        let max_w = (p.area.width as u32 * cell_w).min(cap_w).max(16);
+        let max_h = (p.area.height as u32 * cell_h).min(cap_h).max(16);
+        let (w, h, rgb) = self.get(&p.frame, max_w, max_h);
+        let cols = (w.div_ceil(cell_w) as u16).clamp(1, p.area.width);
+        let rows = (h.div_ceil(cell_h) as u16).clamp(1, p.area.height);
+        let x0 = p.area.x + p.area.width.saturating_sub(cols) / 2;
+        let y0 = p.area.y + p.area.height.saturating_sub(rows) / 2;
+
+        let payload = match p.renderer {
+            VideoRenderer::Sixel => encode_sixel_placement(rgb, w, h, x0, y0),
+            VideoRenderer::Kitty => encode_kitty_placement(rgb, w, h, x0, y0, cols, rows),
+            _ => return Ok(()),
+        };
+        if p.renderer == VideoRenderer::Kitty {
+            self.kitty_active = true;
+        }
+        out.write_all(&payload)?;
+        out.flush()?;
+        self.last_graphic = Some(sig);
+        Ok(())
+    }
+}
+
+pub const KITTY_CLEAR: &[u8] = b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\";
+
+fn terminal_cell_pixels() -> (u32, u32) {
+    if let Ok(ws) = ratatui::crossterm::terminal::window_size() {
+        if ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0 {
+            let cw = (ws.width as u32 / ws.columns as u32).clamp(4, 32);
+            let ch = (ws.height as u32 / ws.rows as u32).clamp(8, 64);
+            return (cw, ch);
+        }
+    }
+    (8, 16)
+}
+
+/// Encode an RGB24 frame into a cursor-positioned Kitty Graphics Protocol byte stream
+/// using 4096-byte base64 chunks and image id `1` (replaces in-place with zero flicker).
+pub fn encode_kitty_placement(rgb: &[u8], w: u32, h: u32, x0: u16, y0: u16, cols: u16, rows: u16) -> Vec<u8> {
+    let b64 = base64(rgb);
+    let bytes = b64.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 256);
+    // Save cursor, move to 1-based (row, col).
+    let _ = write!(out, "\x1b7\x1b[{};{}H", y0 + 1, x0 + 1);
+    const CHUNK: usize = 4096;
+    if bytes.is_empty() {
+        let _ = write!(out, "\x1b_Ga=T,f=24,s={w},v={h},c={cols},r={rows},i=1,q=2,C=1,m=0;\x1b\\");
+    } else {
+        for (idx, chunk) in bytes.chunks(CHUNK).enumerate() {
+            let more = usize::from((idx + 1) * CHUNK < bytes.len());
+            if idx == 0 {
+                let _ = write!(out, "\x1b_Ga=T,f=24,s={w},v={h},c={cols},r={rows},i=1,q=2,C=1,m={more};");
+            } else {
+                let _ = write!(out, "\x1b_Gm={more};");
+            }
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\x1b\\");
+        }
+    }
+    out.extend_from_slice(b"\x1b8");
+    out
+}
+
+/// Encode an RGB24 frame into a cursor-positioned 6×6×6 palette Sixel DCS stream
+/// with lightweight 2×2 Bayer dithering, single-pass O(W×H) band indexing, and RLE.
+pub fn encode_sixel_placement(rgb: &[u8], w: u32, h: u32, x0: u16, y0: u16) -> Vec<u8> {
+    const BAYER: [i16; 4] = [-16, 8, 16, -8];
+    let (wu, hu) = (w as usize, h as usize);
+    let mut out = Vec::with_capacity(wu * hu / 2 + 2048);
+    let _ = write!(out, "\x1b7\x1b[{};{}H\x1bP0;1q\"1;1;{w};{h}", y0 + 1, x0 + 1);
+
+    // Quantize all pixels once into a 6×6×6 cube (indices 0..216) and track used palette registers.
+    let mut indices = vec![0u8; wu * hu];
+    let mut used = [false; 216];
+    for y in 0..hu {
+        let by = (y & 1) << 1;
+        for x in 0..wu {
+            let i = (y * wu + x) * 3;
+            let d = BAYER[by | (x & 1)];
+            let qr = ((rgb[i] as i16 + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let qg = ((rgb[i + 1] as i16 + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let qb = ((rgb[i + 2] as i16 + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let c = (qr * 36 + qg * 6 + qb) as u8;
+            indices[y * wu + x] = c;
+            used[c as usize] = true;
+        }
+    }
+
+    // Emit palette declarations only for colors present in this frame.
+    for (c, &is_used) in used.iter().enumerate() {
+        if !is_used {
+            continue;
+        }
+        let r = (c / 36) * 20;
+        let g = ((c / 6) % 6) * 20;
+        let b = (c % 6) * 20;
+        let _ = write!(out, "#{c};2;{r};{g};{b}");
+    }
+
+    // Single-pass sparse accumulator per 6-row Sixel band.
+    let mut slot_of = [u16::MAX; 216];
+    let mut active: Vec<u8> = Vec::with_capacity(64);
+    let mut masks: Vec<u8> = Vec::new();
+    let mut band_y = 0usize;
+    while band_y < hu {
+        active.clear();
+        let rows = (hu - band_y).min(6);
+        for dy in 0..rows {
+            let row = &indices[(band_y + dy) * wu..(band_y + dy + 1) * wu];
+            let bit = 1u8 << dy;
+            for (x, &c) in row.iter().enumerate() {
+                let mut s = slot_of[c as usize];
+                if s == u16::MAX {
+                    s = active.len() as u16;
+                    slot_of[c as usize] = s;
+                    active.push(c);
+                    masks.resize((s as usize + 1) * wu, 0);
+                }
+                masks[s as usize * wu + x] |= bit;
+            }
+        }
+
+        for (slot, &c) in active.iter().enumerate() {
+            let row_masks = &masks[slot * wu..(slot + 1) * wu];
+            let Some(last) = row_masks.iter().rposition(|&m| m != 0) else { continue };
+            let _ = write!(out, "#{c}");
+            let mut x = 0usize;
+            while x <= last {
+                let m = row_masks[x];
+                let mut run = 1usize;
+                while x + run <= last && row_masks[x + run] == m {
+                    run += 1;
+                }
+                let ch = (m + 63) as char;
+                if run >= 4 {
+                    let _ = write!(out, "!{run}{ch}");
+                } else {
+                    for _ in 0..run {
+                        out.push(ch as u8);
+                    }
+                }
+                x += run;
+            }
+            if slot + 1 < active.len() {
+                out.push(b'$');
+            }
+        }
+
+        for &c in &active {
+            slot_of[c as usize] = u16::MAX;
+        }
+        masks.clear();
+        band_y += 6;
+        if band_y < hu {
+            out.push(b'-');
+        }
+    }
+
+    out.extend_from_slice(b"\x1b\\\x1b8");
+    out
 }
 
 const QUADRANTS: [char; 16] = [
@@ -89,6 +337,8 @@ const QUADRANTS: [char; 16] = [
     '▄', '▙', '▟', '█',
 ];
 
+// Unicode Braille 2×4 dot bit weights: row-major [r0c0, r0c1, r1c0, r1c1, r2c0, r2c1, r3c0, r3c1].
+const BRAILLE_BITS: [u8; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80];
 const ASCII_RAMP: &[u8] = b" .:-=+*#%@";
 const BAR_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -107,6 +357,11 @@ fn avg2(a: [u8; 3], b: [u8; 3]) -> [u8; 3] {
         ((a[1] as u16 + b[1] as u16) / 2) as u8,
         ((a[2] as u16 + b[2] as u16) / 2) as u8,
     ]
+}
+
+#[inline]
+fn luma(c: [u8; 3]) -> u32 {
+    (c[0] as u32 * 2126 + c[1] as u32 * 7152 + c[2] as u32 * 722) / 10000
 }
 
 /// Optimal 2-color partition of 4 quadrant pixels `[tl, tr, bl, br]` into `(glyph, fg, bg)`.
@@ -166,13 +421,76 @@ fn best_quadrant(p: [[u8; 3]; 4]) -> (char, Color, Color) {
     (ch, Color::Rgb(fg[0], fg[1], fg[2]), Color::Rgb(best_bg[0], best_bg[1], best_bg[2]))
 }
 
+/// Partition 8 pixels (2 cols × 4 rows) into one true-color Braille character (`U+2800..U+28FF`).
+#[inline]
+fn best_braille(p: [[u8; 3]; 8]) -> (char, Color, Color) {
+    let mut lumas = [0u32; 8];
+    let mut sum_l = 0u32;
+    for i in 0..8 {
+        lumas[i] = luma(p[i]);
+        sum_l += lumas[i];
+    }
+    let avg = sum_l / 8;
+    let mut mask = 0u8;
+    let (mut fg_sum, mut bg_sum) = ([0u32; 3], [0u32; 3]);
+    let (mut fg_n, mut bg_n) = (0u32, 0u32);
+    for i in 0..8 {
+        if lumas[i] >= avg {
+            mask |= BRAILLE_BITS[i];
+            fg_sum[0] += p[i][0] as u32;
+            fg_sum[1] += p[i][1] as u32;
+            fg_sum[2] += p[i][2] as u32;
+            fg_n += 1;
+        } else {
+            bg_sum[0] += p[i][0] as u32;
+            bg_sum[1] += p[i][1] as u32;
+            bg_sum[2] += p[i][2] as u32;
+            bg_n += 1;
+        }
+    }
+    let fg = Color::Rgb(
+        fg_sum[0].checked_div(fg_n).unwrap_or(0) as u8,
+        fg_sum[1].checked_div(fg_n).unwrap_or(0) as u8,
+        fg_sum[2].checked_div(fg_n).unwrap_or(0) as u8,
+    );
+    let bg = if mask == 0xFF {
+        fg
+    } else {
+        Color::Rgb(
+            bg_sum[0].checked_div(bg_n).unwrap_or(0) as u8,
+            bg_sum[1].checked_div(bg_n).unwrap_or(0) as u8,
+            bg_sum[2].checked_div(bg_n).unwrap_or(0) as u8,
+        )
+    };
+    let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
+    (ch, fg, bg)
+}
+
 /// Draw a decoded video frame centered inside `area` using `renderer`.
-pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, renderer: VideoRenderer, area: Rect) {
+/// Returns `Some(PendingGraphic)` when `renderer` uses a pixel protocol (`Sixel` or `Kitty`)
+/// so the caller can flush it after Ratatui finishes diffing the cell buffer.
+pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, renderer: VideoRenderer, area: Rect) -> Option<PendingGraphic> {
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
     let buf = f.buffer_mut();
     match renderer {
+        VideoRenderer::Sixel | VideoRenderer::Kitty => {
+            // Clear the video region so stale Unicode glyphs do not bleed through pixel overlays.
+            for y in area.y..area.y + area.height {
+                for x in area.x..area.x + area.width {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.set_char(' ').set_fg(Color::Reset).set_bg(Color::Reset);
+                    }
+                }
+            }
+            Some(PendingGraphic {
+                renderer,
+                area,
+                frame_key: Arc::as_ptr(fr) as usize,
+                frame: Arc::clone(fr),
+            })
+        }
         VideoRenderer::HalfBlock => {
             let (mw, mh) = (area.width as u32, area.height as u32 * 2);
             let (w, h, rgb) = cache.get(fr, mw, mh);
@@ -189,6 +507,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
                     }
                 }
             }
+            None
         }
         VideoRenderer::Quadrant => {
             // Supersample 2x horizontally and 4x vertically per cell so 2x2 quadrants keep exact 1:2 cell aspect ratio.
@@ -210,6 +529,35 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
                     }
                 }
             }
+            None
+        }
+        VideoRenderer::Braille => {
+            // 2×4 sub-pixels per 1:2 terminal cell => exact 1:1 square sub-pixels!
+            let (mw, mh) = (area.width as u32 * 2, area.height as u32 * 4);
+            let (w, h, rgb) = cache.get(fr, mw, mh);
+            let (cols, rows) = ((w as u16).div_ceil(2).min(area.width), (h as u16).div_ceil(4).min(area.height));
+            let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
+            for cy in 0..rows {
+                let py = cy as u32 * 4;
+                for cx in 0..cols {
+                    let px = cx as u32 * 2;
+                    let dots = [
+                        sample_rgb(rgb, w, h, px, py),
+                        sample_rgb(rgb, w, h, px + 1, py),
+                        sample_rgb(rgb, w, h, px, py + 1),
+                        sample_rgb(rgb, w, h, px + 1, py + 1),
+                        sample_rgb(rgb, w, h, px, py + 2),
+                        sample_rgb(rgb, w, h, px + 1, py + 2),
+                        sample_rgb(rgb, w, h, px, py + 3),
+                        sample_rgb(rgb, w, h, px + 1, py + 3),
+                    ];
+                    let (ch, fg, bg) = best_braille(dots);
+                    if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
+                        cell.set_char(ch).set_fg(fg).set_bg(bg);
+                    }
+                }
+            }
+            None
         }
         VideoRenderer::Ascii => {
             let (mw, mh) = (area.width as u32, area.height as u32 * 2);
@@ -219,8 +567,8 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
             for cy in 0..rows {
                 for cx in 0..cols {
                     let c = avg2(sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2), sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2 + 1));
-                    let luma = 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
-                    let idx = ((luma / 255.0) * (ASCII_RAMP.len() - 1) as f32).round() as usize;
+                    let l = luma(c) as f32;
+                    let idx = ((l / 255.0) * (ASCII_RAMP.len() - 1) as f32).round() as usize;
                     let ch = ASCII_RAMP[idx.min(ASCII_RAMP.len() - 1)] as char;
                     if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
                         cell.set_char(ch)
@@ -229,8 +577,30 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
                     }
                 }
             }
+            None
         }
     }
+}
+
+/// Overlay active subtitle lines centered near the bottom of the terminal video canvas.
+pub fn draw_subtitle_overlay(f: &mut Frame, lines: &[&str], area: Rect) {
+    if lines.is_empty() || area.width < 6 || area.height < 2 {
+        return;
+    }
+    let shown: Vec<&str> = lines.iter().copied().take(3).collect();
+    let h = shown.len() as u16;
+    let y = area.y + area.height.saturating_sub(h + 1);
+    let styled: Vec<Line> = shown
+        .into_iter()
+        .map(|s| {
+            Line::from(Span::styled(
+                format!(" {s} "),
+                Style::new().fg(Color::White).bg(Color::Rgb(16, 16, 20)).add_modifier(Modifier::BOLD),
+            ))
+            .centered()
+        })
+        .collect();
+    f.render_widget(Paragraph::new(styled), Rect { x: area.x, y, width: area.width, height: h });
 }
 
 fn band_color(norm: f32) -> Color {
@@ -316,4 +686,36 @@ pub fn draw_audio_visualizer(f: &mut Frame, pl: &Player, status: &Value, spectru
     ];
     let y = area.y + area.height.saturating_sub(lines.len() as u16) / 2;
     f.render_widget(Paragraph::new(lines), Rect { y, height: area.height.saturating_sub(y - area.y), ..area });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sixel_and_kitty_encoders_emit_valid_protocol_streams() {
+        // 16×12 RGB image: top 6 rows pure red, bottom 6 rows pure blue.
+        let (w, h) = (16u32, 12u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for _ in 0..w {
+                if y < 6 {
+                    rgb.extend_from_slice(&[255, 0, 0]);
+                } else {
+                    rgb.extend_from_slice(&[0, 0, 255]);
+                }
+            }
+        }
+
+        let sixel = String::from_utf8(encode_sixel_placement(&rgb, w, h, 4, 2)).unwrap();
+        assert!(sixel.starts_with("\x1b7\x1b[3;5H\x1bP0;1q\"1;1;16;12"), "{sixel}");
+        assert!(sixel.contains(";2;100;0;0"), "red register declared: {sixel}");
+        assert!(sixel.contains(";2;0;0;100"), "blue register declared: {sixel}");
+        assert!(sixel.contains("!16~"), "full 6-row solid band RLE encoded as !16~: {sixel}");
+        assert!(sixel.ends_with("\x1b\\\x1b8"));
+
+        let kitty = String::from_utf8(encode_kitty_placement(&rgb, w, h, 4, 2, 2, 1)).unwrap();
+        assert!(kitty.starts_with("\x1b7\x1b[3;5H\x1b_Ga=T,f=24,s=16,v=12,c=2,r=1,i=1,q=2,C=1,m=0;"), "{kitty}");
+        assert!(kitty.ends_with("\x1b\\\x1b8"));
+    }
 }

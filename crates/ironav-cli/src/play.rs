@@ -3,7 +3,7 @@
 //! conversation, one command per stdin line and one JSON envelope per reply on stdout, which is
 //! what an agent drives.
 
-use crate::tui::video::{draw_audio_visualizer, draw_video, VideoCache, VideoRenderer};
+use crate::tui::video::{draw_audio_visualizer, draw_video, PendingGraphic, VideoCache, VideoRenderer};
 use ironav_core::{Error, ErrorCode, Result};
 use ironav_player::{to_png, OpenOptions, Player, SpectrumFrame, State};
 use serde_json::{json, Value};
@@ -84,6 +84,7 @@ struct Ui {
     msg: Option<(String, Instant)>,
     cache: VideoCache,
     renderer: VideoRenderer,
+    pending_graphic: Option<PendingGraphic>,
     spectrum: Vec<SpectrumFrame>,
     bar: Rect,
 }
@@ -94,6 +95,7 @@ impl Default for Ui {
             msg: None,
             cache: VideoCache::default(),
             renderer: VideoRenderer::HalfBlock,
+            pending_graphic: None,
             spectrum: Vec::new(),
             bar: Rect::default(),
         }
@@ -116,6 +118,7 @@ fn tui(a: PlayArgs) -> Result<()> {
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
+            let _ = ui.cache.flush_graphic(ui.pending_graphic.as_ref(), &mut std::io::stdout());
             if event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
@@ -133,6 +136,7 @@ fn tui(a: PlayArgs) -> Result<()> {
             }
         }
     })();
+    let _ = ui.cache.clear_terminal_graphics(&mut std::io::stdout());
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
@@ -213,9 +217,10 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     let state = pl.state();
     let pos = pl.position();
 
+    ui.pending_graphic = None;
     if pl.has_video() {
         if let Some(fr) = pl.frame() {
-            draw_video(f, &fr, &mut ui.cache, ui.renderer, video);
+            ui.pending_graphic = draw_video(f, &fr, &mut ui.cache, ui.renderer, video);
         }
     } else {
         draw_audio_visualizer(f, pl, &st, &mut ui.spectrum, video);

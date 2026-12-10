@@ -41,14 +41,18 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     opts.autoplay = !a.switch(&["--paused"]);
 
     let renderer = match a.flag(&["--renderer"])? {
-        Some(r) => VideoRenderer::parse(&r).ok_or_else(|| Error::invalid_arg(format!("unknown --renderer '{r}'")).alternatives(["half", "quadrant", "ascii"]))?,
+        Some(r) => VideoRenderer::parse(&r).ok_or_else(|| {
+            Error::invalid_arg(format!("unknown --renderer '{r}'"))
+                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"])
+        })?,
         None => VideoRenderer::HalfBlock,
     };
     let initial_tab = match a.flag(&["--tab"])? {
         Some(t) => Tab::parse(&t).ok_or_else(|| Error::invalid_arg(format!("unknown --tab '{t}'")).alternatives(["player", "analyze", "tools", "convert", "ontology", "agent"]))?,
         None => Tab::Player,
     };
-    let enable_mcp = a.switch(&["--mcp"]);
+    let mcp_file = a.flag(&["--mcp-file"])?.map(std::path::PathBuf::from);
+    let enable_mcp = a.switch(&["--mcp"]) || mcp_file.is_some();
     let show_agent_dock = !a.switch(&["--no-agent-panel", "--no-agent-dock"]);
     let file = if a.rest.is_empty() { None } else { Some(a.rest.remove(0)) };
     if let Some(extra) = a.rest.first() {
@@ -61,6 +65,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         renderer,
         initial_tab,
         enable_mcp,
+        mcp_file,
         show_agent_dock,
     })
 }
@@ -79,6 +84,7 @@ pub fn run(cfg: TuiConfig) -> Result<()> {
         loop {
             app.poll_bg();
             term.draw(|f| app.draw(f))?;
+            let _ = app.flush_post_draw(&mut std::io::stdout());
             if event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
@@ -92,6 +98,7 @@ pub fn run(cfg: TuiConfig) -> Result<()> {
             }
         }
     })();
+    let _ = app.clear_graphics(&mut std::io::stdout());
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
@@ -143,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn all_three_video_renderers_draw_true_color_video_directly_in_terminal() {
+    fn all_six_video_renderers_draw_true_color_and_pixel_protocol_video_in_terminal() {
         let clip = write_split_y4m("renderers");
         let cfg = TuiConfig {
             file: Some(clip.clone()),
@@ -151,6 +158,7 @@ mod tests {
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
             enable_mcp: false,
+            mcp_file: None,
             show_agent_dock: true,
         };
         let mut app = TuiApp::new(cfg).unwrap();
@@ -172,7 +180,19 @@ mod tests {
         let q_blues = buf.content().iter().filter(|c| matches!(c.fg, Color::Rgb(r, _, b) if b > 200 && r < 40)).count();
         assert!(q_reds > 100 && q_blues > 100, "quadrant should render red ({q_reds}) and blue ({q_blues}) cells");
 
-        // 3. Cycle to Ascii renderer
+        // 3. Cycle to Braille 2x4 sub-pixel renderer
+        assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.renderer, VideoRenderer::Braille);
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let b_cells = buf
+            .content()
+            .iter()
+            .filter(|c| c.symbol().chars().next().is_some_and(|ch| ('\u{2800}'..='\u{28FF}').contains(&ch)))
+            .count();
+        assert!(b_cells > 200, "braille should render 2x4 Unicode Braille cells, got {b_cells}");
+
+        // 4. Cycle to Ascii renderer
         assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
         assert_eq!(app.renderer, VideoRenderer::Ascii);
         term.draw(|f| app.draw(f)).unwrap();
@@ -183,26 +203,59 @@ mod tests {
             .filter(|c| c.symbol().len() == 1 && matches!(c.fg, Color::Rgb(r, g, b) if r > 220 && g < 30 && b < 30))
             .count();
         assert!(a_reds > 100, "ascii should render true-color red cells, got {a_reds}");
+
+        // 5. Cycle to Sixel pixel-exact renderer
+        assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.renderer, VideoRenderer::Sixel);
+        term.draw(|f| app.draw(f)).unwrap();
+        let mut sixel_out = Vec::new();
+        app.flush_post_draw(&mut sixel_out).unwrap();
+        let sixel_str = String::from_utf8(sixel_out).unwrap();
+        assert!(sixel_str.contains("\x1bP0;1q\"1;1;"), "sixel DCS header emitted");
+
+        // 6. Cycle to Kitty Graphics Protocol renderer + clean teardown
+        assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.renderer, VideoRenderer::Kitty);
+        term.draw(|f| app.draw(f)).unwrap();
+        let mut kitty_out = Vec::new();
+        app.flush_post_draw(&mut kitty_out).unwrap();
+        let kitty_str = String::from_utf8(kitty_out).unwrap();
+        assert!(kitty_str.contains("\x1b_Ga=T,f=24,"), "kitty graphics placement emitted");
+
+        let mut clear_out = Vec::new();
+        app.clear_graphics(&mut clear_out).unwrap();
+        assert_eq!(clear_out, video::KITTY_CLEAR);
+
         let _ = std::fs::remove_file(&clip);
     }
 
     #[test]
-    fn live_mcp_attach_and_command_bar_drive_tui_player_and_record_activity() {
+    fn live_mcp_attach_discovery_file_osc52_subtitles_and_command_bar_work() {
         let clip = write_split_y4m("mcp");
+        let mcp_file = std::env::temp_dir().join(format!("ironav-tui-mcp-{}.json", std::process::id()));
+        let srt_file = std::env::temp_dir().join(format!("ironav-tui-sub-{}.srt", std::process::id()));
+        std::fs::write(&srt_file, "1\n00:00:00,000 --> 00:00:02,000\nHello from IronAV TUI\n").unwrap();
+
         let cfg = TuiConfig {
             file: Some(clip.clone()),
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
             enable_mcp: true,
+            mcp_file: Some(mcp_file.clone()),
             show_agent_dock: true,
         };
         let mut app = TuiApp::new(cfg).unwrap();
         let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
         wait_for_frame(&mut app, &mut term);
 
+        // --mcp-file wrote ready-to-paste MCP attach JSON with live credentials
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&mcp_file).unwrap()).unwrap();
+        let attach_val = written["mcpServers"]["ironav-tui"]["env"]["IRONAV_GUI_ATTACH"].as_str().unwrap();
+
         let link = app.mcp_link().expect("enable_mcp starts MCP attach link");
-        let client = Client::parse(&link.connection_value()).unwrap();
+        assert_eq!(attach_val, link.connection_value());
+        let client = Client::parse(attach_val).unwrap();
 
         let status = client.call("play_status", &json!({})).unwrap();
         assert_eq!(status["session"], "desktop");
@@ -214,14 +267,24 @@ mod tests {
         assert_eq!(snap["snapshot"]["width"], 32);
         assert_eq!(link.call_count(), 4);
 
-        // Agent dock shows live MCP attachment and recent activity
+        // Load external SRT subtitles via command bar and verify overlay renders directly on terminal video
+        app.execute_command(&format!("sub {}", srt_file.display()));
+        app.execute_command("seek to=0.5");
+        assert!((app.player().unwrap().position() - 0.5).abs() < 0.05);
         term.draw(|f| app.draw(f)).unwrap();
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("ATTACHED"), "Agent dock must show MCP attached state");
+        assert!(screen.contains("Hello from IronAV TUI"), "Subtitle overlay must appear over video");
 
-        // Interactive command bar: player command + !engine tool
-        app.execute_command("seek to=0.5");
-        assert!((app.player().unwrap().position() - 0.5).abs() < 0.05);
+        // OSC 52 clipboard copy on Agent/MCP tab
+        app.tab = Tab::Agent;
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        let mut osc = Vec::new();
+        app.flush_post_draw(&mut osc).unwrap();
+        let osc_str = String::from_utf8(osc).unwrap();
+        assert!(osc_str.starts_with("\x1b]52;c;") && osc_str.ends_with('\x07'), "{osc_str}");
+
+        // Interactive command bar: !engine tool
         app.execute_command("!capabilities");
         let t0 = Instant::now();
         while app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
@@ -230,6 +293,11 @@ mod tests {
         }
         app.poll_bg();
         assert!(app.command_output.as_deref().unwrap_or("").contains("\"IronAV\""));
+
+        // Dropping TuiApp automatically cleans up the private MCP discovery file
+        drop(app);
+        assert!(!mcp_file.exists(), "MCP discovery file must be removed on exit");
+        let _ = std::fs::remove_file(&srt_file);
         let _ = std::fs::remove_file(&clip);
     }
 

@@ -1,11 +1,13 @@
 //! Stateful, headless-testable core of the agentic-first IronAV Rust TUI.
 
-use crate::tui::video::{draw_audio_visualizer, draw_video, VideoCache, VideoRenderer};
+use crate::tui::video::{
+    draw_audio_visualizer, draw_subtitle_overlay, draw_video, PendingGraphic, VideoCache, VideoRenderer,
+};
 use ironav_core::{Error, Result};
 use ironav_engine::desktop::{mcp_server_config, Link, LinkEvent, CONNECTION_ENV};
-use ironav_engine::{call_tool_with, ontology, tools, Ctx, Job};
+use ironav_engine::{call_tool_with, ontology, tools, Ctx, Job, Latency, OpusMode, OpusSignal, ProResProfile};
 use ironav_ontology::Kind;
-use ironav_player::{OpenOptions, Player, SpectrumFrame, State, TimedFrame};
+use ironav_player::{base64, OpenOptions, Player, SpectrumFrame, State, SubtitleTrack, TimedFrame};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,6 +16,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tab
 use ratatui::Frame;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -116,6 +120,8 @@ pub struct TuiConfig {
     pub renderer: VideoRenderer,
     pub initial_tab: Tab,
     pub enable_mcp: bool,
+    /// Optional path where the live MCP attach JSON config is written while MCP is active (removed on exit).
+    pub mcp_file: Option<PathBuf>,
     pub show_agent_dock: bool,
 }
 
@@ -127,6 +133,7 @@ impl Default for TuiConfig {
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
             enable_mcp: false,
+            mcp_file: None,
             show_agent_dock: true,
         }
     }
@@ -137,13 +144,21 @@ pub struct TuiApp {
     pub input_mode: InputMode,
     pub renderer: VideoRenderer,
     pub show_agent_dock: bool,
+    pub dock_raw_json: bool,
     open_opts: OpenOptions,
     player: Option<Arc<Player>>,
     last_frame: Option<Arc<TimedFrame>>,
     video_cache: VideoCache,
+    pending_graphic: Option<PendingGraphic>,
+    pending_osc52: Option<String>,
+    subtitles: Option<SubtitleTrack>,
+    sub_track_idx: Option<usize>,
+    sub_label: String,
     spectrum: Vec<SpectrumFrame>,
     pub active_path: Option<String>,
     link: Option<Link>,
+    mcp_file: Option<PathBuf>,
+    mcp_file_written: bool,
     bar_rect: Rect,
     toast: Option<(String, Instant)>,
 
@@ -198,13 +213,21 @@ impl TuiApp {
             input_mode: InputMode::Normal,
             renderer: cfg.renderer,
             show_agent_dock: cfg.show_agent_dock,
+            dock_raw_json: false,
             open_opts: cfg.open_opts,
             player: None,
             last_frame: None,
             video_cache: VideoCache::default(),
+            pending_graphic: None,
+            pending_osc52: None,
+            subtitles: None,
+            sub_track_idx: None,
+            sub_label: String::new(),
             spectrum: Vec::new(),
             active_path: None,
             link: None,
+            mcp_file: cfg.mcp_file,
+            mcp_file_written: false,
             bar_rect: Rect::default(),
             toast: None,
             command_input: String::new(),
@@ -259,12 +282,68 @@ impl TuiApp {
         self.player = Some(pl);
         self.last_frame = None;
         self.video_cache.clear();
+        self.pending_graphic = None;
+        self.subtitles = None;
+        self.sub_track_idx = None;
+        self.sub_label.clear();
         self.spectrum.clear();
         self.active_path = Some(path.to_string());
         self.reseed_tool_args();
         self.reseed_convert_job();
         self.say(format!("opened {path}"));
         Ok(())
+    }
+
+    pub fn load_subtitle_file(&mut self, path: &str) -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let track = SubtitleTrack::load(Path::new(path), None, &cancel)?;
+        let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
+        self.subtitles = Some(track);
+        self.sub_track_idx = None;
+        self.sub_label = label.clone();
+        self.say(format!("subtitles: {label}"));
+        Ok(())
+    }
+
+    pub fn cycle_subtitles(&mut self) {
+        let Some(pl) = self.player.clone() else { return };
+        let tracks: Vec<usize> = pl.subtitle_tracks().iter().map(|s| s.index).collect();
+        if tracks.is_empty() {
+            if self.subtitles.take().is_some() {
+                self.sub_label.clear();
+                self.say("subtitles off");
+            } else {
+                self.say("no embedded subtitle tracks (use `:sub <file.srt>`)");
+            }
+            return;
+        }
+        let next = match self.sub_track_idx {
+            None => Some(0),
+            Some(i) if i + 1 < tracks.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        match next {
+            None => {
+                self.subtitles = None;
+                self.sub_track_idx = None;
+                self.sub_label.clear();
+                self.say("subtitles off");
+            }
+            Some(slot) => {
+                let stream_idx = tracks[slot];
+                let path = pl.info().path.clone();
+                let cancel = AtomicBool::new(false);
+                match SubtitleTrack::load(Path::new(&path), Some(stream_idx), &cancel) {
+                    Ok(tr) => {
+                        self.subtitles = Some(tr);
+                        self.sub_track_idx = Some(slot);
+                        self.sub_label = format!("track #{stream_idx}");
+                        self.say(format!("subtitles: track #{stream_idx}"));
+                    }
+                    Err(e) => self.say(format!("subtitles failed: {}", e.message)),
+                }
+            }
+        }
     }
 
     pub fn enable_mcp(&mut self) -> Result<()> {
@@ -274,6 +353,10 @@ impl TuiApp {
         let link = Link::start(Arc::new(|| {}))?;
         link.set_player(self.player.as_ref());
         let port = link.port();
+        if let Some(path) = &self.mcp_file {
+            write_private_mcp_file(path, &link.mcp_config("ironav-tui"))?;
+            self.mcp_file_written = true;
+        }
         self.link = Some(link);
         self.say(format!("MCP attach enabled on 127.0.0.1:{port}"));
         Ok(())
@@ -281,8 +364,35 @@ impl TuiApp {
 
     pub fn disable_mcp(&mut self) {
         if self.link.take().is_some() {
+            self.cleanup_mcp_file();
             self.say("MCP attach disabled");
         }
+    }
+
+    fn cleanup_mcp_file(&mut self) {
+        if self.mcp_file_written {
+            if let Some(path) = &self.mcp_file {
+                let _ = std::fs::remove_file(path);
+            }
+            self.mcp_file_written = false;
+        }
+    }
+
+    /// Emit any deferred pixel-protocol graphic (Sixel/Kitty) and OSC 52 clipboard sequence
+    /// directly after Ratatui flushes its cell diff.
+    pub fn flush_post_draw(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        let pending = if self.tab == Tab::Player { self.pending_graphic.as_ref() } else { None };
+        self.video_cache.flush_graphic(pending, out)?;
+        if let Some(text) = self.pending_osc52.take() {
+            let encoded = base64(text.as_bytes());
+            write!(out, "\x1b]52;c;{encoded}\x07")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_graphics(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        self.video_cache.clear_terminal_graphics(out)
     }
 
     pub fn toggle_mcp(&mut self) {
@@ -527,13 +637,24 @@ impl TuiApp {
             }
             return;
         }
+        if let Some(sub) = line.strip_prefix("sub ").map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(sub, "off" | "none" | "clear") {
+                self.subtitles = None;
+                self.sub_track_idx = None;
+                self.sub_label.clear();
+                self.say("subtitles off");
+            } else if let Err(e) = self.load_subtitle_file(sub) {
+                self.say(format!("subtitles failed: {}", e.message));
+            }
+            return;
+        }
         if let Some(r) = line.strip_prefix("renderer ").map(str::trim) {
             if let Some(rend) = VideoRenderer::parse(r) {
                 self.renderer = rend;
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", rend.name()));
             } else {
-                self.say("unknown renderer (try half, quadrant, ascii)");
+                self.say("unknown renderer (try auto, half, quadrant, braille, ascii, sixel, kitty)");
             }
             return;
         }
@@ -693,6 +814,14 @@ impl TuiApp {
             KeyCode::Char('a') => {
                 self.show_agent_dock = !self.show_agent_dock;
                 self.video_cache.clear();
+                return;
+            }
+            KeyCode::Char('J') => {
+                self.dock_raw_json = !self.dock_raw_json;
+                return;
+            }
+            KeyCode::Char('u') => {
+                self.cycle_subtitles();
                 return;
             }
             KeyCode::Char('v') => {
@@ -895,6 +1024,14 @@ impl TuiApp {
 
     fn handle_agent_key(&mut self, code: KeyCode) {
         match code {
+            KeyCode::Char('y') => {
+                let cfg = match &self.link {
+                    Some(l) => l.mcp_config("ironav-tui"),
+                    None => mcp_server_config("ironav", None),
+                };
+                self.pending_osc52 = Some(serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                self.say("copied MCP config via terminal clipboard (OSC 52)");
+            }
             KeyCode::Up | KeyCode::Char('k') => self.agent_scroll = self.agent_scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.agent_scroll = self.agent_scroll.saturating_add(1),
             KeyCode::PageUp => self.agent_scroll = self.agent_scroll.saturating_sub(10),
@@ -963,25 +1100,35 @@ impl TuiApp {
         .areas(main_area);
 
         self.bar_rect = bar_area;
+        self.pending_graphic = None;
         let status = self.player.as_ref().map(|p| p.status());
 
         if let Some(pl) = self.player.clone() {
             let st = status.as_ref().unwrap();
+            let pos = pl.position();
             if pl.has_video() {
                 if let Some(fr) = pl.frame() {
                     self.last_frame = Some(fr);
                 }
                 if let Some(fr) = &self.last_frame {
-                    draw_video(f, fr, &mut self.video_cache, self.renderer, canvas);
+                    self.pending_graphic = draw_video(f, fr, &mut self.video_cache, self.renderer, canvas);
                 } else {
                     f.render_widget(Paragraph::new("Buffering video frame…").centered().style(Style::new().fg(Color::DarkGray)), canvas);
+                }
+                if !self.renderer.is_pixel_protocol() {
+                    if let Some(track) = &self.subtitles {
+                        let (cue, _) = track.at(pos);
+                        if !cue.is_empty() {
+                            let lines: Vec<&str> = cue.lines().collect();
+                            draw_subtitle_overlay(f, &lines, canvas);
+                        }
+                    }
                 }
             } else {
                 draw_audio_visualizer(f, &pl, st, &mut self.spectrum, canvas);
             }
 
             let state = pl.state();
-            let pos = pl.position();
             let dur = pl.info().duration;
             let rate = pl.playback_rate();
             let icon = match state {
@@ -998,6 +1145,9 @@ impl TuiApp {
                 Span::raw(format!("  vol {}%{}", (pl.volume() * 100.0).round(), if pl.muted() { " (muted)" } else { "" })),
                 Span::styled(format!("  [{}]", self.renderer.name()), Style::new().fg(Color::Cyan)),
             ];
+            if !self.sub_label.is_empty() {
+                spans.push(Span::styled(format!("  sub:{}", self.sub_label), Style::new().fg(Color::Yellow)));
+            }
             if let Some(v) = st["video"].as_object() {
                 spans.push(Span::styled(
                     format!("  {} {}x{} via {}", v["codec"].as_str().unwrap_or(""), v["width"], v["height"], v["decoder"].as_str().unwrap_or("")),
@@ -1053,7 +1203,16 @@ impl TuiApp {
         }
         lines.push(Line::from(""));
         if let Some(st) = status {
-            lines.push(Line::from(Span::styled("Live Player Status:", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))));
+            if self.dock_raw_json {
+                lines.push(Line::from(Span::styled("Raw Player Status JSON (J):", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))));
+                let pretty = serde_json::to_string_pretty(st).unwrap_or_default();
+                for l in pretty.lines().take(inner.height.saturating_sub(5) as usize) {
+                    lines.push(Line::from(Span::raw(l.to_string())));
+                }
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            lines.push(Line::from(Span::styled("Live Player Status (J json):", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))));
             for key in ["state", "position", "duration", "rate", "volume", "muted"] {
                 if let Some(val) = st.get(key) {
                     lines.push(Line::from(format!("  {key}: {val}")));
@@ -1200,7 +1359,21 @@ impl TuiApp {
     }
 
     fn draw_convert_tab(&self, f: &mut Frame, area: Rect) {
-        let [top, bottom] = Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area);
+        let [cli_area, top, bottom] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Percentage(48),
+            Constraint::Min(4),
+        ])
+        .areas(area);
+        let cli_preview = serde_json::from_str::<Job>(&self.convert_job)
+            .map(|j| job_cli_line(&j))
+            .unwrap_or_else(|_| "(edit valid Job JSON below to preview `ironav convert` CLI)".into());
+        f.render_widget(
+            Paragraph::new(cli_preview)
+                .block(Block::default().title(" Equivalent CLI ").borders(Borders::ALL))
+                .style(Style::new().fg(Color::Cyan)),
+            cli_area,
+        );
         let border = if self.input_mode == InputMode::ConvertJob { Color::Yellow } else { Color::DarkGray };
         f.render_widget(
             Paragraph::new(self.convert_job.as_str())
@@ -1344,12 +1517,12 @@ impl TuiApp {
             }
         }
         let help = match self.tab {
-            Tab::Player => " space play/pause  ←/→ 5s  [/] rate  v renderer  a agent dock  M mcp  : cmd  Tab tabs  q quit",
+            Tab::Player => " space play  ←/→ 5s  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  Tab tabs  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
-            Tab::Agent => " M toggle MCP attach  ↑/↓ scroll  : cmd  Tab tabs  q quit",
+            Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
         };
         f.render_widget(Paragraph::new(help).style(Style::new().fg(Color::DarkGray)), area);
     }
@@ -1447,6 +1620,130 @@ fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
         }
     }
     out
+}
+
+impl Drop for TuiApp {
+    fn drop(&mut self) {
+        self.cleanup_mcp_file();
+    }
+}
+
+fn write_private_mcp_file(path: &Path, config: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(config)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn job_cli_line(j: &Job) -> String {
+    let q = |s: &str| if s.contains([' ', '"']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() };
+    let mut c = format!("ironav convert -i {}", q(&j.input));
+    for extra in &j.extra_inputs {
+        c += &format!(" -i {}", q(extra));
+    }
+    c += &format!(" -o {}", q(&j.output));
+    if let Some(f) = &j.format {
+        c += &format!(" -f {f}");
+    }
+    if let Some(a) = &j.audio.codec {
+        c += &format!(" --acodec {a}");
+    }
+    if let Some(b) = j.audio.bitrate_kbps {
+        c += &format!(" --abitrate {b}");
+    }
+    if let Some(opus) = &j.audio.opus {
+        if let Some(m) = opus.mode {
+            let m = match m {
+                OpusMode::Celt => "celt",
+                OpusMode::Silk => "silk",
+                OpusMode::Hybrid => "hybrid",
+                OpusMode::Auto => "auto",
+            };
+            c += &format!(" --opus-mode {m}");
+        }
+        if let Some(s) = opus.signal {
+            let s = match s {
+                OpusSignal::Auto => "auto",
+                OpusSignal::Voice => "voice",
+                OpusSignal::Music => "music",
+            };
+            c += &format!(" --opus-signal {s}");
+        }
+        if let Some(ms) = opus.frame_ms {
+            c += &format!(" --opus-frame-ms {ms}");
+        }
+        if let Some(fec) = opus.fec_loss_percent {
+            c += &format!(" --opus-fec {fec}");
+        }
+        if opus.dtx {
+            c += " --opus-dtx";
+        }
+    }
+    if let Some(v) = &j.video.codec {
+        c += &format!(" --vcodec {v}");
+    }
+    if let Some(b) = j.video.bitrate_kbps {
+        c += &format!(" --vbitrate {b}");
+    }
+    if let Some(qp) = j.video.qp {
+        c += &format!(" --qp {qp}");
+    }
+    if let Some(l) = j.video.latency {
+        c += match l {
+            Latency::Low => " --latency low",
+            Latency::Normal => " --latency normal",
+        };
+    }
+    if let Some(k) = j.video.keyint {
+        c += &format!(" --keyint {k}");
+    }
+    if let Some(r) = j.video.refs {
+        c += &format!(" --refs {r}");
+    }
+    if let Some(b) = j.video.bframes {
+        c += &format!(" --bframes {b}");
+    }
+    if let Some(t) = &j.video.tiles {
+        c += &format!(" --tiles {t}");
+    }
+    if j.video.quarter_mv {
+        c += " --quarter-mv";
+    }
+    if let Some(a) = j.video.altref {
+        c += &format!(" --altref {a}");
+    }
+    if let Some(p) = j.video.prores_profile {
+        let p = match p {
+            ProResProfile::Proxy => "proxy",
+            ProResProfile::Lt => "lt",
+            ProResProfile::Standard => "standard",
+            ProResProfile::Hq => "hq",
+            ProResProfile::Fourfour => "4444",
+            ProResProfile::FourfourXq => "4444xq",
+        };
+        c += &format!(" --prores-profile {p}");
+    }
+    if let Some(fs) = j.fragment_seconds {
+        c += &format!(" --fragment-seconds {fs}");
+    }
+    for f in &j.filters {
+        let args: Vec<String> = f.args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        c += &format!(" --filter {}{}", f.name, if args.is_empty() { String::new() } else { format!(":{}", args.join(",")) });
+    }
+    if j.hwaccel != "auto" {
+        c += &format!(" --hwaccel {}", j.hwaccel);
+    }
+    if j.overwrite {
+        c += " -y";
+    }
+    c
 }
 
 #[allow(dead_code)]
