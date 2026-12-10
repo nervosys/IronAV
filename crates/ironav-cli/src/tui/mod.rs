@@ -47,8 +47,11 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         })?,
         None => VideoRenderer::HalfBlock,
     };
-    let initial_tab = match a.flag(&["--tab"])? {
+    let job_file = a.flag(&["--job"])?;
+    let explicit_tab = a.flag(&["--tab"])?;
+    let initial_tab = match explicit_tab {
         Some(t) => Tab::parse(&t).ok_or_else(|| Error::invalid_arg(format!("unknown --tab '{t}'")).alternatives(["player", "analyze", "live", "tools", "convert", "ontology", "agent"]))?,
+        None if job_file.is_some() => Tab::Convert,
         None => Tab::Player,
     };
     let mcp_file = a.flag(&["--mcp-file"])?.map(std::path::PathBuf::from);
@@ -61,6 +64,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
 
     Ok(TuiConfig {
         file,
+        job_file,
         open_opts: opts,
         renderer,
         initial_tab,
@@ -154,6 +158,7 @@ mod tests {
         let clip = write_split_y4m("renderers");
         let cfg = TuiConfig {
             file: Some(clip.clone()),
+            job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
@@ -213,13 +218,14 @@ mod tests {
         let sixel_str = String::from_utf8(sixel_out).unwrap();
         assert!(sixel_str.contains("\x1bP0;1q\"1;1;"), "sixel DCS header emitted");
 
-        // 6. Cycle to Kitty Graphics Protocol renderer + clean teardown
+        // 6. Cycle to Kitty Graphics Protocol renderer (erasing previous Sixel rect cleanly) + clean teardown
         assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
         assert_eq!(app.renderer, VideoRenderer::Kitty);
         term.draw(|f| app.draw(f)).unwrap();
         let mut kitty_out = Vec::new();
         app.flush_post_draw(&mut kitty_out).unwrap();
         let kitty_str = String::from_utf8(kitty_out).unwrap();
+        assert!(kitty_str.starts_with("\x1b7\x1b[0m"), "leaving Sixel must erase old pixel cells first");
         assert!(kitty_str.contains("\x1b_Ga=T,f=24,"), "kitty graphics placement emitted");
 
         let mut clear_out = Vec::new();
@@ -238,6 +244,7 @@ mod tests {
 
         let cfg = TuiConfig {
             file: Some(clip.clone()),
+            job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
@@ -482,6 +489,26 @@ mod tests {
         let osc_str = String::from_utf8(osc).unwrap();
         assert!(osc_str.contains("\x1b]52;c;") && osc_str.ends_with('\x07'), "OSC 52 clipboard sequence emitted: {osc_str:?}");
 
+        // Interactive `?` cheatsheet modal opens, renders keybindings, and closes on Esc
+        app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(app.show_help);
+        term.draw(|f| app.draw(f)).unwrap();
+        let help_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(help_screen.contains("Keybindings & Commands"), "help modal rendered");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.show_help);
+
+        // `--job <path>` loads declarative Job JSON into 5:Convert and defaults to Convert tab
+        let job_path = std::env::temp_dir().join(format!("ironav-tui-job-{}.json", std::process::id()));
+        std::fs::write(&job_path, serde_json::json!({ "input": &clip, "output": "out.mp4", "video": { "codec": "h264", "qp": 22 } }).to_string()).unwrap();
+        let mut parsed_args = crate::Args { rest: vec!["--job".into(), job_path.display().to_string()] };
+        let job_cfg = parse(&mut parsed_args).unwrap();
+        assert_eq!(job_cfg.initial_tab, Tab::Convert);
+        let job_app = TuiApp::new(job_cfg).unwrap();
+        assert!(job_app.convert_job.contains("\"qp\": 22"), "{}", job_app.convert_job);
+        assert_eq!(job_app.active_path.as_deref(), Some(clip.as_str()));
+
+        let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);
         let _ = std::fs::remove_file(&clip);
     }

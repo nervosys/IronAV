@@ -138,6 +138,8 @@ pub struct TimelineItem {
 
 pub struct TuiConfig {
     pub file: Option<String>,
+    /// Optional declarative Job JSON file to load into `5:Convert` (and open its input if present).
+    pub job_file: Option<String>,
     pub open_opts: OpenOptions,
     pub renderer: VideoRenderer,
     pub initial_tab: Tab,
@@ -151,6 +153,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             file: None,
+            job_file: None,
             open_opts: OpenOptions::default(),
             renderer: VideoRenderer::HalfBlock,
             initial_tab: Tab::Player,
@@ -237,8 +240,9 @@ pub struct TuiApp {
     pub local_events: VecDeque<LinkEvent>,
     pub agent_scroll: u16,
 
-    // Policy-aware modal file picker (`o`)
+    // Policy-aware modal file picker (`o`) and `?` cheatsheet overlay
     picker: FilePicker,
+    pub show_help: bool,
 }
 
 impl TuiApp {
@@ -304,8 +308,12 @@ impl TuiApp {
             local_events: VecDeque::new(),
             agent_scroll: 0,
             picker: FilePicker::default(),
+            show_help: false,
         };
         app.refresh_ontology();
+        if let Some(job_path) = cfg.job_file {
+            app.load_job_file(&job_path)?;
+        }
         if let Some(path) = cfg.file {
             if is_live_source(&path) || cfg.initial_tab == Tab::Live {
                 app.start_live_stream(&path);
@@ -321,6 +329,26 @@ impl TuiApp {
             app.enable_mcp()?;
         }
         Ok(app)
+    }
+
+    pub fn load_job_file(&mut self, path: &str) -> Result<()> {
+        ironav_engine::policy::check_read(path)?;
+        let text = std::fs::read_to_string(path)?;
+        let job: Job = serde_json::from_str(&text)
+            .map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))?;
+        let input = job.input.clone();
+        self.convert_job = serde_json::to_string_pretty(&job)?;
+        if !input.is_empty() && self.active_path.is_none() {
+            if is_live_source(&input) {
+                self.live_source = input;
+            } else {
+                let _ = self.open_media(&input);
+                // Keep the loaded job JSON intact instead of letting open_media reset it.
+                self.convert_job = serde_json::to_string_pretty(&job)?;
+            }
+        }
+        self.say(format!("loaded job {path}"));
+        Ok(())
     }
 
     pub fn open_media(&mut self, path: &str) -> Result<()> {
@@ -1017,6 +1045,13 @@ impl TuiApp {
         if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
             return true;
         }
+        if self.show_help {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                self.show_help = false;
+                self.video_cache.clear();
+            }
+            return false;
+        }
         if self.picker.open {
             self.handle_picker_key(code);
             return false;
@@ -1027,6 +1062,11 @@ impl TuiApp {
         }
         match code {
             KeyCode::Char('q') => return true,
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                self.video_cache.clear();
+                return false;
+            }
             KeyCode::Char('o') => {
                 self.open_file_picker(None);
                 return false;
@@ -1489,7 +1529,54 @@ impl TuiApp {
             self.pending_graphic = None;
             self.draw_file_picker(f, body);
         }
+        if self.show_help {
+            self.pending_graphic = None;
+            self.draw_help_overlay(f, body);
+        }
         self.draw_footer(f, footer);
+    }
+
+    fn draw_help_overlay(&self, f: &mut Frame, area: Rect) {
+        let w = (area.width * 4 / 5).clamp(50.min(area.width), area.width);
+        let h = (area.height * 4 / 5).clamp(12.min(area.height), area.height);
+        let modal = Rect {
+            x: area.x + area.width.saturating_sub(w) / 2,
+            y: area.y + area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, modal);
+        let lines = vec![
+            Line::from(Span::styled("Global", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))),
+            Line::from("  Tab / Shift-Tab / F1–F7   Switch tabs (1:Player 2:Analyze 3:Live 4:Tools 5:Convert 6:Ontology 7:Agent)"),
+            Line::from("  o                         Policy-aware file browser (respects IRONAV_ROOTS, m toggles media filter)"),
+            Line::from("  :                         Command bar (seek to=5 | rate 2 | open FILE/URL | watch SRC | sub SRT | renderer R | !<tool> {json})"),
+            Line::from("  M                         Toggle live loopback MCP attach listener (ironav mcp --attach)"),
+            Line::from("  ? / Esc / q               Toggle help / close modal / quit"),
+            Line::from(""),
+            Line::from(Span::styled("1:Player & 3:Live Video", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+            Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  0–9 (jump %)"),
+            Line::from("  [/]  J/K/L                Speed / reverse |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG"),
+            Line::from("  v                         Cycle 6 video renderers: half-block → quadrant → braille → ascii → sixel → kitty"),
+            Line::from("  u / a / J                 Cycle subtitles / toggle Agent Dock / raw player status JSON"),
+            Line::from(""),
+            Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
+            Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · Enter seeks player · y copy"),
+            Line::from("  4:Tools                   / filter · i edit args · Enter/R run · S JSON Schema · x cancel · y copy output"),
+            Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
+            Line::from("  7:Agent                   M toggle MCP attach · y copy MCP config via OSC 52"),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" IronAV Agentic TUI — Keybindings & Commands (? or Esc to close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(Color::Rgb(249, 115, 22))),
+                )
+                .wrap(Wrap { trim: false }),
+            modal,
+        );
     }
 
     fn draw_file_picker(&self, f: &mut Frame, area: Rect) {
@@ -1644,6 +1731,10 @@ impl TuiApp {
                     format!("  {} {}x{} via {}", v["codec"].as_str().unwrap_or(""), v["width"], v["height"], v["decoder"].as_str().unwrap_or("")),
                     Style::new().fg(Color::DarkGray),
                 ));
+                if v.get("color").and_then(|c| c["hdr"].as_bool()) == Some(true) {
+                    let peak = v["color"]["tone_map_peak"].as_f64().map(|n| format!("HDR {}n", n.round() as u32)).unwrap_or_else(|| "HDR".into());
+                    spans.push(Span::styled(format!("  {peak}"), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)));
+                }
             }
             if pl.looping() {
                 spans.push(Span::styled("  repeat", Style::new().fg(Color::Green)));
@@ -2060,7 +2151,7 @@ impl TuiApp {
             }
         }
         let help = match self.tab {
-            Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  q quit",
+            Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  M mcp  : cmd  ? help  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  y copy  : cmd  Tab tabs  q quit",
             Tab::Live => " i edit source  s/Enter watch  v render  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  y copy  x cancel  : cmd  Tab tabs  q quit",

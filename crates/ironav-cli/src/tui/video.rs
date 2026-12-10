@@ -59,9 +59,11 @@ impl VideoRenderer {
             return Self::Kitty;
         }
         if std::env::var_os("WT_SESSION").is_some()
+            || std::env::var_os("KONSOLE_VERSION").is_some()
             || term.contains("sixel")
             || term.contains("foot")
             || term.contains("mlterm")
+            || prog.contains("mintty")
         {
             return Self::Sixel;
         }
@@ -111,6 +113,7 @@ pub struct VideoCache {
     rgb: Vec<u8>,
     last_graphic: Option<(usize, Rect, VideoRenderer)>,
     kitty_active: bool,
+    sixel_area: Option<Rect>,
 }
 
 impl VideoCache {
@@ -134,12 +137,20 @@ impl VideoCache {
         self.last_graphic = None;
     }
 
-    /// Clear any active Kitty graphics placement from the terminal.
+    /// Clear any active Kitty or Sixel graphics placement from the terminal.
     pub fn clear_terminal_graphics(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        let mut flushed = false;
         if self.kitty_active {
             out.write_all(KITTY_CLEAR)?;
-            out.flush()?;
             self.kitty_active = false;
+            flushed = true;
+        }
+        if let Some(area) = self.sixel_area.take() {
+            erase_rect(area, out)?;
+            flushed = true;
+        }
+        if flushed {
+            out.flush()?;
         }
         self.last_graphic = None;
         Ok(())
@@ -152,7 +163,7 @@ impl VideoCache {
             return self.clear_terminal_graphics(out);
         };
         if p.area.width == 0 || p.area.height == 0 {
-            return Ok(());
+            return self.clear_terminal_graphics(out);
         }
         let sig = (p.frame_key, p.area, p.renderer);
         if self.last_graphic == Some(sig) {
@@ -161,6 +172,12 @@ impl VideoCache {
         if self.kitty_active && p.renderer != VideoRenderer::Kitty {
             out.write_all(KITTY_CLEAR)?;
             self.kitty_active = false;
+        }
+        if let Some(prev) = self.sixel_area {
+            if p.renderer != VideoRenderer::Sixel || prev != p.area {
+                erase_rect(prev, out)?;
+                self.sixel_area = None;
+            }
         }
         let (cell_w, cell_h) = terminal_cell_pixels();
         let (cap_w, cap_h) = match p.renderer {
@@ -183,6 +200,8 @@ impl VideoCache {
         };
         if p.renderer == VideoRenderer::Kitty {
             self.kitty_active = true;
+        } else if p.renderer == VideoRenderer::Sixel {
+            self.sixel_area = Some(p.area);
         }
         out.write_all(&payload)?;
         out.flush()?;
@@ -192,6 +211,19 @@ impl VideoCache {
 }
 
 pub const KITTY_CLEAR: &[u8] = b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\";
+
+/// Overwrite a rectangular cell region with reset-colored spaces to erase residual Sixel pixels.
+fn erase_rect(area: Rect, out: &mut impl Write) -> std::io::Result<()> {
+    if area.width == 0 || area.height == 0 {
+        return Ok(());
+    }
+    let blank = " ".repeat(area.width as usize);
+    out.write_all(b"\x1b7\x1b[0m")?;
+    for row in area.y..area.y + area.height {
+        write!(out, "\x1b[{};{}H{blank}", row + 1, area.x + 1)?;
+    }
+    out.write_all(b"\x1b8")
+}
 
 fn terminal_cell_pixels() -> (u32, u32) {
     if let Ok(ws) = ratatui::crossterm::terminal::window_size() {
