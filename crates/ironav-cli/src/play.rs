@@ -10,9 +10,11 @@ use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
+#[derive(Debug)]
 pub struct PlayArgs {
     pub path: String,
     pub opts: OpenOptions,
+    pub renderer: VideoRenderer,
     /// `Some(true)` forces the TUI, `Some(false)` forces JSON lines.
     pub tui: Option<bool>,
     /// JSON mode: keep playing to the end after stdin closes instead of exiting.
@@ -114,7 +116,7 @@ fn tui(a: PlayArgs) -> Result<()> {
     }
     let mut term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    let mut ui = Ui::default();
+    let mut ui = Ui { renderer: a.renderer, ..Default::default() };
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
@@ -154,6 +156,16 @@ fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
         KeyCode::Right => pl.seek_by(5.0),
         KeyCode::Char('j') => pl.seek_by(-10.0),
         KeyCode::Char('l') => pl.seek_by(10.0),
+        KeyCode::Char(',') => {
+            pl.pause();
+            let fps = pl.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).unwrap_or(24.0);
+            pl.seek((pl.position() - 1.0 / fps).max(0.0));
+        }
+        KeyCode::Char('.') => {
+            pl.pause();
+            let fps = pl.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).unwrap_or(24.0);
+            pl.seek(pl.position() + 1.0 / fps);
+        }
         KeyCode::Home => pl.seek(0.0),
         KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => {
             let v = (vol(pl) + 0.05).min(2.0);
@@ -237,8 +249,13 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     let mut line = vec![
         Span::styled(format!(" {icon} "), Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(format!("{} / {}", fmt_time(pos), dur.map_or("?".into(), fmt_time))),
-        Span::raw(format!("   vol {}%{}", (st["volume"].as_f64().unwrap_or(1.0) * 100.0).round(), if st["muted"] == true { " (muted)" } else { "" })),
+        Span::raw(format!("  vol {}%{}", (st["volume"].as_f64().unwrap_or(1.0) * 100.0).round(), if st["muted"] == true { " (muted)" } else { "" })),
+        Span::styled(format!("  [{}]", ui.renderer.name()), Style::new().fg(Color::Cyan)),
     ];
+    let rate = pl.playback_rate();
+    if (rate - 1.0).abs() > 1e-3 {
+        line.push(Span::styled(format!("  {rate:.1}×"), Style::new().fg(Color::Cyan)));
+    }
     if let Some(v) = st["video"].as_object() {
         line.push(Span::raw(format!("   {} {}x{} via {}  {} dropped", v["codec"].as_str().unwrap_or(""), v["width"], v["height"], v["decoder"].as_str().unwrap_or(""), v["frames_skipped"])));
     }
@@ -291,13 +308,20 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     }
     opts.looping = a.switch(&["--loop"]);
     opts.autoplay = !a.switch(&["--paused"]);
+    let renderer = match a.flag(&["--renderer"])? {
+        Some(r) => VideoRenderer::parse(&r).ok_or_else(|| {
+            Error::invalid_arg(format!("unknown --renderer '{r}'"))
+                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"])
+        })?,
+        None => VideoRenderer::HalfBlock,
+    };
     let tui = if a.switch(&["--tui"]) { Some(true) } else if a.switch(&["--json"]) { Some(false) } else { None };
     let until_end = a.switch(&["--until-end"]);
     let path = a.positional("file to play")?;
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
     }
-    Ok(PlayArgs { path, opts, tui, until_end })
+    Ok(PlayArgs { path, opts, renderer, tui, until_end })
 }
 
 #[allow(dead_code)]
@@ -347,6 +371,15 @@ mod tests {
 
         assert!(!key(&pl, &mut ui, KeyCode::Char(' '), KeyModifiers::NONE), "space does not quit");
         assert!(pl.status()["state"] != "paused", "space starts playback");
+        assert!(!key(&pl, &mut ui, KeyCode::Char('.'), KeyModifiers::NONE), "dot steps one frame");
+        assert!(!key(&pl, &mut ui, KeyCode::Char('v'), KeyModifiers::NONE), "v cycles video renderer");
+        assert_eq!(ui.renderer, VideoRenderer::Quadrant);
         assert!(key(&pl, &mut ui, KeyCode::Char('q'), KeyModifiers::NONE), "q quits");
+
+        // Verify `--renderer` CLI parsing and alternatives
+        let mut ok_args = crate::Args { rest: vec!["--renderer".into(), "kitty".into(), "clip.mp4".into()] };
+        assert_eq!(parse(&mut ok_args).unwrap().renderer, VideoRenderer::Kitty);
+        let mut bad_args = crate::Args { rest: vec!["--renderer".into(), "bogus".into(), "clip.mp4".into()] };
+        assert!(parse(&mut bad_args).unwrap_err().alternatives.iter().any(|s| s == "sixel"));
     }
 }

@@ -97,10 +97,36 @@ impl InFlight {
     }
 }
 
-pub fn serve(attach: bool) -> Result<()> {
-    let client = if attach {
-        let value = std::env::var(desktop::CONNECTION_ENV).map_err(|_| Error::invalid_arg(format!("missing {}", desktop::CONNECTION_ENV))
-            .hint("copy the MCP configuration from the player's Agent view"))?;
+fn attach_from_file(path: &str) -> Result<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::invalid_arg(format!("cannot read --mcp-file '{path}': {e}"))
+            .hint("start `ironav tui --mcp-file PATH` or `ironav gui --play --mcp-file PATH` first")
+    })?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| Error::invalid_arg(format!("invalid JSON in --mcp-file '{path}': {e}")))?;
+    if let Some(s) = v.pointer("/result/mcp_attach").and_then(Value::as_str).or_else(|| v.get("mcp_attach").and_then(Value::as_str)) {
+        return Ok(s.to_string());
+    }
+    if let Some(servers) = v.get("mcpServers").and_then(Value::as_object) {
+        for srv in servers.values() {
+            if let Some(s) = srv.pointer(&format!("/env/{}", desktop::CONNECTION_ENV)).and_then(Value::as_str) {
+                return Ok(s.to_string());
+            }
+        }
+    }
+    Err(Error::invalid_arg(format!("no {} entry found in '{path}'", desktop::CONNECTION_ENV))
+        .hint("expected a config file written by `ironav tui --mcp-file` or `ironav gui --play --mcp-file`"))
+}
+
+pub fn serve(attach: bool, mcp_file: Option<&str>) -> Result<()> {
+    let client = if attach || mcp_file.is_some() {
+        let value = match mcp_file {
+            Some(path) => attach_from_file(path)?,
+            None => std::env::var(desktop::CONNECTION_ENV).map_err(|_| {
+                Error::invalid_arg(format!("missing {}", desktop::CONNECTION_ENV))
+                    .hint("copy the MCP config from `ironav tui --mcp` / `ironav gui --play --mcp`, or pass `--mcp-file PATH`")
+            })?,
+        };
         Some(Client::parse(&value)?)
     } else {
         None

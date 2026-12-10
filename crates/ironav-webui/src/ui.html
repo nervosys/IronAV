@@ -76,8 +76,8 @@ const fmtTime=s=>s==null?'unknown':s>=60?Math.floor(s/60)+'m '+(s%60).toFixed(1)
 const copyText=t=>navigator.clipboard&&navigator.clipboard.writeText(t).catch(()=>{});
 
 let caps=null,toolList=[],mcpInfo=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
-const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false};
-const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobMsg:null,filter:'',toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
+const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false,fragment_seconds:'',vbitrate_kbps:'',qp:'',latency:'',keyint:'',prores_profile:'',abitrate_kbps:'',extra_inputs:[],extra_video:{},extra_audio:{}};
+const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
 
 async function tool(n,a){
   const t0=performance.now();
@@ -109,20 +109,37 @@ function defaultOutput(){
   S.output=out;
 }
 
+const numOrNull=(v,intOnly)=>{if(v===''||v==null)return null;const n=intOnly?parseInt(v,10):parseFloat(v);return Number.isFinite(n)?n:null};
+
 function buildJob(){
   const f=curFmt();const j={input:src.path,output:S.output,format:S.format,hwaccel:S.hwaccel,overwrite:S.overwrite};
+  if(S.extra_inputs.length)j.extra_inputs=[...S.extra_inputs];
+  const fs=numOrNull(S.fragment_seconds,false);
+  if(fs!=null&&fs>0)j.fragment_seconds=fs;
   const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');
   const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
-  if(hasV)j.video={codec:S.vcodec};
-  if(hasA)j.audio={codec:S.acodec};
+  if(hasV){
+    const v={...S.extra_video,codec:S.vcodec};
+    const vb=numOrNull(S.vbitrate_kbps,true);if(vb!=null&&vb>0)v.bitrate_kbps=vb;else delete v.bitrate_kbps;
+    const qp=numOrNull(S.qp,true);if(qp!=null&&qp>=0)v.qp=qp;else delete v.qp;
+    if(S.latency)v.latency=S.latency;else delete v.latency;
+    const ki=numOrNull(S.keyint,true);if(ki!=null&&ki>0)v.keyint=ki;else delete v.keyint;
+    if(S.prores_profile)v.prores_profile=S.prores_profile;else delete v.prores_profile;
+    j.video=v;
+  }
+  if(hasA){
+    const a={...S.extra_audio,codec:S.acodec};
+    const ab=numOrNull(S.abitrate_kbps,true);if(ab!=null&&ab>0)a.bitrate_kbps=ab;else delete a.bitrate_kbps;
+    j.audio=a;
+  }
   const fl=caps.filters.filter(x=>((x.media==='video'&&hasV)||(x.media==='audio'&&hasA))&&S.filters[x.name]&&S.filters[x.name].on)
     .map(x=>({name:x.name,args:S.filters[x.name].args||{}}));
   if(fl.length)j.filters=fl;
   return j;
 }
 
-function syncJobText(){
-  if(src){A.jobText=JSON.stringify(buildJob(),null,2);}
+function syncJobText(force){
+  if(src&&(force||!A.jobDirty)){A.jobText=JSON.stringify(buildJob(),null,2);A.jobDirty=false;}
 }
 
 const cliOf=j=>{
@@ -133,11 +150,25 @@ const cliOf=j=>{
   if(j.format)c+=' -f '+j.format;
   if(j.audio?.codec)c+=' --acodec '+j.audio.codec;
   if(j.audio?.bitrate_kbps)c+=' --abitrate '+j.audio.bitrate_kbps;
+  if(j.audio?.opus){
+    const o=j.audio.opus;
+    if(o.mode)c+=' --opus-mode '+o.mode;
+    if(o.signal)c+=' --opus-signal '+o.signal;
+    if(o.frame_ms!=null)c+=' --opus-frame-ms '+o.frame_ms;
+    if(o.fec_loss_percent!=null)c+=' --opus-fec '+o.fec_loss_percent;
+    if(o.dtx)c+=' --opus-dtx';
+  }
   if(j.video?.codec)c+=' --vcodec '+j.video.codec;
   if(j.video?.bitrate_kbps)c+=' --vbitrate '+j.video.bitrate_kbps;
   if(j.video?.qp!=null)c+=' --qp '+j.video.qp;
   if(j.video?.latency)c+=' --latency '+j.video.latency;
   if(j.video?.keyint)c+=' --keyint '+j.video.keyint;
+  if(j.video?.refs)c+=' --refs '+j.video.refs;
+  if(j.video?.bframes!=null)c+=' --bframes '+j.video.bframes;
+  if(j.video?.tiles)c+=' --tiles '+j.video.tiles;
+  if(j.video?.quarter_mv)c+=' --quarter-mv';
+  if(j.video?.altref)c+=' --altref '+j.video.altref;
+  if(j.video?.prores_profile)c+=' --prores-profile '+j.video.prores_profile;
   if(j.fragment_seconds)c+=' --fragment-seconds '+j.fragment_seconds;
   for(const f of j.filters||[]){const a=Object.entries(f.args||{}).map(([k,v])=>k+'='+v).join(',');c+=' --filter '+f.name+(a?':'+a:'')}
   if(j.hwaccel&&j.hwaccel!=='auto')c+=' --hwaccel '+j.hwaccel;
@@ -211,10 +242,12 @@ function pSummary(){
   const out=h('input',{type:'text',value:S.output});out.addEventListener('change',()=>{S.output=out.value;syncJobText();renderHdr()});
   const browse=h('button',{onclick:async()=>{const d=await pick({mode:'dir',start:dirOf(S.output),title:'Save into folder'});if(d){S.output=d.replace(/[\\/]$/,'')+(d.includes('\\')?'\\':'/')+S.output.slice(dirOf(S.output).length);syncJobText();render()}}},'Browse…');
   const ow=h('input',{type:'checkbox',checked:S.overwrite});ow.addEventListener('change',()=>{S.overwrite=ow.checked;syncJobText()});
+  const fragEl=(S.format==='mp4'||S.format==='mov')?(()=>{const i=h('input',{type:'number',step:'any',min:'0',placeholder:'off (whole file)',value:S.fragment_seconds,style:'max-width:180px'});i.addEventListener('change',()=>{S.fragment_seconds=i.value;syncJobText()});return row('Fragment (s)',h('div',{},i,' ',h('span',{class:'note'},'fragmented MP4/MOV segment duration')))})():'';
   const holds=f?(fmtSupports(f,'video')&&fmtSupports(f,'audio')?'video & audio':f.media):'';
   return h('div',{},
     row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+holds):'',
     row('Save as',h('div',{style:'display:flex;gap:6px'},out,browse)),
+    fragEl,
     row('Overwrite existing',ow),
     h('div',{id:'planOut'},planOut?renderPlan(planOut):''));
 }
@@ -229,8 +262,26 @@ function renderPlan(p){
 function codecPane(media,key,label){
   const f=curFmt();if(!fmtSupports(f,media))return h('div',{class:'note'},'The '+f.name+' container does not hold '+media+' streams. Pick another container on the Summary tab.');
   const opts=['copy','none',...encodableFor(f,media)];
+  const extra=[];
+  if(S[key]!=='copy'&&S[key]!=='none'){
+    if(media==='video'){
+      const qp=h('input',{type:'number',min:'0',max:'51',placeholder:'default',value:S.qp,style:'max-width:160px'});qp.addEventListener('change',()=>{S.qp=qp.value;syncJobText()});
+      const vb=h('input',{type:'number',min:'1',placeholder:'default',value:S.vbitrate_kbps,style:'max-width:160px'});vb.addEventListener('change',()=>{S.vbitrate_kbps=vb.value;syncJobText()});
+      const ki=h('input',{type:'number',min:'1',placeholder:'default',value:S.keyint,style:'max-width:160px'});ki.addEventListener('change',()=>{S.keyint=ki.value;syncJobText()});
+      extra.push(row('Quality (QP 0–51)',qp),row('Bitrate (kbps)',vb),
+        row('Latency',sel(['','normal','low'],S.latency,v=>{S.latency=v;syncJobText()})),
+        row('Keyint (frames)',ki));
+      if(S[key]==='prores'){
+        extra.push(row('ProRes profile',sel(['','proxy','lt','standard','hq','4444','4444xq'],S.prores_profile,v=>{S.prores_profile=v;syncJobText()})));
+      }
+    }else if(media==='audio'){
+      const ab=h('input',{type:'number',min:'1',placeholder:'default',value:S.abitrate_kbps,style:'max-width:160px'});ab.addEventListener('change',()=>{S.abitrate_kbps=ab.value;syncJobText()});
+      extra.push(row('Bitrate (kbps)',ab));
+    }
+  }
   return h('div',{},row(label+' codec',sel(opts,S[key],v=>{S[key]=v;syncJobText();render()})),
-    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':S[key]==='none'?'Drop streams of this media type from the output.':'Re-encoded using the selected hardware policy (auto uses hardware when usable, else software).'));
+    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':S[key]==='none'?'Drop streams of this media type from the output.':'Re-encoded using the selected hardware policy (auto uses hardware when usable, else software).'),
+    ...extra);
 }
 function pFilters(){
   const f=curFmt();const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
@@ -274,26 +325,57 @@ function pAgent(){
     h('button',{class:A.sub==='mcp'?'on':'',onclick:()=>{A.sub='mcp';render()}},'MCP & Log ('+A.activity.length+')'));
 
   if(A.sub==='job'){
+    if(!A.jobDirty)syncJobText(false);
     let parsed=null;try{parsed=JSON.parse(A.jobText)}catch{}
     const cli=parsed&&parsed.input?cliOf(parsed):(src?cliOf(buildJob()):'ironav convert -i <input> -o <output>');
+    const cliPre=h('pre',{},cli);
     const ta=h('textarea',{class:'code'},A.jobText);
-    ta.addEventListener('input',()=>{A.jobText=ta.value});
+    ta.addEventListener('input',()=>{
+      A.jobText=ta.value;A.jobDirty=true;
+      try{const j=JSON.parse(ta.value);if(j&&j.input)cliPre.textContent=cliOf(j)}catch{}
+    });
+    const fileIn=h('input',{type:'file',accept:'.json,application/json',style:'display:none'});
+    fileIn.addEventListener('change',()=>{
+      const file=fileIn.files&&fileIn.files[0];if(!file)return;
+      const rd=new FileReader();
+      rd.addEventListener('load',()=>{A.jobText=String(rd.result||'');A.jobDirty=true;A.jobMsg={ok:true,text:'Loaded '+file.name};render()});
+      rd.readAsText(file);
+    });
     const quick=src?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Quick inspect:'),
       h('button',{class:'small',onclick:()=>runQuickTool('probe')},'Probe'),
       h('button',{class:'small',onclick:()=>runQuickTool('analyze')},'Analyze (digest)'),
       h('button',{class:'small',onclick:()=>runQuickTool('chunk')},'Chunk (scenes)')):'';
-    return h('div',{},bar,quick,
-      h('div',{class:'flex'},h('h2',{style:'margin:0'},'Equivalent CLI'),h('button',{class:'small',onclick:()=>copyText(cli)},'Copy')),
-      h('pre',{},cli),
+    return h('div',{},bar,quick,fileIn,
+      h('div',{class:'flex'},h('h2',{style:'margin:0'},'Equivalent CLI'),h('button',{class:'small',onclick:()=>copyText(cliPre.textContent)},'Copy')),
+      cliPre,
       h('div',{class:'flex',style:'margin-top:8px'},
         h('h2',{style:'margin:0'},'Declarative Job (JSON)'),
-        h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText();A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
+        A.jobDirty?h('span',{class:'pill warn'},'edited'):(src?h('span',{class:'note'},'(synced with form)'):''),
+        h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText(true);A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
         h('button',{class:'small',onclick:async()=>{
           let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
           if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(r.ok)src=r.result}
           if(j.format)S.format=j.format;if(j.output)S.output=j.output;
-          if(j.video?.codec)S.vcodec=j.video.codec;if(j.audio?.codec)S.acodec=j.audio.codec;
+          S.extra_inputs=Array.isArray(j.extra_inputs)?[...j.extra_inputs]:[];
+          S.fragment_seconds=j.fragment_seconds!=null?String(j.fragment_seconds):'';
+          const v=j.video||{};
+          if(v.codec)S.vcodec=v.codec;
+          S.vbitrate_kbps=v.bitrate_kbps!=null?String(v.bitrate_kbps):'';
+          S.qp=v.qp!=null?String(v.qp):'';
+          S.latency=v.latency||'';
+          S.keyint=v.keyint!=null?String(v.keyint):'';
+          S.prores_profile=v.prores_profile||'';
+          S.extra_video={};for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(v[k]!=null)S.extra_video[k]=v[k];
+          const au=j.audio||{};
+          if(au.codec)S.acodec=au.codec;
+          S.abitrate_kbps=au.bitrate_kbps!=null?String(au.bitrate_kbps):'';
+          S.extra_audio=au.opus?{opus:au.opus}:{};
+          if(Array.isArray(j.filters)){
+            for(const fl of Object.values(S.filters))fl.on=false;
+            for(const fl of j.filters)S.filters[fl.name]={on:true,args:{...(fl.args||{})}};
+          }
           if(j.hwaccel)S.hwaccel=j.hwaccel;S.overwrite=!!j.overwrite;
+          A.jobDirty=false;
           A.jobMsg={ok:true,text:'Applied Job JSON to form.'};render();
         }},'Apply to Form'),
         h('button',{class:'small',onclick:async()=>{
@@ -306,7 +388,12 @@ function pAgent(){
           queue.push({job:j,label:(j.input||'?').slice(dirOf(j.input||'').length)+' → '+(j.output||'?').slice(dirOf(j.output||'').length),size:src?.size_bytes||0,state:'queued'});
           A.jobMsg={ok:true,text:'Enqueued Job JSON.'};render();
         }},'Enqueue JSON'),
-        h('button',{class:'small',onclick:()=>copyText(A.jobText)},'Copy JSON')),
+        h('button',{class:'small',onclick:()=>copyText(A.jobText)},'Copy JSON'),
+        h('button',{class:'small',onclick:()=>fileIn.click()},'Load Job…'),
+        h('button',{class:'small',onclick:()=>{
+          const u=URL.createObjectURL(new Blob([A.jobText],{type:'application/json'}));
+          const a=h('a',{href:u,download:'job.json'});document.body.append(a);a.click();a.remove();URL.revokeObjectURL(u);
+        }},'Download JSON')),
       A.jobMsg?h('div',{class:'note',style:'color:var(--'+(A.jobMsg.ok?'ok':'bad')+')'},A.jobMsg.text):'',
       ta);
   }
@@ -420,7 +507,7 @@ $('open').onclick=async()=>{
   src=r.result;planOut=null;
   const f=fmts().find(x=>x.name===src.format)||fmts()[0];
   if(!f){src=null;alert('No writable format matches this source.');return}
-  S.format=f.name;S.vcodec=S.acodec='copy';defaultOutput();syncJobText();A.argsText=seedToolArgs(A.toolName);tab='summary';render();
+  S.format=f.name;S.vcodec=S.acodec='copy';S.fragment_seconds=S.vbitrate_kbps=S.qp=S.latency=S.keyint=S.prores_profile=S.abitrate_kbps='';S.extra_inputs=[];S.extra_video={};S.extra_audio={};defaultOutput();syncJobText(true);A.argsText=seedToolArgs(A.toolName);tab='summary';render();
 };
 $('plan').onclick=async()=>{planOut=await tool('plan',buildJob());tab='summary';render()};
 $('addq').onclick=()=>{queue.push({job:buildJob(),label:src.path.slice(dirOf(src.path).length)+' → '+S.output.slice(dirOf(S.output).length),size:src.size_bytes,state:'queued'});render()};

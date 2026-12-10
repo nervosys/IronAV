@@ -141,12 +141,14 @@ fn analyze_inline_thumbnails_and_tui_non_tty_guard_work_cleanly() {
     assert_eq!(tui_err["error"]["code"], "invalid-argument");
     assert!(tui_err["error"]["hint"].as_str().unwrap().contains("ironav mcp"));
 
-    // Invalid renderer name on `ironav tui` returns structured alternatives including sixel/kitty/braille
-    let (ok, bad_rend, _) = ironav(&["tui", "--renderer", "bogus"]);
-    assert!(!ok);
-    let alts: Vec<&str> = bad_rend["error"]["alternatives"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    for expected in ["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"] {
-        assert!(alts.contains(&expected), "missing renderer alternative '{expected}' in {alts:?}");
+    // Invalid renderer name on both `ironav tui` and `ironav play` returns structured alternatives including sixel/kitty/braille
+    for cmd in ["tui", "play"] {
+        let (ok, bad_rend, _) = ironav(&[cmd, "--renderer", "bogus", "clip.mp4"]);
+        assert!(!ok);
+        let alts: Vec<&str> = bad_rend["error"]["alternatives"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for expected in ["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"] {
+            assert!(alts.contains(&expected), "{cmd} missing renderer alternative '{expected}' in {alts:?}");
+        }
     }
 
     // `ironav call` with --progress streams progress events on stderr and clean JSON on stdout

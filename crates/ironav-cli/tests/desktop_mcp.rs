@@ -189,5 +189,24 @@ fn mcp_config_handshake_drives_rate_seek_snapshot_and_records_link_activity() {
     assert!(events.iter().all(|e| e.ok && e.tool == "play_control"));
     let details: Vec<&str> = events.iter().map(|e| e.detail.as_str()).collect();
     assert_eq!(details, ["rate", "pause", "seek", "snapshot"]);
+
+    // Verify zero-glue `ironav mcp --attach --mcp-file <path>` discovery without setting IRONAV_GUI_ATTACH manually
+    let mcp_file = dir.join("tui-attach.json");
+    std::fs::write(&mcp_file, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let mut file_child = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["mcp", "--attach", "--mcp-file", mcp_file.to_str().unwrap()])
+        .env_remove(CONNECTION_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let f_in = file_child.stdin.take().unwrap();
+    let f_out = BufReader::new(file_child.stdout.take().unwrap());
+    let mut file_mcp = Mcp { child: file_child, input: f_in, output: f_out, id: 0 };
+    let st = file_mcp.call("play_status", json!({}));
+    assert_ne!(st["isError"], true, "{st}");
+    assert_eq!(st["structuredContent"]["session"], "desktop");
+    assert_eq!(link.call_count(), 5);
+    drop(file_mcp);
     let _ = std::fs::remove_dir_all(&dir);
 }
