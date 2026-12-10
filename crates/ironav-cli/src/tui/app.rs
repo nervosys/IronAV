@@ -184,6 +184,9 @@ pub struct TuiApp {
     link: Option<Link>,
     mcp_file: Option<PathBuf>,
     mcp_file_written: bool,
+    header_tabs_rect: Rect,
+    header_badge_rect: Rect,
+    video_rect: Rect,
     bar_rect: Rect,
     toast: Option<(String, Instant)>,
 
@@ -268,6 +271,9 @@ impl TuiApp {
             link: None,
             mcp_file: cfg.mcp_file,
             mcp_file_written: false,
+            header_tabs_rect: Rect::default(),
+            header_badge_rect: Rect::default(),
+            video_rect: Rect::default(),
             bar_rect: Rect::default(),
             toast: None,
             command_input: String::new(),
@@ -828,16 +834,102 @@ impl TuiApp {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
-        if self.tab == Tab::Player
-            && matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
-            && self.bar_rect.width > 0
-            && m.row == self.bar_rect.y
-            && m.column >= self.bar_rect.x
-            && m.column < self.bar_rect.x + self.bar_rect.width
-        {
-            if let Some(pl) = &self.player {
-                if let Some(d) = pl.info().duration {
-                    pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                if self.picker.open {
+                    self.picker.selected = self.picker.selected.saturating_sub(1);
+                    return;
+                }
+                match self.tab {
+                    Tab::Player => {
+                        if let Some(pl) = &self.player {
+                            let v = (pl.volume() + 0.05).min(2.0);
+                            pl.set_volume(v);
+                            self.say(format!("volume {}%", (v * 100.0).round()));
+                        }
+                    }
+                    Tab::Analyze => self.analyze_scroll = self.analyze_scroll.saturating_sub(3),
+                    Tab::Live => self.live_scroll = self.live_scroll.saturating_sub(3),
+                    Tab::Tools => self.tool_scroll = self.tool_scroll.saturating_sub(3),
+                    Tab::Convert => self.convert_scroll = self.convert_scroll.saturating_sub(3),
+                    Tab::Ontology => self.onto_scroll = self.onto_scroll.saturating_sub(3),
+                    Tab::Agent => self.agent_scroll = self.agent_scroll.saturating_sub(3),
+                }
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                if self.picker.open {
+                    if self.picker.selected + 1 < self.picker.entries.len() {
+                        self.picker.selected += 1;
+                    }
+                    return;
+                }
+                match self.tab {
+                    Tab::Player => {
+                        if let Some(pl) = &self.player {
+                            let v = (pl.volume() - 0.05).max(0.0);
+                            pl.set_volume(v);
+                            self.say(format!("volume {}%", (v * 100.0).round()));
+                        }
+                    }
+                    Tab::Analyze => self.analyze_scroll = self.analyze_scroll.saturating_add(3),
+                    Tab::Live => self.live_scroll = self.live_scroll.saturating_add(3),
+                    Tab::Tools => self.tool_scroll = self.tool_scroll.saturating_add(3),
+                    Tab::Convert => self.convert_scroll = self.convert_scroll.saturating_add(3),
+                    Tab::Ontology => self.onto_scroll = self.onto_scroll.saturating_add(3),
+                    Tab::Agent => self.agent_scroll = self.agent_scroll.saturating_add(3),
+                }
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
+
+        if self.picker.open || self.show_help {
+            return;
+        }
+        // Top header bar: click any tab to switch, or click the right MCP badge to toggle MCP attach.
+        if self.header_tabs_rect.height > 0 && m.row == self.header_tabs_rect.y {
+            if self.header_badge_rect.width > 0
+                && m.column >= self.header_badge_rect.x
+                && m.column < self.header_badge_rect.x + self.header_badge_rect.width
+            {
+                self.toggle_mcp();
+                return;
+            }
+            let mut x = self.header_tabs_rect.x;
+            for (idx, tab) in Tab::ALL.iter().enumerate() {
+                let w = tab.title().len() as u16 + 2;
+                if m.column >= x && m.column < x + w {
+                    self.tab = *tab;
+                    return;
+                }
+                x = x.saturating_add(w + u16::from(idx + 1 < Tab::ALL.len()));
+            }
+            return;
+        }
+        if self.tab == Tab::Player {
+            if self.bar_rect.width > 0
+                && m.row == self.bar_rect.y
+                && m.column >= self.bar_rect.x
+                && m.column < self.bar_rect.x + self.bar_rect.width
+            {
+                if let Some(pl) = &self.player {
+                    if let Some(d) = pl.info().duration {
+                        pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+                    }
+                }
+                return;
+            }
+            if self.video_rect.width > 0
+                && self.video_rect.height > 0
+                && m.column >= self.video_rect.x
+                && m.column < self.video_rect.x + self.video_rect.width
+                && m.row >= self.video_rect.y
+                && m.row < self.video_rect.y + self.video_rect.height
+            {
+                if let Some(pl) = &self.player {
+                    pl.toggle();
                 }
             }
         }
@@ -1616,9 +1708,11 @@ impl TuiApp {
         );
     }
 
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let badge_w = if area.width < 92 { 14 } else { 24 };
         let [tabs_area, badge_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(badge_w)]).areas(area);
+        self.header_tabs_rect = tabs_area;
+        self.header_badge_rect = badge_area;
         let titles: Vec<Line> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
@@ -1656,6 +1750,7 @@ impl TuiApp {
         ])
         .areas(main_area);
 
+        self.video_rect = canvas;
         self.bar_rect = bar_area;
         self.pending_graphic = None;
         let status = self.player.as_ref().map(|p| p.status());

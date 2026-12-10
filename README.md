@@ -38,7 +38,7 @@ Each release carries a CycloneDX SBOM of the locked dependency graph, made by `t
 | GUI (browser) | `ironav gui --web` | same agentic layout (live form-synced lossless Job JSON with Load/Download, 30-tool workbench, MCP config, encoder & fragmentation controls, cancellable queue, multi-stream codecs) as a loopback-only web app |
 | Analysis | `ironav analyze file [--level digest\|events\|raw] [--inline-thumbnails N] [--jsonl]` | what is in a file, as typed observations (see below) |
 | Chunking | `ironav chunk file [--mode time\|scene] [--seconds N] [--cursor C]`, `ironav chunk-media file --id ID [--frames N]` | a long file as stable, addressable chunks, and the pictures, sound or clip of one (see below) |
-| MCP | `ironav mcp [--attach] [--mcp-file PATH]` | agents; resident process, no per-call startup; concurrent calls, progress and cancellation, or `--attach` (via `IRONAV_GUI_ATTACH` or `--mcp-file PATH`) to a live GUI/TUI player |
+| MCP | `ironav mcp [--attach] [--mcp-file PATH]` | agents; resident process with tools, resources (`ironav://capabilities.json`, ontology, tool schemas, chunks) and workflow prompts (`transcode_safely`, `analyze_media`, `watch_live_stream`, `control_live_player`), or `--attach` (via `IRONAV_GUI_ATTACH` or `--mcp-file PATH`) to a live GUI/TUI player |
 | Tool schemas | `ironav tools [name]` | JSON Schemas, CLI equivalents and MCP annotations for function-calling APIs (pass a name for a single tool) |
 
 Every CLI command prints one JSON envelope: `{"ok":true,"result":…}` or

@@ -504,9 +504,37 @@ mod tests {
         let mut parsed_args = crate::Args { rest: vec!["--job".into(), job_path.display().to_string()] };
         let job_cfg = parse(&mut parsed_args).unwrap();
         assert_eq!(job_cfg.initial_tab, Tab::Convert);
-        let job_app = TuiApp::new(job_cfg).unwrap();
+        let mut job_app = TuiApp::new(job_cfg).unwrap();
         assert!(job_app.convert_job.contains("\"qp\": 22"), "{}", job_app.convert_job);
         assert_eq!(job_app.active_path.as_deref(), Some(clip.as_str()));
+
+        // Mouse interactions: click header tab to switch to 1:Player, wheel scroll adjusts volume, click video toggles playback
+        term.draw(|f| job_app.draw(f)).unwrap();
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        job_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(job_app.tab, Tab::Player, "clicking 1:Player tab switches tab");
+        term.draw(|f| job_app.draw(f)).unwrap();
+        let vol0 = job_app.player().unwrap().volume();
+        job_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(job_app.player().unwrap().volume() < vol0, "mouse wheel adjusts volume");
+        job_app.player().unwrap().pause();
+        job_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_ne!(job_app.player().unwrap().state(), ironav_player::State::Paused, "clicking video canvas toggles play/pause");
 
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);
