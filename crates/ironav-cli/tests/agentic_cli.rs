@@ -17,13 +17,16 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     let (ok, help, _) = ironav(&["help"]);
     assert!(ok);
     assert!(help["result"]["agent_workflow"].is_array());
-    assert!(help["result"]["commands"].get("call <tool> [JSON|-] [--progress]").is_some());
+    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-] [--progress]").is_some());
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
 
     let (ok, all, _) = ironav(&["tools"]);
     assert!(ok);
     let list = all["result"].as_array().unwrap();
     assert!(list.len() >= 25, "expected full tool registry, got {}", list.len());
+    for tool in list {
+        assert!(!tool["cli"].as_str().unwrap_or("").is_empty(), "tool {} missing cli hint", tool["name"]);
+    }
     let run_tool = list.iter().find(|t| t["name"] == "run").unwrap();
     assert_eq!(run_tool["read_only"], false);
     assert_eq!(run_tool["destructive"], true);
@@ -85,10 +88,17 @@ fn generic_call_invokes_any_tool_via_inline_json_stdin_and_compact_mode() {
     assert_eq!(caps["result"]["name"], "IronAV");
     assert_eq!(raw.trim().lines().count(), 1, "--compact must emit single-line JSON");
 
-    // Inline JSON argument
+    // Inline JSON argument and @file.json argument
     let (ok, desc, _) = ironav(&["call", "ontology_describe", r#"{"id":"codec/h264"}"#]);
     assert!(ok, "{desc}");
     assert_eq!(desc["result"]["entity"]["id"], "codec/h264");
+
+    let args_file = std::env::temp_dir().join(format!("ironav-call-args-{}.json", std::process::id()));
+    std::fs::write(&args_file, r#"{"id":"codec/hevc"}"#).unwrap();
+    let (ok, desc_f, _) = ironav(&["call", "ontology_describe", &format!("@{}", args_file.display())]);
+    let _ = std::fs::remove_file(&args_file);
+    assert!(ok, "{desc_f}");
+    assert_eq!(desc_f["result"]["entity"]["id"], "codec/hevc");
 
     // Stdin JSON via '-'
     let mut child = Command::new(env!("CARGO_BIN_EXE_ironav"))

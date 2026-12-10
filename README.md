@@ -30,7 +30,7 @@ Each release carries a CycloneDX SBOM of the locked dependency graph, made by `t
 
 | Surface | Command | Use |
 |---|---|---|
-| CLI | `ironav convert -i in.wav -o out.wav --acodec pcm_f32le --filter volume:gain=0.5`, `ironav call <tool> [JSON\|-]` | humans, scripts and agents (every tool invocable directly; `--pretty` / `--compact`) |
+| CLI | `ironav convert -i in.wav -o out.wav --acodec pcm_f32le --filter volume:gain=0.5`, `ironav call <tool> [JSON\|@file.json\|-]` | humans, scripts and agents (every tool invocable directly with inline JSON, `@file.json` or stdin; `--pretty` / `--compact`) |
 | TUI (agentic) | `ironav tui [file\|url...] [--job job.json] [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty] [--mcp] [--mcp-file PATH] [--tab …]` | full-screen Rust TUI with direct in-terminal video playback for files, playlists and live streams (half-block, 2×2 quadrant, 2×4 Braille, ASCII, Sixel, Kitty), subtitles across all renderers, live MCP attach, `:` command bar with history & Tab completion, `?` cheatsheet, analysis-to-seek, 30-tool workbench, converter presets and ontology browser |
 | GUI (native) | `ironav gui [file] [--agent] [--job job.json]` | HandBrake-style desktop window (egui): source, multi-stream tabs, cancellable queue, plus an always-available Agent Control Center (bi-directional Job JSON, 30-tool workbench, MCP config & activity log) |
 | Player (terminal) | `ironav play file [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty]` | focused terminal player (`half-block`, `quadrant`, `braille`, `ascii`, `sixel`, `kitty`, frame stepping, rate control) on a TTY; JSON lines on stdin/stdout otherwise, for agents |
@@ -70,7 +70,7 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   (`⠀`–`⣿`), `ascii`, pixel-exact **Sixel** (Windows Terminal, WezTerm, xterm, foot, Konsole), and pixel-exact **Kitty
   Graphics Protocol** (Kitty, Ghostty, WezTerm). Supports live subtitle overlays across all six renderers (reserved
   bottom strip for Sixel/Kitty, `u` / `:sub <file.srt>`), mouse-clickable seek bar, speed/reverse control (`[`/`]`,
-  `J`/`L`), live audio level meter, HDR badge, PNG snapshots (`s` / `S`), `?` keybindings modal, and a live 64-band spectrum visualizer for audio-only media.
+  `J`/`L`), live audio level meter, HDR badge, live playback Stats HUD (`I`), PNG snapshots (`s` / `S`), `?` keybindings modal, and a live 64-band spectrum visualizer for audio-only media. Passing a directory (`ironav tui ./clips`) auto-expands its media files into a playlist (`n`/`N`).
 - **Live MCP attach & Agent Dock** (`M` / `--mcp` / `--mcp-file PATH`, `a` to toggle dock, `J` for raw status JSON, `y`
   on `7:Agent` to copy config via OSC 52): starts the same authenticated loopback `desktop::Link` as the native
   player so an external agent (`ironav mcp --attach`) can inspect `play_status`, seek, change `rate`, and grab inline

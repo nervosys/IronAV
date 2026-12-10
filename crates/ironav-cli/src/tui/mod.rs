@@ -566,6 +566,34 @@ mod tests {
         assert!(pl_app.command_input.is_empty());
         pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
+        // `I` toggles the live playback Stats HUD overlay on 1:Player
+        pl_app.handle_key(KeyCode::Char('I'), KeyModifiers::NONE);
+        assert!(pl_app.show_stats);
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let hud_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(hud_screen.contains("Stats HUD") && hud_screen.contains("Frames:"), "Stats HUD should render over player");
+        pl_app.handle_key(KeyCode::Char('I'), KeyModifiers::NONE);
+        assert!(!pl_app.show_stats);
+
+        // Passing a directory to `ironav tui <dir>` auto-builds a sorted playlist of media files inside it
+        let media_dir = std::env::temp_dir().join(format!("ironav-tui-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&media_dir);
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let a_clip = media_dir.join("01_first.y4m");
+        let b_clip = media_dir.join("02_second.y4m");
+        std::fs::copy(&clip, &a_clip).unwrap();
+        std::fs::copy(&clip2, &b_clip).unwrap();
+        let dir_app = TuiApp::new(TuiConfig {
+            playlist: vec![media_dir.display().to_string()],
+            open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(dir_app.playlist.len(), 2, "directory auto-expands media files into playlist");
+        assert!(dir_app.active_path.as_deref().unwrap_or("").ends_with("01_first.y4m"));
+        drop(dir_app);
+        let _ = std::fs::remove_dir_all(&media_dir);
+
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);

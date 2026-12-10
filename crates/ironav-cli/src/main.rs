@@ -62,7 +62,7 @@ fn help() -> Value {
         ],
         "commands": {
             "capabilities": "what this build can do (start here)",
-            "call <tool> [JSON|-] [--progress]": "invoke any registered agent tool directly by name with a JSON argument object (inline, '-' for stdin, or omitted for {})",
+            "call <tool> [JSON|@file.json|-] [--progress]": "invoke any registered agent tool directly by name with a JSON argument object (inline, '@path.json' from a file, '-' for stdin, or omitted for {})",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
@@ -336,6 +336,9 @@ fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s)?;
             s
+        } else if let Some(path) = raw.strip_prefix('@') {
+            ironav_engine::policy::check_read(path)?;
+            std::fs::read_to_string(path)?
         } else {
             raw
         };
@@ -748,7 +751,7 @@ fn main() {
                     "ok": true,
                     "result": {
                         "command": format!("call {}", t.name),
-                        "usage": format!("ironav call {} '[JSON]'  (or '-' for stdin, or omit for {{}})", t.name),
+                        "usage": format!("ironav call {} '[JSON]'  (or '@args.json', '-' for stdin, or omit for {{}})", t.name),
                         "name": t.name,
                         "description": t.description,
                         "cli": t.cli,

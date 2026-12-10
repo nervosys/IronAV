@@ -173,6 +173,7 @@ pub struct TuiApp {
     pub renderer: VideoRenderer,
     pub show_agent_dock: bool,
     pub dock_raw_json: bool,
+    pub show_stats: bool,
     open_opts: OpenOptions,
     player: Option<Arc<Player>>,
     last_frame: Option<Arc<TimedFrame>>,
@@ -219,6 +220,7 @@ pub struct TuiApp {
     pub live_session: Option<String>,
     pub live_after: u64,
     pub live_status: String,
+    pub live_recording: Option<String>,
     pub live_events: VecDeque<String>,
     pub live_scroll: u16,
     live_frame: Option<Arc<TimedFrame>>,
@@ -264,6 +266,7 @@ impl TuiApp {
             renderer: cfg.renderer,
             show_agent_dock: cfg.show_agent_dock,
             dock_raw_json: false,
+            show_stats: false,
             open_opts: cfg.open_opts,
             player: None,
             last_frame: None,
@@ -302,6 +305,7 @@ impl TuiApp {
             live_session: None,
             live_after: 0,
             live_status: String::new(),
+            live_recording: None,
             live_events: VecDeque::new(),
             live_scroll: 0,
             live_frame: None,
@@ -331,10 +335,34 @@ impl TuiApp {
         if let Some(job_path) = cfg.job_file {
             app.load_job_file(&job_path)?;
         }
-        let mut playlist = cfg.playlist;
+        let mut raw_playlist = cfg.playlist;
         if let Some(first) = cfg.file {
-            if playlist.first().is_none_or(|p| p != &first) {
-                playlist.insert(0, first);
+            if raw_playlist.first().is_none_or(|p| p != &first) {
+                raw_playlist.insert(0, first);
+            }
+        }
+        let mut playlist = Vec::new();
+        let mut browse_dir: Option<PathBuf> = None;
+        for entry in raw_playlist {
+            if !is_live_source(&entry) && Path::new(&entry).is_dir() {
+                ironav_engine::policy::check_read(&entry)?;
+                let mut found = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&entry) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_file() && is_media_ext(&p) {
+                            found.push(p.display().to_string());
+                        }
+                    }
+                }
+                found.sort_by_key(|s| s.to_lowercase());
+                if found.is_empty() && browse_dir.is_none() {
+                    browse_dir = Some(PathBuf::from(&entry));
+                } else {
+                    playlist.extend(found);
+                }
+            } else {
+                playlist.push(entry);
             }
         }
         app.playlist = playlist;
@@ -348,6 +376,9 @@ impl TuiApp {
             }
         } else {
             app.reseed_tool_args();
+            if let Some(dir) = browse_dir {
+                app.open_file_picker(Some(&dir));
+            }
         }
         if cfg.enable_mcp {
             app.enable_mcp()?;
@@ -774,6 +805,7 @@ impl TuiApp {
 
     pub fn close_live_stream(&mut self) {
         self.live_frame = None;
+        self.live_recording = None;
         if let Some(id) = self.live_session.take() {
             let t0 = Instant::now();
             let res = ironav_engine::call_tool("stream_close", &json!({ "session": id }));
@@ -1394,6 +1426,11 @@ impl TuiApp {
                 self.dock_raw_json = !self.dock_raw_json;
                 return;
             }
+            KeyCode::Char('I') => {
+                self.show_stats = !self.show_stats;
+                self.video_cache.clear();
+                return;
+            }
             KeyCode::Char('u') => {
                 self.cycle_subtitles();
                 return;
@@ -1555,6 +1592,39 @@ impl TuiApp {
                 self.renderer = self.renderer.next();
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", self.renderer.name()));
+            }
+            KeyCode::Char('R') => {
+                let Some(id) = self.live_session.clone() else {
+                    self.say("start a live stream first (press s or `:watch <source>`)");
+                    return;
+                };
+                let t0 = Instant::now();
+                if self.live_recording.is_some() {
+                    match ironav_engine::call_tool("stream_configure", &json!({ "session": id, "stop_recording": true })) {
+                        Ok(_) => {
+                            let prev = self.live_recording.take().unwrap_or_default();
+                            self.record_event("stream_configure", "stop_recording", true, t0.elapsed().as_millis() as u64, None);
+                            self.say(format!("stopped recording {prev}"));
+                        }
+                        Err(e) => {
+                            self.record_event("stream_configure", "stop_recording", false, t0.elapsed().as_millis() as u64, Some(e.message.clone()));
+                            self.say(e.message);
+                        }
+                    }
+                } else {
+                    let out = format!("ironav-live-{id}.ts");
+                    match ironav_engine::call_tool("stream_configure", &json!({ "session": id, "record": out, "overwrite": true })) {
+                        Ok(_) => {
+                            self.live_recording = Some(out.clone());
+                            self.record_event("stream_configure", &out, true, t0.elapsed().as_millis() as u64, None);
+                            self.say(format!("recording live stream to {out}"));
+                        }
+                        Err(e) => {
+                            self.record_event("stream_configure", &out, false, t0.elapsed().as_millis() as u64, Some(e.message.clone()));
+                            self.say(e.message);
+                        }
+                    }
+                }
             }
             KeyCode::Char('S') => {
                 if let Some(fr) = self.live_frame.as_ref() {
@@ -1883,17 +1953,34 @@ impl TuiApp {
                         cue.lines().map(str::to_string).collect()
                     })
                     .unwrap_or_default();
-                let (video_canvas, sub_strip) = if self.renderer.is_pixel_protocol() && !sub_lines.is_empty() && canvas.height >= 4 {
+                let (hud_strip, rest_canvas) = if self.show_stats && self.renderer.is_pixel_protocol() && canvas.height >= 6 {
+                    let [hc, rc] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(canvas);
+                    (Some(hc), rc)
+                } else {
+                    (None, canvas)
+                };
+                let (video_canvas, sub_strip) = if self.renderer.is_pixel_protocol() && !sub_lines.is_empty() && rest_canvas.height >= 4 {
                     let strip_h = sub_lines.len().min(2) as u16;
-                    let [vc, sc] = Layout::vertical([Constraint::Min(2), Constraint::Length(strip_h)]).areas(canvas);
+                    let [vc, sc] = Layout::vertical([Constraint::Min(2), Constraint::Length(strip_h)]).areas(rest_canvas);
                     (vc, Some(sc))
                 } else {
-                    (canvas, None)
+                    (rest_canvas, None)
                 };
                 if let Some(fr) = &self.last_frame {
                     self.pending_graphic = draw_video(f, fr, &mut self.video_cache, self.renderer, video_canvas);
                 } else {
                     f.render_widget(Paragraph::new("Buffering video frame…").centered().style(Style::new().fg(Color::DarkGray)), video_canvas);
+                }
+                if let Some(hc) = hud_strip {
+                    self.draw_stats_hud(f, st, hc, false);
+                } else if self.show_stats && canvas.width >= 36 && canvas.height >= 6 {
+                    let hud_rect = Rect {
+                        x: canvas.x + 1,
+                        y: canvas.y + 1,
+                        width: 54.min(canvas.width.saturating_sub(2)),
+                        height: 6.min(canvas.height.saturating_sub(2)),
+                    };
+                    self.draw_stats_hud(f, st, hud_rect, true);
                 }
                 if let Some(sc) = sub_strip {
                     let text: Vec<Line> = sub_lines
@@ -1968,6 +2055,58 @@ impl TuiApp {
 
         if let Some(dock) = dock_area {
             self.draw_agent_dock(f, dock, status.as_ref());
+        }
+    }
+
+    fn draw_stats_hud(&self, f: &mut Frame, st: &Value, area: Rect, bordered: bool) {
+        let vid = st["video"].as_object();
+        let aud = st["audio"].as_object();
+        let mut lines = Vec::new();
+        if let Some(v) = vid {
+            lines.push(Line::from(format!(
+                "Video: {} {}x{} @ {:.2}fps · dec={} · rend={}",
+                v["codec"].as_str().unwrap_or("?"),
+                v["width"],
+                v["height"],
+                v["fps"].as_f64().unwrap_or(0.0),
+                v["decoder"].as_str().unwrap_or("?"),
+                self.renderer.name(),
+            )));
+            lines.push(Line::from(format!(
+                "Frames: shown={} skipped={} queued={} · rate={}×",
+                v["frames_shown"],
+                v["frames_skipped"],
+                v["frames_queued"],
+                st["rate"]
+            )));
+            if let Some(c) = v.get("color").and_then(Value::as_object) {
+                lines.push(Line::from(format!(
+                    "Color: {} hdr={} peak={}",
+                    c["transfer"].as_str().unwrap_or("sdr"),
+                    c["hdr"],
+                    c.get("tone_map_peak").map_or_else(|| "sdr".into(), Value::to_string)
+                )));
+            }
+        }
+        if let Some(a) = aud {
+            lines.push(Line::from(format!(
+                "Audio: {} {}Hz {}ch · queued={}ms",
+                a["codec"].as_str().unwrap_or("?"),
+                a["sample_rate"],
+                a["channels"],
+                a["queued_ms"]
+            )));
+        }
+        if bordered {
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(Block::default().title(" Stats HUD (I) ").borders(Borders::ALL).border_style(Style::new().fg(Color::Cyan)))
+                    .style(Style::new().fg(Color::White).bg(Color::Black)),
+                area,
+            );
+        } else {
+            f.render_widget(Paragraph::new(lines).style(Style::new().fg(Color::Cyan).bg(Color::Black)), area);
         }
     }
 
@@ -2090,8 +2229,9 @@ impl TuiApp {
         }
         let [src_area, feed_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
         let border = if self.input_mode == InputMode::LiveSource { Color::Yellow } else if self.live_session.is_some() { Color::Green } else { Color::DarkGray };
+        let rec_tag = self.live_recording.as_deref().map(|p| format!("  ● REC {p}")).unwrap_or_default();
         let header = format!(
-            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [S] snap  [c] chunks  [d] devices  [x] close)\nStatus: {}",
+            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [R] rec  [S] snap  [c] chunks  [d] devices  [x] close)\nStatus: {}{rec_tag}",
             if self.live_source.is_empty() { "(empty — e.g. clip.y4m?pace=realtime, rtsp://..., srt://..., device://video/0)" } else { &self.live_source },
             self.renderer.name(),
             if self.live_status.is_empty() { "idle" } else { &self.live_status }
@@ -2362,9 +2502,9 @@ impl TuiApp {
             }
         }
         let help = match self.tab {
-            Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  M mcp  : cmd  ? help  q quit",
+            Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  y copy  : cmd  Tab tabs  q quit",
-            Tab::Live => " i edit source  s/Enter watch  v render  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
+            Tab::Live => " i edit source  s/Enter watch  v render  R rec  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  y copy  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
