@@ -31,6 +31,7 @@ pub enum Tab {
     #[default]
     Player,
     Analyze,
+    Live,
     Tools,
     Convert,
     Ontology,
@@ -38,16 +39,17 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Self; 6] = [Self::Player, Self::Analyze, Self::Tools, Self::Convert, Self::Ontology, Self::Agent];
+    pub const ALL: [Self; 7] = [Self::Player, Self::Analyze, Self::Live, Self::Tools, Self::Convert, Self::Ontology, Self::Agent];
 
     pub fn index(self) -> usize {
         match self {
             Self::Player => 0,
             Self::Analyze => 1,
-            Self::Tools => 2,
-            Self::Convert => 3,
-            Self::Ontology => 4,
-            Self::Agent => 5,
+            Self::Live => 2,
+            Self::Tools => 3,
+            Self::Convert => 4,
+            Self::Ontology => 5,
+            Self::Agent => 6,
         }
     }
 
@@ -55,10 +57,11 @@ impl Tab {
         match self {
             Self::Player => "1:Player",
             Self::Analyze => "2:Analyze",
-            Self::Tools => "3:Tools",
-            Self::Convert => "4:Convert",
-            Self::Ontology => "5:Ontology",
-            Self::Agent => "6:Agent/MCP",
+            Self::Live => "3:Live",
+            Self::Tools => "4:Tools",
+            Self::Convert => "5:Convert",
+            Self::Ontology => "6:Ontology",
+            Self::Agent => "7:Agent",
         }
     }
 
@@ -66,6 +69,7 @@ impl Tab {
         match s.trim().to_ascii_lowercase().as_str() {
             "player" | "play" => Some(Self::Player),
             "analyze" | "analysis" => Some(Self::Analyze),
+            "live" | "watch" | "stream" => Some(Self::Live),
             "tools" | "tool" => Some(Self::Tools),
             "convert" | "job" => Some(Self::Convert),
             "ontology" | "onto" => Some(Self::Ontology),
@@ -87,6 +91,7 @@ impl Tab {
 pub enum InputMode {
     Normal,
     Command,
+    LiveSource,
     ToolSearch,
     ToolArgs,
     ConvertJob,
@@ -196,6 +201,15 @@ pub struct TuiApp {
     pub analyze_show_json: bool,
     pub analyze_scroll: u16,
 
+    // Live stream tab (`3:Live`)
+    pub live_source: String,
+    pub live_session: Option<String>,
+    pub live_after: u64,
+    pub live_status: String,
+    pub live_events: VecDeque<String>,
+    pub live_scroll: u16,
+    last_live_poll: Instant,
+
     // Tools tab
     pub tool_filter: String,
     pub tool_selected: usize,
@@ -261,6 +275,13 @@ impl TuiApp {
             analyze_json: String::new(),
             analyze_show_json: false,
             analyze_scroll: 0,
+            live_source: String::new(),
+            live_session: None,
+            live_after: 0,
+            live_status: String::new(),
+            live_events: VecDeque::new(),
+            live_scroll: 0,
+            last_live_poll: Instant::now(),
             tool_filter: String::new(),
             tool_selected: 0,
             tool_args: "{}".into(),
@@ -309,6 +330,9 @@ impl TuiApp {
         self.sub_label.clear();
         self.spectrum.clear();
         self.active_path = Some(path.to_string());
+        if self.live_source.is_empty() {
+            self.live_source = format!("{path}?pace=realtime");
+        }
         self.reseed_tool_args();
         self.reseed_convert_job();
         self.say(format!("opened {path}"));
@@ -558,9 +582,90 @@ impl TuiApp {
         self.bg_running.is_some()
     }
 
-    /// Drain completed background tool calls. Returns true if state changed.
-    pub fn poll_bg(&mut self) -> bool {
+    pub fn start_live_stream(&mut self, source: &str) {
+        let source = source.trim();
+        if source.is_empty() {
+            self.say("enter a live source first (press i or `:watch <source>`)");
+            return;
+        }
+        self.close_live_stream();
+        self.live_source = source.to_string();
+        let t0 = Instant::now();
+        match ironav_engine::call_tool("stream_open", &json!({ "source": source, "level": "events" })) {
+            Ok(v) => {
+                let id = v["session"].as_str().unwrap_or("").to_string();
+                let state = v["state"].as_str().unwrap_or("running").to_string();
+                self.live_session = (!id.is_empty()).then_some(id.clone());
+                self.live_after = 0;
+                self.live_status = format!("session={id} state={state} source={source}");
+                self.live_events.clear();
+                self.live_events.push_front(format!("opened {id} ({state}): {source}"));
+                self.record_event("stream_open", source, true, t0.elapsed().as_millis() as u64, None);
+                self.say(format!("watching live stream {id}"));
+            }
+            Err(e) => {
+                self.live_status = format!("open failed: {}", e.message);
+                self.record_event("stream_open", source, false, t0.elapsed().as_millis() as u64, Some(e.message.clone()));
+                self.say(format!("stream_open failed: {}", e.message));
+            }
+        }
+    }
+
+    pub fn close_live_stream(&mut self) {
+        if let Some(id) = self.live_session.take() {
+            let t0 = Instant::now();
+            let res = ironav_engine::call_tool("stream_close", &json!({ "session": id }));
+            let ms = t0.elapsed().as_millis() as u64;
+            match res {
+                Ok(_) => {
+                    self.live_status = format!("session {id} closed");
+                    self.record_event("stream_close", &id, true, ms, None);
+                    self.say(format!("closed live session {id}"));
+                }
+                Err(e) => {
+                    self.record_event("stream_close", &id, false, ms, Some(e.message));
+                }
+            }
+        }
+    }
+
+    fn poll_live_stream(&mut self) -> bool {
+        let Some(id) = self.live_session.clone() else { return false };
+        if self.last_live_poll.elapsed() < Duration::from_millis(120) {
+            return false;
+        }
+        self.last_live_poll = Instant::now();
+        let Ok(v) = ironav_engine::call_tool("stream_events", &json!({ "session": id, "after": self.live_after, "level": "events", "max": 50, "wait_ms": 0 })) else {
+            return false;
+        };
         let mut changed = false;
+        if let Some(next) = v["next_after"].as_u64() {
+            if next != self.live_after {
+                self.live_after = next;
+                changed = true;
+            }
+        }
+        if let Some(state) = v["state"].as_str() {
+            self.live_status = format!("session={id} state={state} cursor={} source={}", self.live_after, self.live_source);
+        }
+        if let Some(events) = v["events"].as_array() {
+            for ev in events {
+                let kind = ev["kind"].as_str().unwrap_or("event");
+                let t = ev["t"].as_f64().unwrap_or(0.0);
+                let line = format!("[{:.2}s] {kind}: {}", t, ev);
+                if self.live_events.len() >= 200 {
+                    self.live_events.pop_back();
+                }
+                self.live_events.push_front(line);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Drain completed background tool calls and poll any active live stream.
+    pub fn poll_bg(&mut self) -> bool {
+        let mut changed = self.poll_live_stream();
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
@@ -650,6 +755,11 @@ impl TuiApp {
                     self.say(e.message);
                 }
             }
+            return;
+        }
+        if let Some(src) = line.strip_prefix("watch ").map(str::trim).filter(|s| !s.is_empty()) {
+            self.start_live_stream(src);
+            self.tab = Tab::Live;
             return;
         }
         if let Some(path) = line.strip_prefix("open ").map(str::trim).filter(|s| !s.is_empty()) {
@@ -860,22 +970,25 @@ impl TuiApp {
             }
             KeyCode::Char('1') if self.tab != Tab::Player => { self.tab = Tab::Player; return false; }
             KeyCode::Char('2') if self.tab != Tab::Player => { self.tab = Tab::Analyze; return false; }
-            KeyCode::Char('3') if self.tab != Tab::Player => { self.tab = Tab::Tools; return false; }
-            KeyCode::Char('4') if self.tab != Tab::Player => { self.tab = Tab::Convert; return false; }
-            KeyCode::Char('5') if self.tab != Tab::Player => { self.tab = Tab::Ontology; return false; }
-            KeyCode::Char('6') if self.tab != Tab::Player => { self.tab = Tab::Agent; return false; }
+            KeyCode::Char('3') if self.tab != Tab::Player => { self.tab = Tab::Live; return false; }
+            KeyCode::Char('4') if self.tab != Tab::Player => { self.tab = Tab::Tools; return false; }
+            KeyCode::Char('5') if self.tab != Tab::Player => { self.tab = Tab::Convert; return false; }
+            KeyCode::Char('6') if self.tab != Tab::Player => { self.tab = Tab::Ontology; return false; }
+            KeyCode::Char('7') if self.tab != Tab::Player => { self.tab = Tab::Agent; return false; }
             KeyCode::F(1) => { self.tab = Tab::Player; return false; }
             KeyCode::F(2) => { self.tab = Tab::Analyze; return false; }
-            KeyCode::F(3) => { self.tab = Tab::Tools; return false; }
-            KeyCode::F(4) => { self.tab = Tab::Convert; return false; }
-            KeyCode::F(5) => { self.tab = Tab::Ontology; return false; }
-            KeyCode::F(6) => { self.tab = Tab::Agent; return false; }
+            KeyCode::F(3) => { self.tab = Tab::Live; return false; }
+            KeyCode::F(4) => { self.tab = Tab::Tools; return false; }
+            KeyCode::F(5) => { self.tab = Tab::Convert; return false; }
+            KeyCode::F(6) => { self.tab = Tab::Ontology; return false; }
+            KeyCode::F(7) => { self.tab = Tab::Agent; return false; }
             _ => {}
         }
 
         match self.tab {
             Tab::Player => self.handle_player_key(code),
             Tab::Analyze => self.handle_analyze_key(code),
+            Tab::Live => self.handle_live_key(code),
             Tab::Tools => self.handle_tools_key(code),
             Tab::Convert => self.handle_convert_key(code),
             Tab::Ontology => self.handle_ontology_key(code),
@@ -897,6 +1010,10 @@ impl TuiApp {
                         let cmd = self.command_input.clone();
                         self.execute_command(&cmd);
                     }
+                    InputMode::LiveSource => {
+                        let src = self.live_source.clone();
+                        self.start_live_stream(&src);
+                    }
                     InputMode::ToolSearch => {
                         self.tool_selected = 0;
                         self.reseed_tool_args();
@@ -908,6 +1025,7 @@ impl TuiApp {
             KeyCode::Backspace => {
                 match mode {
                     InputMode::Command => { self.command_input.pop(); }
+                    InputMode::LiveSource => { self.live_source.pop(); }
                     InputMode::ToolSearch => {
                         self.tool_filter.pop();
                         self.tool_selected = 0;
@@ -925,6 +1043,7 @@ impl TuiApp {
             KeyCode::Char(c) => {
                 match mode {
                     InputMode::Command => self.command_input.push(c),
+                    InputMode::LiveSource => self.live_source.push(c),
                     InputMode::ToolSearch => {
                         self.tool_filter.push(c);
                         self.tool_selected = 0;
@@ -1089,6 +1208,45 @@ impl TuiApp {
         }
     }
 
+    fn handle_live_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('i') => self.input_mode = InputMode::LiveSource,
+            KeyCode::Enter | KeyCode::Char('s') => {
+                let src = self.live_source.clone();
+                self.start_live_stream(&src);
+            }
+            KeyCode::Char('x') => self.close_live_stream(),
+            KeyCode::Char('d') => {
+                let t0 = Instant::now();
+                match ironav_engine::call_tool("devices", &json!({})) {
+                    Ok(v) => {
+                        self.record_event("devices", "live", true, t0.elapsed().as_millis() as u64, None);
+                        self.live_events.push_front(format!("devices: {}", serde_json::to_string_pretty(&v).unwrap_or_default()));
+                        self.say("listed capture devices");
+                    }
+                    Err(e) => self.say(e.message),
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(id) = self.live_session.clone() {
+                    let t0 = Instant::now();
+                    match ironav_engine::call_tool("stream_chunks", &json!({ "session": id, "mode": "time", "seconds": 5 })) {
+                        Ok(v) => {
+                            self.record_event("stream_chunks", &id, true, t0.elapsed().as_millis() as u64, None);
+                            self.live_events.push_front(format!("chunks: {}", v));
+                        }
+                        Err(e) => self.say(e.message),
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.live_scroll = self.live_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.live_scroll = self.live_scroll.saturating_add(1),
+            KeyCode::PageUp => self.live_scroll = self.live_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.live_scroll = self.live_scroll.saturating_add(10),
+            _ => {}
+        }
+    }
+
     fn handle_tools_key(&mut self, code: KeyCode) {
         let len = self.filtered_tools().len();
         match code {
@@ -1198,6 +1356,7 @@ impl TuiApp {
         match self.tab {
             Tab::Player => self.draw_player_tab(f, body),
             Tab::Analyze => self.draw_analyze_tab(f, body),
+            Tab::Live => self.draw_live_tab(f, body),
             Tab::Tools => self.draw_tools_tab(f, body),
             Tab::Convert => self.draw_convert_tab(f, body),
             Tab::Ontology => self.draw_ontology_tab(f, body),
@@ -1248,20 +1407,23 @@ impl TuiApp {
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
-        let [tabs_area, badge_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(28)]).areas(area);
+        let badge_w = if area.width < 92 { 14 } else { 24 };
+        let [tabs_area, badge_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(badge_w)]).areas(area);
         let titles: Vec<Line> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
             .style(Style::new().fg(Color::DarkGray))
             .highlight_style(Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))
-            .divider(" │ ");
+            .divider("│");
         f.render_widget(tabs, tabs_area);
 
         let badge = if let Some(link) = &self.link {
-            Span::styled(
-                format!(" MCP :{} ({} calls) ", link.port(), link.call_count()),
-                Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
-            )
+            let label = if area.width < 92 {
+                format!(" MCP:{} ", link.port())
+            } else {
+                format!(" MCP :{} ({}) ", link.port(), link.call_count())
+            };
+            Span::styled(label, Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD))
         } else {
             Span::styled(" MCP off (M) ", Style::new().fg(Color::DarkGray))
         };
@@ -1469,6 +1631,37 @@ impl TuiApp {
                 .scroll((self.analyze_scroll, 0))
                 .wrap(Wrap { trim: false }),
             right,
+        );
+    }
+
+    fn draw_live_tab(&self, f: &mut Frame, area: Rect) {
+        let [src_area, feed_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(area);
+        let border = if self.input_mode == InputMode::LiveSource { Color::Yellow } else if self.live_session.is_some() { Color::Green } else { Color::DarkGray };
+        let header = format!(
+            "Source: {}   ([i] edit  [s/Enter] watch  [c] chunks  [d] devices  [x] close)\nStatus: {}",
+            if self.live_source.is_empty() { "(empty — e.g. clip.y4m?pace=realtime, rtsp://..., srt://..., device://video/0)" } else { &self.live_source },
+            if self.live_status.is_empty() { "idle" } else { &self.live_status }
+        );
+        f.render_widget(
+            Paragraph::new(header)
+                .block(Block::default().title(" Live Stream Watcher (stream_open / stream_events / stream_chunks) ").borders(Borders::ALL).border_style(Style::new().fg(border)))
+                .wrap(Wrap { trim: true }),
+            src_area,
+        );
+        let lines: Vec<Line> = if self.live_events.is_empty() {
+            vec![Line::from(Span::styled(
+                "No live stream observations yet. Press [s] to watch Source, [d] to list cameras/mics/screens, or `:watch <source>`.",
+                Style::new().fg(Color::DarkGray),
+            ))]
+        } else {
+            self.live_events.iter().map(|s| Line::from(s.as_str())).collect()
+        };
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().title(format!(" Live Observations ({}) ", self.live_events.len())).borders(Borders::ALL))
+                .scroll((self.live_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            feed_area,
         );
     }
 
@@ -1704,6 +1897,7 @@ impl TuiApp {
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
+            Tab::Live => " i edit source  s/Enter watch  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
@@ -1832,6 +2026,7 @@ fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
 
 impl Drop for TuiApp {
     fn drop(&mut self) {
+        self.close_live_stream();
         self.cleanup_mcp_file();
     }
 }

@@ -75,13 +75,16 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   snapshots while every call appears live in the TUI. `--mcp-file` writes the live attach JSON config with private
   permissions and deletes it cleanly on exit.
 - **Universal command bar** (`:`): runs player commands (`seek to=5`, `rate 2`, `{"cmd":"pause"}`), opens media
-  (`open clip.mp4`), switches renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously
-  (`!probe {"path":"clip.mp4"}`, `!capabilities`).
-- **Six integrated tabs** (`Tab` / `F1`–`F6`): `1:Player`, `2:Analyze` (run `probe`/`analyze`/`chunk` and press
-  `Enter` on any scene, event or chunk to seek the live terminal video directly there), `3:Tools` (all 30 tools with
-  filtering, annotations, JSON Schema viewer and async cancel), `4:Convert` (editable `Job` JSON with `plan` dry-run
-  and `run`), `5:Ontology` (interactive knowledge graph browser), and `6:Agent/MCP` (ready-to-paste MCP configs,
-  policy status, and unified activity log).
+  (`open clip.mp4`), loads subtitles (`sub captions.srt`), starts watching a live source (`watch rtsp://…`), switches
+  renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously (`!probe {"path":"clip.mp4"}`,
+  `!capabilities`).
+- **Seven integrated tabs** (`Tab` / `F1`–`F7`): `1:Player` (with `o` policy-aware file browser and `,`/`.` frame
+  stepping), `2:Analyze` (run `probe`/`analyze`/`chunk` and press `Enter` on any scene, event or chunk to seek the live
+  terminal video directly there), `3:Live` (`stream_open` / `stream_events` / `stream_chunks` / `devices` real-time
+  stream watcher), `4:Tools` (all 30 tools with filtering, annotations, JSON Schema viewer and async cancel),
+  `5:Convert` (editable `Job` JSON with live equivalent CLI preview, `plan` dry-run and `run`), `6:Ontology`
+  (interactive knowledge graph browser), and `7:Agent` (ready-to-paste MCP configs with OSC 52 copy `y`, policy status,
+  and unified activity log).
 
 ## Understanding media (`analyze`)
 

@@ -48,7 +48,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         None => VideoRenderer::HalfBlock,
     };
     let initial_tab = match a.flag(&["--tab"])? {
-        Some(t) => Tab::parse(&t).ok_or_else(|| Error::invalid_arg(format!("unknown --tab '{t}'")).alternatives(["player", "analyze", "tools", "convert", "ontology", "agent"]))?,
+        Some(t) => Tab::parse(&t).ok_or_else(|| Error::invalid_arg(format!("unknown --tab '{t}'")).alternatives(["player", "analyze", "live", "tools", "convert", "ontology", "agent"]))?,
         None => Tab::Player,
     };
     let mcp_file = a.flag(&["--mcp-file"])?.map(std::path::PathBuf::from);
@@ -330,6 +330,18 @@ mod tests {
         assert!(!app.analyze_items.is_empty(), "chunking populates timeline items");
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.tab, Tab::Player);
+
+        // Live stream tab via `:watch <clip>` opens a live session, receives events, and closes cleanly
+        app.execute_command(&format!("watch {clip}"));
+        assert_eq!(app.tab, Tab::Live);
+        assert!(app.live_session.is_some());
+        let t0 = Instant::now();
+        while app.live_events.len() < 2 && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(app.live_session.is_none());
         let _ = std::fs::remove_file(&clip);
     }
 

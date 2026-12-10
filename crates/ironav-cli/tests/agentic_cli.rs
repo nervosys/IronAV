@@ -40,6 +40,33 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert!(!ok);
     assert_eq!(missing["error"]["code"], "not-found");
     assert!(!missing["error"]["alternatives"].as_array().unwrap().is_empty());
+
+    // Every subcommand answers `--help` with clean structured JSON and zero side effects (no hang/window/TTY error)
+    for sub in ["mcp", "tui", "gui", "play", "call", "watch", "analyze", "convert"] {
+        let (ok, h, _) = ironav(&[sub, "--help"]);
+        assert!(ok, "{sub} --help failed: {h}");
+        assert_eq!(h["result"]["command"], sub, "{h}");
+        assert!(h["result"]["usage"].as_str().unwrap().contains(sub));
+    }
+    let (ok, watch_help, _) = ironav(&["help", "watch"]);
+    assert!(ok);
+    assert!(watch_help["result"]["related_tools"].as_array().unwrap().iter().any(|t| t == "stream_chunks"));
+
+    // Sibling `ironav-gui --help` and `--version` return clean JSON without opening a display window
+    #[cfg(feature = "native-gui")]
+    {
+        let gui_help = Command::new(env!("CARGO_BIN_EXE_ironav-gui")).arg("--help").output().unwrap();
+        assert!(gui_help.status.success());
+        let gh: Value = serde_json::from_slice(&gui_help.stdout).unwrap();
+        assert_eq!(gh["ok"], true);
+        assert_eq!(gh["result"]["name"], "ironav-gui");
+        assert!(gh["result"]["flags"].get("--mcp").is_some());
+
+        let gui_ver = Command::new(env!("CARGO_BIN_EXE_ironav-gui")).arg("--version").output().unwrap();
+        assert!(gui_ver.status.success());
+        let gv: Value = serde_json::from_slice(&gui_ver.stdout).unwrap();
+        assert_eq!(gv["ok"], true);
+    }
 }
 
 #[test]

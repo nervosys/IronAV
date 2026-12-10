@@ -39,6 +39,34 @@ fn main() {
     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::Gui);
 
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if take_switch(&mut args, &["--help", "-h"]) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "result": {
+                    "name": "ironav-gui",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "usage": [
+                        "ironav-gui [--agent] [--job <job.json>] [FILE]",
+                        "ironav-gui --play [--mcp] [--agent] [--print-mcp] [FILE]"
+                    ],
+                    "flags": {
+                        "--play, --player": "open the native media player window instead of the converter workbench",
+                        "--agent, --agent-view": "start with the Agent Control Center / Agent panel open",
+                        "--mcp": "enable the authenticated loopback MCP attach listener immediately (--play)",
+                        "--print-mcp": "enable MCP and print one JSON handshake line with the attach config on stdout (--play)",
+                        "--job <path>": "load a declarative Job JSON file into the converter workbench"
+                    }
+                }
+            })
+        );
+        return;
+    }
+    if take_switch(&mut args, &["--version", "-V"]) {
+        println!("{}", serde_json::json!({ "ok": true, "result": { "name": "ironav-gui", "version": env!("CARGO_PKG_VERSION") } }));
+        return;
+    }
     let player = take_switch(&mut args, &["--play", "--player"]);
     let enable_mcp = take_switch(&mut args, &["--mcp"]);
     let agent_view = take_switch(&mut args, &["--agent", "--agent-view"]);

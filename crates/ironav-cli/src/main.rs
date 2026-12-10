@@ -77,12 +77,43 @@ fn help() -> Value {
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
             "tools [name]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema)",
             "mcp [--attach]": "serve tools over the Model Context Protocol on stdio, or use --attach for the desktop/TUI player",
-            "tui [FILE] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--tab player|analyze|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty), subtitles, live MCP attach, command bar, analysis-to-seek, 30-tool workbench, converter, and ontology browser",
+            "tui [FILE] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty), subtitles, live stream watcher, live MCP attach, command bar, analysis-to-seek, 30-tool workbench, converter, and ontology browser",
             "play FILE [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY, otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
             "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--agent] [--print-mcp] | gui --web [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
     })
+}
+
+fn command_help(cmd: &str) -> Option<Value> {
+    let all = help();
+    let commands = all["commands"].as_object()?;
+    let prefix = format!("{cmd} ");
+    let (usage, desc) = commands
+        .iter()
+        .find(|(k, _)| k.as_str() == cmd || k.starts_with(&prefix))?;
+    let related: Vec<&str> = tools()
+        .iter()
+        .filter(|t| {
+            t.name == cmd
+                || t.cli.contains(&format!("ironav {cmd}"))
+                || (cmd == "watch" && t.name.starts_with("stream_"))
+                || (cmd == "hw" && t.name.starts_with("hardware_"))
+                || (cmd == "ontology" && t.name.starts_with("ontology_"))
+                || (cmd == "play" && t.name.starts_with("play_"))
+                || (cmd == "convert" && matches!(t.name, "plan" | "run"))
+        })
+        .map(|t| t.name)
+        .collect();
+    Some(json!({
+        "name": "ironav",
+        "version": env!("CARGO_PKG_VERSION"),
+        "command": cmd,
+        "usage": format!("ironav {usage}"),
+        "description": desc,
+        "related_tools": related,
+        "tip": "run `ironav tools <name>` for full JSON Schema, or `ironav call <tool> '{...}'` to invoke directly"
+    }))
 }
 
 fn read_job_arg(a: &mut Args) -> Result<Value> {
@@ -101,7 +132,12 @@ fn read_job_arg(a: &mut Args) -> Result<Value> {
 fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
     let cmd = if a.rest.is_empty() { "help".to_string() } else { a.rest.remove(0) };
     match cmd.as_str() {
-        "help" | "--help" | "-h" => Ok(help()),
+        "help" | "--help" | "-h" => match a.rest.first() {
+            Some(sub) => command_help(sub).ok_or_else(|| {
+                Error::invalid_arg(format!("unknown command '{sub}'")).hint("run `ironav help`")
+            }),
+            None => Ok(help()),
+        },
         "version" | "--version" | "-V" => Ok(json!({ "name": "ironav", "version": env!("CARGO_PKG_VERSION") })),
         "capabilities" => call_tool("capabilities", &json!({})),
         "call" => invoke_tool_cli(a, progress),
@@ -701,6 +737,16 @@ fn main() {
     if let Err(e) = ironav_live::fips::activate() {
         println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
         std::process::exit(e.code.exit_code());
+    }
+
+    // Support `ironav <subcommand> --help|-h` everywhere (including mcp, tui, play, gui) without side effects.
+    if rest.len() >= 2 && rest[1..].iter().any(|a| a == "--help" || a == "-h") {
+        if let Some(h) = command_help(&rest[0]) {
+            let envelope = json!({ "ok": true, "result": h });
+            let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
+            println!("{}", text.unwrap_or_default());
+            return;
+        }
     }
 
     match rest.first().map(String::as_str) {
