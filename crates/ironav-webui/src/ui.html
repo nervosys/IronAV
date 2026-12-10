@@ -13,16 +13,21 @@ header{display:flex;align-items:center;gap:8px;padding:10px 16px;background:var(
 header h1{font-size:16px;margin:0 12px 0 0;letter-spacing:.02em}header h1 b{color:var(--accent)}
 button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
 button:hover{border-color:var(--mute)}button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button.small{padding:3px 8px;font-size:12px}
 button:disabled{opacity:.45;cursor:not-allowed}
-main{flex:1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:12px 16px;max-width:1100px;width:100%;margin:0 auto}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:12px 16px;max-width:1160px;width:100%;margin:0 auto}
 section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
 h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 8px}
 .row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:8px 12px;align-items:center;margin:8px 0}
 label{color:var(--mute)}
-input[type=text],input[type=number],select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%;min-width:0}
+input[type=text],input[type=number],select,textarea{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%;min-width:0}
+textarea.code{font:12px/1.5 ui-monospace,Consolas,monospace;background:var(--code);min-height:130px;resize:vertical}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:-4px 0 10px;flex-wrap:wrap}
 .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--mute)}
 .tabs button.on{color:var(--ink);border-bottom-color:var(--accent)}
+.subtabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.subtabs button.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+.split{display:grid;grid-template-columns:280px minmax(0,1fr);gap:12px;align-items:start}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mute);font-weight:500}
 code,pre{font:12px/1.5 ui-monospace,Consolas,monospace;background:var(--code);border-radius:6px}code{padding:1px 5px}
 pre{padding:10px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wrap;word-break:break-word}
@@ -34,10 +39,12 @@ pre{padding:10px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wra
 .bar{height:8px;background:var(--bg);border-radius:4px;overflow:hidden;border:1px solid var(--line)}.bar i{display:block;height:100%;background:var(--accent)}
 .modal{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:9}
 .modal>div{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:min(640px,100%);max-height:85vh;display:flex;flex-direction:column;padding:14px}
-.list{overflow:auto;border:1px solid var(--line);border-radius:6px;margin:8px 0;flex:1;min-height:200px}
-.list div{padding:5px 10px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.list div:hover{background:var(--bg)}
+.list{overflow:auto;border:1px solid var(--line);border-radius:6px;margin:8px 0;flex:1;min-height:200px;max-height:360px}
+.list div{padding:5px 10px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.list div:hover,.list div.sel{background:var(--bg)}
+.list div.sel{border-left:3px solid var(--accent);font-weight:600}
+.flex{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 footer{padding:8px 16px;color:var(--mute);font-size:12px;text-align:center}
-@media (max-width:560px){.row{grid-template-columns:1fr}}
+@media (max-width:720px){.row,.split{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -47,38 +54,51 @@ footer{padding:8px 16px;color:var(--mute);font-size:12px;text-align:center}
   <button id="plan" disabled>Preview Plan</button>
   <button id="addq" disabled>Add to Queue</button>
   <button id="start" class="primary" disabled>Start Queue</button>
+  <button id="agentBtn">Agent</button>
   <span id="hdr" class="note" style="margin-left:auto"></span>
 </header>
 <main>
-  <section id="source"><h2>Source</h2><div class="note">No source selected. Choose a media file to begin.</div></section>
+  <section id="source"><h2>Source</h2><div class="note">No source selected. Choose a media file or jump straight to the Agent tab.</div></section>
   <section>
     <div class="tabs" id="tabs"></div>
     <div id="pane"></div>
   </section>
   <section id="queue"><h2>Queue</h2><div class="note">Empty.</div></section>
 </main>
-<footer>IronAV runs locally; this page talks only to the process that served it.</footer>
+<footer>IronAV runs locally; this page talks only to the process that served it through the shared tool registry.</footer>
 <script nonce="__IRONAV_NONCE__">
 const TOKEN='__IRONAV_TOKEN__';
 const api=async(p,b)=>(await fetch(p,{method:b===undefined?'GET':'POST',headers:{'X-IronAV-Token':TOKEN,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)})).json();
-const tool=(n,a)=>api('/api/tool/'+n,a||{});
 const h=(t,p,...k)=>{const e=document.createElement(t);for(const[x,v]of Object.entries(p||{})){if(x==='class')e.className=v;else if(x.startsWith('on'))e.addEventListener(x.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(x,v===true?'':v)}for(const c of k.flat())e.append(c instanceof Node?c:String(c??''));return e};
 const $=id=>document.getElementById(id);
 const fmtBytes=n=>n==null?'?':n>1048576?(n/1048576).toFixed(1)+' MiB':n>1024?(n/1024).toFixed(1)+' KiB':n+' B';
 const fmtTime=s=>s==null?'unknown':s>=60?Math.floor(s/60)+'m '+(s%60).toFixed(1)+'s':s.toFixed(2)+'s';
-const sep=()=>window.__sep||(window.__sep=(caps&&caps.platform==='windows')?'\\':'/');
+const copyText=t=>navigator.clipboard&&navigator.clipboard.writeText(t).catch(()=>{});
 
-let caps=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
+let caps=null,toolList=[],mcpInfo=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
 const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false};
+const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobMsg:null,filter:'',toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
 
-const errBox=e=>h('div',{class:'err'},h('b',{},e.code+': '),e.message,
+async function tool(n,a){
+  const t0=performance.now();
+  const r=await api('/api/tool/'+n,a||{});
+  const ms=Math.round(performance.now()-t0);
+  A.activity.unshift({ts:new Date().toISOString().slice(11,19)+'Z',tool:n,ok:!!r.ok,ms,detail:r.ok?'ok':(r.error?.message||'error')});
+  if(A.activity.length>80)A.activity.pop();
+  return r;
+}
+
+const errBox=e=>h('div',{class:'err'},h('b',{},(e.code||'error')+': '),e.message,
   e.hint?h('div',{class:'note'},'Hint: '+e.hint):'',
   e.alternatives&&e.alternatives.length?h('div',{class:'note'},'Try: '+e.alternatives.join(', ')):'');
 
 const srcMedia=()=>src?[...new Set(src.streams.map(s=>s.type))]:[];
 const fmts=()=>caps.formats.filter(f=>f.mux&&(!src||srcMedia().includes(f.media)));
 const curFmt=()=>caps.formats.find(f=>f.name===S.format);
-const encodable=(f,media)=>f.codecs.filter(c=>caps.codecs.some(i=>i.codec===c&&i.encode));
+const hwEncodeCodecs=()=>new Set((caps?.hardware?.providers||[]).filter(p=>p.direction==='encode').flatMap(p=>p.codecs));
+const codecMedia=name=>{const c=caps.codecs.find(i=>i.codec===name);if(c)return c.media;return ['h264','hevc','av1','vp8','vp9','mpeg2video','mpeg4','mjpeg','prores','rawvideo'].includes(name)?'video':'audio'};
+const fmtSupports=(f,m)=>f&&(f.media===m||f.codecs.some(c=>codecMedia(c)===m));
+const encodableFor=(f,m)=>{const hw=hwEncodeCodecs();return f.codecs.filter(c=>codecMedia(c)===m&&(caps.codecs.some(i=>i.codec===c&&i.encode)||hw.has(c)))};
 const dirOf=p=>{const i=Math.max(p.lastIndexOf('/'),p.lastIndexOf('\\'));return i<0?'':p.slice(0,i+1)};
 const stemOf=p=>{const b=p.slice(dirOf(p).length);const i=b.lastIndexOf('.');return i<0?b:b.slice(0,i)};
 
@@ -91,17 +111,59 @@ function defaultOutput(){
 
 function buildJob(){
   const f=curFmt();const j={input:src.path,output:S.output,format:S.format,hwaccel:S.hwaccel,overwrite:S.overwrite};
-  if(f.media==='video')j.video={codec:S.vcodec};else j.audio={codec:S.acodec};
-  const fl=caps.filters.filter(x=>x.media===f.media&&S.filters[x.name]&&S.filters[x.name].on).map(x=>({name:x.name,args:S.filters[x.name].args||{}}));
-  if(fl.length)j.filters=fl;return j;
+  const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');
+  const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
+  if(hasV)j.video={codec:S.vcodec};
+  if(hasA)j.audio={codec:S.acodec};
+  const fl=caps.filters.filter(x=>((x.media==='video'&&hasV)||(x.media==='audio'&&hasA))&&S.filters[x.name]&&S.filters[x.name].on)
+    .map(x=>({name:x.name,args:S.filters[x.name].args||{}}));
+  if(fl.length)j.filters=fl;
+  return j;
 }
+
+function syncJobText(){
+  if(src){A.jobText=JSON.stringify(buildJob(),null,2);}
+}
+
 const cliOf=j=>{
-  const q=s=>/[\s"]/.test(s)?'"'+s.replace(/"/g,'\\"')+'"':s;
-  let c='ironav convert -i '+q(j.input)+' -o '+q(j.output)+' -f '+j.format;
-  if(j.audio)c+=' --acodec '+j.audio.codec;if(j.video)c+=' --vcodec '+j.video.codec;
-  for(const f of j.filters||[]){const a=Object.entries(f.args).map(([k,v])=>k+'='+v).join(',');c+=' --filter '+f.name+(a?':'+a:'')}
-  if(j.hwaccel!=='auto')c+=' --hwaccel '+j.hwaccel;if(j.overwrite)c+=' -y';return c;
+  const q=s=>/[\s"]/.test(String(s))?'"'+String(s).replace(/"/g,'\\"')+'"':String(s);
+  let c='ironav convert -i '+q(j.input||'');
+  for(const ex of j.extra_inputs||[])c+=' -i '+q(ex);
+  c+=' -o '+q(j.output||'');
+  if(j.format)c+=' -f '+j.format;
+  if(j.audio?.codec)c+=' --acodec '+j.audio.codec;
+  if(j.audio?.bitrate_kbps)c+=' --abitrate '+j.audio.bitrate_kbps;
+  if(j.video?.codec)c+=' --vcodec '+j.video.codec;
+  if(j.video?.bitrate_kbps)c+=' --vbitrate '+j.video.bitrate_kbps;
+  if(j.video?.qp!=null)c+=' --qp '+j.video.qp;
+  if(j.video?.latency)c+=' --latency '+j.video.latency;
+  if(j.video?.keyint)c+=' --keyint '+j.video.keyint;
+  if(j.fragment_seconds)c+=' --fragment-seconds '+j.fragment_seconds;
+  for(const f of j.filters||[]){const a=Object.entries(f.args||{}).map(([k,v])=>k+'='+v).join(',');c+=' --filter '+f.name+(a?':'+a:'')}
+  if(j.hwaccel&&j.hwaccel!=='auto')c+=' --hwaccel '+j.hwaccel;
+  if(j.overwrite)c+=' -y';
+  return c;
 };
+
+function seedToolArgs(name){
+  const p=src?src.path:'';
+  const m={
+    probe:{path:p},
+    plan:src?buildJob():{input:'',output:''},
+    run:src?buildJob():{input:'',output:''},
+    analyze:{input:p,level:'digest'},
+    analyze_thumbnails:{input:p,thumbnail_dir:'thumbs'},
+    chunk:{input:p,mode:'scene'},
+    chunk_media:{input:p,t:0,t_end:5,frames:4},
+    ontology_search:{query:'h264',limit:20},
+    ontology_describe:{id:'codec/h264'},
+    ontology_explain_conversion:{from:'h264',to:'hevc'},
+    hardware_select:{codec:'h264',direction:'decode',policy:'auto'},
+    play_open:{path:p,audio:'silent',autoplay:false},
+    stream_open:{source:p,level:'events'}
+  };
+  return JSON.stringify(m[name]||{},null,2);
+}
 
 /* ---------- file picker ---------- */
 function pick({mode,start,title}){
@@ -131,11 +193,11 @@ function pick({mode,start,title}){
 /* ---------- panes ---------- */
 function renderSource(){
   const el=$('source');el.replaceChildren(h('h2',{},'Source'));
-  if(!src){el.append(h('div',{class:'note'},'No source selected. Choose a media file to begin.'));return}
+  if(!src){el.append(h('div',{class:'note'},'No source selected. Open a file or use the Agent tab to call any tool directly.'));return}
   el.append(h('div',{},h('b',{},src.path),' ',h('span',{class:'pill'},src.format),' ',h('span',{class:'note'},fmtBytes(src.size_bytes)+' · '+fmtTime(src.duration_seconds))));
   el.append(h('table',{},h('tr',{},['#','Type','Codec','Details'].map(x=>h('th',{},x))),
     src.streams.map(s=>h('tr',{},h('td',{},s.index),h('td',{},s.type),h('td',{},s.codec),
-      h('td',{},s.type==='audio'?s.sample_rate+' Hz · '+s.channels+' ch':s.width+'×'+s.height+' · '+s.pix_fmt+' · '+(s.frame_rate.num/s.frame_rate.den).toFixed(3)+' fps')))));
+      h('td',{},s.type==='audio'?s.sample_rate+' Hz · '+s.channels+' ch':s.type==='video'?s.width+'×'+s.height+' · '+s.pix_fmt+' · '+(s.frame_rate.num/s.frame_rate.den).toFixed(3)+' fps':'text cues')))));
 }
 
 const row=(l,c)=>h('div',{class:'row'},h('label',{},l),c);
@@ -143,15 +205,15 @@ const sel=(opts,val,on)=>{const s=h('select',{},opts.map(o=>h('option',{value:o,
 
 function pSummary(){
   const f=curFmt();
-  const fmtSel=sel(fmts().map(x=>x.name),S.format,v=>{S.format=v;const f2=curFmt();S.vcodec=S.acodec='copy';
-    const keep=f2.codecs.filter(c=>encodable(f2).includes(c));
-    if(src){const sc=src.streams.find(s=>s.type===f2.media);S[f2.media==='video'?'vcodec':'acodec']=sc&&keep.includes(sc.codec)?'copy':keep[0]||'copy'}
-    defaultOutput();render()});
-  const out=h('input',{type:'text',value:S.output});out.addEventListener('change',()=>{S.output=out.value;renderHdr()});
-  const browse=h('button',{onclick:async()=>{const d=await pick({mode:'dir',start:dirOf(S.output),title:'Save into folder'});if(d){S.output=d.replace(/[\\/]$/,'')+(d.includes('\\')?'\\':'/')+S.output.slice(dirOf(S.output).length);render()}}},'Browse…');
-  const ow=h('input',{type:'checkbox',checked:S.overwrite});ow.addEventListener('change',()=>S.overwrite=ow.checked);
+  const fmtSel=sel(fmts().map(x=>x.name),S.format,v=>{S.format=v;const f2=curFmt();
+    const pickFor=m=>{if(!fmtSupports(f2,m))return;const ok=encodableFor(f2,m);const sc=src&&src.streams.find(s=>s.type===m);S[m==='video'?'vcodec':'acodec']=sc&&f2.codecs.includes(sc.codec)?'copy':(ok[0]||'copy')};
+    pickFor('video');pickFor('audio');defaultOutput();syncJobText();render()});
+  const out=h('input',{type:'text',value:S.output});out.addEventListener('change',()=>{S.output=out.value;syncJobText();renderHdr()});
+  const browse=h('button',{onclick:async()=>{const d=await pick({mode:'dir',start:dirOf(S.output),title:'Save into folder'});if(d){S.output=d.replace(/[\\/]$/,'')+(d.includes('\\')?'\\':'/')+S.output.slice(dirOf(S.output).length);syncJobText();render()}}},'Browse…');
+  const ow=h('input',{type:'checkbox',checked:S.overwrite});ow.addEventListener('change',()=>{S.overwrite=ow.checked;syncJobText()});
+  const holds=f?(fmtSupports(f,'video')&&fmtSupports(f,'audio')?'video & audio':f.media):'';
   return h('div',{},
-    row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+f.media+' only'):'',
+    row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+holds):'',
     row('Save as',h('div',{style:'display:flex;gap:6px'},out,browse)),
     row('Overwrite existing',ow),
     h('div',{id:'planOut'},planOut?renderPlan(planOut):''));
@@ -165,39 +227,134 @@ function renderPlan(p){
     pl.warnings.map(w=>h('div',{class:'note'},'⚠ '+w)));
 }
 function codecPane(media,key,label){
-  const f=curFmt();if(f.media!==media)return h('div',{class:'note'},'The '+f.name+' container holds '+f.media+' only. Pick a '+media+' container on the Summary tab to configure this.');
-  const opts=['copy',...encodable(f).filter(c=>true)];
-  return h('div',{},row(label+' codec',sel(opts,S[key],v=>{S[key]=v;render()})),
-    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':'Re-encoded in software.'),
-    h('div',{class:'note'},'Compressed codecs (H.264, HEVC, AV1, AAC, Opus…) are listed in the ontology as planned and appear here once implemented.'));
+  const f=curFmt();if(!fmtSupports(f,media))return h('div',{class:'note'},'The '+f.name+' container does not hold '+media+' streams. Pick another container on the Summary tab.');
+  const opts=['copy','none',...encodableFor(f,media)];
+  return h('div',{},row(label+' codec',sel(opts,S[key],v=>{S[key]=v;syncJobText();render()})),
+    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':S[key]==='none'?'Drop streams of this media type from the output.':'Re-encoded using the selected hardware policy (auto uses hardware when usable, else software).'));
 }
 function pFilters(){
-  const f=curFmt();const list=caps.filters.filter(x=>x.media===f.media);
-  if(!list.length)return h('div',{class:'note'},'No filters for '+f.media+'.');
+  const f=curFmt();const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
+  const list=caps.filters.filter(x=>(x.media==='video'&&hasV)||(x.media==='audio'&&hasA));
+  if(!list.length)return h('div',{class:'note'},'No filters match the active streams.');
   return h('div',{},list.map(fl=>{
     const st=S.filters[fl.name]||(S.filters[fl.name]={on:false,args:{}});
-    const cb=h('input',{type:'checkbox',checked:st.on});cb.addEventListener('change',()=>{st.on=cb.checked});
-    return h('div',{style:'margin:10px 0'},h('label',{style:'color:var(--ink)'},cb,' ',h('b',{},fl.name)),h('div',{class:'note'},fl.description),
+    const cb=h('input',{type:'checkbox',checked:st.on});cb.addEventListener('change',()=>{st.on=cb.checked;syncJobText()});
+    return h('div',{style:'margin:10px 0'},h('label',{style:'color:var(--ink)'},cb,' ',h('b',{},fl.name+' ('+fl.media+')')),h('div',{class:'note'},fl.description),
       fl.params.map(p=>{const i=h('input',{type:'number',step:'any',value:st.args[p.name]??p.default??'',style:'max-width:160px'});
-        i.addEventListener('change',()=>{st.args[p.name]=parseFloat(i.value)});return row(p.name,h('div',{},i,' ',h('span',{class:'note'},p.description)))}));
+        i.addEventListener('change',()=>{st.args[p.name]=parseFloat(i.value);syncJobText()});return row(p.name,h('div',{},i,' ',h('span',{class:'note'},p.description)))}));
   }));
 }
 function pHardware(){
   const hw=caps.hardware;const names=['auto','off','require',...hw.probes.filter(p=>p.state!=='not-applicable').map(p=>p.backend)];
-  return h('div',{},row('Policy',sel(names,S.hwaccel,v=>{S.hwaccel=v})),
+  const prov=(hw.providers||[]).map(p=>p.backend+' '+p.direction+' ('+p.codecs.join(', ')+')').join(' · ');
+  return h('div',{},row('Policy',sel(names,S.hwaccel,v=>{S.hwaccel=v;syncJobText()})),
     h('div',{class:'note'},'auto = use hardware when usable, else software. require = fail if no hardware is usable.'),
-    hw.linked_backends.length?'':h('div',{class:'err'},'This build links no native hardware providers yet, so every job runs in software even where drivers are detected below.'),
+    hw.linked_backends.length?h('div',{class:'note'},'Linked providers: '+prov):h('div',{class:'err'},'This build links no native hardware providers, so every job runs in software.'),
     h('table',{},h('tr',{},['Backend','Driver','Provider linked','Evidence'].map(x=>h('th',{},x))),
       hw.probes.map(p=>h('tr',{},h('td',{},p.backend),
         h('td',{},h('span',{class:'pill '+(p.state==='detected'?'ok':p.state==='not-applicable'?'':'warn')},p.state)),
         h('td',{},p.linked?'yes':'no'),h('td',{class:'note'},p.evidence)))));
 }
-function pAgent(){
-  let j;try{j=buildJob()}catch{return h('div',{class:'note'},'Open a source first.')}
-  return h('div',{},h('div',{class:'note'},'Exactly what this form will run. Agents can use the same job through the CLI or the MCP server.'),
-    h('h2',{},'Command line'),h('pre',{},cliOf(j)),h('h2',{},'Job (JSON) — ironav run job.json / MCP tool "run"'),h('pre',{},JSON.stringify(j,null,2)),
-    h('h2',{},'MCP server'),h('pre',{},'ironav mcp   # stdio; tools: '+caps.tools.map(t=>t.name).join(', ')));
+
+async function runQuickTool(name){
+  A.toolName=name;A.argsText=seedToolArgs(name);A.sub='tools';tab='agent';render();
+  await execWorkbenchTool();
 }
+async function execWorkbenchTool(){
+  let parsed;try{parsed=JSON.parse(A.argsText||'{}')}catch(e){A.toolOut=JSON.stringify({ok:false,error:{code:'invalid-argument',message:'Invalid JSON: '+e.message}},null,2);render();return}
+  A.toolBusy=true;render();
+  const r=await tool(A.toolName,parsed);
+  A.toolBusy=false;A.toolOut=JSON.stringify(r,null,2);render();
+}
+
+function pAgent(){
+  const bar=h('div',{class:'subtabs'},
+    h('button',{class:A.sub==='job'?'on':'',onclick:()=>{A.sub='job';render()}},'Job & CLI'),
+    h('button',{class:A.sub==='tools'?'on':'',onclick:()=>{A.sub='tools';render()}},'Tools ('+toolList.length+')'),
+    h('button',{class:A.sub==='mcp'?'on':'',onclick:()=>{A.sub='mcp';render()}},'MCP & Log ('+A.activity.length+')'));
+
+  if(A.sub==='job'){
+    let parsed=null;try{parsed=JSON.parse(A.jobText)}catch{}
+    const cli=parsed&&parsed.input?cliOf(parsed):(src?cliOf(buildJob()):'ironav convert -i <input> -o <output>');
+    const ta=h('textarea',{class:'code'},A.jobText);
+    ta.addEventListener('input',()=>{A.jobText=ta.value});
+    const quick=src?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Quick inspect:'),
+      h('button',{class:'small',onclick:()=>runQuickTool('probe')},'Probe'),
+      h('button',{class:'small',onclick:()=>runQuickTool('analyze')},'Analyze (digest)'),
+      h('button',{class:'small',onclick:()=>runQuickTool('chunk')},'Chunk (scenes)')):'';
+    return h('div',{},bar,quick,
+      h('div',{class:'flex'},h('h2',{style:'margin:0'},'Equivalent CLI'),h('button',{class:'small',onclick:()=>copyText(cli)},'Copy')),
+      h('pre',{},cli),
+      h('div',{class:'flex',style:'margin-top:8px'},
+        h('h2',{style:'margin:0'},'Declarative Job (JSON)'),
+        h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText();A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
+        h('button',{class:'small',onclick:async()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(r.ok)src=r.result}
+          if(j.format)S.format=j.format;if(j.output)S.output=j.output;
+          if(j.video?.codec)S.vcodec=j.video.codec;if(j.audio?.codec)S.acodec=j.audio.codec;
+          if(j.hwaccel)S.hwaccel=j.hwaccel;S.overwrite=!!j.overwrite;
+          A.jobMsg={ok:true,text:'Applied Job JSON to form.'};render();
+        }},'Apply to Form'),
+        h('button',{class:'small',onclick:async()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          const r=await tool('plan',j);planOut=r;
+          A.jobMsg=r.ok?{ok:true,text:'Plan valid: '+r.result.steps.length+' step(s).'}:{ok:false,text:'Plan failed: '+r.error.message};render();
+        }},'Validate (plan)'),
+        h('button',{class:'small',onclick:()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          queue.push({job:j,label:(j.input||'?').slice(dirOf(j.input||'').length)+' → '+(j.output||'?').slice(dirOf(j.output||'').length),size:src?.size_bytes||0,state:'queued'});
+          A.jobMsg={ok:true,text:'Enqueued Job JSON.'};render();
+        }},'Enqueue JSON'),
+        h('button',{class:'small',onclick:()=>copyText(A.jobText)},'Copy JSON')),
+      A.jobMsg?h('div',{class:'note',style:'color:var(--'+(A.jobMsg.ok?'ok':'bad')+')'},A.jobMsg.text):'',
+      ta);
+  }
+
+  if(A.sub==='tools'){
+    const fInput=h('input',{type:'text',placeholder:'filter tools…',value:A.filter});
+    fInput.addEventListener('input',()=>{A.filter=fInput.value;render()});
+    const needle=A.filter.toLowerCase();
+    const visible=toolList.filter(t=>!needle||t.name.toLowerCase().includes(needle)||t.description.toLowerCase().includes(needle));
+    const cur=toolList.find(t=>t.name===A.toolName)||visible[0]||toolList[0];
+    if(cur)A.toolName=cur.name;
+    const listEl=h('div',{class:'list'},visible.map(t=>h('div',{class:t.name===A.toolName?'sel':'',onclick:()=>{A.toolName=t.name;A.argsText=seedToolArgs(t.name);render()}},
+      h('span',{},t.name),
+      h('span',{class:'pill '+(t.read_only?'ok':t.destructive?'bad':'warn')},t.read_only?'R':t.destructive?'W':'E'))));
+    const argsEl=h('textarea',{class:'code'},A.argsText);
+    argsEl.addEventListener('input',()=>{A.argsText=argsEl.value});
+    const right=cur?h('div',{},
+      h('div',{class:'flex'},h('b',{},cur.name),
+        h('span',{class:'pill '+(cur.read_only?'ok':cur.destructive?'bad':'warn')},cur.read_only?'read-only':cur.destructive?'writes/destructive':'stateful'),
+        cur.open_world?h('span',{class:'pill warn'},'open-world'):''),
+      h('div',{class:'note'},cur.description),
+      cur.cli?h('div',{class:'note'},'CLI: ',h('code',{},cur.cli)):'',
+      h('div',{class:'flex',style:'margin:6px 0'},
+        h('button',{class:'small',onclick:()=>{A.showSchema=!A.showSchema;render()}},A.showSchema?'Hide Schema':'Show Schema'),
+        h('button',{class:'small',onclick:()=>{A.argsText=seedToolArgs(cur.name);render()}},'Reset Args')),
+      A.showSchema?h('pre',{},JSON.stringify(cur.input_schema,null,2)):'',
+      h('h2',{},'Arguments (JSON)'),argsEl,
+      h('div',{class:'flex',style:'margin:6px 0'},
+        h('button',{class:'primary',disabled:A.toolBusy,onclick:execWorkbenchTool},A.toolBusy?'Running…':'Run Tool'),
+        A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolOut)},'Copy Result'):''),
+      A.toolOut?h('pre',{},A.toolOut):''):h('div',{class:'note'},'No matching tools.');
+    return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,listEl),right));
+  }
+
+  const cfgStr=mcpInfo?JSON.stringify(mcpInfo.mcp_config,null,2):'Loading…';
+  const pol=mcpInfo?.policy;
+  const polLine=pol?'Policy: caller='+pol.caller+' · read_only='+pol.read_only+' · devices='+pol.devices+' · roots='+(pol.roots?pol.roots.join(', '):'unrestricted')+' · audit_log='+(pol.audit_log||'off'):'';
+  return h('div',{},bar,
+    h('div',{class:'flex'},h('h2',{style:'margin:0'},'MCP Server Configuration'),h('button',{class:'small',onclick:()=>copyText(cfgStr)},'Copy MCP Config')),
+    h('pre',{},cfgStr),
+    h('div',{class:'note'},polLine),
+    h('h2',{style:'margin-top:10px'},'Session Activity Log'),
+    A.activity.length?h('table',{},h('tr',{},['Time','Tool','Status','Duration','Detail'].map(x=>h('th',{},x))),
+      A.activity.map(e=>h('tr',{},h('td',{},e.ts),h('td',{},h('b',{},e.tool)),
+        h('td',{},h('span',{class:'pill '+(e.ok?'ok':'bad')},e.ok?'ok':'err')),
+        h('td',{},e.ms+' ms'),h('td',{class:'note'},e.detail)))):h('div',{class:'note'},'No tool calls yet.'));
+}
+
 function pOntology(){
   const q=h('input',{type:'text',placeholder:'search codecs, containers, filters, hardware…',value:onto?.q||''});
   const kind=sel(['(all)','codec','container','filter','hw','pixfmt','samplefmt','platform','op'],onto?.kind||'(all)',()=>go());
@@ -216,18 +373,19 @@ const TABS=[['summary','Summary'],['video','Video'],['audio','Audio'],['filters'
 function renderTabs(){
   const t=$('tabs');t.replaceChildren(...TABS.map(([k,l])=>h('button',{class:tab===k?'on':'',onclick:()=>{tab=k;render()}},l)));
   const pane=$('pane');pane.replaceChildren();
-  if(!src&&!['hardware','ontology'].includes(tab)){pane.append(h('div',{class:'note'},'Open a source to configure the conversion. Hardware and Ontology are available any time.'));return}
+  if(!src&&!['hardware','agent','ontology'].includes(tab)){pane.append(h('div',{class:'note'},'Open a source to configure a conversion. Hardware, Agent, and Ontology are available any time.'));return}
   pane.append({summary:pSummary,video:()=>codecPane('video','vcodec','Video'),audio:()=>codecPane('audio','acodec','Audio'),filters:pFilters,hardware:pHardware,agent:pAgent,ontology:pOntology}[tab]());
 }
 
 /* ---------- queue ---------- */
 function renderQueue(){
   const el=$('queue');el.replaceChildren(h('h2',{},'Queue'));
-  if(!queue.length){el.append(h('div',{class:'note'},'Empty. Configure a conversion and choose “Add to Queue”.'));return}
+  if(!queue.length){el.append(h('div',{class:'note'},'Empty. Configure a conversion or enqueue Job JSON in the Agent tab.'));return}
   for(const q of queue){
     const pct=q.state==='done'?100:q.progress&&q.size?Math.min(99,100*q.progress.bytes_in/q.size):0;
-    el.append(h('div',{style:'margin:8px 0'},h('div',{style:'display:flex;justify-content:space-between;gap:8px'},h('span',{},q.label),
-      h('span',{class:'pill '+({done:'ok',failed:'bad',running:'warn'}[q.state]||'')},q.state)),
+    const cancelBtn=q.state==='running'&&q.jobId?h('button',{class:'small',onclick:()=>api('/api/jobs/'+q.jobId+'/cancel',{})},'Cancel'):'';
+    el.append(h('div',{style:'margin:8px 0'},h('div',{style:'display:flex;justify-content:space-between;gap:8px;align-items:center'},h('span',{},q.label),
+      h('span',{class:'flex'},h('span',{class:'pill '+({done:'ok',failed:'bad',running:'warn'}[q.state]||'')},q.state),cancelBtn)),
       h('div',{class:'bar'},h('i',{style:'width:'+pct+'%'})),
       q.state==='done'?h('div',{class:'note'},fmtTime(q.report.wall_ms/1000)+' · '+(q.report.realtime_factor?q.report.realtime_factor.toFixed(0)+'× real time · ':'')+q.report.throughput_mib_s.toFixed(0)+' MiB/s · '+fmtBytes(q.report.bytes_out)+' written'):'',
       q.state==='failed'?errBox(q.error):''));
@@ -239,7 +397,8 @@ async function runQueue(){
     q.state='running';renderQueue();
     const r=await api('/api/jobs',q.job);
     if(!r.ok){q.state='failed';q.error=r.error;renderQueue();continue}
-    for(;;){await new Promise(z=>setTimeout(z,150));const s=(await api('/api/jobs/'+r.result.id)).result;
+    q.jobId=r.result.id;renderQueue();
+    for(;;){await new Promise(z=>setTimeout(z,150));const s=(await api('/api/jobs/'+q.jobId)).result;
       q.progress=s.progress;if(s.state==='done'){q.state='done';q.report=s.report}else if(s.state==='failed'){q.state='failed';q.error=s.error}
       renderQueue();if(s.state!=='running')break}
   }
@@ -249,6 +408,7 @@ async function runQueue(){
 function renderHdr(){
   $('plan').disabled=$('addq').disabled=!src||!S.output;
   $('start').disabled=running||!queue.some(q=>q.state==='queued');
+  $('agentBtn').textContent='Agent ('+toolList.length+' tools)';
   $('hdr').textContent=caps?'IronAV '+caps.version+' · '+caps.platform:'';
 }
 function render(){renderSource();renderTabs();renderQueue();renderHdr()}
@@ -260,14 +420,22 @@ $('open').onclick=async()=>{
   src=r.result;planOut=null;
   const f=fmts().find(x=>x.name===src.format)||fmts()[0];
   if(!f){src=null;alert('No writable format matches this source.');return}
-  S.format=f.name;S.vcodec=S.acodec='copy';defaultOutput();tab='summary';render();
+  S.format=f.name;S.vcodec=S.acodec='copy';defaultOutput();syncJobText();A.argsText=seedToolArgs(A.toolName);tab='summary';render();
 };
 $('plan').onclick=async()=>{planOut=await tool('plan',buildJob());tab='summary';render()};
 $('addq').onclick=()=>{queue.push({job:buildJob(),label:src.path.slice(dirOf(src.path).length)+' → '+S.output.slice(dirOf(S.output).length),size:src.size_bytes,state:'queued'});render()};
 $('start').onclick=runQueue;
+$('agentBtn').onclick=()=>{tab='agent';render()};
 
-(async()=>{const r=await tool('capabilities');if(!r.ok){document.body.prepend(errBox(r.error));return}caps=r.result;
-  S.format=(caps.formats.find(f=>f.mux)||{}).name||'';render()})();
+(async()=>{
+  const [rc,rt,rm]=await Promise.all([tool('capabilities'),api('/api/tools'),api('/api/mcp-config')]);
+  if(!rc.ok){document.body.prepend(errBox(rc.error));return}
+  caps=rc.result;
+  if(rt.ok)toolList=rt.result;
+  if(rm.ok)mcpInfo=rm.result;
+  S.format=(caps.formats.find(f=>f.mux)||{}).name||'';
+  render();
+})();
 </script>
 </body>
 </html>
