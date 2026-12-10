@@ -96,11 +96,11 @@ struct Work {
 
 impl Work {
     fn prepare(&mut self) {
-        let pts = match &self.out {
-            Out::Follow(row) => row.out().pic().pts,
-            Out::Whole(publisher) => publisher.pic().pts,
+        let (pts, need_planes) = match &self.out {
+            Out::Follow(row) => (row.out().pic().pts, false),
+            Out::Whole(publisher) => (publisher.pic().pts, true),
         };
-        let mut pic = CurPic::reusing(&self.sps, pts, self.poc, self.pool.take_work());
+        let mut pic = CurPic::reusing_with_planes(&self.sps, pts, self.poc, self.pool.take_work(), need_planes);
         if let Out::Follow(row) = &mut self.out {
             row.reuse_snap(std::mem::take(&mut pic.frame.snap));
         }
@@ -124,12 +124,10 @@ impl Work {
         let Work { sps, pps, geo, scaling, poc, carry, slice_idx, slice_addr_rs, out, .. } = self;
         let (sps, pps, geo) = (&**sps, &**pps, &**geo);
         let ctx = SliceCtx { sps, pps, hdr, geo, scaling: scaling.as_deref(), slice_idx: *slice_idx, slice_addr_rs: *slice_addr_rs, refs, poc: *poc };
-        let mut hook = |p: &CurPic, rows: usize| {
-            if let Out::Follow(rf) = out {
-                rf.rows_decoded(p, sps, pps, geo, rows);
-            }
-        };
-        let mut dec = Dec::new(&ctx, pic, rbsp, carry)?.with_row_hook(&mut hook);
+        let mut dec = Dec::new(&ctx, pic, rbsp, carry)?;
+        if let Out::Follow(rf) = out {
+            dec = dec.with_row_filter(rf);
+        }
         dec.run(carry)
     }
 

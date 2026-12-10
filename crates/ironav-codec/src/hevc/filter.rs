@@ -21,25 +21,28 @@ pub(super) fn can_follow(sps: &Sps, pps: &Pps) -> bool {
     pps.num_tile_cols == 1 && !(sps.pcm && sps.pcm_loop_filter_disabled) && !pps.transquant_bypass
 }
 
-/// The loop filters run a CTB row behind the decoding, on a copy of the picture that readers of the
-/// picture see row by row as it becomes final.
+/// The loop filters run a CTB row behind the decoding, in place on the published picture's
+/// unpublished rows, publishing each row as it becomes final.
 ///
-/// When CTB row `r` is decoded, its samples are copied (unfiltered, so that the intra prediction in the
-/// next row still reads the originals) into the published picture's unpublished rows; its vertical edges
-/// are deblocked, then its horizontal ones, which change up to three rows of the row above. Rows more than
-/// three above the next CTB row are final after deblocking. SAO of row `r - 1` follows: it reads the
-/// deblocked rows around it, kept in a CTB-height `snap` with one sample row above and below, and writes
-/// its own rows in place, which are then final.
+/// Slice decoding writes CTB row `r` directly into the published picture's unpublished rows. When
+/// CTB row `r` finishes, any unreached CTBs are greyed, the single unfiltered bottom sample row of
+/// row `r` is saved into `above` (so intra prediction at the top edge of row `r + 1` still reads
+/// unfiltered samples), and then row `r`'s vertical and horizontal edges are deblocked in place.
+/// SAO of row `r - 1` follows, reading the deblocked rows around it from a CTB-height `snap` with
+/// one sample row above and below, and writing its own rows in place before they are published.
 pub(super) struct RowFilter {
     out: Publisher,
     /// CTB rows decoded and deblocked so far.
     decoded: usize,
     snap: [Vec<u16>; 3],
+    /// The unfiltered bottom sample row of CTB row `decoded - 1`, for intra prediction at the top
+    /// edge of CTB row `decoded`.
+    above: [Vec<u16>; 3],
 }
 
 impl RowFilter {
     pub(super) fn new(out: Publisher) -> Self {
-        RowFilter { out, decoded: 0, snap: Default::default() }
+        RowFilter { out, decoded: 0, snap: Default::default(), above: Default::default() }
     }
 
     pub(super) fn reuse_snap(&mut self, snap: [Vec<u16>; 3]) {
@@ -52,6 +55,34 @@ impl RowFilter {
 
     pub(super) fn out(&self) -> &Publisher {
         &self.out
+    }
+
+    #[inline(always)]
+    pub(super) fn decoded_rows(&self) -> usize {
+        self.decoded
+    }
+
+    /// Mutable access to the unpublished rows of component `c`, its stride, and starting sample row.
+    #[inline(always)]
+    pub(super) fn plane_tail(&mut self, c: usize) -> (&mut [u16], usize, usize) {
+        self.out.plane_tail(c)
+    }
+
+    /// Like [`plane_tail`](Self::plane_tail), also returning the saved unfiltered bottom sample row
+    /// of the preceding CTB row.
+    #[inline(always)]
+    pub(super) fn plane_tail_and_above(&mut self, c: usize) -> (&mut [u16], usize, usize, &[u16]) {
+        let (plane, stride, row0) = self.out.plane_tail(c);
+        (plane, stride, row0, &self.above[c])
+    }
+
+    /// Greys a failed CTB directly in the unpublished rows of the shared picture.
+    pub(super) fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
+        let d = self.out.rows();
+        let (_, sy) = sps.chroma_shift();
+        let mut tails = self.out.tails();
+        let [ty, tcb, tcr] = &mut tails;
+        super::frame::grey_ctb(sps, rs, [ty, tcb, tcr], [d, d >> sy, d >> sy]);
     }
 
     /// The first `rows` CTB rows of `pic` are decoded.
@@ -79,18 +110,23 @@ impl RowFilter {
         let (_, sy) = sps.chroma_shift();
         let ncomp = if sps.chroma_format_idc == 0 { 1 } else { 3 };
         let mut tails = self.out.tails();
-        // the row's samples as reconstructed
-        for k in 0..ncomp {
-            let (s, ph, pw) = plane_dims(pic, sps, k);
-            let (a, b) = (y0 >> s, if y1 == sps.height { ph } else { y1 >> s });
-            let d_k = if k == 0 { d } else { d >> sy };
-            tails[k][(a - d_k) * pw..(b - d_k) * pw].copy_from_slice(&pic.frame.planes[k][a * pw..b * pw]);
-        }
-        // CTBs no slice decoded are grey; their samples in `pic` may be an earlier picture's
+        // CTBs no slice decoded are grey; their samples in the reused shared buffer may be an earlier picture's
         for rs in r * sps.ctb_w..(r + 1) * sps.ctb_w {
             if pic.ctb_slice_addr[rs] < 0 {
                 let [ty, tcb, tcr] = &mut tails;
                 super::frame::grey_ctb(sps, rs, [ty, tcb, tcr], [d, d >> sy, d >> sy]);
+            }
+        }
+        // Save the single unfiltered bottom sample row of this CTB row before deblocking modifies it,
+        // so intra prediction at the top edge of CTB row `r + 1` still sees the reconstructed samples.
+        if r + 1 < sps.ctb_h {
+            for k in 0..ncomp {
+                let (s, ph, pw) = plane_dims(pic, sps, k);
+                let b = if y1 == sps.height { ph } else { y1 >> s };
+                let d_k = if k == 0 { d } else { d >> sy };
+                let last_row = b - 1 - d_k;
+                self.above[k].resize(pw, 0);
+                self.above[k].copy_from_slice(&tails[k][last_row * pw..(last_row + 1) * pw]);
             }
         }
         if pic.slices.iter().any(|s| !s.deblocking_disabled) {

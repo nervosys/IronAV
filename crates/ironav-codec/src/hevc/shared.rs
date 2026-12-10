@@ -292,6 +292,16 @@ impl Publisher {
         std::array::from_fn(|c| unsafe { p.planes[c].tail(p.plane_rows(c, self.n) * stride[c]) })
     }
 
+    /// One plane from its first unpublished row on, with its row stride and starting sample row.
+    #[inline(always)]
+    pub fn plane_tail(&mut self, c: usize) -> (&mut [u16], usize, usize) {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        let row0 = p.plane_rows(c, self.n);
+        // SAFETY: as in `tails`, readers see only rows below `done`, and `&mut self` is unique.
+        (unsafe { p.planes[c].tail(row0 * stride) }, stride, row0)
+    }
+
     /// Makes the first `rows` luma rows final, publishing the 16x16 collocated motion grid from
     /// `mv` and `pred_mode` (both on the picture's 4x4 grid of width `w4`). The samples must have
     /// been written into `tails` already.

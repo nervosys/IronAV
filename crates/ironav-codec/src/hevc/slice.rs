@@ -1,6 +1,7 @@
 //! Slice segment data: the coding tree syntax (ITU-T H.265 7.3.8) with intra reconstruction.
 
 use super::cabac::{Cabac, MAX_CONTEXTS};
+use super::filter::RowFilter;
 use super::frame::*;
 use super::intra;
 use super::ps::{Pps, ScalingList, SliceHeader, SliceType, Sps};
@@ -129,8 +130,9 @@ pub struct Dec<'a> {
     pub(super) poc: i32,
     pub(super) cab: Cabac<'a>,
     pub(super) pic: &'a mut CurPic,
-    /// Called with the number of CTB rows decoded each time one is completed.
-    on_row: Option<&'a mut (dyn FnMut(&CurPic, usize) + 'a)>,
+    /// When row-following loop filters are active, slice decoding writes reconstructed samples
+    /// directly into the shared picture's unpublished rows through `follow` instead of `pic.frame.planes`.
+    pub(super) follow: Option<&'a mut RowFilter>,
     scans: &'static Scans,
     init: &'static [u8; HEVC_CONTEXTS],
     slice_qp: i32,
@@ -214,7 +216,7 @@ impl<'a> Dec<'a> {
             poc: ctx.poc,
             cab,
             pic,
-            on_row: None,
+            follow: None,
             scans: Scans::get(),
             init,
             slice_qp,
@@ -239,10 +241,20 @@ impl<'a> Dec<'a> {
         })
     }
 
-    /// Has `on_row` called as each CTB row is decoded.
-    pub fn with_row_hook(mut self, on_row: &'a mut (dyn FnMut(&CurPic, usize) + 'a)) -> Self {
-        self.on_row = Some(on_row);
+    /// Has `follow` receive reconstructed samples directly and filter each CTB row as it completes.
+    pub(super) fn with_row_filter(mut self, rf: &'a mut RowFilter) -> Self {
+        self.follow = Some(rf);
         self
+    }
+
+    fn grey_ctb(&mut self, rs: usize) {
+        let sps = self.sps;
+        if let Some(rf) = self.follow.as_mut() {
+            rf.grey_ctb(sps, rs);
+            self.pic.clear_ctb_pred_mode(sps, rs);
+        } else {
+            self.pic.grey_ctb(sps, rs);
+        }
     }
 
     #[inline]
@@ -293,6 +305,14 @@ impl<'a> Dec<'a> {
             let rs = self.geo.ts_to_rs[ts];
             self.ctb_x = rs % sps.ctb_w;
             self.ctb_y = rs / sps.ctb_w;
+            if let Some(rf) = self.follow.as_mut() {
+                if self.ctb_y < rf.decoded_rows() {
+                    return Err(bad("slice segment address moved backwards past published rows"));
+                }
+                if self.ctb_y > rf.decoded_rows() {
+                    rf.rows_decoded(self.pic, sps, pps, self.geo, self.ctb_y);
+                }
+            }
             let tile = self.geo.tile_id[ts];
             let tile_start = ts == 0 || self.geo.tile_id[ts - 1] != tile;
             let row_start_in_tile = pps.entropy_sync && (self.ctb_x == 0 || self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] != tile);
@@ -316,7 +336,7 @@ impl<'a> Dec<'a> {
             }
             if self.hdr.sao_luma || self.hdr.sao_chroma {
                 if let Err(e) = self.parse_sao(rs) {
-                    self.pic.grey_ctb(sps, rs);
+                    self.grey_ctb(rs);
                     return Err(e);
                 }
             }
@@ -325,13 +345,13 @@ impl<'a> Dec<'a> {
             // or PCM coding units). Grey the CTB only if decoding fails part-way through, so stale
             // samples from a reused buffer cannot leak into damaged pictures.
             if let Err(e) = self.coding_quadtree(x0, y0, sps.log2_ctb, 0) {
-                self.pic.grey_ctb(sps, rs);
+                self.grey_ctb(rs);
                 return Err(e);
             }
             self.pic.ctbs_done += 1;
             if self.ctb_x + 1 == sps.ctb_w {
-                if let Some(h) = self.on_row.as_mut() {
-                    h(self.pic, self.ctb_y + 1);
+                if let Some(rf) = self.follow.as_mut() {
+                    rf.rows_decoded(self.pic, sps, pps, self.geo, self.ctb_y + 1);
                 }
             }
             let end = self.cab.terminate() == 1;
@@ -714,21 +734,24 @@ impl<'a> Dec<'a> {
         let mut r = BitReader::new(&data[start..]);
         let n = 1usize << log2;
         let (bl, bc) = (sps.pcm_bit_depth_luma, sps.pcm_bit_depth_chroma);
-        let fr = &mut self.pic.frame;
-        for y in 0..n {
-            for x in 0..n {
-                let v = r.bits(bl)? << (sps.bit_depth_luma - bl);
-                fr.planes[0][(y0 + y) * fr.width + x0 + x] = v as u16;
+        {
+            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
+            for y in 0..n {
+                for x in 0..n {
+                    let v = r.bits(bl)? << (sps.bit_depth_luma - bl);
+                    p[(y0 + y - row0) * stride + x0 + x] = v as u16;
+                }
             }
         }
         if sps.chroma_format_idc != 0 {
             let (sx, sy) = sps.chroma_shift();
             let (cw, ch) = (n >> sx, n >> sy);
             for c in 1..3 {
+                let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
                 for y in 0..ch {
                     for x in 0..cw {
                         let v = r.bits(bc)? << (sps.bit_depth_chroma - bc);
-                        fr.planes[c][((y0 >> sy) + y) * fr.cwidth + (x0 >> sx) + x] = v as u16;
+                        p[((y0 >> sy) + y - row0) * stride + (x0 >> sx) + x] = v as u16;
                     }
                 }
             }
@@ -873,34 +896,49 @@ impl<'a> Dec<'a> {
         let mut line = [0u16; 129];
         let mut av = [false; 129];
         let constrained = self.pps.constrained_intra_pred;
-        let ok = |s: &Self, xn: i32, yn: i32| -> bool {
-            if !s.avail(xl, yl, xn, yn) {
+        let (geo, sps, slice_addr_rs, ctb_slice_addr, pred_mode, w4) = (
+            self.geo,
+            self.sps,
+            self.slice_addr_rs,
+            &self.pic.ctb_slice_addr[..],
+            &self.pic.pred_mode[..],
+            self.pic.w4,
+        );
+        let ok = |xn: i32, yn: i32| -> bool {
+            if !geo.avail(sps, ctb_slice_addr, slice_addr_rs, (xl, yl), (xn, yn)) {
                 return false;
             }
-            !constrained || s.pic.pred_mode[s.i4(xn as usize, yn as usize)] == PRED_INTRA
+            !constrained || pred_mode[(yn as usize >> 2) * w4 + (xn as usize >> 2)] == PRED_INTRA
         };
-        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
+        let ctb_h_c = (1usize << sps.log2_ctb) >> sy;
+        let above_from_saved = self.follow.is_some() && y > 0 && (y & (ctb_h_c - 1)) == 0;
+        let (p, stride, row0, above): (&mut [u16], usize, usize, &[u16]) = match self.follow.as_mut() {
+            Some(rf) => rf.plane_tail_and_above(c),
+            None => {
+                let stride = if c == 0 { self.pic.frame.width } else { self.pic.frame.cwidth };
+                (&mut self.pic.frame.planes[c], stride, 0, &[])
+            }
+        };
         // left column, bottom to top
         let mut r = 0;
         while r < 2 * n {
-            let a = ok(self, (x as i32 - 1) << sx, ((y + r) << sy) as i32);
-            if a {
+            if ok((x as i32 - 1) << sx, ((y + r) << sy) as i32) {
                 for k in r..(r + uy).min(2 * n) {
-                    line[2 * n - 1 - k] = self.pic.frame.planes[plane][(y + k) * stride + x - 1];
+                    line[2 * n - 1 - k] = p[(y + k - row0) * stride + x - 1];
                     av[2 * n - 1 - k] = true;
                 }
             }
             r += uy;
         }
-        if ok(self, (x as i32 - 1) << sx, (y as i32 - 1) << sy) {
-            line[2 * n] = self.pic.frame.planes[plane][(y - 1) * stride + x - 1];
+        if ok((x as i32 - 1) << sx, (y as i32 - 1) << sy) {
+            line[2 * n] = if above_from_saved { above[x - 1] } else { p[(y - 1 - row0) * stride + x - 1] };
             av[2 * n] = true;
         }
         let mut i = 0;
         while i < 2 * n {
-            if ok(self, ((x + i) << sx) as i32, (y as i32 - 1) << sy) {
+            if ok(((x + i) << sx) as i32, (y as i32 - 1) << sy) {
                 for k in i..(i + ux).min(2 * n) {
-                    line[2 * n + 1 + k] = self.pic.frame.planes[plane][(y - 1) * stride + x + k];
+                    line[2 * n + 1 + k] = if above_from_saved { above[x + k] } else { p[(y - 1 - row0) * stride + x + k] };
                     av[2 * n + 1 + k] = true;
                 }
             }
@@ -908,9 +946,8 @@ impl<'a> Dec<'a> {
         }
         let len = 4 * n + 1;
         intra::substitute(&mut line[..len], &av[..len], bd);
-        let filter = c == 0 || self.sps.chroma_format_idc == 3;
-        let p = &mut self.pic.frame.planes[plane];
-        intra::predict_strided(&line[..len], log2, mode, filter, c == 0, c == 0 && self.sps.strong_intra_smoothing, bd, &mut p[y * stride + x..], stride);
+        let filter = c == 0 || sps.chroma_format_idc == 3;
+        intra::predict_strided(&line[..len], log2, mode, filter, c == 0, c == 0 && sps.strong_intra_smoothing, bd, &mut p[(y - row0) * stride + x..], stride);
     }
 
     // ---------------------------------------------------------------- residual
@@ -929,7 +966,6 @@ impl<'a> Dec<'a> {
         };
         let (skip, max_x, max_y) = self.residual_coding(log2, c, scan_idx)?;
         let bd = if c == 0 { self.bd_y } else { self.bd_c };
-        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
         let maxv = (1i32 << bd) - 1;
         let dst_tx = intra && c == 0 && log2 == 2;
         if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
@@ -940,7 +976,8 @@ impl<'a> Dec<'a> {
             let rnd = 1i32 << (shift - 1);
             let t = ((64 * self.coef[0] + 64) >> 7).clamp(-32768, 32767);
             let dc = (64 * t + rnd) >> shift;
-            add_dc_block(&mut self.pic.frame.planes[plane][y * stride + x..], stride, n, dc, maxv);
+            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+            add_dc_block(&mut p[(y - row0) * stride + x..], stride, n, dc, maxv);
             return Ok(());
         }
         if !self.cu_bypass {
@@ -956,8 +993,8 @@ impl<'a> Dec<'a> {
                 transform::inverse(&mut self.coef, log2, dst_tx, bd, max_x, max_y);
             }
         }
-        let p = &mut self.pic.frame.planes[plane];
-        add_residual_block(&mut p[y * stride + x..], stride, &self.coef[..n * n], n, maxv);
+        let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+        add_residual_block(&mut p[(y - row0) * stride + x..], stride, &self.coef[..n * n], n, maxv);
         Ok(())
     }
 
@@ -1176,6 +1213,24 @@ impl<'a> Dec<'a> {
             }
         }
         Ok((skip, max_x, max_y))
+    }
+}
+
+/// Returns mutable access to the active destination plane for component `c`, along with its
+/// stride and starting sample row (`row0` is 0 when decoding into `pic.frame.planes`, or the
+/// published row watermark when decoding directly into `RowFilter`'s shared picture).
+#[inline(always)]
+pub(super) fn plane_mut_target<'b>(
+    follow: &'b mut Option<&mut RowFilter>,
+    pic: &'b mut CurPic,
+    c: usize,
+) -> (&'b mut [u16], usize, usize) {
+    match follow.as_mut() {
+        Some(rf) => rf.plane_tail(c),
+        None => {
+            let stride = if c == 0 { pic.frame.width } else { pic.frame.cwidth };
+            (&mut pic.frame.planes[c], stride, 0)
+        }
     }
 }
 

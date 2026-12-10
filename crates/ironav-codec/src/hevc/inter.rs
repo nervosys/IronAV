@@ -4,7 +4,7 @@
 use super::frame::*;
 use super::ps::SliceType;
 use super::shared::SharedFrame;
-use super::slice::{bad, Dec, PartMode};
+use super::slice::{bad, plane_mut_target, Dec, PartMode};
 use super::tables::*;
 use super::RefPic;
 use ironav_core::Result;
@@ -468,13 +468,14 @@ impl<'a> Dec<'a> {
                     integer_reference(refs[l]?, c, (bx, by), (bw, bh), (sx, sy), bd, sps.chroma_format_idc, m.mv[l])
                 };
                 if let Some((a, sa)) = block(l0) {
-                    let dst = &mut self.pic.frame.planes[c][by * cw + bx..];
+                    let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+                    let dst = &mut plane[(by - row0) * stride + bx..];
                     if !bi {
-                        copy_block(dst, cw, a, sa, bw, bh);
+                        copy_block(dst, stride, a, sa, bw, bh);
                         continue;
                     }
                     if let Some((b, sb)) = block(1) {
-                        avg_block(dst, cw, a, sa, b, sb, (bw, bh));
+                        avg_block(dst, stride, a, sa, b, sb, (bw, bh));
                         continue;
                     }
                 }
@@ -499,7 +500,8 @@ impl<'a> Dec<'a> {
                 (wp.weight[c], wp.offset[c] << (bd - 8))
             };
             let fin = Finish { bw, bh, stride: cw, maxv: (1i32 << bd) - 1, bd, bi, wt: wt.is_some(), log2wd, p: [params_or_zero(wt.is_some(), &params, l0), params_or_zero(wt.is_some() && bi, &params, 1)], l0 };
-            let dst = &mut self.pic.frame.planes[c][by * cw + bx..];
+            let (plane, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+            let dst = &mut plane[(by - row0) * stride + bx..];
             finish(dst, &fin, &pred[0][..bw * bh], &pred[1][..bw * bh]);
         }
         Ok(())

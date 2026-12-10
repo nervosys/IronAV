@@ -106,6 +106,12 @@ impl CurPic {
     /// Its samples are overwritten by decoded CTBs, or greyed by `grey_ctb` (on a failed CTB) and
     /// `grey_missing` (for CTBs no slice starts).
     pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>) -> Self {
+        Self::reusing_with_planes(sps, pts, poc, spare, true)
+    }
+
+    /// Like [`reusing`](Self::reusing), skipping allocation of `frame.planes` when `need_planes` is
+    /// false (when decoding writes directly into `SharedFrame::planes`).
+    pub fn reusing_with_planes(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>, need_planes: bool) -> Self {
         let (w, h) = (sps.width, sps.height);
         let (cw, ch) = match sps.chroma_format_idc {
             0 => (0, 0),
@@ -126,6 +132,9 @@ impl CurPic {
             // overwrites its samples, every inter PU writes `frame.mv`, and all readers guard
             // `frame.mv` with `pred_mode == PRED_INTER` (reset here and on failed CTBs).
             let f = &mut pic.frame;
+            if need_planes && f.planes[0].len() != w * h {
+                f.planes = [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]];
+            }
             f.poc = poc;
             f.pts = pts;
             f.crop = sps.crop;
@@ -148,9 +157,14 @@ impl CurPic {
             pic.ctbs_done = 0;
             return pic;
         }
+        let planes = if need_planes {
+            [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]]
+        } else {
+            [Vec::new(), Vec::new(), Vec::new()]
+        };
         CurPic {
             frame: Frame {
-                planes: [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]],
+                planes,
                 snap: [Vec::new(), Vec::new(), Vec::new()],
                 width: w,
                 height: h,
@@ -182,18 +196,23 @@ impl CurPic {
         }
     }
 
-    /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
-    /// reused picture buffer do not remain where reconstruction did not complete, and clears its
-    /// `pred_mode` so unwritten motion entries are never read.
-    pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
-        let [y, cb, cr] = &mut self.frame.planes;
-        grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
+    /// Clears `pred_mode` for CTB `rs` so unwritten motion entries of a failed CTB are never read.
+    pub fn clear_ctb_pred_mode(&mut self, sps: &Sps, rs: usize) {
         let size = 1usize << sps.log2_ctb;
         let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
         let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
         for y4 in (y0 >> 2)..y1.div_ceil(4) {
             self.pred_mode[y4 * self.w4 + (x0 >> 2)..y4 * self.w4 + x1.div_ceil(4)].fill(PRED_NONE);
         }
+    }
+
+    /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
+    /// reused picture buffer do not remain where reconstruction did not complete, and clears its
+    /// `pred_mode` so unwritten motion entries are never read.
+    pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
+        let [y, cb, cr] = &mut self.frame.planes;
+        grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
+        self.clear_ctb_pred_mode(sps, rs);
     }
 
     /// Greys the CTBs that no slice started to decode.
