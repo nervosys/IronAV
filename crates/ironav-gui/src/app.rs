@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, RichText};
 use ironav_codec::FILTERS;
 use ironav_core::{Error, MediaType};
 use ironav_engine::desktop::mcp_server_config;
-use ironav_engine::{call_tool, call_tool_with, ontology, tools, Ctx, Job};
+use ironav_engine::{call_tool, call_tool_with, ontology, tools, Ctx, Job, Latency};
 use ironav_formats::FORMATS;
 use ironav_hwaccel::{linked_backends, probe_all, Platform, ProbeResult, ProbeState, PROVIDERS};
 use ironav_ontology::Kind;
@@ -305,7 +305,7 @@ impl App {
     fn launch_player(&mut self) {
         let Some(src) = &self.src else { return };
         let Ok(exe) = std::env::current_exe() else { return };
-        let _ = std::process::Command::new(exe).args(["--play", "--agent", &src.path]).spawn();
+        let _ = std::process::Command::new(exe).args(["--play", "--mcp", "--agent", &src.path]).spawn();
     }
 
     fn run_plan_via_tool(&mut self, job: &Job) -> Result<Value, Error> {
@@ -522,7 +522,7 @@ impl eframe::App for App {
                 if ui.button("Open Source…").clicked() {
                     action = Some(ToolbarAction::Open);
                 }
-                if ui.add_enabled(self.src.is_some(), egui::Button::new("Play Source")).on_hover_text("Open the current source in IronAV Player with Agent view").clicked() {
+                if ui.add_enabled(self.src.is_some(), egui::Button::new("Play (MCP)")).on_hover_text("Open the current source in IronAV Player with live MCP attach & Agent view").clicked() {
                     action = Some(ToolbarAction::Play);
                 }
                 let ready = self.src.is_some() && self.s.as_ref().is_some_and(|s| !s.output.is_empty());
@@ -718,6 +718,19 @@ impl App {
             ui.label("Overwrite existing");
             ui.checkbox(&mut s.overwrite, "replace the output file if it exists");
             ui.end_row();
+            if matches!(spec.name, "mp4" | "mov") {
+                ui.label("Fragmented");
+                ui.horizontal(|ui| {
+                    let mut frag_on = s.fragment_seconds.is_some();
+                    if ui.checkbox(&mut frag_on, "write fragmented moof/mdat").changed() {
+                        s.fragment_seconds = frag_on.then_some(2.0);
+                    }
+                    if let Some(secs) = &mut s.fragment_seconds {
+                        ui.add(egui::DragValue::new(secs).speed(0.5).range(0.5..=60.0).suffix(" s"));
+                    }
+                });
+                ui.end_row();
+            }
         });
         ui.add_space(8.0);
         match &self.plan {
@@ -775,6 +788,71 @@ impl App {
             _ => "Re-encoded using the selected hardware policy (auto uses hardware when usable, else software).",
         };
         ui.weak(note);
+
+        if media == MediaType::Video && !matches!(s.vcodec.as_str(), "copy" | "none") {
+            ui.add_space(6.0);
+            egui::Grid::new("video-opts").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Rate control");
+                ui.horizontal(|ui| {
+                    let mut mode = if s.vbitrate_kbps.is_some() { 2 } else if s.qp.is_some() { 1 } else { 0 };
+                    if ui.selectable_value(&mut mode, 0, "Default").clicked() {
+                        s.qp = None;
+                        s.vbitrate_kbps = None;
+                    }
+                    if ui.selectable_value(&mut mode, 1, "Constant QP").clicked() {
+                        s.vbitrate_kbps = None;
+                        s.qp.get_or_insert(23);
+                    }
+                    if ui.selectable_value(&mut mode, 2, "Target bitrate").clicked() {
+                        s.qp = None;
+                        s.vbitrate_kbps.get_or_insert(2500);
+                    }
+                    if let Some(qp) = &mut s.qp {
+                        ui.add(egui::DragValue::new(qp).range(0..=51).prefix("QP "));
+                    }
+                    if let Some(kbps) = &mut s.vbitrate_kbps {
+                        ui.add(egui::DragValue::new(kbps).speed(50.0).range(100..=100_000).suffix(" kbps"));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Latency");
+                ui.horizontal(|ui| {
+                    let cur = s.latency.unwrap_or(Latency::Normal);
+                    if ui.selectable_label(cur == Latency::Normal, "Normal").clicked() {
+                        s.latency = None;
+                    }
+                    if ui.selectable_label(cur == Latency::Low, "Low (live)").clicked() {
+                        s.latency = Some(Latency::Low);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Keyframe interval");
+                ui.horizontal(|ui| {
+                    let mut custom = s.keyint.is_some();
+                    if ui.checkbox(&mut custom, "custom").changed() {
+                        s.keyint = custom.then_some(60);
+                    }
+                    if let Some(k) = &mut s.keyint {
+                        ui.add(egui::DragValue::new(k).range(1..=1000).suffix(" frames"));
+                    }
+                });
+                ui.end_row();
+            });
+        } else if media == MediaType::Audio && s.acodec == "opus" {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Opus bitrate");
+                let mut custom = s.abitrate_kbps.is_some();
+                if ui.checkbox(&mut custom, "custom").changed() {
+                    s.abitrate_kbps = custom.then_some(128);
+                }
+                if let Some(kbps) = &mut s.abitrate_kbps {
+                    ui.add(egui::DragValue::new(kbps).range(6..=510).suffix(" kbps"));
+                }
+            });
+        }
     }
 
     fn filters_ui(&mut self, ui: &mut egui::Ui) {
@@ -945,6 +1023,19 @@ impl App {
             }
             if ui.small_button("Copy JSON").clicked() {
                 ui.ctx().copy_text(self.agent.job_text.clone());
+            }
+            if ui.small_button("Load Job…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_title("Load Job JSON").add_filter("JSON", &["json"]).pick_file() {
+                    self.load_job_file(&p.display().to_string());
+                }
+            }
+            if ui.small_button("Save Job…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_title("Save Job JSON").set_file_name("job.json").add_filter("JSON", &["json"]).save_file() {
+                    match std::fs::write(&p, &self.agent.job_text) {
+                        Ok(()) => self.agent.job_status = Some((true, format!("Saved Job JSON to {}", p.display()))),
+                        Err(e) => self.agent.job_status = Some((false, format!("Save failed: {e}"))),
+                    }
+                }
             }
         });
         if let Some((ok, msg)) = &self.agent.job_status {

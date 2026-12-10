@@ -3,7 +3,7 @@
 
 use ironav_codec::{implemented, FILTERS};
 use ironav_core::{MediaType, Result, StreamInfo};
-use ironav_engine::{FilterCall, Job, Latency, OpusMode, OpusSignal, ProResProfile};
+use ironav_engine::{FilterCall, Job, Latency, OpusJob, OpusMode, OpusSignal, ProResProfile};
 use ironav_formats::{find_format, open_demuxer, FormatSpec, FORMATS};
 use ironav_hwaccel::{provider_codecs, Direction};
 use serde_json::{Map, Value};
@@ -80,8 +80,22 @@ pub struct FilterState {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub format: &'static str,
+    pub extra_inputs: Vec<String>,
+    pub fragment_seconds: Option<f64>,
     pub vcodec: String,
+    pub vbitrate_kbps: Option<u32>,
+    pub qp: Option<u8>,
+    pub latency: Option<Latency>,
+    pub keyint: Option<u32>,
+    pub refs: Option<u32>,
+    pub bframes: Option<u32>,
+    pub tiles: Option<String>,
+    pub quarter_mv: bool,
+    pub altref: Option<u32>,
+    pub prores_profile: Option<ProResProfile>,
     pub acodec: String,
+    pub abitrate_kbps: Option<u32>,
+    pub opus: Option<OpusJob>,
     pub filters: BTreeMap<String, FilterState>,
     pub hwaccel: String,
     pub output: String,
@@ -94,8 +108,22 @@ impl Settings {
         let f = writable_formats(Some(src)).into_iter().find(|f| f.name == src.format).or_else(|| writable_formats(Some(src)).into_iter().next())?;
         let mut s = Settings {
             format: f.name,
+            extra_inputs: Vec::new(),
+            fragment_seconds: None,
             vcodec: "copy".into(),
+            vbitrate_kbps: None,
+            qp: None,
+            latency: None,
+            keyint: None,
+            refs: None,
+            bframes: None,
+            tiles: None,
+            quarter_mv: false,
+            altref: None,
+            prores_profile: None,
             acodec: "copy".into(),
+            abitrate_kbps: None,
+            opus: None,
             filters: BTreeMap::new(),
             hwaccel: "auto".into(),
             output: String::new(),
@@ -139,8 +167,10 @@ impl Settings {
         let spec = self.spec();
         let mut j = Job {
             input: src.path.clone(),
+            extra_inputs: self.extra_inputs.clone(),
             output: self.output.clone(),
             format: Some(spec.name.to_string()),
+            fragment_seconds: self.fragment_seconds,
             hwaccel: self.hwaccel.clone(),
             overwrite: self.overwrite,
             ..Job::default()
@@ -149,9 +179,25 @@ impl Settings {
         let has_audio = src.has_media(MediaType::Audio) && format_supports_media(spec, MediaType::Audio);
         if has_video {
             j.video.codec = Some(self.vcodec.clone());
+            if !matches!(self.vcodec.as_str(), "copy" | "none") {
+                j.video.bitrate_kbps = self.vbitrate_kbps;
+                j.video.qp = self.qp;
+                j.video.latency = self.latency;
+                j.video.keyint = self.keyint;
+                j.video.refs = self.refs;
+                j.video.bframes = self.bframes;
+                j.video.tiles = self.tiles.clone();
+                j.video.quarter_mv = self.quarter_mv;
+                j.video.altref = self.altref;
+                j.video.prores_profile = self.prores_profile;
+            }
         }
         if has_audio {
             j.audio.codec = Some(self.acodec.clone());
+            if !matches!(self.acodec.as_str(), "copy" | "none") {
+                j.audio.bitrate_kbps = self.abitrate_kbps;
+                j.audio.opus = self.opus.clone();
+            }
         }
         for f in FILTERS.iter().filter(|f| {
             let active = (f.media == MediaType::Video && has_video) || (f.media == MediaType::Audio && has_audio);
@@ -170,7 +216,7 @@ impl Settings {
     }
 
     /// Apply a declarative [`Job`] (for instance edited by an agent or pasted in the Agent tab)
-    /// back onto this form state.
+    /// back onto this form state without dropping advanced encoder options.
     pub fn apply_job(&mut self, job: &Job) -> Result<()> {
         if let Some(fmt) = &job.format {
             self.format = find_format(fmt)?.name;
@@ -179,15 +225,29 @@ impl Settings {
                 self.format = spec.name;
             }
         }
+        self.extra_inputs = job.extra_inputs.clone();
+        self.fragment_seconds = job.fragment_seconds;
         if !job.output.is_empty() {
             self.output = job.output.clone();
         }
         if let Some(v) = &job.video.codec {
             self.vcodec = v.clone();
         }
+        self.vbitrate_kbps = job.video.bitrate_kbps;
+        self.qp = job.video.qp;
+        self.latency = job.video.latency;
+        self.keyint = job.video.keyint;
+        self.refs = job.video.refs;
+        self.bframes = job.video.bframes;
+        self.tiles = job.video.tiles.clone();
+        self.quarter_mv = job.video.quarter_mv;
+        self.altref = job.video.altref;
+        self.prores_profile = job.video.prores_profile;
         if let Some(a) = &job.audio.codec {
             self.acodec = a.clone();
         }
+        self.abitrate_kbps = job.audio.bitrate_kbps;
+        self.opus = job.audio.opus.clone();
         self.hwaccel = job.hwaccel.clone();
         self.overwrite = job.overwrite;
         for st in self.filters.values_mut() {
@@ -436,6 +496,15 @@ mod tests {
         assert!(s.overwrite);
         assert!(s.filters["volume"].enabled);
         assert_eq!(s.filters["volume"].params["gain"], 0.75);
+        assert_eq!(s.qp, Some(20));
+        assert_eq!(s.latency, Some(Latency::Low));
+        assert_eq!(s.keyint, Some(30));
+        assert_eq!(s.refs, Some(2));
+        assert_eq!(s.bframes, Some(0));
+        assert_eq!(s.abitrate_kbps, Some(128));
+        assert_eq!(s.fragment_seconds, Some(2.0));
+        assert_eq!(s.extra_inputs, vec!["C:/media/voice.wav".to_string()]);
+        assert!(s.opus.as_ref().is_some_and(|o| o.dtx && o.fec_loss_percent == Some(10)));
 
         let cli = cli_line(&job);
         for flag in [

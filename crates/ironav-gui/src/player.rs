@@ -273,6 +273,48 @@ impl PlayerApp {
         if line.is_empty() {
             return;
         }
+        // `!tool [JSON]` invokes any engine tool directly (auto-seeding the open media path when omitted).
+        if let Some(rest) = line.strip_prefix('!') {
+            let rest = rest.trim();
+            let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
+            let t0 = Instant::now();
+            let args = if args_str.is_empty() {
+                Ok(match name {
+                    "probe" => serde_json::json!({ "path": self.path }),
+                    "analyze" => serde_json::json!({ "input": self.path, "level": "digest" }),
+                    "chunk" => serde_json::json!({ "input": self.path, "mode": "scene" }),
+                    _ => serde_json::json!({}),
+                })
+            } else {
+                serde_json::from_str::<serde_json::Value>(args_str)
+                    .map_err(|e| Error::invalid_arg(format!("invalid JSON arguments: {e}")))
+            };
+            let res = args.and_then(|v| ironav_engine::call_tool(name, &v));
+            let ms = t0.elapsed().as_millis() as u64;
+            let (ok, error) = match &res {
+                Ok(v) => {
+                    self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                    (true, None)
+                }
+                Err(e) => {
+                    self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                    (false, Some(e.message.clone()))
+                }
+            };
+            if self.local_events.len() >= 64 {
+                self.local_events.remove(0);
+            }
+            self.local_events.push(LinkEvent {
+                ts: ironav_engine::live::now_iso(),
+                tool: name.to_string(),
+                detail: "tool".into(),
+                ok,
+                ms,
+                error,
+            });
+            self.ctx.request_repaint();
+            return;
+        }
         let Some(player) = &self.player else {
             self.console_output = serde_json::to_string_pretty(&serde_json::json!({
                 "ok": false,
@@ -695,7 +737,7 @@ impl PlayerApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.console_input)
                                 .code_editor()
-                                .hint_text("seek to=5 | rate value=2 | {\"cmd\":\"pause\"}")
+                                .hint_text("seek to=5 | rate 2 | !probe | !analyze | {\"cmd\":\"pause\"}")
                                 .desired_width((ui.available_width() - 56.0).max(80.0)),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

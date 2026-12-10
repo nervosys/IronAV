@@ -464,5 +464,13 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     assert_eq!(player.playback_rate(), 1.5);
     assert_eq!(app.local_events.len(), 2);
 
+    // Direct engine tool invocation (`!probe`) from the player Agent console
+    app.path = path.clone();
+    app.console_input = "!probe".into();
+    app.run_console_command();
+    assert!(app.console_output.contains("\"y4m\""), "{}", app.console_output);
+    assert_eq!(app.local_events.len(), 3);
+    assert!(app.local_events[2].ok);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
