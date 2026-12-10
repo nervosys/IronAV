@@ -4,6 +4,8 @@ use crate::color::{Colorimetry, ToneMap, YuvToRgb};
 use ironav_codec::resize_frame;
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, PixelFormat, Result, VideoFrame, VideoRgbOutput};
 use std::borrow::Cow;
+#[cfg(target_arch = "x86_64")]
+use std::mem::MaybeUninit;
 
 /// RGB24 pixels of `v`, resized to fit inside `max_w` x `max_h` (aspect kept) when given.
 /// Returns `(width, height, rgb)`. Uses BT.709 for HD pictures and BT.601 below, limited range.
@@ -86,9 +88,13 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
     let k = Fixed::new(Colorimetry { bits: 8, ..c });
     #[cfg(target_arch = "x86_64")]
     if src.pix_fmt == PixelFormat::Yuv420p10 && w >= 16 && w.is_multiple_of(16) && is_x86_feature_detected!("avx2") {
-        let mut out = vec![0u8; w * h * 3];
-        // SAFETY: AVX2 is present, and whole 16-pixel blocks cover each row.
-        unsafe { avx2::convert_420p10(&src, &k, &mut out) };
+        let len = w * h * 3;
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: AVX2 is present, whole 16-pixel blocks cover each row, and convert_420 initializes all `len` bytes.
+        unsafe {
+            avx2::convert_420::<true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            out.set_len(len);
+        }
         return (src.width, src.height, out);
     }
     // High-bit-depth pictures are narrowed to 8 bits first; a screen shows 8 bits anyway.
@@ -97,6 +103,17 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
             Cow::Borrowed(v) => ironav_codec::convert_pixel_format_ref(v, PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709),
             Cow::Owned(v) => ironav_codec::convert_pixel_format(v, PixelFormat::Yuv420p, ironav_codec::Matrix::Bt709),
         });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if src.pix_fmt == PixelFormat::Yuv420p && w >= 16 && is_x86_feature_detected!("avx2") {
+        let len = w * h * 3;
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: AVX2 is present and convert_420 initializes all `len` bytes (including any tail columns).
+        unsafe {
+            avx2::convert_420::<false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            out.set_len(len);
+        }
+        return (w as u32, h as u32, out);
     }
     let mut out = vec![0u8; w * h * 3];
     convert_8bit(&src, &k, &mut out);
@@ -178,9 +195,24 @@ fn convert_pairs(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn convert_pairs_uninit(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [MaybeUninit<u8>]) {
+    for ((o, ys), (&u, &v)) in out.chunks_mut(6).zip(y.chunks(2)).zip(u.iter().zip(v)) {
+        let (cb, cr) = (i32::from(u) - 128, i32::from(v) - 128);
+        let (rv, g, bu) = (k.rv * cr, k.gu * cb + k.gv * cr, k.bu * cb);
+        for (op, &yv) in o.as_chunks_mut::<3>().0.iter_mut().zip(ys) {
+            let yy = k.y * (i32::from(yv) - 16) + HALF;
+            op[0].write(clamp8(yy + rv));
+            op[1].write(clamp8(yy + g));
+            op[2].write(clamp8(yy + bu));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Fixed, HALF, Q, VideoFrame};
+    use super::{Fixed, HALF, Q, VideoFrame, convert_pairs_uninit};
     use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
 
     // Three 16-byte chunks of RGB24 span 16 pixels. Each mask selects one channel's
     // contributions to a chunk, with the other byte positions zeroed by PSHUFB.
@@ -194,78 +226,186 @@ mod avx2 {
         masks
     }
 
-    #[target_feature(enable = "avx2")]
-    fn channels(k: &Fixed, y: __m128i, u: __m128i, v: __m128i) -> [__m256i; 3] {
-        let y = _mm256_sub_epi32(_mm256_cvtepu8_epi32(y), _mm256_set1_epi32(16));
-        let u = _mm256_sub_epi32(_mm256_cvtepu8_epi32(u), _mm256_set1_epi32(128));
-        let v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(v), _mm256_set1_epi32(128));
-        let y = _mm256_add_epi32(_mm256_mullo_epi32(y, _mm256_set1_epi32(k.y)), _mm256_set1_epi32(HALF));
-        let r = _mm256_mullo_epi32(v, _mm256_set1_epi32(k.rv));
-        let g = _mm256_add_epi32(_mm256_mullo_epi32(u, _mm256_set1_epi32(k.gu)), _mm256_mullo_epi32(v, _mm256_set1_epi32(k.gv)));
-        let b = _mm256_mullo_epi32(u, _mm256_set1_epi32(k.bu));
-        [
-            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, r)),
-            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, g)),
-            _mm256_srai_epi32::<Q>(_mm256_add_epi32(y, b)),
-        ]
+    const MASKS_128: [[[i8; 16]; 3]; 3] = rgb_masks();
+
+    struct Consts {
+        c128: __m256i,
+        ky: __m256i,
+        ky_bias: __m256i,
+        krv: __m256i,
+        kgu: __m256i,
+        kgv: __m256i,
+        kbu: __m256i,
+        two256: __m256i,
+        v255_256: __m256i,
     }
 
-    #[target_feature(enable = "avx2")]
-    fn pack(lo: __m256i, hi: __m256i) -> __m128i {
-        // The 32-to-16 bit pack interleaves the 128-bit lanes. Restore pixel order
-        // before saturating to u8. The shifted Q16 values fit in a signed i16.
-        let words = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi32(lo, hi));
-        _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256::<1>(words))
+    impl Consts {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn new(k: &Fixed) -> Self {
+            Self {
+                c128: _mm256_set1_epi32(128),
+                ky: _mm256_set1_epi32(k.y),
+                ky_bias: _mm256_set1_epi32(HALF.wrapping_sub(k.y.wrapping_mul(16))),
+                krv: _mm256_set1_epi32(k.rv),
+                kgu: _mm256_set1_epi32(k.gu),
+                kgv: _mm256_set1_epi32(k.gv),
+                kbu: _mm256_set1_epi32(k.bu),
+                two256: _mm256_set1_epi16(2),
+                v255_256: _mm256_set1_epi16(255),
+            }
+        }
     }
 
-    // The scalar narrowing is min(255, (word + 2) >> 2). Saturating the addition
-    // only affects words that already clamp to 255 in the final pack.
+    /// Loads 8 chroma pairs (`u`, `v`) and returns `[rv8, g8, bu8]` as 8x `i32` vectors.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    fn round_10bit(samples: __m128i) -> __m128i {
-        _mm_srli_epi16::<2>(_mm_adds_epu16(samples, _mm_set1_epi16(2)))
+    unsafe fn chroma_terms<const MAIN10: bool>(c: &Consts, up: *const u8, vp: *const u8) -> [__m256i; 3] {
+        // SAFETY: callers verify `up` and `vp` cover 8 samples (`8 * sample_bytes` bytes).
+        let (cb, cr) = unsafe {
+            if MAIN10 {
+                let two = _mm256_castsi256_si128(c.two256);
+                let v255 = _mm256_castsi256_si128(c.v255_256);
+                let u = _mm_min_epu16(_mm_srli_epi16::<2>(_mm_adds_epu16(_mm_loadu_si128(up.cast()), two)), v255);
+                let v = _mm_min_epu16(_mm_srli_epi16::<2>(_mm_adds_epu16(_mm_loadu_si128(vp.cast()), two)), v255);
+                (_mm256_sub_epi32(_mm256_cvtepu16_epi32(u), c.c128), _mm256_sub_epi32(_mm256_cvtepu16_epi32(v), c.c128))
+            } else {
+                (
+                    _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(up.cast())), c.c128),
+                    _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(vp.cast())), c.c128),
+                )
+            }
+        };
+        let rv8 = _mm256_mullo_epi32(cr, c.krv);
+        let g8 = _mm256_add_epi32(_mm256_mullo_epi32(cb, c.kgu), _mm256_mullo_epi32(cr, c.kgv));
+        let bu8 = _mm256_mullo_epi32(cb, c.kbu);
+        [rv8, g8, bu8]
+    }
+
+    /// Loads 16 luma samples and returns `(ya, yb)` scaled as `y * k.y + (HALF - 16 * k.y)`
+    /// in the `[0..4 | 8..12]` / `[4..8 | 12..16]` layout matching `unpacklo`/`unpackhi` of `chroma_terms`,
+    /// so `_mm256_packus_epi32(a, b)` lands directly in natural pixel order `[0..8 | 8..16]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn luma_scaled<const MAIN10: bool>(c: &Consts, yp: *const u8) -> (__m256i, __m256i) {
+        // SAFETY: callers verify `yp` covers 16 samples (`16 * sample_bytes` bytes).
+        let (ya, yb) = unsafe {
+            if MAIN10 {
+                let raw = _mm256_loadu_si256(yp.cast());
+                let y16 = _mm256_min_epu16(_mm256_srli_epi16::<2>(_mm256_adds_epu16(raw, c.two256)), c.v255_256);
+                let perm = _mm256_permute4x64_epi64::<0xd8>(y16);
+                (_mm256_cvtepu16_epi32(_mm256_castsi256_si128(perm)), _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(perm)))
+            } else {
+                let raw = _mm_loadu_si128(yp.cast());
+                let perm = _mm_shuffle_epi32::<0xd8>(raw);
+                (_mm256_cvtepu8_epi32(perm), _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(perm)))
+            }
+        };
+        (
+            _mm256_add_epi32(_mm256_mullo_epi32(ya, c.ky), c.ky_bias),
+            _mm256_add_epi32(_mm256_mullo_epi32(yb, c.ky), c.ky_bias),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pack_row_u8(ya: __m256i, yb: __m256i, ch8: __m256i) -> __m128i {
+        // unpacklo/hi duplicate the 8 chroma terms to [c0,c0,c1,c1 | c4,c4,c5,c5] and [c2,c2,c3,c3 | c6,c6,c7,c7],
+        // matching ya/yb so packus_epi32 lands directly in natural pixel order [0..8 | 8..16].
+        let a = _mm256_srai_epi32::<Q>(_mm256_add_epi32(ya, _mm256_unpacklo_epi32(ch8, ch8)));
+        let b = _mm256_srai_epi32::<Q>(_mm256_add_epi32(yb, _mm256_unpackhi_epi32(ch8, ch8)));
+        let w = _mm256_packus_epi32(a, b);
+        _mm_packus_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_rgb16(dst: *mut u8, r: __m128i, g: __m128i, b: __m128i) {
+        // SAFETY: caller verified `dst` has 48 writable bytes.
+        unsafe {
+            for (part, [rm, gm, bm]) in MASKS_128.iter().enumerate() {
+                let r = _mm_shuffle_epi8(r, _mm_loadu_si128(rm.as_ptr().cast()));
+                let g = _mm_shuffle_epi8(g, _mm_loadu_si128(gm.as_ptr().cast()));
+                let b = _mm_shuffle_epi8(b, _mm_loadu_si128(bm.as_ptr().cast()));
+                _mm_storeu_si128(dst.add(part * 16).cast(), _mm_or_si128(_mm_or_si128(r, g), b));
+            }
+        }
+    }
+
+    /// Converts one row of `blocks * 16` pixels from `(yp, up, vp)` into `outp`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn convert_row_blocks<const MAIN10: bool>(c: &Consts, yp: *const u8, up: *const u8, vp: *const u8, outp: *mut u8, blocks: usize) {
+        let sample_bytes = if MAIN10 { 2 } else { 1 };
+        for blk in 0..blocks {
+            // SAFETY: caller verified all pointers cover `blocks` 16-pixel blocks.
+            unsafe {
+                let [rv, gv, bv] = chroma_terms::<MAIN10>(c, up.add(blk * 8 * sample_bytes), vp.add(blk * 8 * sample_bytes));
+                let (ya, yb) = luma_scaled::<MAIN10>(c, yp.add(blk * 16 * sample_bytes));
+                let r = pack_row_u8(ya, yb, rv);
+                let g = pack_row_u8(ya, yb, gv);
+                let b = pack_row_u8(ya, yb, bv);
+                store_rgb16(outp.add(blk * 48), r, g, b);
+            }
+        }
     }
 
     /// The caller has checked AVX2. All reads and writes stay inside exact-sized chunks.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn convert_pairs<const MAIN10: bool>(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
-        const MASKS: [[[i8; 16]; 3]; 3] = rgb_masks();
         let sample_bytes = if MAIN10 { 2 } else { 1 };
-        for (((y, u), v), rgb) in y.chunks_exact(16 * sample_bytes).zip(u.chunks_exact(8 * sample_bytes)).zip(v.chunks_exact(8 * sample_bytes)).zip(out.as_chunks_mut::<48>().0) {
-            // SAFETY: The chunk sizes match these unaligned loads and stores exactly.
-            unsafe {
-                let (y, u, v) = if MAIN10 {
-                    let y = _mm256_loadu_si256(y.as_ptr().cast());
-                    let y = _mm256_srli_epi16::<2>(_mm256_adds_epu16(y, _mm256_set1_epi16(2)));
-                    let u = round_10bit(_mm_loadu_si128(u.as_ptr().cast()));
-                    let v = round_10bit(_mm_loadu_si128(v.as_ptr().cast()));
-                    (_mm_packus_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y)), _mm_packus_epi16(u, u), _mm_packus_epi16(v, v))
-                } else {
-                    (_mm_loadu_si128(y.as_ptr().cast()), _mm_loadl_epi64(u.as_ptr().cast()), _mm_loadl_epi64(v.as_ptr().cast()))
-                };
-                let (u, v) = (_mm_unpacklo_epi8(u, u), _mm_unpacklo_epi8(v, v));
-                let [r0, g0, b0] = channels(k, y, u, v);
-                let [r1, g1, b1] = channels(k, _mm_srli_si128::<8>(y), _mm_srli_si128::<8>(u), _mm_srli_si128::<8>(v));
-                let (r, g, b) = (pack(r0, r1), pack(g0, g1), pack(b0, b1));
-                for (part, [rm, gm, bm]) in rgb.as_chunks_mut::<16>().0.iter_mut().zip(&MASKS) {
-                    let r = _mm_shuffle_epi8(r, _mm_loadu_si128(rm.as_ptr().cast()));
-                    let g = _mm_shuffle_epi8(g, _mm_loadu_si128(gm.as_ptr().cast()));
-                    let b = _mm_shuffle_epi8(b, _mm_loadu_si128(bm.as_ptr().cast()));
-                    _mm_storeu_si128(part.as_mut_ptr().cast(), _mm_or_si128(_mm_or_si128(r, g), b));
-                }
-            }
-        }
+        let blocks = (y.len() / (16 * sample_bytes)).min(u.len() / (8 * sample_bytes)).min(v.len() / (8 * sample_bytes)).min(out.len() / 48);
+        let c = Consts::new(k);
+        // SAFETY: `blocks` is bounded by all four slice lengths.
+        unsafe { convert_row_blocks::<MAIN10>(&c, y.as_ptr(), u.as_ptr(), v.as_ptr(), out.as_mut_ptr(), blocks) };
     }
 
-    /// The caller has checked AVX2 and a YUV420p10 width divisible by 16.
+    /// Converts a YUV420p (`MAIN10 = false`) or YUV420p10 (`MAIN10 = true`) frame to RGB24 into
+    /// uninitialized storage, writing rows strictly sequentially to preserve clustered demand-zero
+    /// page faulting while computing each chroma pair once per 2 pixels with hoisted constants.
+    /// Initializes all `w * h * 3` bytes of `out`.
+    ///
+    /// SAFETY: the caller checked AVX2; for `MAIN10 = true`, `w` must be a multiple of 16.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn convert_420p10(src: &VideoFrame, k: &Fixed, out: &mut [u8]) {
-        let w = src.width as usize;
+    pub(super) unsafe fn convert_420<const MAIN10: bool>(src: &VideoFrame, k: &Fixed, out: &mut [MaybeUninit<u8>]) {
+        let (w, h) = (src.width as usize, src.height as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let sample_bytes = if MAIN10 { 2 } else { 1 };
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
         let (luma, cb, cr) = (&src.planes[0], &src.planes[1], &src.planes[2]);
-        // Each chroma row has w/2 two-byte samples and serves two luma rows.
-        for (row, (rgb, y)) in out.chunks_exact_mut(w * 3).zip(luma.chunks_exact(w * 2)).enumerate() {
-            let uv = (row / 2) * w..(row / 2 + 1) * w;
-            // SAFETY: The caller checked AVX2 and the slices contain complete blocks.
-            unsafe { convert_pairs::<true>(k, y, &cb[uv.clone()], &cr[uv], rgb) };
+        let y_stride = w * sample_bytes;
+        let c_stride = cw * sample_bytes;
+        let o_stride = w * 3;
+        assert!(luma.len() >= h * y_stride && cb.len() >= ch * c_stride && cr.len() >= ch * c_stride && out.len() >= h * o_stride);
+        debug_assert!(!MAIN10 || w.is_multiple_of(16));
+
+        let c = Consts::new(k);
+        let blocks = w / 16;
+        let vw = blocks * 16;
+        let vc = blocks * 8;
+
+        for row in 0..h {
+            let y_off = row * y_stride;
+            let c_off = (row / 2) * c_stride;
+            let o_off = row * o_stride;
+            // SAFETY: upfront assertions guarantee all row pointers cover `blocks` 16-pixel blocks.
+            unsafe {
+                convert_row_blocks::<MAIN10>(
+                    &c,
+                    luma.as_ptr().add(y_off),
+                    cb.as_ptr().add(c_off),
+                    cr.as_ptr().add(c_off),
+                    out.as_mut_ptr().add(o_off) as *mut u8,
+                    blocks,
+                );
+            }
+            if !MAIN10 && vw < w {
+                convert_pairs_uninit(k, &luma[y_off + vw..y_off + w], &cb[c_off + vc..c_off + cw], &cr[c_off + vc..c_off + cw], &mut out[o_off + vw * 3..o_off + o_stride]);
+            }
         }
     }
 }
