@@ -6,11 +6,13 @@ use crate::gpu;
 use crate::picker::Picker;
 use crate::player_style::{self, transport, Icon, Theme, CONTROL_SIZE, MENU_WIDTH, PANE_PADDING, PLAY_WIDTH, THEMES};
 use crate::subtitles::Subtitles;
+use crate::PlayerOptions;
 use eframe::egui::{self, Color32, RichText};
 use ironav_core::Error;
-use ironav_engine::desktop::{Link, CONNECTION_ENV};
+use ironav_engine::desktop::{Link, LinkEvent, CONNECTION_ENV};
 use ironav_formats::FORMATS;
 use ironav_player::{png_frame_with, rgb_frame_with, to_png, AudioMode, OpenOptions, Player, SeekMode, State, TimedFrame};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
@@ -31,6 +33,13 @@ struct Opening {
 enum FilePurpose {
     Media,
     Subtitle(Weak<Player>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentTab {
+    Status,
+    Activity,
+    Console,
 }
 
 pub struct PlayerApp {
@@ -59,6 +68,10 @@ pub struct PlayerApp {
     /// When and where the last keyframe seek of a drag was sent.
     scrub_sent: Option<(Instant, f32)>,
     show_agent: bool,
+    agent_tab: AgentTab,
+    console_input: String,
+    console_output: String,
+    local_events: Vec<LinkEvent>,
     show_audio_tools: bool,
     audio_tools: AudioTools,
     note: Option<(String, std::time::Instant)>,
@@ -74,24 +87,96 @@ fn fmt_time(s: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// Parse one interactive player console line: a JSON object (`{"cmd":"seek","to":5}`),
+/// `cmd key=value ...` (`seek to=5`, `rate value=2`), or a 1-arg shortcut (`seek 5`, `rate 2`).
+fn parse_console_command(line: &str) -> ironav_core::Result<serde_json::Value> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Err(Error::invalid_arg("empty command"));
+    }
+    if line.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("command JSON must be an object"));
+        }
+        return Ok(v);
+    }
+    let mut words = line.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let mut obj = serde_json::json!({ "cmd": cmd });
+    let rest: Vec<&str> = words.collect();
+    if rest.len() == 1 && !rest[0].contains('=') {
+        let val = serde_json::from_str::<serde_json::Value>(rest[0]).unwrap_or_else(|_| serde_json::json!(rest[0]));
+        let key = match cmd {
+            "seek" => "to",
+            "seek_by" => "delta",
+            "rate" | "volume" => "value",
+            "mute" | "loop" => "on",
+            _ => return Err(Error::invalid_arg(format!("'{0}' is not key=value", rest[0]))),
+        };
+        obj[key] = val;
+        return Ok(obj);
+    }
+    for w in rest {
+        let Some((k, raw)) = w.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
+        };
+        obj[k] = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_else(|_| serde_json::json!(raw));
+    }
+    Ok(obj)
+}
+
 impl PlayerApp {
     pub(crate) fn with_audio_gpu(mut self, enabled: bool) -> Self {
         self.audio_tools.enable_gpu(enabled);
         self
     }
 
+    #[cfg(test)]
     pub fn new(initial: Option<String>, gpu: bool, ctx: egui::Context, theme_file: Option<PathBuf>) -> Self {
+        Self::with_options(PlayerOptions { initial_file: initial, ..Default::default() }, gpu, ctx, theme_file)
+    }
+
+    pub fn with_options(opts: PlayerOptions, gpu: bool, ctx: egui::Context, theme_file: Option<PathBuf>) -> Self {
         let theme = player_style::load_theme(theme_file.as_deref());
         let audio_tools = AudioTools::new(theme_file.as_ref().map(|file| file.with_file_name("audio-visualizer")));
         player_style::install(&ctx, theme);
         let mut a = Self {
             ctx, gpu, last: None, link: None, player: None, subtitles: Subtitles::default(),
             opening: None, pending: None, picker: Picker::default(), snapshot: None, path: String::new(),
-            error: None, tex: None, shown: None, scrub: None, scrub_sent: None, show_agent: false,
+            error: None, tex: None, shown: None, scrub: None, scrub_sent: None,
+            show_agent: opts.agent_view || opts.enable_mcp,
+            agent_tab: AgentTab::Status,
+            console_input: String::new(),
+            console_output: String::new(),
+            local_events: Vec::new(),
             show_audio_tools: false, audio_tools, note: None, fullscreen: false, plot_fullscreen: false,
             theme, theme_file, theme_changed: false,
         };
-        if let Some(p) = initial {
+        if opts.enable_mcp {
+            let wake_ctx = a.ctx.clone();
+            match Link::start(Arc::new(move || wake_ctx.request_repaint())) {
+                Ok(link) => {
+                    if opts.print_mcp {
+                        let handshake = serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "mode": "player",
+                                "mcp_attach": link.connection_value(),
+                                "port": link.port(),
+                                "env": CONNECTION_ENV,
+                                "mcp_config": link.mcp_config("ironav-player"),
+                            }
+                        });
+                        println!("{handshake}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    a.link = Some(link);
+                }
+                Err(e) => a.say(format!("Could not enable MCP ({})", e.message)),
+            }
+        }
+        if let Some(p) = opts.initial_file {
             a.open(&p);
         }
         a
@@ -183,22 +268,66 @@ impl PlayerApp {
         self.note = Some((m.into(), std::time::Instant::now()));
     }
 
+    fn run_console_command(&mut self) {
+        let line = self.console_input.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        let Some(player) = &self.player else {
+            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+                "ok": false,
+                "error": { "code": "not-found", "message": "No media is open in the player." }
+            }))
+            .unwrap_or_default();
+            return;
+        };
+        let t0 = Instant::now();
+        let req = parse_console_command(&line);
+        let detail = req
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("cmd").and_then(|c| c.as_str()))
+            .unwrap_or(&line)
+            .to_string();
+        let res = req.and_then(|v| player.command(&v));
+        let ms = t0.elapsed().as_millis() as u64;
+        let (ok, error) = match &res {
+            Ok(v) => {
+                self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                (true, None)
+            }
+            Err(e) => {
+                self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                (false, Some(e.message.clone()))
+            }
+        };
+        if self.local_events.len() >= 64 {
+            self.local_events.remove(0);
+        }
+        self.local_events.push(LinkEvent {
+            ts: ironav_engine::live::now_iso(),
+            tool: "console".into(),
+            detail,
+            ok,
+            ms,
+            error,
+        });
+        self.ctx.request_repaint();
+    }
+
     fn agent_connection(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             player_style::raised_controls(ui, self.theme);
-            if let Some(link) = &self.link {
-                if ui.button("Copy MCP configuration").clicked() {
-                    let name = if cfg!(windows) { "ironav.exe" } else { "ironav" };
-                    let command = std::env::current_exe().ok().map(|p| p.with_file_name(name))
-                        .filter(|p| p.is_file()).map_or_else(|| name.to_owned(), |p| p.to_string_lossy().into_owned());
-                    let config = serde_json::json!({ "mcpServers": { "ironav-player": {
-                        "command": command, "args": ["mcp", "--attach"], "env": { (CONNECTION_ENV): link.connection_value() }
-                    }}});
+            let mcp_info = self.link.as_ref().map(|l| (l.call_count(), l.mcp_config("ironav-player")));
+            if let Some((calls, config)) = mcp_info {
+                if ui.button("Copy MCP config").on_hover_text("Copy ready-to-paste MCP server configuration for this player").clicked() {
                     ui.ctx().copy_text(serde_json::to_string_pretty(&config).unwrap_or_default());
                     self.say("Copied MCP configuration");
                 }
                 if ui.button("Disable MCP").clicked() {
                     self.link = None;
+                } else {
+                    ui.weak(format!("{calls} call{}", if calls == 1 { "" } else { "s" }));
                 }
             } else if ui.button("Enable MCP").on_hover_text("Let a local MCP client inspect and control this player").clicked() {
                 let ctx = self.ctx.clone();
@@ -210,6 +339,10 @@ impl PlayerApp {
                     Err(e) => self.say(format!("Could not enable MCP ({})", e.message)),
                 }
             }
+            ui.separator();
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Status, "Status");
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Activity, "Activity");
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Console, "Console");
         });
     }
 
@@ -518,18 +651,70 @@ impl PlayerApp {
         let status = self.player.as_deref().map(Player::status);
         // Keep the status to a compact scrollable row when space is needed by the plot and transport.
         let status_height = (ui.available_height() - 256.0).clamp(24.0, 160.0);
+        let show_body = status.is_some() || self.agent_tab != AgentTab::Status;
         let mut height = frame.total_margin().sum().y + ui.spacing().interact_size.y;
-        if status.is_some() {
+        if show_body {
             height += ui.spacing().item_spacing.y + status_height;
         }
         egui::Panel::bottom("agent").exact_size(height).resizable(false).frame(frame).show(ui, |ui| {
             self.agent_connection(ui);
-            if let Some(status) = &status {
-                let mut json = serde_json::to_string_pretty(status).unwrap_or_default();
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_width(f32::INFINITY).interactive(false));
-                });
+            if !show_body {
+                return;
+            }
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            match self.agent_tab {
+                AgentTab::Status => {
+                    if let Some(status) = &status {
+                        let mut json = serde_json::to_string_pretty(status).unwrap_or_default();
+                        egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_width(f32::INFINITY).interactive(false));
+                        });
+                    }
+                }
+                AgentTab::Activity => {
+                    let mut events = self.link.as_ref().map(Link::recent_events).unwrap_or_default();
+                    events.extend(self.local_events.iter().cloned());
+                    events.sort_by(|a, b| b.ts.cmp(&a.ts));
+                    egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                        if events.is_empty() {
+                            ui.weak("No MCP or console commands yet. Enable MCP or run a command in the Console tab.");
+                        } else {
+                            for ev in &events {
+                                let status_txt = if ev.ok { "ok" } else { "err" };
+                                let detail = if ev.detail.is_empty() { String::new() } else { format!(" ({})", ev.detail) };
+                                let err = ev.error.as_deref().map(|e| format!(" — {e}")).unwrap_or_default();
+                                let line = format!("{}  {}{detail}  [{status_txt} · {} ms]{err}", ev.ts, ev.tool, ev.ms);
+                                ui.add(egui::Label::new(RichText::new(line).monospace().small()).truncate());
+                            }
+                        }
+                    });
+                }
+                AgentTab::Console => {
+                    let mut submit = false;
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.console_input)
+                                .code_editor()
+                                .hint_text("seek to=5 | rate value=2 | {\"cmd\":\"pause\"}")
+                                .desired_width((ui.available_width() - 56.0).max(80.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if ui.button("Run").clicked() {
+                            submit = true;
+                        }
+                    });
+                    if submit {
+                        self.run_console_command();
+                    }
+                    if !self.console_output.is_empty() {
+                        let mut out = self.console_output.clone();
+                        egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut out).code_editor().desired_width(f32::INFINITY).interactive(false));
+                        });
+                    }
+                }
             }
         });
     }

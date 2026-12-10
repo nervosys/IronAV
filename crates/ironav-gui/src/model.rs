@@ -3,8 +3,9 @@
 
 use ironav_codec::{implemented, FILTERS};
 use ironav_core::{MediaType, Result, StreamInfo};
-use ironav_engine::{FilterCall, Job};
+use ironav_engine::{FilterCall, Job, Latency, OpusMode, OpusSignal, ProResProfile};
 use ironav_formats::{find_format, open_demuxer, FormatSpec, FORMATS};
+use ironav_hwaccel::{provider_codecs, Direction};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,7 +33,7 @@ impl Source {
         })
     }
 
-    fn has_media(&self, m: MediaType) -> bool {
+    pub fn has_media(&self, m: MediaType) -> bool {
         self.streams.iter().any(|s| s.params.media_type() == m)
     }
 }
@@ -42,10 +43,32 @@ pub fn writable_formats(src: Option<&Source>) -> Vec<&'static FormatSpec> {
     FORMATS.iter().filter(|f| f.mux && src.is_none_or(|s| s.has_media(f.media))).collect()
 }
 
-/// Codecs the engine can encode *and* the container can hold.
+/// Codecs the engine can encode (software or linked hardware) *and* the container can hold.
 pub fn encodable_codecs(f: &FormatSpec) -> Vec<&'static str> {
     let imp = implemented();
-    f.codecs.iter().filter(|c| imp.iter().any(|i| i.codec == **c && i.encode)).map(|c| c.name()).collect()
+    let hw = provider_codecs(Direction::Encode);
+    f.codecs
+        .iter()
+        .filter(|c| imp.iter().any(|i| i.codec == **c && i.encode) || hw.contains(c))
+        .map(|c| c.name())
+        .collect()
+}
+
+/// Codecs of `media` type the engine can encode (software or linked hardware) and `f` can hold.
+pub fn encodable_codecs_for(f: &FormatSpec, media: MediaType) -> Vec<&'static str> {
+    let imp = implemented();
+    let hw = provider_codecs(Direction::Encode);
+    f.codecs
+        .iter()
+        .filter(|c| c.media_type() == media)
+        .filter(|c| imp.iter().any(|i| i.codec == **c && i.encode) || hw.contains(c))
+        .map(|c| c.name())
+        .collect()
+}
+
+/// Whether the container can store streams of `media` type.
+pub fn format_supports_media(f: &FormatSpec, media: MediaType) -> bool {
+    f.media == media || f.codecs.iter().any(|c| c.media_type() == media)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,22 +105,26 @@ impl Settings {
         Some(s)
     }
 
-    /// Switch container; keeps `copy` when the source codec fits, else picks the first valid codec.
+    /// Switch container; keeps `copy` when the source codec fits, else picks a valid encoder.
     pub fn set_format(&mut self, src: Option<&Source>, name: &str) {
         let Ok(f) = find_format(name) else { return };
         self.format = f.name;
-        let ok = encodable_codecs(f);
-        // Prefer a common lossless-friendly default over whatever happens to be listed first (pcm_u8).
-        let fallback = || ["pcm_s16le", "flac", "rawvideo"].into_iter().find(|c| ok.contains(c)).or(ok.first().copied()).unwrap_or("copy").to_string();
-        let pick = match src.and_then(|s| s.streams.iter().find(|st| st.params.media_type() == f.media)) {
-            Some(st) if ok.contains(&st.codec.name()) => "copy".to_string(),
-            _ => fallback(),
+        let pick_for = |media: MediaType| -> Option<String> {
+            if !format_supports_media(f, media) {
+                return None;
+            }
+            let ok = encodable_codecs_for(f, media);
+            let fallback = || ["pcm_s16le", "flac", "opus", "h264", "rawvideo"].into_iter().find(|c| ok.contains(c)).or(ok.first().copied()).unwrap_or("copy").to_string();
+            Some(match src.and_then(|s| s.streams.iter().find(|st| st.params.media_type() == media)) {
+                Some(st) if f.codecs.contains(&st.codec) => "copy".to_string(),
+                _ => fallback(),
+            })
         };
-        match f.media {
-            MediaType::Video => self.vcodec = pick,
-            MediaType::Audio => self.acodec = pick,
-            // subtitle formats are read only: there is no codec to choose
-            MediaType::Subtitle => {}
+        if let Some(v) = pick_for(MediaType::Video) {
+            self.vcodec = v;
+        }
+        if let Some(a) = pick_for(MediaType::Audio) {
+            self.acodec = a;
         }
         if let Some(s) = src {
             self.output = default_output(&s.path, f);
@@ -118,12 +145,18 @@ impl Settings {
             overwrite: self.overwrite,
             ..Job::default()
         };
-        match spec.media {
-            MediaType::Video => j.video.codec = Some(self.vcodec.clone()),
-            MediaType::Audio => j.audio.codec = Some(self.acodec.clone()),
-            MediaType::Subtitle => {}
+        let has_video = src.has_media(MediaType::Video) && format_supports_media(spec, MediaType::Video);
+        let has_audio = src.has_media(MediaType::Audio) && format_supports_media(spec, MediaType::Audio);
+        if has_video {
+            j.video.codec = Some(self.vcodec.clone());
         }
-        for f in FILTERS.iter().filter(|f| f.media == spec.media && f.params.iter().all(|p| p.ty != "string")) {
+        if has_audio {
+            j.audio.codec = Some(self.acodec.clone());
+        }
+        for f in FILTERS.iter().filter(|f| {
+            let active = (f.media == MediaType::Video && has_video) || (f.media == MediaType::Audio && has_audio);
+            active && f.params.iter().all(|p| p.ty != "string")
+        }) {
             let Some(st) = self.filters.get(f.name).filter(|s| s.enabled) else { continue };
             let mut args = Map::new();
             for p in f.params {
@@ -134,6 +167,42 @@ impl Settings {
             j.filters.push(FilterCall { name: f.name.to_string(), args });
         }
         j
+    }
+
+    /// Apply a declarative [`Job`] (for instance edited by an agent or pasted in the Agent tab)
+    /// back onto this form state.
+    pub fn apply_job(&mut self, job: &Job) -> Result<()> {
+        if let Some(fmt) = &job.format {
+            self.format = find_format(fmt)?.name;
+        } else if let Some(ext) = Path::new(&job.output).extension().and_then(|e| e.to_str()) {
+            if let Some(spec) = FORMATS.iter().find(|f| f.mux && f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))) {
+                self.format = spec.name;
+            }
+        }
+        if !job.output.is_empty() {
+            self.output = job.output.clone();
+        }
+        if let Some(v) = &job.video.codec {
+            self.vcodec = v.clone();
+        }
+        if let Some(a) = &job.audio.codec {
+            self.acodec = a.clone();
+        }
+        self.hwaccel = job.hwaccel.clone();
+        self.overwrite = job.overwrite;
+        for st in self.filters.values_mut() {
+            st.enabled = false;
+        }
+        for fc in &job.filters {
+            let entry = self.filters.entry(fc.name.clone()).or_default();
+            entry.enabled = true;
+            for (k, v) in &fc.args {
+                if let Some(n) = v.as_f64() {
+                    entry.params.insert(k.clone(), n);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -150,15 +219,94 @@ pub fn default_output(input: &str, f: &FormatSpec) -> String {
 /// The equivalent `ironav convert` command line, for the Agent tab.
 pub fn cli_line(j: &Job) -> String {
     let q = |s: &str| if s.contains([' ', '"']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() };
-    let mut c = format!("ironav convert -i {} -o {}", q(&j.input), q(&j.output));
+    let mut c = format!("ironav convert -i {}", q(&j.input));
+    for extra in &j.extra_inputs {
+        c += &format!(" -i {}", q(extra));
+    }
+    c += &format!(" -o {}", q(&j.output));
     if let Some(f) = &j.format {
         c += &format!(" -f {f}");
     }
     if let Some(a) = &j.audio.codec {
         c += &format!(" --acodec {a}");
     }
+    if let Some(b) = j.audio.bitrate_kbps {
+        c += &format!(" --abitrate {b}");
+    }
+    if let Some(opus) = &j.audio.opus {
+        if let Some(m) = opus.mode {
+            let m = match m {
+                OpusMode::Celt => "celt",
+                OpusMode::Silk => "silk",
+                OpusMode::Hybrid => "hybrid",
+                OpusMode::Auto => "auto",
+            };
+            c += &format!(" --opus-mode {m}");
+        }
+        if let Some(s) = opus.signal {
+            let s = match s {
+                OpusSignal::Auto => "auto",
+                OpusSignal::Voice => "voice",
+                OpusSignal::Music => "music",
+            };
+            c += &format!(" --opus-signal {s}");
+        }
+        if let Some(ms) = opus.frame_ms {
+            c += &format!(" --opus-frame-ms {ms}");
+        }
+        if let Some(fec) = opus.fec_loss_percent {
+            c += &format!(" --opus-fec {fec}");
+        }
+        if opus.dtx {
+            c += " --opus-dtx";
+        }
+    }
     if let Some(v) = &j.video.codec {
         c += &format!(" --vcodec {v}");
+    }
+    if let Some(b) = j.video.bitrate_kbps {
+        c += &format!(" --vbitrate {b}");
+    }
+    if let Some(qp) = j.video.qp {
+        c += &format!(" --qp {qp}");
+    }
+    if let Some(l) = j.video.latency {
+        c += match l {
+            Latency::Low => " --latency low",
+            Latency::Normal => " --latency normal",
+        };
+    }
+    if let Some(k) = j.video.keyint {
+        c += &format!(" --keyint {k}");
+    }
+    if let Some(r) = j.video.refs {
+        c += &format!(" --refs {r}");
+    }
+    if let Some(b) = j.video.bframes {
+        c += &format!(" --bframes {b}");
+    }
+    if let Some(t) = &j.video.tiles {
+        c += &format!(" --tiles {t}");
+    }
+    if j.video.quarter_mv {
+        c += " --quarter-mv";
+    }
+    if let Some(a) = j.video.altref {
+        c += &format!(" --altref {a}");
+    }
+    if let Some(p) = j.video.prores_profile {
+        let p = match p {
+            ProResProfile::Proxy => "proxy",
+            ProResProfile::Lt => "lt",
+            ProResProfile::Standard => "standard",
+            ProResProfile::Hq => "hq",
+            ProResProfile::Fourfour => "4444",
+            ProResProfile::FourfourXq => "4444xq",
+        };
+        c += &format!(" --prores-profile {p}");
+    }
+    if let Some(fs) = j.fragment_seconds {
+        c += &format!(" --fragment-seconds {fs}");
     }
     for f in &j.filters {
         let args: Vec<String> = f.args.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -261,5 +409,104 @@ mod tests {
         let s = Settings::for_source(&src).unwrap();
         let plan = ironav_engine::plan(&s.job(&src)).unwrap();
         assert_eq!(plan.steps.len(), 1);
+    }
+
+    #[test]
+    fn apply_job_round_trips_into_settings_and_cli_line_covers_advanced_options() {
+        let src = wav_source();
+        let mut s = Settings::for_source(&src).unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "input": "C:/media/my song.wav",
+            "extra_inputs": ["C:/media/voice.wav"],
+            "output": "C:/media/out.mp4",
+            "format": "mp4",
+            "fragment_seconds": 2.0,
+            "audio": { "codec": "opus", "bitrate_kbps": 128, "opus": { "mode": "hybrid", "signal": "voice", "frame_ms": 20.0, "fec_loss_percent": 10, "dtx": true } },
+            "video": { "codec": "h264", "qp": 20, "latency": "low", "keyint": 30, "refs": 2, "bframes": 0 },
+            "filters": [{ "name": "volume", "args": { "gain": 0.75 } }],
+            "hwaccel": "off",
+            "overwrite": true
+        }))
+        .unwrap();
+        s.apply_job(&job).unwrap();
+        assert_eq!(s.format, "mp4");
+        assert_eq!(s.acodec, "opus");
+        assert_eq!(s.vcodec, "h264");
+        assert_eq!(s.hwaccel, "off");
+        assert!(s.overwrite);
+        assert!(s.filters["volume"].enabled);
+        assert_eq!(s.filters["volume"].params["gain"], 0.75);
+
+        let cli = cli_line(&job);
+        for flag in [
+            "-i \"C:/media/my song.wav\"",
+            "-i C:/media/voice.wav",
+            "-o C:/media/out.mp4",
+            "-f mp4",
+            "--acodec opus",
+            "--abitrate 128",
+            "--opus-mode hybrid",
+            "--opus-signal voice",
+            "--opus-frame-ms 20",
+            "--opus-fec 10",
+            "--opus-dtx",
+            "--vcodec h264",
+            "--qp 20",
+            "--latency low",
+            "--keyint 30",
+            "--refs 2",
+            "--bframes 0",
+            "--fragment-seconds 2",
+            "--filter volume:gain=0.75",
+            "--hwaccel off",
+            "-y",
+        ] {
+            assert!(cli.contains(flag), "missing '{flag}' in {cli}");
+        }
+        job.video.codec = Some("av1".into());
+        job.video.tiles = Some("2x1".into());
+        job.video.quarter_mv = true;
+        job.video.altref = Some(8);
+        let av1_cli = cli_line(&job);
+        assert!(av1_cli.contains("--tiles 2x1") && av1_cli.contains("--quarter-mv") && av1_cli.contains("--altref 8"), "{av1_cli}");
+    }
+
+    #[test]
+    fn multistream_video_source_exposes_both_video_and_audio_codecs_for_mp4() {
+        let mp4 = find_format("mp4").unwrap();
+        assert!(format_supports_media(mp4, MediaType::Video));
+        assert!(format_supports_media(mp4, MediaType::Audio));
+        let av_src = Source {
+            path: "C:/media/clip.mp4".into(),
+            format: "mp4",
+            size: 4096,
+            duration: Some(2.0),
+            streams: vec![
+                StreamInfo {
+                    index: 0,
+                    codec: CodecId::H264,
+                    time_base: Rational::new(1, 30),
+                    duration: Some(60),
+                    bits: None,
+                    extradata: Vec::new(),
+                    lead_in: 0,
+                    params: StreamParams::Video { width: 320, height: 240, pix_fmt: ironav_core::PixelFormat::Yuv420p, frame_rate: Rational::new(30, 1) },
+                },
+                StreamInfo {
+                    index: 1,
+                    codec: CodecId::Aac,
+                    time_base: Rational::new(1, 48000),
+                    duration: Some(96000),
+                    bits: None,
+                    extradata: Vec::new(),
+                    lead_in: 0,
+                    params: StreamParams::Audio { sample_rate: 48000, channels: 2 },
+                },
+            ],
+        };
+        let s = Settings::for_source(&av_src).unwrap();
+        let j = s.job(&av_src);
+        assert_eq!(j.video.codec.as_deref(), Some("copy"));
+        assert_eq!(j.audio.codec.as_deref(), Some("copy"));
     }
 }

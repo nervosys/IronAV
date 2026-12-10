@@ -425,3 +425,44 @@ fn the_primary_transport_button_stays_centered_at_minimum_width() {
     assert!(volume.pos.x < repeat.pos.x);
     assert!(screen.contains_rect(visible_label(&output, "Repeat")));
 }
+
+#[test]
+fn player_options_enable_mcp_and_console_commands_drive_playback() {
+    let dir = std::env::temp_dir().join(format!("ironav-gui-agentic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = fixture(&dir, "agentic.y4m");
+    let player = Arc::new(Player::open(&path, &OpenOptions {
+        audio: AudioMode::Off, autoplay: false, ..Default::default()
+    }).unwrap());
+    let ctx = egui::Context::default();
+    let mut app = PlayerApp::with_options(
+        PlayerOptions { enable_mcp: true, agent_view: true, ..Default::default() },
+        false,
+        ctx.clone(),
+        None,
+    );
+    assert!(app.show_agent);
+    let link = app.link.as_ref().expect("enable_mcp starts the MCP link");
+    link.set_player(Some(&player));
+    app.player = Some(player.clone());
+
+    let client = ironav_engine::desktop::Client::parse(&link.connection_value()).unwrap();
+    let reply = client.call("play_control", &serde_json::json!({ "cmd": "rate", "value": 2.0 })).unwrap();
+    assert_eq!(reply["rate"], 2.0);
+    assert_eq!(link.call_count(), 1);
+    assert_eq!(link.recent_events().len(), 1);
+    assert_eq!(link.recent_events()[0].detail, "rate");
+
+    app.console_input = "seek to=1.5".into();
+    app.run_console_command();
+    assert!((player.position() - 1.5).abs() < 0.05, "pos={}", player.position());
+    assert_eq!(app.local_events.len(), 1);
+    assert!(app.local_events[0].ok);
+
+    app.console_input = r#"{"cmd":"rate","value":1.5}"#.into();
+    app.run_console_command();
+    assert_eq!(player.playback_rate(), 1.5);
+    assert_eq!(app.local_events.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
