@@ -138,6 +138,8 @@ pub struct TimelineItem {
 
 pub struct TuiConfig {
     pub file: Option<String>,
+    /// Optional multi-file playlist (`ironav tui a.mp4 b.mp4 ...`).
+    pub playlist: Vec<String>,
     /// Optional declarative Job JSON file to load into `5:Convert` (and open its input if present).
     pub job_file: Option<String>,
     pub open_opts: OpenOptions,
@@ -153,6 +155,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             file: None,
+            playlist: Vec::new(),
             job_file: None,
             open_opts: OpenOptions::default(),
             renderer: VideoRenderer::HalfBlock,
@@ -181,6 +184,8 @@ pub struct TuiApp {
     sub_label: String,
     spectrum: Vec<SpectrumFrame>,
     pub active_path: Option<String>,
+    pub playlist: Vec<String>,
+    pub playlist_idx: usize,
     link: Option<Link>,
     mcp_file: Option<PathBuf>,
     mcp_file_written: bool,
@@ -193,6 +198,8 @@ pub struct TuiApp {
     // Command bar
     pub command_input: String,
     pub command_output: Option<String>,
+    command_history: Vec<String>,
+    command_hist_idx: Option<usize>,
 
     // Background worker channel
     tx: Sender<BgMsg>,
@@ -268,6 +275,8 @@ impl TuiApp {
             sub_label: String::new(),
             spectrum: Vec::new(),
             active_path: None,
+            playlist: Vec::new(),
+            playlist_idx: 0,
             link: None,
             mcp_file: cfg.mcp_file,
             mcp_file_written: false,
@@ -278,6 +287,8 @@ impl TuiApp {
             toast: None,
             command_input: String::new(),
             command_output: None,
+            command_history: Vec::new(),
+            command_hist_idx: None,
             tx,
             rx,
             bg_running: None,
@@ -320,7 +331,14 @@ impl TuiApp {
         if let Some(job_path) = cfg.job_file {
             app.load_job_file(&job_path)?;
         }
-        if let Some(path) = cfg.file {
+        let mut playlist = cfg.playlist;
+        if let Some(first) = cfg.file {
+            if playlist.first().is_none_or(|p| p != &first) {
+                playlist.insert(0, first);
+            }
+        }
+        app.playlist = playlist;
+        if let Some(path) = app.playlist.first().cloned() {
             if is_live_source(&path) || cfg.initial_tab == Tab::Live {
                 app.start_live_stream(&path);
                 app.tab = Tab::Live;
@@ -374,6 +392,12 @@ impl TuiApp {
         self.sub_label.clear();
         self.spectrum.clear();
         self.active_path = Some(path.to_string());
+        if self.playlist.is_empty() {
+            self.playlist.push(path.to_string());
+            self.playlist_idx = 0;
+        } else if let Some(idx) = self.playlist.iter().position(|p| p == path) {
+            self.playlist_idx = idx;
+        }
         if self.live_source.is_empty() {
             self.live_source = format!("{path}?pace=realtime");
         }
@@ -381,6 +405,37 @@ impl TuiApp {
         self.reseed_convert_job();
         self.say(format!("opened {path}"));
         Ok(())
+    }
+
+    pub fn next_playlist_item(&mut self) {
+        if self.playlist.len() <= 1 {
+            self.say("no next item in playlist");
+            return;
+        }
+        let next = (self.playlist_idx + 1) % self.playlist.len();
+        self.open_playlist_index(next);
+    }
+
+    pub fn prev_playlist_item(&mut self) {
+        if self.playlist.len() <= 1 {
+            self.say("no previous item in playlist");
+            return;
+        }
+        let prev = if self.playlist_idx == 0 { self.playlist.len() - 1 } else { self.playlist_idx - 1 };
+        self.open_playlist_index(prev);
+    }
+
+    fn open_playlist_index(&mut self, idx: usize) {
+        let Some(target) = self.playlist.get(idx).cloned() else { return };
+        self.playlist_idx = idx;
+        if is_live_source(&target) {
+            self.start_live_stream(&target);
+            self.tab = Tab::Live;
+        } else if let Err(e) = self.open_media(&target) {
+            self.say(format!("playlist open failed: {}", e.message));
+        } else {
+            self.say(format!("[{}/{}] {}", idx + 1, self.playlist.len(), target));
+        }
     }
 
     pub fn load_subtitle_file(&mut self, path: &str) -> Result<()> {
@@ -778,9 +833,18 @@ impl TuiApp {
         changed
     }
 
-    /// Drain completed background tool calls and poll any active live stream.
+    /// Drain completed background tool calls, poll any active live stream, and auto-advance playlists.
     pub fn poll_bg(&mut self) -> bool {
         let mut changed = self.poll_live_stream();
+        if self.playlist.len() > 1 && self.playlist_idx + 1 < self.playlist.len() {
+            if let Some(pl) = &self.player {
+                if pl.state() == State::Ended && !pl.looping() {
+                    let next = self.playlist_idx + 1;
+                    self.open_playlist_index(next);
+                    changed = true;
+                }
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
@@ -939,6 +1003,21 @@ impl TuiApp {
     pub fn execute_command(&mut self, raw: &str) {
         let line = raw.trim();
         if line.is_empty() {
+            return;
+        }
+        if self.command_history.last().map(String::as_str) != Some(line) {
+            self.command_history.push(line.to_string());
+            if self.command_history.len() > 128 {
+                self.command_history.remove(0);
+            }
+        }
+        self.command_hist_idx = None;
+        if line == "next" {
+            self.next_playlist_item();
+            return;
+        }
+        if line == "prev" {
+            self.prev_playlist_item();
             return;
         }
         if let Some(rest) = line.strip_prefix('!') {
@@ -1166,6 +1245,7 @@ impl TuiApp {
             KeyCode::Char(':') => {
                 self.input_mode = InputMode::Command;
                 self.command_input.clear();
+                self.command_hist_idx = None;
                 return false;
             }
             KeyCode::Tab => {
@@ -1218,6 +1298,31 @@ impl TuiApp {
         match code {
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
+                self.command_hist_idx = None;
+            }
+            KeyCode::Up if mode == InputMode::Command => {
+                if !self.command_history.is_empty() {
+                    let next = match self.command_hist_idx {
+                        None => self.command_history.len() - 1,
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.command_hist_idx = Some(next);
+                    self.command_input = self.command_history[next].clone();
+                }
+            }
+            KeyCode::Down if mode == InputMode::Command => {
+                if let Some(i) = self.command_hist_idx {
+                    if i + 1 < self.command_history.len() {
+                        self.command_hist_idx = Some(i + 1);
+                        self.command_input = self.command_history[i + 1].clone();
+                    } else {
+                        self.command_hist_idx = None;
+                        self.command_input.clear();
+                    }
+                }
+            }
+            KeyCode::Tab if mode == InputMode::Command => {
+                self.autocomplete_command();
             }
             KeyCode::Enter => {
                 self.input_mode = InputMode::Normal;
@@ -1297,6 +1402,14 @@ impl TuiApp {
                 self.renderer = self.renderer.next();
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", self.renderer.name()));
+                return;
+            }
+            KeyCode::Char('n') | KeyCode::Char('>') => {
+                self.next_playlist_item();
+                return;
+            }
+            KeyCode::Char('N') | KeyCode::Char('<') => {
+                self.prev_playlist_item();
                 return;
             }
             _ => {}
@@ -1831,6 +1944,9 @@ impl TuiApp {
                     spans.push(Span::styled(format!("  {peak}"), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)));
                 }
             }
+            if self.playlist.len() > 1 {
+                spans.push(Span::styled(format!("  [{}/{}]", self.playlist_idx + 1, self.playlist.len()), Style::new().fg(Color::Yellow)));
+            }
             if pl.looping() {
                 spans.push(Span::styled("  repeat", Style::new().fg(Color::Green)));
             }
@@ -2226,7 +2342,7 @@ impl TuiApp {
                 Span::styled(":", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::raw(&self.command_input),
                 Span::styled("█", Style::new().fg(Color::Yellow)),
-                Span::styled("   (seek to=5 | rate 2 | open FILE | !probe {\"path\":\"...\"} | Esc)", Style::new().fg(Color::DarkGray)),
+                Span::styled("   (Tab complete | ↑/↓ history | seek to=5 | rate 2 | !probe | Esc)", Style::new().fg(Color::DarkGray)),
             ]);
             f.render_widget(Paragraph::new(line), area);
             return;
@@ -2255,6 +2371,43 @@ impl TuiApp {
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
         };
         f.render_widget(Paragraph::new(help).style(Style::new().fg(Color::DarkGray)), area);
+    }
+
+    fn autocomplete_command(&mut self) {
+        let trimmed = self.command_input.trim();
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            if !rest.contains(char::is_whitespace) {
+                let needle = rest.to_ascii_lowercase();
+                if let Some(t) = tools().iter().find(|t| t.name.starts_with(&needle)) {
+                    let path = self.active_path.as_deref().unwrap_or("");
+                    let seed = match t.name {
+                        "probe" => format!(" {{\"path\":\"{path}\"}}"),
+                        "analyze" => format!(" {{\"input\":\"{path}\",\"level\":\"digest\"}}"),
+                        "chunk" => format!(" {{\"input\":\"{path}\",\"mode\":\"scene\"}}"),
+                        "stream_open" => format!(" {{\"source\":\"{path}\",\"level\":\"events\"}}"),
+                        _ => String::new(),
+                    };
+                    self.command_input = format!("!{}{seed}", t.name);
+                }
+            }
+            return;
+        }
+        if let Some(r_prefix) = trimmed.strip_prefix("renderer ") {
+            let needle = r_prefix.trim().to_ascii_lowercase();
+            const RENDS: &[&str] = &["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"];
+            if let Some(r) = RENDS.iter().find(|r| r.starts_with(&needle)) {
+                self.command_input = format!("renderer {r}");
+            }
+            return;
+        }
+        const CMDS: &[&str] = &[
+            "open ", "watch ", "sub ", "renderer ", "seek to=", "rate ", "volume ",
+            "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
+        ];
+        let needle = trimmed.to_ascii_lowercase();
+        if let Some(c) = CMDS.iter().find(|c| c.starts_with(&needle)) {
+            self.command_input = (*c).to_string();
+        }
     }
 
     fn combined_events(&self) -> Vec<LinkEvent> {

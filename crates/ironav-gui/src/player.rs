@@ -73,6 +73,8 @@ pub struct PlayerApp {
     agent_tab: AgentTab,
     console_input: String,
     console_output: String,
+    console_history: Vec<String>,
+    console_hist_idx: Option<usize>,
     local_events: Vec<LinkEvent>,
     show_audio_tools: bool,
     audio_tools: AudioTools,
@@ -151,6 +153,8 @@ impl PlayerApp {
             agent_tab: AgentTab::Status,
             console_input: String::new(),
             console_output: String::new(),
+            console_history: Vec::new(),
+            console_hist_idx: None,
             local_events: Vec::new(),
             show_audio_tools: false, audio_tools, note: None, fullscreen: false, plot_fullscreen: false,
             theme, theme_file, theme_changed: false,
@@ -282,6 +286,13 @@ impl PlayerApp {
         if line.is_empty() {
             return;
         }
+        if self.console_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.console_history.push(line.clone());
+            if self.console_history.len() > 64 {
+                self.console_history.remove(0);
+            }
+        }
+        self.console_hist_idx = None;
         // `!tool [JSON]` invokes any engine tool directly (auto-seeding the open media path when omitted).
         if let Some(rest) = line.strip_prefix('!') {
             let rest = rest.trim();
@@ -748,13 +759,46 @@ impl PlayerApp {
                 }
                 AgentTab::Console => {
                     let mut submit = false;
+                    let mut quick: Option<&str> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for label in ["status", "snapshot", "!probe", "!analyze", "!chunk"] {
+                            if ui.small_button(label).clicked() {
+                                quick = Some(label);
+                            }
+                        }
+                    });
+                    if let Some(cmd) = quick {
+                        self.console_input = cmd.into();
+                        submit = true;
+                    }
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.console_input)
                                 .code_editor()
-                                .hint_text("seek to=5 | rate 2 | !probe | !analyze | {\"cmd\":\"pause\"}")
+                                .hint_text("seek to=5 | rate 2 | !probe | !analyze | {\"cmd\":\"pause\"} (↑/↓ history)")
                                 .desired_width((ui.available_width() - 56.0).max(80.0)),
                         );
+                        if resp.has_focus() && !self.console_history.is_empty() {
+                            let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+                            if up {
+                                let next = match self.console_hist_idx {
+                                    None => self.console_history.len() - 1,
+                                    Some(i) => i.saturating_sub(1),
+                                };
+                                self.console_hist_idx = Some(next);
+                                self.console_input = self.console_history[next].clone();
+                            } else if down {
+                                if let Some(i) = self.console_hist_idx {
+                                    if i + 1 < self.console_history.len() {
+                                        self.console_hist_idx = Some(i + 1);
+                                        self.console_input = self.console_history[i + 1].clone();
+                                    } else {
+                                        self.console_hist_idx = None;
+                                        self.console_input.clear();
+                                    }
+                                }
+                            }
+                        }
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit = true;
                         }

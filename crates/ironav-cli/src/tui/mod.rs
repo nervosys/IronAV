@@ -57,13 +57,12 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     let mcp_file = a.flag(&["--mcp-file"])?.map(std::path::PathBuf::from);
     let enable_mcp = a.switch(&["--mcp"]) || mcp_file.is_some();
     let show_agent_dock = !a.switch(&["--no-agent-panel", "--no-agent-dock"]);
-    let file = if a.rest.is_empty() { None } else { Some(a.rest.remove(0)) };
-    if let Some(extra) = a.rest.first() {
-        return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
-    }
+    let playlist: Vec<String> = std::mem::take(&mut a.rest);
+    let file = playlist.first().cloned();
 
     Ok(TuiConfig {
         file,
+        playlist,
         job_file,
         open_opts: opts,
         renderer,
@@ -158,6 +157,7 @@ mod tests {
         let clip = write_split_y4m("renderers");
         let cfg = TuiConfig {
             file: Some(clip.clone()),
+            playlist: Vec::new(),
             job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
@@ -244,6 +244,7 @@ mod tests {
 
         let cfg = TuiConfig {
             file: Some(clip.clone()),
+            playlist: Vec::new(),
             job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
@@ -536,6 +537,36 @@ mod tests {
         });
         assert_ne!(job_app.player().unwrap().state(), ironav_player::State::Paused, "clicking video canvas toggles play/pause");
 
+        // Multi-file playlist (`n`/`N`, `:next`/`:prev`), command history (`Up`/`Down`), and `Tab` completion
+        let clip2 = write_split_y4m("playlist-2");
+        let mut pl_args = crate::Args { rest: vec![clip.clone(), clip2.clone()] };
+        let pl_cfg = parse(&mut pl_args).unwrap();
+        assert_eq!(pl_cfg.playlist.len(), 2);
+        let mut pl_app = TuiApp::new(pl_cfg).unwrap();
+        assert_eq!(pl_app.playlist_idx, 0);
+        pl_app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(pl_app.playlist_idx, 1);
+        assert_eq!(pl_app.active_path.as_deref(), Some(clip2.as_str()));
+        pl_app.handle_key(KeyCode::Char('N'), KeyModifiers::NONE);
+        assert_eq!(pl_app.playlist_idx, 0);
+        // Command bar Tab autocomplete (`!pro` -> `!probe {"path":...}`, `renderer qu` -> `renderer quadrant`) + history
+        pl_app.handle_key(KeyCode::Char(':'), KeyModifiers::NONE);
+        for ch in "!pro".chars() {
+            pl_app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        pl_app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(pl_app.command_input.starts_with("!probe {\"path\":\""), "{}", pl_app.command_input);
+        pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        pl_app.execute_command("renderer quadrant");
+        pl_app.handle_key(KeyCode::Char(':'), KeyModifiers::NONE);
+        pl_app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(pl_app.command_input, "renderer quadrant");
+        pl_app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(pl_app.command_input.is_empty());
+        pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);
         let _ = std::fs::remove_file(&clip);

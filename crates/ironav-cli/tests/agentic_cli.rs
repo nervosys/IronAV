@@ -52,6 +52,13 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert!(ok);
     assert!(watch_help["result"]["related_tools"].as_array().unwrap().iter().any(|t| t == "stream_chunks"));
 
+    // `ironav call <tool> --help` returns tool-specific JSON Schema and annotations directly
+    let (ok, call_probe_help, _) = ironav(&["call", "probe", "--help"]);
+    assert!(ok, "{call_probe_help}");
+    assert_eq!(call_probe_help["result"]["name"], "probe");
+    assert_eq!(call_probe_help["result"]["annotations"]["readOnlyHint"], true);
+    assert!(call_probe_help["result"]["input_schema"]["properties"]["path"].is_object());
+
     // Sibling `ironav-gui --help` and `--version` return clean JSON without opening a display window
     #[cfg(feature = "native-gui")]
     {

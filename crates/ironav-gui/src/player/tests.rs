@@ -471,6 +471,7 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     assert!(app.console_output.contains("\"y4m\""), "{}", app.console_output);
     assert_eq!(app.local_events.len(), 3);
     assert!(app.local_events[2].ok);
+    assert_eq!(app.console_history, vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe"]);
 
     // `--mcp-file` writes a live discovery file and cleans it up on Drop
     let mcp_file = dir.join("player-mcp.json");

@@ -31,7 +31,7 @@ Each release carries a CycloneDX SBOM of the locked dependency graph, made by `t
 | Surface | Command | Use |
 |---|---|---|
 | CLI | `ironav convert -i in.wav -o out.wav --acodec pcm_f32le --filter volume:gain=0.5`, `ironav call <tool> [JSON\|-]` | humans, scripts and agents (every tool invocable directly; `--pretty` / `--compact`) |
-| TUI (agentic) | `ironav tui [file\|url] [--job job.json] [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty] [--mcp] [--mcp-file PATH] [--tab …]` | full-screen Rust TUI with direct in-terminal video playback for files and live streams (half-block, 2×2 quadrant, 2×4 Braille, ASCII, Sixel, Kitty), subtitles across all renderers, live MCP attach, `:` command bar, `?` cheatsheet, analysis-to-seek, 30-tool workbench, converter presets and ontology browser |
+| TUI (agentic) | `ironav tui [file\|url...] [--job job.json] [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty] [--mcp] [--mcp-file PATH] [--tab …]` | full-screen Rust TUI with direct in-terminal video playback for files, playlists and live streams (half-block, 2×2 quadrant, 2×4 Braille, ASCII, Sixel, Kitty), subtitles across all renderers, live MCP attach, `:` command bar with history & Tab completion, `?` cheatsheet, analysis-to-seek, 30-tool workbench, converter presets and ontology browser |
 | GUI (native) | `ironav gui [file] [--agent] [--job job.json]` | HandBrake-style desktop window (egui): source, multi-stream tabs, cancellable queue, plus an always-available Agent Control Center (bi-directional Job JSON, 30-tool workbench, MCP config & activity log) |
 | Player (terminal) | `ironav play file [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty]` | focused terminal player (`half-block`, `quadrant`, `braille`, `ascii`, `sixel`, `kitty`, frame stepping, rate control) on a TTY; JSON lines on stdin/stdout otherwise, for agents |
 | Player (window) | `ironav gui --play [file] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp]` | native player window: GPU colour conversion and scaling (CPU fallback), seek bar, speed/reverse, audio tools, live MCP attach (`--print-mcp` / `--mcp-file`), activity log and interactive Agent console |
@@ -76,10 +76,7 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   player so an external agent (`ironav mcp --attach`) can inspect `play_status`, seek, change `rate`, and grab inline
   snapshots while every call appears live in the TUI. `--mcp-file` writes the live attach JSON config with private
   permissions and deletes it cleanly on exit.
-- **Universal command bar** (`:`): runs player commands (`seek to=5`, `rate 2`, `{"cmd":"pause"}`), opens media
-  (`open clip.mp4`), loads subtitles (`sub captions.srt`), starts watching a live source (`watch rtsp://…`), switches
-  renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously (`!probe {"path":"clip.mp4"}`,
-  `!capabilities`).
+- **Universal command bar** (`:` with `↑`/`↓` history and `Tab` completion for commands, renderers, and all 30 `!` tools): runs player commands (`seek to=5`, `rate 2`, `next`/`prev`, `{"cmd":"pause"}`), opens media (`open clip.mp4`), loads subtitles (`sub captions.srt`), starts watching a live source (`watch rtsp://…`), switches renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously (`!probe {"path":"clip.mp4"}`, `!capabilities`).
 - **Seven integrated tabs** (`Tab` / `F1`–`F7`): `1:Player` (with `o` policy-aware file browser and `,`/`.` frame
   stepping), `2:Analyze` (run `probe`/`analyze`/`chunk` and press `Enter` on any scene, event or chunk to seek the live
   terminal video directly there), `3:Live` (real-time `stream_open` / `stream_events` / `stream_chunks` / `devices`
