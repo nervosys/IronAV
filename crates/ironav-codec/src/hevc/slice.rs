@@ -1130,10 +1130,12 @@ impl<'a> Dec<'a> {
             } else {
                 15
             };
-            for pos in (1..=start).rev() {
-                if self.cab.decision(base + usize::from(ctx_scan[pos as usize])) == 1 {
-                    sig[nsig] = pos as u8;
-                    nsig += 1;
+            if start >= 1 {
+                for (idx, &inc) in ctx_scan[1..=start as usize].iter().enumerate().rev() {
+                    if self.cab.decision(base + usize::from(inc)) == 1 {
+                        sig[nsig & 15] = (idx + 1) as u8;
+                        nsig += 1;
+                    }
                 }
             }
             if start >= 0 {
@@ -1148,7 +1150,7 @@ impl<'a> Dec<'a> {
                     self.cab.decision(dc_ctx) == 1
                 };
                 if dc_sig {
-                    sig[nsig] = 0;
+                    sig[nsig & 15] = 0;
                     nsig += 1;
                 }
             }
@@ -1161,13 +1163,13 @@ impl<'a> Dec<'a> {
                 ctx_set += 1;
             }
             greater1_ctx = 1;
-            let mut g1 = [false; 16];
+            let mut g1_mask = 0u8;
             let mut first_g1 = usize::MAX;
+            let g1_base = COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + ctx_set * 4 + if luma { 0 } else { 16 };
             for k in 0..nsig.min(8) {
-                let inc = ctx_set * 4 + greater1_ctx + if luma { 0 } else { 16 };
-                let f = self.cab.decision(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc) == 1;
-                g1[k] = f;
+                let f = self.cab.decision(g1_base + greater1_ctx) == 1;
                 if f {
+                    g1_mask |= 1 << k;
                     greater1_ctx = 0;
                     if first_g1 == usize::MAX {
                         first_g1 = k;
@@ -1187,7 +1189,8 @@ impl<'a> Dec<'a> {
             let mut rice = 0u32;
             let mut sum_abs = 0i32;
             for k in 0..nsig {
-                let mut base = 1 + g1[k] as i32;
+                let is_g1 = k < 8 && (g1_mask & (1 << k)) != 0;
+                let mut base = 1 + is_g1 as i32;
                 if k == first_g1 {
                     base += g2 as i32;
                 }

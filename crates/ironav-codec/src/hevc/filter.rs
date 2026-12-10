@@ -345,49 +345,97 @@ fn chroma_qp(qpi: i32, chroma_format: u32) -> i32 {
     }
 }
 
-/// Filters one 4-line luma edge segment. `pos` is the index of the first q0 sample, `across` the
-/// step from p0 to q0 and `along` the step between lines.
+/// Filters one 4-line luma edge segment. `pos` is the index of the first q0 sample.
 #[allow(clippy::too_many_arguments)]
-fn luma_segment(p: &mut [u16], pos: usize, across: isize, along: isize, bs: u8, qpl: i32, beta_off: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
+fn luma_segment<const VERTICAL: bool>(p: &mut [u16], pos: usize, width: usize, bs: u8, qpl: i32, beta_off: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
     let q = (qpl + (beta_off << 1)).clamp(0, 51);
     let beta = (BETA_TABLE[q as usize] as i32) << (bd - 8);
     let q = (qpl + 2 * (bs as i32 - 1) + (tc_off << 1)).clamp(0, 53);
     let tc = (TC_TABLE[q as usize] as i32) << (bd - 8);
-    // the eight samples p3 p2 p1 p0 q0 q1 q2 q3 of each of the four lines
-    let mut s = [[0i32; 8]; 4];
-    for (l, line) in s.iter_mut().enumerate() {
-        let base = pos as isize + l as isize * along - 4 * across;
-        for (k, v) in line.iter_mut().enumerate() {
-            *v = p[(base + k as isize * across) as usize] as i32;
-        }
+    if beta == 0 || tc == 0 {
+        return;
     }
-    let dp = |l: &[i32; 8]| (l[1] - 2 * l[2] + l[3]).abs();
-    let dq = |l: &[i32; 8]| (l[6] - 2 * l[5] + l[4]).abs();
-    let (dp0, dp3, dq0, dq3) = (dp(&s[0]), dp(&s[3]), dq(&s[0]), dq(&s[3]));
+    // Load only lines 0 and 3 first so edges that fail the beta threshold skip lines 1 and 2.
+    let (win, mut s0, mut s3) = if VERTICAL {
+        let win = &mut p[pos - 4..pos + 3 * width + 4];
+        let load = |r: usize| -> [i32; 8] {
+            let row = &win[r..r + 8];
+            [row[0] as i32, row[1] as i32, row[2] as i32, row[3] as i32, row[4] as i32, row[5] as i32, row[6] as i32, row[7] as i32]
+        };
+        let (l0, l3) = (load(0), load(3 * width));
+        (win, l0, l3)
+    } else {
+        let base = pos - 4 * width;
+        let win = &mut p[base..base + 7 * width + 4];
+        let mut l0 = [0i32; 8];
+        let mut l3 = [0i32; 8];
+        for k in 1..7 {
+            let row = &win[k * width..k * width + 4];
+            l0[k] = row[0] as i32;
+            l3[k] = row[3] as i32;
+        }
+        (win, l0, l3)
+    };
+    let dp0 = (s0[1] - 2 * s0[2] + s0[3]).abs();
+    let dq0 = (s0[6] - 2 * s0[5] + s0[4]).abs();
+    let dp3 = (s3[1] - 2 * s3[2] + s3[3]).abs();
+    let dq3 = (s3[6] - 2 * s3[5] + s3[4]).abs();
     let (dpq0, dpq3) = (dp0 + dq0, dp3 + dq3);
-    let (dpt, dqt) = (dp0 + dp3, dq0 + dq3);
     if dpq0 + dpq3 >= beta {
         return;
     }
+    let (s1, s2) = if VERTICAL {
+        let load = |r: usize| -> [i32; 8] {
+            let row = &win[r..r + 8];
+            [row[0] as i32, row[1] as i32, row[2] as i32, row[3] as i32, row[4] as i32, row[5] as i32, row[6] as i32, row[7] as i32]
+        };
+        (load(width), load(2 * width))
+    } else {
+        let r0 = &win[0..4];
+        let r7 = &win[7 * width..7 * width + 4];
+        s0[0] = r0[0] as i32;
+        s0[7] = r7[0] as i32;
+        s3[0] = r0[3] as i32;
+        s3[7] = r7[3] as i32;
+        let mut l1 = [0i32; 8];
+        let mut l2 = [0i32; 8];
+        l1[0] = r0[1] as i32;
+        l2[0] = r0[2] as i32;
+        for k in 1..7 {
+            let row = &win[k * width..k * width + 4];
+            l1[k] = row[1] as i32;
+            l2[k] = row[2] as i32;
+        }
+        l1[7] = r7[1] as i32;
+        l2[7] = r7[2] as i32;
+        (l1, l2)
+    };
+    let s = [s0, s1, s2, s3];
     let strong_line = |l: &[i32; 8], dpq: i32| -> bool { 2 * dpq < (beta >> 2) && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < (beta >> 3) && (l[3] - l[4]).abs() < ((5 * tc + 1) >> 1) };
     let strong = strong_line(&s[0], dpq0) && strong_line(&s[3], dpq3);
     let side = (beta + (beta >> 1)) >> 3;
-    let (de_p, de_q) = (dpt < side, dqt < side);
+    let (de_p, de_q) = (dp0 + dp3 < side, dq0 + dq3 < side);
     let maxv = (1i32 << bd) - 1;
-    for (l, line) in s.iter().enumerate() {
-        let base = pos as isize + l as isize * along;
-        let mut put = |k: isize, v: i32| p[(base + k * across) as usize] = v as u16;
-        let [p3, p2, p1, p0, q0, q1, q2, q3] = *line;
+    let tc2 = 2 * tc;
+    let tc_half = tc >> 1;
+    for (l, &[p3, p2, p1, p0, q0, q1, q2, q3]) in s.iter().enumerate() {
+        let mut put = |k: usize, v: i32| {
+            if VERTICAL {
+                win[l * width + k] = v as u16;
+            } else {
+                win[k * width + l] = v as u16;
+            }
+        };
         if strong {
             if !no_p {
-                put(-1, ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - 2 * tc, p0 + 2 * tc));
-                put(-2, ((p2 + p1 + p0 + q0 + 2) >> 2).clamp(p1 - 2 * tc, p1 + 2 * tc));
-                put(-3, ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - 2 * tc, p2 + 2 * tc));
+                put(3, ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - tc2, p0 + tc2));
+                put(2, ((p2 + p1 + p0 + q0 + 2) >> 2).clamp(p1 - tc2, p1 + tc2));
+                put(1, ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - tc2, p2 + tc2));
             }
             if !no_q {
-                put(0, ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - 2 * tc, q0 + 2 * tc));
-                put(1, ((p0 + q0 + q1 + q2 + 2) >> 2).clamp(q1 - 2 * tc, q1 + 2 * tc));
-                put(2, ((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - 2 * tc, q2 + 2 * tc));
+                put(4, ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - tc2, q0 + tc2));
+                put(5, ((p0 + q0 + q1 + q2 + 2) >> 2).clamp(q1 - tc2, q1 + tc2));
+                put(6, ((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - tc2, q2 + tc2));
             }
         } else {
             let mut delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
@@ -396,17 +444,17 @@ fn luma_segment(p: &mut [u16], pos: usize, across: isize, along: isize, bs: u8, 
             }
             delta = delta.clamp(-tc, tc);
             if !no_p {
-                put(-1, (p0 + delta).clamp(0, maxv));
+                put(3, (p0 + delta).clamp(0, maxv));
                 if de_p {
-                    let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-(tc >> 1), tc >> 1);
-                    put(-2, (p1 + dp).clamp(0, maxv));
+                    let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-tc_half, tc_half);
+                    put(2, (p1 + dp).clamp(0, maxv));
                 }
             }
             if !no_q {
-                put(0, (q0 - delta).clamp(0, maxv));
+                put(4, (q0 - delta).clamp(0, maxv));
                 if de_q {
-                    let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-(tc >> 1), tc >> 1);
-                    put(1, (q1 + dq).clamp(0, maxv));
+                    let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-tc_half, tc_half);
+                    put(5, (q1 + dq).clamp(0, maxv));
                 }
             }
         }
@@ -417,6 +465,9 @@ fn luma_segment(p: &mut [u16], pos: usize, across: isize, along: isize, bs: u8, 
 fn chroma_segment(p: &mut [u16], pos: usize, across: isize, along: isize, lines: isize, qpc: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
     let q = (qpc + 2 + (tc_off << 1)).clamp(0, 53);
     let tc = (TC_TABLE[q as usize] as i32) << (bd - 8);
+    if tc == 0 {
+        return;
+    }
     let maxv = (1i32 << bd) - 1;
     for l in 0..lines {
         let base = pos as isize + l * along;
@@ -456,60 +507,76 @@ impl Deblock<'_> {
     /// Filters the edges of one direction whose second block lies in rows `y4s` of the 4x4 grid. `planes`
     /// hold the samples from luma row `row0` and chroma row `crow0` on.
     fn pass<const VERTICAL: bool>(&self, y4s: std::ops::Range<usize>, planes: &mut [&mut [u16]; 3], row0: usize, crow0: usize) {
+        let single_slice = self.slices.len() == 1;
+        if single_slice && self.slices[0].deblocking_disabled {
+            return;
+        }
         let (sps, pps, geo) = (self.sps, self.pps, self.geo);
         let (w4, l) = (self.w4, sps.log2_ctb);
         let (bd_y, bd_c) = (sps.bit_depth_luma, sps.bit_depth_chroma);
         let chroma = sps.chroma_format_idc != 0;
         let (sx, sy) = sps.chroma_shift();
         let (width, cwidth) = (self.width, self.cwidth);
+        let check_tiles = !pps.loop_filter_across_tiles;
         let (first_x, step_x, first_y, step_y) = if VERTICAL {
             (2, 2, y4s.start, 1)
         } else {
             (0, 1, y4s.start.max(2).next_multiple_of(2), 2)
         };
         let (tu_flag, pu_flag, neighbour) = if VERTICAL { (EDGE_TU_V, EDGE_PU_V, 1) } else { (EDGE_TU_H, EDGE_PU_H, w4) };
-        let (across, along) = if VERTICAL { (1isize, width as isize) } else { (width as isize, 1isize) };
         let (chroma_across, chroma_along) = if VERTICAL { (1isize, cwidth as isize) } else { (cwidth as isize, 1isize) };
         for y4 in (first_y..y4s.end).step_by(step_y) {
             let y = y4 * 4;
             let q_ctb_row = (y >> l) * sps.ctb_w;
             let p_ctb_row = if VERTICAL { q_ctb_row } else { ((y - 1) >> l) * sps.ctb_w };
+            let mv_row_q = (y4 & self.mv_row_mask) * w4;
+            let mv_row_p = if VERTICAL { mv_row_q } else { ((y4 - 1) & self.mv_row_mask) * w4 };
+            let row_iq = y4 * w4;
             for x4 in (first_x..w4).step_by(step_x) {
-                let iq = y4 * w4 + x4;
+                let iq = row_iq + x4;
                 let flags = self.edges[iq];
                 if flags & (tu_flag | pu_flag) == 0 {
                     continue;
                 }
                 let x = x4 * 4;
                 let ip = iq - neighbour;
-                let xp = if VERTICAL { x - 1 } else { x };
-                let crs_q = q_ctb_row + (x >> l);
-                let crs_p = p_ctb_row + (xp >> l);
-                let sq = &self.slices[self.ctb_slice_idx[crs_q] as usize];
-                if sq.deblocking_disabled {
-                    continue;
-                }
-                if crs_p != crs_q {
-                    if self.ctb_slice_addr[crs_p] != self.ctb_slice_addr[crs_q] && !sq.loop_filter_across_slices {
+                let sq = if single_slice {
+                    if check_tiles {
+                        let xp = if VERTICAL { x - 1 } else { x };
+                        let crs_q = q_ctb_row + (x >> l);
+                        let crs_p = p_ctb_row + (xp >> l);
+                        if crs_p != crs_q && geo.tile_id[geo.rs_to_ts[crs_p]] != geo.tile_id[geo.rs_to_ts[crs_q]] {
+                            continue;
+                        }
+                    }
+                    &self.slices[0]
+                } else {
+                    let xp = if VERTICAL { x - 1 } else { x };
+                    let crs_q = q_ctb_row + (x >> l);
+                    let crs_p = p_ctb_row + (xp >> l);
+                    let sq = &self.slices[self.ctb_slice_idx[crs_q] as usize];
+                    if sq.deblocking_disabled {
                         continue;
                     }
-                    if !pps.loop_filter_across_tiles && geo.tile_id[geo.rs_to_ts[crs_p]] != geo.tile_id[geo.rs_to_ts[crs_q]] {
-                        continue;
+                    if crs_p != crs_q {
+                        if self.ctb_slice_addr[crs_p] != self.ctb_slice_addr[crs_q] && !sq.loop_filter_across_slices {
+                            continue;
+                        }
+                        if check_tiles && geo.tile_id[geo.rs_to_ts[crs_p]] != geo.tile_id[geo.rs_to_ts[crs_q]] {
+                            continue;
+                        }
                     }
-                }
-                let bs = if self.pred_mode[ip] == PRED_INTRA || self.pred_mode[iq] == PRED_INTRA {
+                    sq
+                };
+                let (pm_p, pm_q) = (self.pred_mode[ip], self.pred_mode[iq]);
+                let bs = if pm_p == PRED_INTRA || pm_q == PRED_INTRA {
                     2
                 } else if (flags & tu_flag != 0 && (self.nz[ip] != 0 || self.nz[iq] != 0))
-                    || (self.pred_mode[ip] == PRED_INTER && self.pred_mode[iq] == PRED_INTER && {
-                        let (ip_mv, iq_mv) = if VERTICAL {
-                            let row = (y4 & self.mv_row_mask) * w4;
-                            (row + x4 - 1, row + x4)
-                        } else {
-                            (((y4 - 1) & self.mv_row_mask) * w4 + x4, (y4 & self.mv_row_mask) * w4 + x4)
-                        };
+                    || pm_p != pm_q
+                    || (pm_p == PRED_INTER && {
+                        let (ip_mv, iq_mv) = if VERTICAL { (mv_row_q + x4 - 1, mv_row_q + x4) } else { (mv_row_p + x4, mv_row_q + x4) };
                         motion_differs(&self.mv[ip_mv], &self.mv[iq_mv])
                     })
-                    || self.pred_mode[ip] != self.pred_mode[iq]
                 {
                     1
                 } else {
@@ -520,7 +587,7 @@ impl Deblock<'_> {
                 }
                 let (no_p, no_q) = (self.nofilter[ip] != 0, self.nofilter[iq] != 0);
                 let qpl = (self.qp[ip] as i32 + self.qp[iq] as i32 + 1) >> 1;
-                luma_segment(planes[0], (y - row0) * width + x, across, along, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
+                luma_segment::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
                 if bs == 2 && chroma {
                     // chroma edges lie on an 8-sample chroma grid; this luma segment covers 4 luma lines of it
                     let on_chroma_grid = if VERTICAL { x % (8 << sx) == 0 } else { y % (8 << sy) == 0 };
