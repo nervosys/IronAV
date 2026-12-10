@@ -1,0 +1,1453 @@
+//! Stateful, headless-testable core of the agentic-first IronAV Rust TUI.
+
+use crate::tui::video::{draw_audio_visualizer, draw_video, VideoCache, VideoRenderer};
+use ironav_core::{Error, Result};
+use ironav_engine::desktop::{mcp_server_config, Link, LinkEvent, CONNECTION_ENV};
+use ironav_engine::{call_tool_with, ontology, tools, Ctx, Job};
+use ironav_ontology::Kind;
+use ironav_player::{OpenOptions, Player, SpectrumFrame, State, TimedFrame};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::Frame;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SPEEDS: &[f64] = &[0.5, 1.0, 1.5, 2.0, 4.0];
+const MAX_ACTIVITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Player,
+    Analyze,
+    Tools,
+    Convert,
+    Ontology,
+    Agent,
+}
+
+impl Tab {
+    pub const ALL: [Self; 6] = [Self::Player, Self::Analyze, Self::Tools, Self::Convert, Self::Ontology, Self::Agent];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Player => 0,
+            Self::Analyze => 1,
+            Self::Tools => 2,
+            Self::Convert => 3,
+            Self::Ontology => 4,
+            Self::Agent => 5,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Player => "1:Player",
+            Self::Analyze => "2:Analyze",
+            Self::Tools => "3:Tools",
+            Self::Convert => "4:Convert",
+            Self::Ontology => "5:Ontology",
+            Self::Agent => "6:Agent/MCP",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "player" | "play" => Some(Self::Player),
+            "analyze" | "analysis" => Some(Self::Analyze),
+            "tools" | "tool" => Some(Self::Tools),
+            "convert" | "job" => Some(Self::Convert),
+            "ontology" | "onto" => Some(Self::Ontology),
+            "agent" | "mcp" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Command,
+    ToolSearch,
+    ToolArgs,
+    ConvertJob,
+    OntologySearch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgKind {
+    Analyze,
+    Tool,
+    ConvertPlan,
+    ConvertRun,
+    CommandTool,
+}
+
+enum BgMsg {
+    Progress { id: u64, text: String },
+    Done { id: u64, kind: BgKind, tool: String, result: Result<Value>, ms: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct TimelineItem {
+    pub time: f64,
+    pub label: String,
+    pub detail: String,
+}
+
+pub struct TuiConfig {
+    pub file: Option<String>,
+    pub open_opts: OpenOptions,
+    pub renderer: VideoRenderer,
+    pub initial_tab: Tab,
+    pub enable_mcp: bool,
+    pub show_agent_dock: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            file: None,
+            open_opts: OpenOptions::default(),
+            renderer: VideoRenderer::HalfBlock,
+            initial_tab: Tab::Player,
+            enable_mcp: false,
+            show_agent_dock: true,
+        }
+    }
+}
+
+pub struct TuiApp {
+    pub tab: Tab,
+    pub input_mode: InputMode,
+    pub renderer: VideoRenderer,
+    pub show_agent_dock: bool,
+    open_opts: OpenOptions,
+    player: Option<Arc<Player>>,
+    last_frame: Option<Arc<TimedFrame>>,
+    video_cache: VideoCache,
+    spectrum: Vec<SpectrumFrame>,
+    pub active_path: Option<String>,
+    link: Option<Link>,
+    bar_rect: Rect,
+    toast: Option<(String, Instant)>,
+
+    // Command bar
+    pub command_input: String,
+    pub command_output: Option<String>,
+
+    // Background worker channel
+    tx: Sender<BgMsg>,
+    rx: Receiver<BgMsg>,
+    bg_running: Option<(u64, String, Arc<AtomicBool>, String)>,
+    next_bg_id: u64,
+
+    // Analyze tab
+    pub analyze_items: Vec<TimelineItem>,
+    pub analyze_selected: usize,
+    pub analyze_json: String,
+    pub analyze_show_json: bool,
+    pub analyze_scroll: u16,
+
+    // Tools tab
+    pub tool_filter: String,
+    pub tool_selected: usize,
+    pub tool_args: String,
+    pub tool_show_schema: bool,
+    pub tool_output: String,
+    pub tool_scroll: u16,
+
+    // Convert tab
+    pub convert_job: String,
+    pub convert_output: String,
+    pub convert_scroll: u16,
+
+    // Ontology tab
+    pub onto_query: String,
+    pub onto_kind_idx: usize, // 0 = all, 1..=Kind::ALL.len()
+    pub onto_results: Vec<(String, String, bool)>,
+    pub onto_selected: usize,
+    pub onto_detail: String,
+    pub onto_scroll: u16,
+
+    // Agent / MCP activity
+    pub local_events: VecDeque<LinkEvent>,
+    pub agent_scroll: u16,
+}
+
+impl TuiApp {
+    pub fn new(cfg: TuiConfig) -> Result<Self> {
+        let (tx, rx) = channel();
+        let mut app = Self {
+            tab: cfg.initial_tab,
+            input_mode: InputMode::Normal,
+            renderer: cfg.renderer,
+            show_agent_dock: cfg.show_agent_dock,
+            open_opts: cfg.open_opts,
+            player: None,
+            last_frame: None,
+            video_cache: VideoCache::default(),
+            spectrum: Vec::new(),
+            active_path: None,
+            link: None,
+            bar_rect: Rect::default(),
+            toast: None,
+            command_input: String::new(),
+            command_output: None,
+            tx,
+            rx,
+            bg_running: None,
+            next_bg_id: 1,
+            analyze_items: Vec::new(),
+            analyze_selected: 0,
+            analyze_json: String::new(),
+            analyze_show_json: false,
+            analyze_scroll: 0,
+            tool_filter: String::new(),
+            tool_selected: 0,
+            tool_args: "{}".into(),
+            tool_show_schema: false,
+            tool_output: String::new(),
+            tool_scroll: 0,
+            convert_job: serde_json::to_string_pretty(&Job::default()).unwrap_or_default(),
+            convert_output: String::new(),
+            convert_scroll: 0,
+            onto_query: String::new(),
+            onto_kind_idx: 0,
+            onto_results: Vec::new(),
+            onto_selected: 0,
+            onto_detail: String::new(),
+            onto_scroll: 0,
+            local_events: VecDeque::new(),
+            agent_scroll: 0,
+        };
+        app.refresh_ontology();
+        if let Some(path) = cfg.file {
+            app.open_media(&path)?;
+        } else {
+            app.reseed_tool_args();
+        }
+        if cfg.enable_mcp {
+            app.enable_mcp()?;
+        }
+        Ok(app)
+    }
+
+    pub fn open_media(&mut self, path: &str) -> Result<()> {
+        let pl = Arc::new(Player::open(path, &self.open_opts)?);
+        if !pl.has_video() && pl.has_audio() {
+            pl.set_audio_visualization(true);
+        }
+        if let Some(link) = &self.link {
+            link.set_player(Some(&pl));
+        }
+        self.player = Some(pl);
+        self.last_frame = None;
+        self.video_cache.clear();
+        self.spectrum.clear();
+        self.active_path = Some(path.to_string());
+        self.reseed_tool_args();
+        self.reseed_convert_job();
+        self.say(format!("opened {path}"));
+        Ok(())
+    }
+
+    pub fn enable_mcp(&mut self) -> Result<()> {
+        if self.link.is_some() {
+            return Ok(());
+        }
+        let link = Link::start(Arc::new(|| {}))?;
+        link.set_player(self.player.as_ref());
+        let port = link.port();
+        self.link = Some(link);
+        self.say(format!("MCP attach enabled on 127.0.0.1:{port}"));
+        Ok(())
+    }
+
+    pub fn disable_mcp(&mut self) {
+        if self.link.take().is_some() {
+            self.say("MCP attach disabled");
+        }
+    }
+
+    pub fn toggle_mcp(&mut self) {
+        if self.link.is_some() {
+            self.disable_mcp();
+        } else if let Err(e) = self.enable_mcp() {
+            self.say(format!("MCP error: {}", e.message));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mcp_link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn player(&self) -> Option<&Arc<Player>> {
+        self.player.as_ref()
+    }
+
+    fn say(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn record_event(&mut self, tool: impl Into<String>, detail: impl Into<String>, ok: bool, ms: u64, error: Option<String>) {
+        if self.local_events.len() >= MAX_ACTIVITY {
+            self.local_events.pop_back();
+        }
+        self.local_events.push_front(LinkEvent {
+            ts: ironav_engine::live::now_iso(),
+            tool: tool.into(),
+            detail: detail.into(),
+            ok,
+            ms,
+            error,
+        });
+    }
+
+    fn filtered_tools(&self) -> Vec<&'static ironav_engine::Tool> {
+        let needle = self.tool_filter.to_ascii_lowercase();
+        tools()
+            .iter()
+            .filter(|t| needle.is_empty() || t.name.to_ascii_lowercase().contains(&needle) || t.description.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    fn selected_tool(&self) -> Option<&'static ironav_engine::Tool> {
+        let list = self.filtered_tools();
+        if list.is_empty() { None } else { Some(list[self.tool_selected.min(list.len() - 1)]) }
+    }
+
+    fn reseed_tool_args(&mut self) {
+        let Some(t) = self.selected_tool() else { return };
+        let path = self.active_path.as_deref().unwrap_or("");
+        let v = match t.name {
+            "probe" => json!({ "path": path }),
+            "plan" | "run" => serde_json::from_str::<Value>(&self.convert_job).unwrap_or_else(|_| json!({ "input": path, "output": default_out(path) })),
+            "analyze" => json!({ "input": path, "level": "digest" }),
+            "analyze_thumbnails" => json!({ "input": path, "thumbnail_dir": "thumbs" }),
+            "chunk" => json!({ "input": path, "mode": "scene" }),
+            "chunk_media" => json!({ "input": path, "t": 0.0, "t_end": 5.0, "frames": 4 }),
+            "ontology_search" => json!({ "query": "h264", "limit": 20 }),
+            "ontology_describe" => json!({ "id": "codec/h264" }),
+            "ontology_explain_conversion" => json!({ "from": "h264", "to": "hevc" }),
+            "hardware_select" => json!({ "codec": "h264", "direction": "decode", "policy": "auto" }),
+            "play_open" => json!({ "path": path, "audio": "silent", "autoplay": false }),
+            "play_control" => json!({ "session": "p1", "cmd": "status" }),
+            "play_close" => json!({ "session": "p1" }),
+            "stream_open" => json!({ "source": path, "level": "events" }),
+            _ => json!({}),
+        };
+        self.tool_args = serde_json::to_string(&v).unwrap_or_else(|_| "{}".into());
+    }
+
+    fn reseed_convert_job(&mut self) {
+        let path = self.active_path.as_deref().unwrap_or("");
+        let job = Job {
+            input: path.to_string(),
+            output: default_out(path),
+            ..Job::default()
+        };
+        self.convert_job = serde_json::to_string_pretty(&job).unwrap_or_default();
+    }
+
+    fn refresh_ontology(&mut self) {
+        let kind = if self.onto_kind_idx == 0 { None } else { Kind::ALL.get(self.onto_kind_idx - 1).copied() };
+        self.onto_results = ontology()
+            .search(&self.onto_query, kind, 80)
+            .into_iter()
+            .map(|e| (e.id.clone(), e.label.clone(), e.status == ironav_ontology::Status::Implemented))
+            .collect();
+        if self.onto_selected >= self.onto_results.len() {
+            self.onto_selected = 0;
+        }
+        self.refresh_ontology_detail();
+    }
+
+    fn refresh_ontology_detail(&mut self) {
+        self.onto_scroll = 0;
+        self.onto_detail = self
+            .onto_results
+            .get(self.onto_selected)
+            .and_then(|(id, _, _)| ontology().describe(id).ok())
+            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+            .unwrap_or_default();
+    }
+
+    fn spawn_tool(&mut self, kind: BgKind, tool: String, args: Value) {
+        if self.bg_running.is_some() {
+            self.say("a background tool is already running (press x to cancel)");
+            return;
+        }
+        let id = self.next_bg_id;
+        self.next_bg_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.bg_running = Some((id, tool.clone(), cancel.clone(), "running…".into()));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let report = |done: f64, total: Option<f64>, msg: &str| {
+                let text = match total {
+                    Some(t) if t > 0.0 => format!("{:.0}% · {msg}", (done / t * 100.0).clamp(0.0, 100.0)),
+                    _ => msg.to_string(),
+                };
+                let _ = tx.send(BgMsg::Progress { id, text });
+            };
+            let ctx = Ctx { progress: Some(&report), cancel: Some(&cancel) };
+            let result = call_tool_with(&tool, &args, &ctx);
+            let _ = tx.send(BgMsg::Done { id, kind, tool, result, ms: t0.elapsed().as_millis() as u64 });
+        });
+    }
+
+    pub fn cancel_bg(&mut self) {
+        if let Some((_, name, cancel, _)) = &self.bg_running {
+            cancel.store(true, Ordering::Relaxed);
+            self.say(format!("cancelling {name}…"));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_bg_running(&self) -> bool {
+        self.bg_running.is_some()
+    }
+
+    /// Drain completed background tool calls. Returns true if state changed.
+    pub fn poll_bg(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
+            match msg {
+                BgMsg::Progress { id, text } => {
+                    if let Some((cur, _, _, status)) = &mut self.bg_running {
+                        if *cur == id {
+                            *status = text;
+                        }
+                    }
+                }
+                BgMsg::Done { id, kind, tool, result, ms } => {
+                    if self.bg_running.as_ref().is_some_and(|(cur, ..)| *cur == id) {
+                        self.bg_running = None;
+                    }
+                    match &result {
+                        Ok(_) => self.record_event(&tool, format!("{kind:?}").to_lowercase(), true, ms, None),
+                        Err(e) => self.record_event(&tool, format!("{kind:?}").to_lowercase(), false, ms, Some(e.message.clone())),
+                    }
+                    let pretty = match &result {
+                        Ok(v) => serde_json::to_string_pretty(v).unwrap_or_default(),
+                        Err(e) => serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default(),
+                    };
+                    match kind {
+                        BgKind::Analyze => {
+                            self.analyze_json = pretty;
+                            self.analyze_scroll = 0;
+                            self.analyze_selected = 0;
+                            self.analyze_items = result.as_ref().map(extract_timeline).unwrap_or_default();
+                            self.say(format!("{tool} finished in {ms} ms ({} items)", self.analyze_items.len()));
+                        }
+                        BgKind::Tool => {
+                            self.tool_output = pretty;
+                            self.tool_scroll = 0;
+                            self.say(format!("{tool} finished in {ms} ms"));
+                        }
+                        BgKind::ConvertPlan | BgKind::ConvertRun => {
+                            self.convert_output = pretty;
+                            self.convert_scroll = 0;
+                            self.say(format!("{tool} finished in {ms} ms"));
+                        }
+                        BgKind::CommandTool => {
+                            self.command_output = Some(pretty.clone());
+                            self.tool_output = pretty;
+                            self.say(format!("!{tool} finished in {ms} ms"));
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn handle_mouse(&mut self, m: MouseEvent) {
+        if self.tab == Tab::Player
+            && matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.bar_rect.width > 0
+            && m.row == self.bar_rect.y
+            && m.column >= self.bar_rect.x
+            && m.column < self.bar_rect.x + self.bar_rect.width
+        {
+            if let Some(pl) = &self.player {
+                if let Some(d) = pl.info().duration {
+                    pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+                }
+            }
+        }
+    }
+
+    /// Execute one command bar line (`:` mode).
+    pub fn execute_command(&mut self, raw: &str) {
+        let line = raw.trim();
+        if line.is_empty() {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix('!') {
+            let rest = rest.trim();
+            let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, "{}"), |(n, a)| (n, a.trim()));
+            let args = if args_str.is_empty() {
+                Ok(json!({}))
+            } else {
+                serde_json::from_str::<Value>(args_str).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))
+            };
+            match args {
+                Ok(v) => self.spawn_tool(BgKind::CommandTool, name.to_string(), v),
+                Err(e) => {
+                    self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                    self.say(e.message);
+                }
+            }
+            return;
+        }
+        if let Some(path) = line.strip_prefix("open ").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(e) = self.open_media(path) {
+                self.say(format!("open failed: {}", e.message));
+            }
+            return;
+        }
+        if let Some(r) = line.strip_prefix("renderer ").map(str::trim) {
+            if let Some(rend) = VideoRenderer::parse(r) {
+                self.renderer = rend;
+                self.video_cache.clear();
+                self.say(format!("renderer: {}", rend.name()));
+            } else {
+                self.say("unknown renderer (try half, quadrant, ascii)");
+            }
+            return;
+        }
+        if matches!(line, "mcp on" | "mcp enable") {
+            if let Err(e) = self.enable_mcp() {
+                self.say(e.message);
+            }
+            return;
+        }
+        if matches!(line, "mcp off" | "mcp disable") {
+            self.disable_mcp();
+            return;
+        }
+        // Otherwise treat as a Player::command (JSON or shorthand `seek to=5`, `rate 2`, `pause`, ...)
+        let Some(pl) = &self.player else {
+            self.say("no media open (use `:open <path>` or `!<tool> {args}`)");
+            return;
+        };
+        let t0 = Instant::now();
+        let req = parse_player_cmd(line);
+        let detail = req.as_ref().ok().and_then(|v| v["cmd"].as_str()).unwrap_or(line).to_string();
+        let res = req.and_then(|v| pl.command(&v));
+        let ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(v) => {
+                self.record_event("command", &detail, true, ms, None);
+                self.command_output = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                self.say(format!("{detail} ok ({ms} ms)"));
+            }
+            Err(e) => {
+                self.record_event("command", &detail, false, ms, Some(e.message.clone()));
+                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.say(e.message);
+            }
+        }
+    }
+
+    /// Handle one key event. Returns `true` to quit the TUI.
+    pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        if self.input_mode != InputMode::Normal {
+            self.handle_edit_key(code);
+            return false;
+        }
+        match code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Char(':') => {
+                self.input_mode = InputMode::Command;
+                self.command_input.clear();
+                return false;
+            }
+            KeyCode::Tab => {
+                self.tab = self.tab.next();
+                return false;
+            }
+            KeyCode::BackTab => {
+                self.tab = self.tab.prev();
+                return false;
+            }
+            KeyCode::Char('M') => {
+                self.toggle_mcp();
+                return false;
+            }
+            KeyCode::Char('x') if self.bg_running.is_some() => {
+                self.cancel_bg();
+                return false;
+            }
+            KeyCode::Char('1') if self.tab != Tab::Player => { self.tab = Tab::Player; return false; }
+            KeyCode::Char('2') if self.tab != Tab::Player => { self.tab = Tab::Analyze; return false; }
+            KeyCode::Char('3') if self.tab != Tab::Player => { self.tab = Tab::Tools; return false; }
+            KeyCode::Char('4') if self.tab != Tab::Player => { self.tab = Tab::Convert; return false; }
+            KeyCode::Char('5') if self.tab != Tab::Player => { self.tab = Tab::Ontology; return false; }
+            KeyCode::Char('6') if self.tab != Tab::Player => { self.tab = Tab::Agent; return false; }
+            KeyCode::F(1) => { self.tab = Tab::Player; return false; }
+            KeyCode::F(2) => { self.tab = Tab::Analyze; return false; }
+            KeyCode::F(3) => { self.tab = Tab::Tools; return false; }
+            KeyCode::F(4) => { self.tab = Tab::Convert; return false; }
+            KeyCode::F(5) => { self.tab = Tab::Ontology; return false; }
+            KeyCode::F(6) => { self.tab = Tab::Agent; return false; }
+            _ => {}
+        }
+
+        match self.tab {
+            Tab::Player => self.handle_player_key(code),
+            Tab::Analyze => self.handle_analyze_key(code),
+            Tab::Tools => self.handle_tools_key(code),
+            Tab::Convert => self.handle_convert_key(code),
+            Tab::Ontology => self.handle_ontology_key(code),
+            Tab::Agent => self.handle_agent_key(code),
+        }
+        false
+    }
+
+    fn handle_edit_key(&mut self, code: KeyCode) {
+        let mode = self.input_mode;
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                match mode {
+                    InputMode::Command => {
+                        let cmd = self.command_input.clone();
+                        self.execute_command(&cmd);
+                    }
+                    InputMode::ToolSearch => {
+                        self.tool_selected = 0;
+                        self.reseed_tool_args();
+                    }
+                    InputMode::OntologySearch => self.refresh_ontology(),
+                    InputMode::ToolArgs | InputMode::ConvertJob | InputMode::Normal => {}
+                }
+            }
+            KeyCode::Backspace => {
+                match mode {
+                    InputMode::Command => { self.command_input.pop(); }
+                    InputMode::ToolSearch => {
+                        self.tool_filter.pop();
+                        self.tool_selected = 0;
+                        self.reseed_tool_args();
+                    }
+                    InputMode::ToolArgs => { self.tool_args.pop(); }
+                    InputMode::ConvertJob => { self.convert_job.pop(); }
+                    InputMode::OntologySearch => {
+                        self.onto_query.pop();
+                        self.refresh_ontology();
+                    }
+                    InputMode::Normal => {}
+                }
+            }
+            KeyCode::Char(c) => {
+                match mode {
+                    InputMode::Command => self.command_input.push(c),
+                    InputMode::ToolSearch => {
+                        self.tool_filter.push(c);
+                        self.tool_selected = 0;
+                        self.reseed_tool_args();
+                    }
+                    InputMode::ToolArgs => self.tool_args.push(c),
+                    InputMode::ConvertJob => self.convert_job.push(c),
+                    InputMode::OntologySearch => {
+                        self.onto_query.push(c);
+                        self.refresh_ontology();
+                    }
+                    InputMode::Normal => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_player_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('a') => {
+                self.show_agent_dock = !self.show_agent_dock;
+                self.video_cache.clear();
+                return;
+            }
+            KeyCode::Char('v') => {
+                self.renderer = self.renderer.next();
+                self.video_cache.clear();
+                self.say(format!("renderer: {}", self.renderer.name()));
+                return;
+            }
+            _ => {}
+        }
+        let Some(pl) = self.player.clone() else { return };
+        match code {
+            KeyCode::Char(' ') | KeyCode::Char('k') => pl.toggle(),
+            KeyCode::Left => pl.seek_by(-5.0),
+            KeyCode::Right => pl.seek_by(5.0),
+            KeyCode::Char('j') => pl.seek_by(-10.0),
+            KeyCode::Char('l') => pl.seek_by(10.0),
+            KeyCode::Home => pl.seek(0.0),
+            KeyCode::Char('[') => {
+                let cur = pl.playback_rate().abs();
+                let next = SPEEDS.iter().rev().copied().find(|&s| s < cur).unwrap_or(SPEEDS[0]);
+                let sign = if pl.playback_rate() < 0.0 { -1.0 } else { 1.0 };
+                if let Err(e) = pl.play_at_rate(next * sign) { self.say(e.message); } else { self.say(format!("rate {}×", next * sign)); }
+            }
+            KeyCode::Char(']') => {
+                let cur = pl.playback_rate().abs();
+                let next = SPEEDS.iter().copied().find(|&s| s > cur).unwrap_or(*SPEEDS.last().unwrap());
+                let sign = if pl.playback_rate() < 0.0 { -1.0 } else { 1.0 };
+                if let Err(e) = pl.play_at_rate(next * sign) { self.say(e.message); } else { self.say(format!("rate {}×", next * sign)); }
+            }
+            KeyCode::Char('J') => {
+                let r = pl.playback_rate();
+                let next = if r >= 0.0 { -1.0 } else { -SPEEDS.iter().copied().find(|&s| s > r.abs()).unwrap_or(4.0) };
+                if let Err(e) = pl.play_at_rate(next) { self.say(e.message); } else { self.say(format!("rate {next}×")); }
+            }
+            KeyCode::Char('L') => {
+                let r = pl.playback_rate();
+                let next = if r <= 0.0 { 1.0 } else { SPEEDS.iter().copied().find(|&s| s > r.abs()).unwrap_or(4.0) };
+                if let Err(e) = pl.play_at_rate(next) { self.say(e.message); } else { self.say(format!("rate {next}×")); }
+            }
+            KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => {
+                let v = (pl.volume() + 0.05).min(2.0);
+                pl.set_volume(v);
+                self.say(format!("volume {}%", (v * 100.0).round()));
+            }
+            KeyCode::Down | KeyCode::Char('-') => {
+                let v = (pl.volume() - 0.05).max(0.0);
+                pl.set_volume(v);
+                self.say(format!("volume {}%", (v * 100.0).round()));
+            }
+            KeyCode::Char('m') => {
+                let on = !pl.muted();
+                pl.set_muted(on);
+                self.say(if on { "muted" } else { "unmuted" });
+            }
+            KeyCode::Char('r') => {
+                let on = !pl.looping();
+                pl.set_looping(on);
+                self.say(format!("repeat {}", if on { "on" } else { "off" }));
+            }
+            KeyCode::Char('s') => {
+                let name = format!("ironav-{}.png", pl.position() as u64);
+                let msg = match pl.snapshot_png(None, None) {
+                    Ok((_, _, png)) => match std::fs::write(&name, png) {
+                        Ok(()) => format!("saved {name}"),
+                        Err(e) => format!("cannot write {name}: {e}"),
+                    },
+                    Err(e) => e.message,
+                };
+                self.say(msg);
+            }
+            KeyCode::Char(c @ '0'..='9') => {
+                if let Some(d) = pl.info().duration {
+                    pl.seek(d * (c as u8 - b'0') as f64 / 10.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_analyze_key(&mut self, code: KeyCode) {
+        let Some(path) = self.active_path.clone() else {
+            if matches!(code, KeyCode::Char('p' | 'd' | 'e' | 'c' | 't')) {
+                self.say("open media first with `:open <path>`");
+            }
+            return;
+        };
+        match code {
+            KeyCode::Char('p') => self.spawn_tool(BgKind::Analyze, "probe".into(), json!({ "path": path })),
+            KeyCode::Char('d') => self.spawn_tool(BgKind::Analyze, "analyze".into(), json!({ "input": path, "level": "digest" })),
+            KeyCode::Char('e') => self.spawn_tool(BgKind::Analyze, "analyze".into(), json!({ "input": path, "level": "events" })),
+            KeyCode::Char('c') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "scene" })),
+            KeyCode::Char('t') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "time", "seconds": 5 })),
+            KeyCode::Char('J') => self.analyze_show_json = !self.analyze_show_json,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.analyze_show_json {
+                    self.analyze_scroll = self.analyze_scroll.saturating_sub(1);
+                } else {
+                    self.analyze_selected = self.analyze_selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.analyze_show_json {
+                    self.analyze_scroll = self.analyze_scroll.saturating_add(1);
+                } else if self.analyze_selected + 1 < self.analyze_items.len() {
+                    self.analyze_selected += 1;
+                }
+            }
+            KeyCode::PageUp => self.analyze_scroll = self.analyze_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.analyze_scroll = self.analyze_scroll.saturating_add(10),
+            KeyCode::Enter => {
+                if let Some(item) = self.analyze_items.get(self.analyze_selected).cloned() {
+                    if let Some(pl) = &self.player {
+                        pl.seek(item.time);
+                        self.tab = Tab::Player;
+                        self.say(format!("seeked to {} ({})", fmt_time(item.time), item.label));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tools_key(&mut self, code: KeyCode) {
+        let len = self.filtered_tools().len();
+        match code {
+            KeyCode::Char('/') => self.input_mode = InputMode::ToolSearch,
+            KeyCode::Char('i') => self.input_mode = InputMode::ToolArgs,
+            KeyCode::Char('S') => self.tool_show_schema = !self.tool_show_schema,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.tool_selected > 0 {
+                    self.tool_selected -= 1;
+                    self.reseed_tool_args();
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.tool_selected + 1 < len {
+                    self.tool_selected += 1;
+                    self.reseed_tool_args();
+                }
+            }
+            KeyCode::PageUp => self.tool_scroll = self.tool_scroll.saturating_sub(8),
+            KeyCode::PageDown => self.tool_scroll = self.tool_scroll.saturating_add(8),
+            KeyCode::Enter | KeyCode::Char('R') => {
+                let Some(t) = self.selected_tool() else { return };
+                match serde_json::from_str::<Value>(&self.tool_args) {
+                    Ok(v) => self.spawn_tool(BgKind::Tool, t.name.to_string(), v),
+                    Err(e) => {
+                        self.tool_output = serde_json::to_string_pretty(&json!({ "ok": false, "error": { "code": "invalid-argument", "message": format!("Invalid JSON: {e}") } })).unwrap_or_default();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_convert_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('i') => self.input_mode = InputMode::ConvertJob,
+            KeyCode::Char('p') => match serde_json::from_str::<Value>(&self.convert_job) {
+                Ok(v) => self.spawn_tool(BgKind::ConvertPlan, "plan".into(), v),
+                Err(e) => self.convert_output = format!("Invalid Job JSON: {e}"),
+            },
+            KeyCode::Char('r') => match serde_json::from_str::<Value>(&self.convert_job) {
+                Ok(v) => self.spawn_tool(BgKind::ConvertRun, "run".into(), v),
+                Err(e) => self.convert_output = format!("Invalid Job JSON: {e}"),
+            },
+            KeyCode::Up | KeyCode::Char('k') => self.convert_scroll = self.convert_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.convert_scroll = self.convert_scroll.saturating_add(1),
+            KeyCode::PageUp => self.convert_scroll = self.convert_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.convert_scroll = self.convert_scroll.saturating_add(10),
+            _ => {}
+        }
+    }
+
+    fn handle_ontology_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('/') => self.input_mode = InputMode::OntologySearch,
+            KeyCode::Char('k') => {
+                self.onto_kind_idx = (self.onto_kind_idx + 1) % (Kind::ALL.len() + 1);
+                self.refresh_ontology();
+            }
+            KeyCode::Up => {
+                if self.onto_selected > 0 {
+                    self.onto_selected -= 1;
+                    self.refresh_ontology_detail();
+                }
+            }
+            KeyCode::Down => {
+                if self.onto_selected + 1 < self.onto_results.len() {
+                    self.onto_selected += 1;
+                    self.refresh_ontology_detail();
+                }
+            }
+            KeyCode::PageUp => self.onto_scroll = self.onto_scroll.saturating_sub(8),
+            KeyCode::PageDown => self.onto_scroll = self.onto_scroll.saturating_add(8),
+            _ => {}
+        }
+    }
+
+    fn handle_agent_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.agent_scroll = self.agent_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.agent_scroll = self.agent_scroll.saturating_add(1),
+            KeyCode::PageUp => self.agent_scroll = self.agent_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.agent_scroll = self.agent_scroll.saturating_add(10),
+            _ => {}
+        }
+    }
+
+    // ---- Rendering -----------------------------------------------------------------------------
+
+    pub fn draw(&mut self, f: &mut Frame) {
+        let [header, body, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+
+        self.draw_header(f, header);
+        match self.tab {
+            Tab::Player => self.draw_player_tab(f, body),
+            Tab::Analyze => self.draw_analyze_tab(f, body),
+            Tab::Tools => self.draw_tools_tab(f, body),
+            Tab::Convert => self.draw_convert_tab(f, body),
+            Tab::Ontology => self.draw_ontology_tab(f, body),
+            Tab::Agent => self.draw_agent_tab(f, body),
+        }
+        self.draw_footer(f, footer);
+    }
+
+    fn draw_header(&self, f: &mut Frame, area: Rect) {
+        let [tabs_area, badge_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(28)]).areas(area);
+        let titles: Vec<Line> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
+        let tabs = Tabs::new(titles)
+            .select(self.tab.index())
+            .style(Style::new().fg(Color::DarkGray))
+            .highlight_style(Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))
+            .divider(" │ ");
+        f.render_widget(tabs, tabs_area);
+
+        let badge = if let Some(link) = &self.link {
+            Span::styled(
+                format!(" MCP :{} ({} calls) ", link.port(), link.call_count()),
+                Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(" MCP off (M) ", Style::new().fg(Color::DarkGray))
+        };
+        f.render_widget(Paragraph::new(Line::from(badge).right_aligned()), badge_area);
+    }
+
+    fn draw_player_tab(&mut self, f: &mut Frame, area: Rect) {
+        let show_dock = self.show_agent_dock && area.width >= 78;
+        let (main_area, dock_area) = if show_dock {
+            let [l, r] = Layout::horizontal([Constraint::Min(40), Constraint::Length(36)]).areas(area);
+            (l, Some(r))
+        } else {
+            (area, None)
+        };
+
+        let [canvas, info_area, bar_area] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(main_area);
+
+        self.bar_rect = bar_area;
+        let status = self.player.as_ref().map(|p| p.status());
+
+        if let Some(pl) = self.player.clone() {
+            let st = status.as_ref().unwrap();
+            if pl.has_video() {
+                if let Some(fr) = pl.frame() {
+                    self.last_frame = Some(fr);
+                }
+                if let Some(fr) = &self.last_frame {
+                    draw_video(f, fr, &mut self.video_cache, self.renderer, canvas);
+                } else {
+                    f.render_widget(Paragraph::new("Buffering video frame…").centered().style(Style::new().fg(Color::DarkGray)), canvas);
+                }
+            } else {
+                draw_audio_visualizer(f, &pl, st, &mut self.spectrum, canvas);
+            }
+
+            let state = pl.state();
+            let pos = pl.position();
+            let dur = pl.info().duration;
+            let rate = pl.playback_rate();
+            let icon = match state {
+                State::Playing => "▶",
+                State::Paused => "⏸",
+                State::Buffering => "…",
+                State::Ended => "■",
+                State::Error => "✖",
+            };
+            let mut spans = vec![
+                Span::styled(format!(" {icon} "), Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+                Span::raw(format!("{} / {}", fmt_time(pos), dur.map_or("?".into(), fmt_time))),
+                Span::styled(format!("  {rate}×"), Style::new().fg(if rate == 1.0 { Color::DarkGray } else { Color::Cyan })),
+                Span::raw(format!("  vol {}%{}", (pl.volume() * 100.0).round(), if pl.muted() { " (muted)" } else { "" })),
+                Span::styled(format!("  [{}]", self.renderer.name()), Style::new().fg(Color::Cyan)),
+            ];
+            if let Some(v) = st["video"].as_object() {
+                spans.push(Span::styled(
+                    format!("  {} {}x{} via {}", v["codec"].as_str().unwrap_or(""), v["width"], v["height"], v["decoder"].as_str().unwrap_or("")),
+                    Style::new().fg(Color::DarkGray),
+                ));
+            }
+            if pl.looping() {
+                spans.push(Span::styled("  repeat", Style::new().fg(Color::Green)));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), info_area);
+
+            let frac = dur.filter(|d| *d > 0.0).map_or(0.0, |d| (pos / d).clamp(0.0, 1.0));
+            let filled = (frac * bar_area.width as f64).round() as usize;
+            let track: String = (0..bar_area.width as usize).map(|i| if i < filled { '━' } else { '─' }).collect();
+            f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar_area);
+        } else {
+            let welcome = vec![
+                Line::from(""),
+                Line::from(Span::styled("IronAV Agentic TUI", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))).centered(),
+                Line::from("No media loaded. Press `:` then type `open <file>`, or pass a file to `ironav tui <file>`.").centered(),
+                Line::from("Switch tabs with `Tab` / `1-6` for Analyze, Tools (30), Convert, Ontology, and Agent/MCP.").centered(),
+            ];
+            f.render_widget(Paragraph::new(welcome).style(Style::new().fg(Color::Gray)), canvas);
+        }
+
+        if let Some(dock) = dock_area {
+            self.draw_agent_dock(f, dock, status.as_ref());
+        }
+    }
+
+    fn draw_agent_dock(&self, f: &mut Frame, area: Rect, status: Option<&Value>) {
+        let block = Block::default()
+            .title(" Agent Dock (a) ")
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(if self.link.is_some() { Color::Green } else { Color::DarkGray }));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 2 {
+            return;
+        }
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(link) = &self.link {
+            lines.push(Line::from(vec![
+                Span::styled("MCP: ", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(format!("ATTACHED :{}", link.port()), Style::new().fg(Color::Green)),
+            ]));
+            lines.push(Line::from(Span::styled(format!("{}={}", CONNECTION_ENV, link.connection_value()), Style::new().fg(Color::DarkGray))));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("MCP: ", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled("off (press M to attach)", Style::new().fg(Color::DarkGray)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        if let Some(st) = status {
+            lines.push(Line::from(Span::styled("Live Player Status:", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))));
+            for key in ["state", "position", "duration", "rate", "volume", "muted"] {
+                if let Some(val) = st.get(key) {
+                    lines.push(Line::from(format!("  {key}: {val}")));
+                }
+            }
+        }
+        let events = self.combined_events();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(format!("Activity ({}):", events.len()), Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))));
+        if events.is_empty() {
+            lines.push(Line::from(Span::styled("  (none yet — press `:`)", Style::new().fg(Color::DarkGray))));
+        } else {
+            for ev in events.iter().take(12) {
+                let col = if ev.ok { Color::Green } else { Color::Red };
+                lines.push(Line::from(vec![
+                    Span::styled(if ev.ok { "✓ " } else { "✖ " }, Style::new().fg(col)),
+                    Span::raw(format!("{} {} ({}ms)", ev.tool, ev.detail, ev.ms)),
+                ]));
+            }
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn draw_analyze_tab(&self, f: &mut Frame, area: Rect) {
+        let [top, main] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
+        let status = match &self.bg_running {
+            Some((_, name, _, msg)) => format!("Running {name}: {msg} (x to cancel)"),
+            None => format!("Active media: {}  |  [p] probe  [d] digest  [e] events  [c] scene chunks  [t] time chunks  [Enter] seek player  [J] raw JSON", self.active_path.as_deref().unwrap_or("(none)")),
+        };
+        f.render_widget(
+            Paragraph::new(status).block(Block::default().title(" Analyze & Seek ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
+            top,
+        );
+
+        if self.analyze_show_json || self.analyze_items.is_empty() {
+            let text = if self.analyze_json.is_empty() {
+                "Press [p] Probe, [d] Analyze Digest, [e] Analyze Events, or [c] Scene Chunks to inspect media.\nDiscovered scenes/events become clickable timestamps that seek the live terminal video player."
+            } else {
+                &self.analyze_json
+            };
+            f.render_widget(
+                Paragraph::new(text)
+                    .block(Block::default().title(" Output (JSON) ").borders(Borders::ALL))
+                    .scroll((self.analyze_scroll, 0))
+                    .wrap(Wrap { trim: false }),
+                main,
+            );
+            return;
+        }
+
+        let [left, right] = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(main);
+        let items: Vec<ListItem> = self
+            .analyze_items
+            .iter()
+            .map(|it| ListItem::new(format!("[{}] {}", fmt_time(it.time), it.label)))
+            .collect();
+        let mut state = ListState::default().with_selected(Some(self.analyze_selected.min(self.analyze_items.len().saturating_sub(1))));
+        f.render_stateful_widget(
+            List::new(items)
+                .block(Block::default().title(" Timeline (Enter → seek) ").borders(Borders::ALL))
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+            left,
+            &mut state,
+        );
+        let detail = self.analyze_items.get(self.analyze_selected).map_or("", |it| it.detail.as_str());
+        f.render_widget(
+            Paragraph::new(detail)
+                .block(Block::default().title(" Details (J for full JSON) ").borders(Borders::ALL))
+                .scroll((self.analyze_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            right,
+        );
+    }
+
+    fn draw_tools_tab(&self, f: &mut Frame, area: Rect) {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(66)]).areas(area);
+        let [search_area, list_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(left);
+
+        let search_border = if self.input_mode == InputMode::ToolSearch { Color::Yellow } else { Color::DarkGray };
+        f.render_widget(
+            Paragraph::new(if self.tool_filter.is_empty() { "/ to filter tools…" } else { &self.tool_filter })
+                .block(Block::default().title(" Filter (/) ").borders(Borders::ALL).border_style(Style::new().fg(search_border))),
+            search_area,
+        );
+
+        let filtered = self.filtered_tools();
+        let items: Vec<ListItem> = filtered
+            .iter()
+            .map(|t| {
+                let tag = if t.read_only { "R" } else if t.destructive() { "W" } else { "E" };
+                let col = if t.read_only { Color::Green } else if t.destructive() { Color::Red } else { Color::Yellow };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("[{tag}] "), Style::new().fg(col)),
+                    Span::raw(t.name),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default().with_selected((!filtered.is_empty()).then(|| self.tool_selected.min(filtered.len() - 1)));
+        f.render_stateful_widget(
+            List::new(items)
+                .block(Block::default().title(format!(" Tools ({}/{}) ", filtered.len(), tools().len())).borders(Borders::ALL))
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+            list_area,
+            &mut state,
+        );
+
+        let [desc_area, args_area, out_area] = Layout::vertical([
+            Constraint::Length(5),
+            Constraint::Length(4),
+            Constraint::Min(4),
+        ])
+        .areas(right);
+
+        if let Some(t) = self.selected_tool() {
+            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [Enter/R] run  [S] toggle schema  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
+            f.render_widget(Paragraph::new(desc).block(Block::default().title(format!(" {} ", t.name)).borders(Borders::ALL)).wrap(Wrap { trim: true }), desc_area);
+        }
+
+        let args_border = if self.input_mode == InputMode::ToolArgs { Color::Yellow } else { Color::DarkGray };
+        f.render_widget(
+            Paragraph::new(self.tool_args.as_str())
+                .block(Block::default().title(" Arguments JSON (i to edit) ").borders(Borders::ALL).border_style(Style::new().fg(args_border)))
+                .wrap(Wrap { trim: false }),
+            args_area,
+        );
+
+        let (out_title, out_text) = if self.tool_show_schema {
+            let schema = self.selected_tool().map(|t| serde_json::to_string_pretty(&t.input_schema).unwrap_or_default()).unwrap_or_default();
+            (" Input Schema (S to close) ", schema)
+        } else {
+            let text = if let Some((_, name, _, status)) = &self.bg_running {
+                format!("Running {name}: {status} (press x to cancel)")
+            } else if self.tool_output.is_empty() {
+                "Press Enter or R to run the selected tool.".into()
+            } else {
+                self.tool_output.clone()
+            };
+            (" Result JSON ", text)
+        };
+        f.render_widget(
+            Paragraph::new(out_text).block(Block::default().title(out_title).borders(Borders::ALL)).scroll((self.tool_scroll, 0)).wrap(Wrap { trim: false }),
+            out_area,
+        );
+    }
+
+    fn draw_convert_tab(&self, f: &mut Frame, area: Rect) {
+        let [top, bottom] = Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area);
+        let border = if self.input_mode == InputMode::ConvertJob { Color::Yellow } else { Color::DarkGray };
+        f.render_widget(
+            Paragraph::new(self.convert_job.as_str())
+                .block(
+                    Block::default()
+                        .title(" Declarative Job JSON  ([i] edit  [p] plan dry-run  [r] run  [x] cancel) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(border)),
+                )
+                .wrap(Wrap { trim: false }),
+            top,
+        );
+        let out = if let Some((_, name, _, status)) = &self.bg_running {
+            format!("Running {name}: {status} (press x to cancel)")
+        } else if self.convert_output.is_empty() {
+            "Press [p] to validate with `plan` (dry-run) or [r] to execute `run`.".into()
+        } else {
+            self.convert_output.clone()
+        };
+        f.render_widget(
+            Paragraph::new(out)
+                .block(Block::default().title(" Plan / Run Output ").borders(Borders::ALL))
+                .scroll((self.convert_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            bottom,
+        );
+    }
+
+    fn draw_ontology_tab(&self, f: &mut Frame, area: Rect) {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area);
+        let [search_area, list_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(left);
+        let kind_name = if self.onto_kind_idx == 0 { "all" } else { Kind::ALL[self.onto_kind_idx - 1].prefix() };
+        let border = if self.input_mode == InputMode::OntologySearch { Color::Yellow } else { Color::DarkGray };
+        f.render_widget(
+            Paragraph::new(format!("query: {}  |  kind [k]: {kind_name}", if self.onto_query.is_empty() { "(all)" } else { &self.onto_query }))
+                .block(Block::default().title(" Ontology Search (/) ").borders(Borders::ALL).border_style(Style::new().fg(border))),
+            search_area,
+        );
+        let items: Vec<ListItem> = self
+            .onto_results
+            .iter()
+            .map(|(id, _, imp)| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(if *imp { "● " } else { "○ " }, Style::new().fg(if *imp { Color::Green } else { Color::Yellow })),
+                    Span::raw(id.as_str()),
+                ]))
+            })
+            .collect();
+        let count = items.len();
+        let mut state = ListState::default().with_selected((count > 0).then(|| self.onto_selected.min(count - 1)));
+        f.render_stateful_widget(
+            List::new(items)
+                .block(Block::default().title(format!(" Entities ({count}) ")).borders(Borders::ALL))
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+            list_area,
+            &mut state,
+        );
+        f.render_widget(
+            Paragraph::new(self.onto_detail.as_str())
+                .block(Block::default().title(" Entity Description (JSON) ").borders(Borders::ALL))
+                .scroll((self.onto_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            right,
+        );
+    }
+
+    fn draw_agent_tab(&self, f: &mut Frame, area: Rect) {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(area);
+        let pol = ironav_engine::policy::current();
+        let audit_var = std::env::var(ironav_engine::audit::AUDIT_VAR).unwrap_or_else(|_| "off".into());
+        let attach_cfg = match &self.link {
+            Some(l) => serde_json::to_string_pretty(&l.mcp_config("ironav-tui")).unwrap_or_default(),
+            None => "MCP attach is off. Press `M` to start a live loopback MCP listener for this TUI player.".into(),
+        };
+        let full_cfg = serde_json::to_string_pretty(&mcp_server_config("ironav", None)).unwrap_or_default();
+        let config_text = format!(
+            "Live Player Attach (press M to toggle):\n{attach_cfg}\n\nFull 30-Tool MCP Server:\n{full_cfg}\n\nPolicy: caller={} · read_only={} · devices={} · roots={} · audit_log={audit_var}",
+            ironav_engine::audit::caller(),
+            pol.read_only,
+            pol.devices,
+            pol.roots().map_or_else(|| "unrestricted".into(), |r| format!("{} dir(s)", r.len())),
+        );
+        f.render_widget(
+            Paragraph::new(config_text)
+                .block(Block::default().title(" MCP Configuration & Policy ").borders(Borders::ALL))
+                .scroll((self.agent_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            left,
+        );
+
+        let events = self.combined_events();
+        let log_lines: Vec<Line> = if events.is_empty() {
+            vec![Line::from(Span::styled("No MCP, tool, or console events recorded yet.", Style::new().fg(Color::DarkGray)))]
+        } else {
+            events
+                .iter()
+                .map(|ev| {
+                    let col = if ev.ok { Color::Green } else { Color::Red };
+                    let err = ev.error.as_deref().map(|e| format!(" — {e}")).unwrap_or_default();
+                    Line::from(vec![
+                        Span::styled(if ev.ok { "✓ " } else { "✖ " }, Style::new().fg(col)),
+                        Span::styled(format!("{} ", ev.ts), Style::new().fg(Color::DarkGray)),
+                        Span::styled(format!("{} ", ev.tool), Style::new().add_modifier(Modifier::BOLD)),
+                        Span::raw(format!("{} ({}ms){err}", ev.detail, ev.ms)),
+                    ])
+                })
+                .collect()
+        };
+        f.render_widget(
+            Paragraph::new(log_lines)
+                .block(Block::default().title(format!(" Unified Agent Activity ({}) ", events.len())).borders(Borders::ALL))
+                .scroll((self.agent_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            right,
+        );
+    }
+
+    fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        if self.input_mode == InputMode::Command {
+            let line = Line::from(vec![
+                Span::styled(":", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::raw(&self.command_input),
+                Span::styled("█", Style::new().fg(Color::Yellow)),
+                Span::styled("   (seek to=5 | rate 2 | open FILE | !probe {\"path\":\"...\"} | Esc)", Style::new().fg(Color::DarkGray)),
+            ]);
+            f.render_widget(Paragraph::new(line), area);
+            return;
+        }
+        if self.input_mode != InputMode::Normal {
+            f.render_widget(
+                Paragraph::new(format!(" -- EDITING ({:?}) -- type text, Enter/Esc when done", self.input_mode))
+                    .style(Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                area,
+            );
+            return;
+        }
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(3) {
+                f.render_widget(Paragraph::new(format!(" {msg}")).style(Style::new().fg(Color::Yellow)), area);
+                return;
+            }
+        }
+        let help = match self.tab {
+            Tab::Player => " space play/pause  ←/→ 5s  [/] rate  v renderer  a agent dock  M mcp  : cmd  Tab tabs  q quit",
+            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
+            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
+            Tab::Agent => " M toggle MCP attach  ↑/↓ scroll  : cmd  Tab tabs  q quit",
+        };
+        f.render_widget(Paragraph::new(help).style(Style::new().fg(Color::DarkGray)), area);
+    }
+
+    fn combined_events(&self) -> Vec<LinkEvent> {
+        let mut events = self.link.as_ref().map(Link::recent_events).unwrap_or_default();
+        events.extend(self.local_events.iter().cloned());
+        events.sort_by(|a, b| b.ts.cmp(&a.ts));
+        events
+    }
+}
+
+fn default_out(input: &str) -> String {
+    if input.is_empty() {
+        return "output.mp4".into();
+    }
+    let p = std::path::Path::new(input);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    p.with_file_name(format!("{stem}-converted.mp4")).display().to_string()
+}
+
+fn fmt_time(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn parse_player_cmd(line: &str) -> Result<Value> {
+    if line.starts_with('{') {
+        let v: Value = serde_json::from_str(line).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("command JSON must be an object"));
+        }
+        return Ok(v);
+    }
+    let mut words = line.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let mut obj = json!({ "cmd": cmd });
+    let rest: Vec<&str> = words.collect();
+    if rest.len() == 1 && !rest[0].contains('=') {
+        let val = serde_json::from_str::<Value>(rest[0]).unwrap_or_else(|_| json!(rest[0]));
+        let key = match cmd {
+            "seek" => "to",
+            "seek_by" => "delta",
+            "rate" | "volume" => "value",
+            "mute" | "loop" => "on",
+            _ => return Err(Error::invalid_arg(format!("'{0}' is not key=value", rest[0]))),
+        };
+        obj[key] = val;
+        return Ok(obj);
+    }
+    for w in rest {
+        let Some((k, raw)) = w.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
+        };
+        obj[k] = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
+    }
+    Ok(obj)
+}
+
+/// Extract seekable timeline entries from `analyze`, `chunk`, or `probe` JSON results.
+fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
+    let mut out = Vec::new();
+    if let Some(chunks) = v.get("chunks").and_then(Value::as_array) {
+        for c in chunks {
+            let t = c["t"].as_f64().unwrap_or(0.0);
+            let t_end = c["t_end"].as_f64().unwrap_or(t);
+            let id = c["id"].as_str().unwrap_or("chunk");
+            out.push(TimelineItem {
+                time: t,
+                label: format!("chunk {id} ({:.1}s–{:.1}s)", t, t_end),
+                detail: serde_json::to_string_pretty(c).unwrap_or_default(),
+            });
+        }
+    }
+    if let Some(obs) = v.get("observations").and_then(Value::as_array) {
+        for o in obs {
+            let t = o["t"].as_f64().or_else(|| o["from"].as_f64()).unwrap_or(0.0);
+            let kind = o["kind"].as_str().unwrap_or("observation");
+            out.push(TimelineItem {
+                time: t,
+                label: kind.to_string(),
+                detail: serde_json::to_string_pretty(o).unwrap_or_default(),
+            });
+        }
+    }
+    if let Some(digests) = v.get("digests").and_then(Value::as_array) {
+        for d in digests {
+            let t = d["t"].as_f64().or_else(|| d["from"].as_f64()).unwrap_or(0.0);
+            let to = d["to"].as_f64().unwrap_or(t);
+            out.push(TimelineItem {
+                time: t,
+                label: format!("digest {:.1}s–{:.1}s", t, to),
+                detail: serde_json::to_string_pretty(d).unwrap_or_default(),
+            });
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _dir_used(_d: Direction) {}

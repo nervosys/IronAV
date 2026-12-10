@@ -4,8 +4,9 @@
 
 mod mcp;
 mod play;
+mod tui;
 
-use ironav_core::{Error, Result};
+use ironav_core::{Error, ErrorCode, Result};
 use ironav_engine::{call_tool, call_tool_with, ontology, tools, FilterCall, Job, Latency, OpusJob, OpusMode, OpusSignal, ProResProfile};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
@@ -51,25 +52,34 @@ fn help() -> Value {
     json!({
         "name": "ironav",
         "version": env!("CARGO_PKG_VERSION"),
-        "usage": "ironav <command> [args]   (all output is JSON; add --pretty for indentation)",
+        "usage": "ironav <command> [args]   (all output is JSON; --pretty for indentation, --compact for single-line JSON)",
+        "agent_workflow": [
+            "1. Start with `ironav capabilities` or `ironav tools [name]` to discover every tool, schema, and annotation.",
+            "2. Invoke any tool directly via `ironav call <tool> [JSON|-]` (or over MCP stdio via `ironav mcp`).",
+            "3. Inspect media with `ironav probe`, `ironav analyze --level digest`, or `ironav chunk` + `ironav chunk-media`.",
+            "4. Dry-run conversions with `ironav plan <job.json|->` before `ironav run <job.json|->`.",
+            "5. Attach an agent to live terminal or desktop video playback with `ironav tui --mcp [FILE]` or `ironav gui --play --mcp --print-mcp [FILE]`."
+        ],
         "commands": {
             "capabilities": "what this build can do (start here)",
+            "call <tool> [JSON|-] [--progress]": "invoke any registered agent tool directly by name with a JSON argument object (inline, '-' for stdin, or omitted for {})",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
             "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--progress]": "convert, handbrake/ffmpeg style",
-            "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
+            "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--inline-thumbnails N] [--thumbnail-seconds S] [--thumbnail-width N] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
             "chunk FILE [--mode time|scene] [--seconds N] [--min-seconds N] [--max-seconds N] [--from S] [--to S] [--cursor C] [--limit N] [--budget-tokens N] [--include thumbnail,audio,transcript,stats] [--sidecars a,b] [--thumbnail-width N] [--hwaccel P]": "cut a file into stable, addressable chunks (fixed windows or scenes), each with an id, a time range and optional thumbnail, audio figures, stats and transcript; page with --cursor",
             "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--codecmem [--sample-fps N] [--quality-db N] [--tubelets-per-window N] [--max-tubelets N] [--codecmem-sidecar NAME] [--codecmem-metadata-only]] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, CodecMem tubelets, model observations, WAV audio or a small MP4 clip of a chunk or time range",
-            "watch SOURCE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--format F] [--fps N] [--pace realtime] [--retain S] [--duration S] [--hwaccel P] [--keyframes-only] [--record OUT.ts|OUT.m3u8 [--segment-seconds S] [--keep-segments N] [-y]] [--transcode OUT.ts|OUT.m3u8 [--width N] [--qp N | --vbitrate KBPS]] [--publish srt://HOST:PORT | srt://:PORT?mode=listener [?latency=MS&streamid=S&passphrase=P&pbkeylen=16|24|32&reconnect=0] | whip://HOST:PORT/PATH | whips://HOST:PORT/PATH [?token=T&reconnect=0]] [--commands]": "follow a live source (path, path?follow, -, tcp://host:port, tcp://:port, udp://:port, srt://host:port, srt://:port?mode=listener, whip://:port[/path][?token=T], whips://:port[/path]?cert=CHAIN.pem&key=KEY.pem[&token=T], device://video[/N]?size=1280x720&fps=30, device://audio, device://screen[/N]?fps=30&size=1280x720&cursor=0): every observation as a JSON line as it happens, then a summary; with --commands, stdin takes one command per line (status, query kinds=speech_end newest_first=true, configure add=silence, configure stop_recording=true record=next.ts, snapshot, clip from=1 to=5 output=c.ts, close, or the same as JSON) and each reply is a line {\"reply\":...}. --publish also sends the media out live (what --transcode writes, else what --record would): as MPEG-TS over SRT, srt://host:port calls a receiver that listens and srt://:port?mode=listener waits for one; or to a WHIP endpoint (RFC 9725), whip://host:port/path (whips:// over TLS, with ?token=T for its bearer token), which takes H.264 video and Opus audio: the video must be H.264 (add --transcode for other video), and other audio is not sent (a publish_audio_skipped event). A caller that is lost is opened again unless ?reconnect=0, and a failure is a publish_lost or publish_failed event, not the end of the watch. A keyframe the WHIP server asks for (a PLI or FIR) is made into an IDR picture when --transcode encodes the output, at most one per 500 ms (keyframes_forced in the status counts them); without --transcode nothing can be forced, and the request is only counted (keyframe_requests, with keyframes_forced at 0)",
+            "watch SOURCE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--format F] [--fps N] [--pace realtime] [--retain S] [--duration S] [--hwaccel P] [--keyframes-only] [--record OUT.ts|OUT.m3u8 [--segment-seconds S] [--keep-segments N] [-y]] [--transcode OUT.ts|OUT.m3u8 [--width N] [--qp N | --vbitrate KBPS]] [--publish srt://HOST:PORT | srt://:PORT?mode=listener [?latency=MS&streamid=S&passphrase=P&pbkeylen=16|24|32&reconnect=0] | whip://HOST:PORT/PATH | whips://HOST:PORT/PATH [?token=T&reconnect=0]] [--commands]": "follow a live source (path, path?follow, -, tcp://host:port, tcp://:port, udp://:port, srt://host:port, srt://:port?mode=listener, whip://:port[/path][?token=T], whips://:port[/path]?cert=CHAIN.pem&key=KEY.pem[&token=T], device://video[/N]?size=1280x720&fps=30, device://audio, device://screen[/N]?fps=30&size=1280x720&cursor=0): every observation as a JSON line as it happens, then a summary; with --commands, stdin takes one command per line (status, query, configure, snapshot, keyframes, chunks, clip, close, help, or JSON) and each reply is a line {\"reply\":...}",
             "plan <job.json|->": "validate a JSON job without writing",
             "run <job.json|->": "execute a JSON job",
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
-            "tools": "tool definitions with JSON Schemas (function-calling compatible)",
-            "mcp": "serve tools over the Model Context Protocol on stdio, or use --attach for the desktop player",
-            "play FILE [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a full-screen terminal player on a TTY, otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
-            "gui [FILE] | gui --play [FILE] | gui --web [--port N] [--no-open]": "native desktop window (default), the player window (--play), or the browser-based UI"
+            "tools [name]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema)",
+            "mcp [--attach]": "serve tools over the Model Context Protocol on stdio, or use --attach for the desktop/TUI player",
+            "tui [FILE] [--renderer half|quadrant|ascii] [--tab player|analyze|tools|convert|ontology|agent] [--mcp] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback, live MCP attach, command bar, analysis-to-seek, 30-tool workbench, converter, and ontology browser",
+            "play FILE [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY, otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
+            "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--agent] [--print-mcp] | gui --web [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
     })
@@ -94,6 +104,7 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
         "help" | "--help" | "-h" => Ok(help()),
         "version" | "--version" | "-V" => Ok(json!({ "name": "ironav", "version": env!("CARGO_PKG_VERSION") })),
         "capabilities" => call_tool("capabilities", &json!({})),
+        "call" => invoke_tool_cli(a, progress),
         "devices" => call_tool("devices", &json!({})),
         "onvif" => {
             let (user, password, ms) = (a.flag(&["--user", "-u"])?, a.flag(&["--password", "-p"])?, a.flag(&["--timeout-ms"])?);
@@ -236,14 +247,71 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
             other => Err(Error::invalid_arg(format!("unknown ontology subcommand '{other}'"))
                 .alternatives(["summary", "search", "describe", "convert", "jsonld"])),
         },
-        "tools" => Ok(json!(tools()
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema }))
-            .collect::<Vec<_>>())),
+        "tools" => {
+            if let Some(name) = a.rest.first().cloned() {
+                a.rest.remove(0);
+                if let Some(extra) = a.rest.first() {
+                    return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                }
+                let t = tools().iter().find(|t| t.name == name).ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("unknown tool '{name}'")).alternatives(tools().iter().map(|t| t.name))
+                })?;
+                Ok(tool_json(t))
+            } else {
+                Ok(json!(tools().iter().map(tool_json).collect::<Vec<_>>()))
+            }
+        }
         other => Err(Error::invalid_arg(format!("unknown command '{other}'"))
             .hint("run `ironav help`")
-            .alternatives(["capabilities", "devices", "onvif", "probe", "analyze", "chunk", "chunk-media", "watch", "convert", "plan", "run", "hw", "ontology", "tools", "mcp", "play", "gui"])),
+            .alternatives(["capabilities", "call", "devices", "onvif", "probe", "analyze", "chunk", "chunk-media", "watch", "convert", "plan", "run", "hw", "ontology", "tools", "mcp", "tui", "play", "gui"])),
     }
+}
+
+fn tool_json(t: &ironav_engine::Tool) -> Value {
+    let destructive = !t.read_only && t.destructive();
+    let open_world = t.open_world();
+    json!({
+        "name": t.name,
+        "description": t.description,
+        "cli": t.cli,
+        "read_only": t.read_only,
+        "destructive": destructive,
+        "open_world": open_world,
+        "annotations": {
+            "readOnlyHint": t.read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": t.read_only,
+            "openWorldHint": open_world,
+        },
+        "input_schema": t.input_schema,
+    })
+}
+
+fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
+    let tool = a.positional("tool name (see `ironav tools`)")?;
+    let args = if a.rest.is_empty() {
+        json!({})
+    } else {
+        let raw = a.rest.remove(0);
+        if let Some(extra) = a.rest.first() {
+            return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+        }
+        let text = if raw == "-" {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        } else {
+            raw
+        };
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| Error::invalid_arg(format!("invalid JSON arguments for tool '{tool}': {e}")).hint(format!("run `ironav tools {tool}` to inspect its JSON Schema")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("tool arguments must be a JSON object"));
+        }
+        v
+    };
+    let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "done": done, "total": total, "message": message }));
+    call_tool_with(&tool, &args, &progress_ctx(progress, &report))
 }
 
 fn analyze(mut a: Args, progress: bool) -> Result<Value> {
@@ -281,6 +349,15 @@ fn analyze(mut a: Args, progress: bool) -> Result<Value> {
     }
     if let Some(v) = a.flag(&["--thumbnails"])? {
         args["thumbnail_dir"] = json!(v);
+    }
+    if let Some(v) = whole_flag(&mut a, "--inline-thumbnails")? {
+        args["inline_thumbnails"] = json!(v);
+    }
+    if let Some(v) = num("--thumbnail-seconds", a.flag(&["--thumbnail-seconds"])?)? {
+        args["thumbnail_seconds"] = json!(v);
+    }
+    if let Some(v) = whole_flag(&mut a, "--thumbnail-width")? {
+        args["thumbnail_width"] = json!(v);
     }
     if let Some(v) = a.flag(&["--hwaccel"])? {
         args["hwaccel"] = json!(v);
@@ -527,8 +604,8 @@ fn watch_commands(session: String) -> std::sync::mpsc::Receiver<(Value, bool)> {
     rx
 }
 
-const WATCH_COMMANDS: [&str; 7] = ["status", "query", "configure", "snapshot", "clip", "close", "help"];
-const WATCH_LISTS: [&str; 3] = ["kinds", "add", "remove"];
+const WATCH_COMMANDS: [&str; 9] = ["status", "query", "configure", "snapshot", "keyframes", "chunks", "clip", "close", "help"];
+const WATCH_LISTS: [&str; 4] = ["kinds", "add", "remove", "include"];
 
 /// One command line: a JSON object with `cmd`, or the player's style, `query kinds=a,b max=5`.
 /// A value is text for the text fields, a list (split at commas) for the list fields, and
@@ -546,7 +623,7 @@ fn watch_command(session: &str, line: &str) -> (Value, bool) {
             let Some((k, val)) = w.split_once('=').filter(|(k, _)| !matches!(*k, "cmd" | "id")) else {
                 return (json!({ "reply": v["cmd"], "ok": false, "error": Error::invalid_arg(format!("'{w}' is not key=value")) }), false);
             };
-            let text = matches!(k, "text" | "analyzer" | "output" | "format" | "level" | "record");
+            let text = matches!(k, "text" | "analyzer" | "output" | "format" | "level" | "record" | "mode");
             v[k] = match serde_json::from_str::<Value>(val) {
                 _ if text => json!(val),
                 Ok(j) if !WATCH_LISTS.contains(&k) || j.is_array() => j,
@@ -595,18 +672,15 @@ fn run_job(v: Value, progress: bool) -> Result<Value> {
 
 /// Run the sibling `ironav-gui` program and wait for its window to close. It is a separate
 /// executable so that this one does not load the graphics stack on every call.
-fn native_gui(file: Option<String>, player: bool) -> Result<()> {
+fn native_gui(args: Vec<String>) -> Result<()> {
     let name = if cfg!(windows) { "ironav-gui.exe" } else { "ironav-gui" };
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name))).filter(|p| p.exists());
     let Some(exe) = exe else {
         return Err(Error::new(ironav_core::ErrorCode::UnsupportedFormat, "the native GUI program (ironav-gui) is not installed next to ironav")
-            .hint("build with default features (cargo build --release), or use `ironav gui --web`"));
+            .hint("build with default features (cargo build --release), or use `ironav tui` / `ironav gui --web`"));
     };
     let mut cmd = std::process::Command::new(exe);
-    if player {
-        cmd.arg("--play");
-    }
-    cmd.args(file);
+    cmd.args(args);
     let status = cmd.status().map_err(|e| Error::new(ironav_core::ErrorCode::Io, format!("could not start ironav-gui: {e}")))?;
     if status.success() { Ok(()) } else { std::process::exit(status.code().unwrap_or(1)) }
 }
@@ -620,7 +694,8 @@ fn main() {
         }
         None => false,
     };
-    let pretty = take("--pretty") || std::io::stdout().is_terminal();
+    let compact = take("--compact");
+    let pretty = take("--pretty") || (!compact && std::io::stdout().is_terminal());
     let progress = take("--progress");
     // FIPS mode must be up before any TLS connection; if IronCrypto's self-tests fail, stop here
     if let Err(e) = ironav_live::fips::activate() {
@@ -633,6 +708,14 @@ fn main() {
             let attach = rest.iter().skip(1).any(|arg| arg == "--attach");
             if let Err(e) = mcp::serve(attach) {
                 eprintln!("{}", serde_json::to_string(&e).unwrap_or_default());
+                std::process::exit(e.code.exit_code());
+            }
+            return;
+        }
+        Some("tui") => {
+            let mut a = Args { rest: rest.split_off(1) };
+            if let Err(e) = tui::parse(&mut a).and_then(tui::run) {
+                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
                 std::process::exit(e.code.exit_code());
             }
             return;
@@ -653,8 +736,7 @@ fn main() {
                     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::WebUi);
                     return ironav_webui::serve(ironav_webui::Options { port: port.unwrap_or(0), open_browser: !a.switch(&["--no-open"]) });
                 }
-                let player = a.switch(&["--play", "--player"]);
-                native_gui(a.rest.first().cloned(), player)
+                native_gui(a.rest)
             })();
             if let Err(e) = result {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());

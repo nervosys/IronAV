@@ -3,11 +3,11 @@
 //! conversation, one command per stdin line and one JSON envelope per reply on stdout, which is
 //! what an agent drives.
 
+use crate::tui::video::{draw_audio_visualizer, draw_video, VideoCache, VideoRenderer};
 use ironav_core::{Error, ErrorCode, Result};
-use ironav_player::{rgb_frame_with, to_png, OpenOptions, Player, State};
+use ironav_player::{to_png, OpenOptions, Player, SpectrumFrame, State};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct PlayArgs {
@@ -82,9 +82,22 @@ use ratatui::Frame;
 
 struct Ui {
     msg: Option<(String, Instant)>,
-    /// The picture last drawn and the size it was drawn at, to avoid redoing the conversion.
-    cache: Option<(usize, u32, u32, u32, u32, Vec<u8>)>,
+    cache: VideoCache,
+    renderer: VideoRenderer,
+    spectrum: Vec<SpectrumFrame>,
     bar: Rect,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            msg: None,
+            cache: VideoCache::default(),
+            renderer: VideoRenderer::HalfBlock,
+            spectrum: Vec::new(),
+            bar: Rect::default(),
+        }
+    }
 }
 
 fn fmt_time(s: f64) -> String {
@@ -94,9 +107,12 @@ fn fmt_time(s: f64) -> String {
 
 fn tui(a: PlayArgs) -> Result<()> {
     let pl = Player::open(&a.path, &a.opts)?;
+    if !pl.has_video() && pl.has_audio() {
+        pl.set_audio_visualization(true);
+    }
     let mut term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    let mut ui = Ui { msg: None, cache: None, bar: Rect::default() };
+    let mut ui = Ui::default();
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
@@ -155,6 +171,21 @@ fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
             pl.set_looping(on);
             say(ui, format!("repeat {}", if on { "on" } else { "off" }));
         }
+        KeyCode::Char('v') => {
+            ui.renderer = ui.renderer.next();
+            ui.cache.clear();
+            say(ui, format!("renderer {}", ui.renderer.name()));
+        }
+        KeyCode::Char('[') => {
+            let r = (pl.playback_rate().abs() / 1.5).clamp(0.5, 4.0);
+            let _ = pl.play_at_rate(if pl.playback_rate() < 0.0 { -r } else { r });
+            say(ui, format!("rate {:.1}×", pl.playback_rate()));
+        }
+        KeyCode::Char(']') => {
+            let r = (pl.playback_rate().abs() * 1.5).clamp(0.5, 4.0);
+            let _ = pl.play_at_rate(if pl.playback_rate() < 0.0 { -r } else { r });
+            say(ui, format!("rate {:.1}×", pl.playback_rate()));
+        }
         KeyCode::Char('s') => {
             let name = format!("ironav-{}.png", pl.position() as u64);
             let m = match pl.snapshot_png(None, None) {
@@ -183,9 +214,11 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     let pos = pl.position();
 
     if pl.has_video() {
-        draw_video(f, pl, ui, video);
+        if let Some(fr) = pl.frame() {
+            draw_video(f, &fr, &mut ui.cache, ui.renderer, video);
+        }
     } else {
-        draw_meter(f, &st, video);
+        draw_audio_visualizer(f, pl, &st, &mut ui.spectrum, video);
     }
 
     let dur = pl.info().duration;
@@ -224,51 +257,8 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar);
 
     let warn = st["warnings"].as_array().and_then(|w| w.first()).and_then(Value::as_str).unwrap_or("");
-    let text = if warn.is_empty() { " space play/pause  ←/→ 5s  j/l 10s  ↑/↓ volume  m mute  r repeat  0-9 jump  s snapshot  q quit".to_string() } else { format!(" ! {warn}") };
+    let text = if warn.is_empty() { " space play  ←/→ 5s  j/l 10s  [/] rate  v render  ↑/↓ vol  m mute  r repeat  0-9 jump  s snap  q quit".to_string() } else { format!(" ! {warn}") };
     f.render_widget(Paragraph::new(text).style(Style::new().fg(Color::DarkGray)), help);
-}
-
-fn draw_video(f: &mut Frame, pl: &Player, ui: &mut Ui, area: Rect) {
-    let Some(fr) = pl.frame() else { return };
-    let key = Arc::as_ptr(&fr) as usize;
-    let (mw, mh) = (area.width as u32, area.height as u32 * 2);
-    let fresh = !matches!(&ui.cache, Some((k, w, h, ..)) if *k == key && *w == mw && *h == mh);
-    if fresh {
-        let (w, h, rgb) = rgb_frame_with(&fr.frame, fr.color, fr.hdr, Some(mw), Some(mh));
-        ui.cache = Some((key, mw, mh, w, h, rgb));
-    }
-    let Some((_, _, _, w, h, rgb)) = &ui.cache else { return };
-    let (cols, rows) = (*w as u16, (*h as u16).div_ceil(2));
-    let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
-    let px = |x: u32, y: u32| {
-        let i = ((y.min(h - 1)) * w + x) as usize * 3;
-        Color::Rgb(rgb[i], rgb[i + 1], rgb[i + 2])
-    };
-    let buf = f.buffer_mut();
-    for cy in 0..rows {
-        for cx in 0..cols {
-            if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
-                cell.set_char('▀').set_fg(px(cx as u32, cy as u32 * 2)).set_bg(px(cx as u32, cy as u32 * 2 + 1));
-            }
-        }
-    }
-}
-
-/// For files without a picture: a level meter, which also shows that sound is being produced.
-fn draw_meter(f: &mut Frame, st: &Value, area: Rect) {
-    let level = st["audio"]["level"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
-    let name = st["path"].as_str().unwrap_or("");
-    let w = area.width.saturating_sub(8) as usize;
-    let n = (level.sqrt() * w as f64).round() as usize;
-    let meter: String = (0..w).map(|i| if i < n { '█' } else { '░' }).collect();
-    let lines = vec![
-        Line::from(name.to_string()).centered(),
-        Line::from(format!("{} Hz, {} ch, {}", st["audio"]["sample_rate"], st["audio"]["channels"], st["audio"]["device"].as_str().unwrap_or(""))).centered(),
-        Line::from(""),
-        Line::from(Span::styled(meter, Style::new().fg(Color::Green))).centered(),
-    ];
-    let y = area.y + area.height.saturating_sub(lines.len() as u16) / 2;
-    f.render_widget(Paragraph::new(lines), Rect { y, height: area.height.saturating_sub(y - area.y), ..area });
 }
 
 /// Parse `ironav play` arguments (after the word `play`).
@@ -334,7 +324,7 @@ mod tests {
         let opts = OpenOptions { audio: AudioMode::Off, autoplay: false, ..Default::default() };
         let pl = Player::open(&y4m(), &opts).unwrap();
         let mut term = Terminal::new(TestBackend::new(110, 14)).unwrap();
-        let mut ui = Ui { msg: None, cache: None, bar: Rect::default() };
+        let mut ui = Ui::default();
         let t = Instant::now();
         let screen = loop {
             term.draw(|f| draw(f, &pl, &mut ui)).unwrap();

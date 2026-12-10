@@ -1,0 +1,117 @@
+//! Integration tests for IronAV's agentic-first CLI (`call`, enriched `tools`, `--compact`,
+//! `analyze --inline-thumbnails`, `help`, and `tui` non-TTY error contract).
+
+use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn ironav(args: &[&str]) -> (bool, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ironav")).args(args).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout not JSON ({e}): {stdout}"));
+    (out.status.success(), v, stdout)
+}
+
+#[test]
+fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
+    let (ok, help, _) = ironav(&["help"]);
+    assert!(ok);
+    assert!(help["result"]["agent_workflow"].is_array());
+    assert!(help["result"]["commands"].get("call <tool> [JSON|-] [--progress]").is_some());
+    assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
+
+    let (ok, all, _) = ironav(&["tools"]);
+    assert!(ok);
+    let list = all["result"].as_array().unwrap();
+    assert!(list.len() >= 25, "expected full tool registry, got {}", list.len());
+    let run_tool = list.iter().find(|t| t["name"] == "run").unwrap();
+    assert_eq!(run_tool["read_only"], false);
+    assert_eq!(run_tool["destructive"], true);
+    assert_eq!(run_tool["annotations"]["destructiveHint"], true);
+    assert!(run_tool["cli"].as_str().unwrap().contains("ironav run"));
+
+    let (ok, single, _) = ironav(&["tools", "probe"]);
+    assert!(ok);
+    assert_eq!(single["result"]["name"], "probe");
+    assert_eq!(single["result"]["read_only"], true);
+    assert_eq!(single["result"]["annotations"]["readOnlyHint"], true);
+
+    let (ok, missing, _) = ironav(&["tools", "does_not_exist"]);
+    assert!(!ok);
+    assert_eq!(missing["error"]["code"], "not-found");
+    assert!(!missing["error"]["alternatives"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn generic_call_invokes_any_tool_via_inline_json_stdin_and_compact_mode() {
+    // No JSON argument defaults to {}
+    let (ok, caps, raw) = ironav(&["--compact", "call", "capabilities"]);
+    assert!(ok);
+    assert_eq!(caps["result"]["name"], "IronAV");
+    assert_eq!(raw.trim().lines().count(), 1, "--compact must emit single-line JSON");
+
+    // Inline JSON argument
+    let (ok, desc, _) = ironav(&["call", "ontology_describe", r#"{"id":"codec/h264"}"#]);
+    assert!(ok, "{desc}");
+    assert_eq!(desc["result"]["entity"]["id"], "codec/h264");
+
+    // Stdin JSON via '-'
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "ontology_search", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"query":"hevc","limit":5}"#).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(!v["result"]["results"].as_array().unwrap().is_empty());
+
+    // Unknown tool gives structured error + valid tool alternatives
+    let (ok, err, _) = ironav(&["call", "bogus_tool"]);
+    assert!(!ok);
+    assert_eq!(err["error"]["code"], "not-found");
+    assert!(err["error"]["alternatives"].as_array().unwrap().iter().any(|v| v == "capabilities"));
+}
+
+#[test]
+fn analyze_inline_thumbnails_and_tui_non_tty_guard_work_cleanly() {
+    let dir = std::env::temp_dir().join(format!("ironav-cli-agentic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("tiny.y4m");
+    let mut f = b"YUV4MPEG2 W32 H24 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..15 {
+        f.extend_from_slice(b"FRAME\n");
+        f.resize(f.len() + 32 * 24 * 3 / 2, 128);
+    }
+    std::fs::write(&clip, f).unwrap();
+
+    let (ok, res, _) = ironav(&[
+        "analyze",
+        clip.to_str().unwrap(),
+        "--analyzers",
+        "thumbnails",
+        "--inline-thumbnails",
+        "1",
+        "--thumbnail-seconds",
+        "0.5",
+        "--thumbnail-width",
+        "32",
+        "--hwaccel",
+        "off",
+    ]);
+    assert!(ok, "{res}");
+    assert_eq!(res["result"]["images"].as_array().unwrap().len(), 1);
+    assert!(res["result"]["images"][0]["png_base64"].as_str().unwrap().starts_with("iVBOR"));
+
+    // `ironav tui` without a TTY must return a structured JSON error rather than corrupting stdout
+    let (ok, tui_err, _) = ironav(&["tui"]);
+    assert!(!ok);
+    assert_eq!(tui_err["ok"], false);
+    assert_eq!(tui_err["error"]["code"], "invalid-argument");
+    assert!(tui_err["error"]["hint"].as_str().unwrap().contains("ironav mcp"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

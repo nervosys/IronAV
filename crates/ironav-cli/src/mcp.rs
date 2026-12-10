@@ -324,7 +324,7 @@ fn handle(msg: &Value, attached: bool) -> Option<Value> {
                                 properties.remove(skipped);
                             }
                         }
-                        "Control playback in the desktop window. Seek by time, offset or fraction. Snapshots return a PNG image of the current video frame up to 640 pixels on a side."
+                        "Control playback in the desktop or TUI window. Seek by time, offset or fraction, or set speed with rate. Snapshots return a PNG image of the current video frame up to 640 pixels on a side."
                     }
                     (true, "play_status") => {
                         schema["required"] = json!([]);
