@@ -717,5 +717,25 @@ mod tests {
         assert_eq!(mcp_res["ok"], true);
         assert!(mcp_res["result"]["mcp_config"]["mcpServers"]["ironav"].is_object());
         assert!(mcp_res["result"]["policy"]["caller"].is_string());
+
+        // POST /api/tool/capabilities executes through the shared tool registry
+        let post_raw = raw_request(
+            port,
+            &format!("POST /api/tool/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-IronAV-Token: {token}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(post_raw.starts_with("HTTP/1.1 200"), "{post_raw}");
+        let post_json: Value = serde_json::from_str(post_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(post_json["ok"], true);
+        assert_eq!(post_json["result"]["name"], "IronAV");
+
+        // Cancelling a non-existent job returns structured not-found error
+        let cancel_raw = raw_request(
+            port,
+            &format!("POST /api/jobs/999/cancel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-IronAV-Token: {token}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(cancel_raw.starts_with("HTTP/1.1 200"), "{cancel_raw}");
+        let cancel_json: Value = serde_json::from_str(cancel_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(cancel_json["ok"], false);
+        assert_eq!(cancel_json["error"]["code"], "not-found");
     }
 }

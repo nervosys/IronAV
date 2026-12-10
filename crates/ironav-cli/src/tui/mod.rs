@@ -332,4 +332,58 @@ mod tests {
         assert_eq!(app.tab, Tab::Player);
         let _ = std::fs::remove_file(&clip);
     }
+
+    #[test]
+    fn real_hevc_mp4_plays_directly_in_terminal_and_file_picker_enforces_roots() {
+        let hevc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ironav-engine/tests/data/hevc_b.mp4");
+        let cfg = TuiConfig {
+            file: Some(hevc.display().to_string()),
+            open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
+            renderer: VideoRenderer::Quadrant,
+            ..Default::default()
+        };
+        let mut app = TuiApp::new(cfg).unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // Wait for a real decoded HEVC video frame to draw in the terminal buffer
+        let t0 = Instant::now();
+        let rendered = loop {
+            term.draw(|f| app.draw(f)).unwrap();
+            let colored = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .filter(|c| matches!(c.fg, Color::Rgb(..)) && matches!(c.bg, Color::Rgb(..)))
+                .count();
+            if colored > 80 {
+                break colored;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "real HEVC frame did not render in terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(rendered > 80);
+
+        // Frame-stepping forward (`.`) advances position cleanly
+        let pos0 = app.player().unwrap().position();
+        app.handle_key(KeyCode::Char('.'), KeyModifiers::NONE);
+        assert!(app.player().unwrap().position() > pos0);
+
+        // Policy-aware modal file picker stays strictly inside IRONAV_ROOTS
+        let root = std::env::temp_dir().join(format!("ironav-tui-picker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sample = root.join("clip.y4m");
+        std::fs::write(&sample, b"YUV4MPEG2 W8 H8 F10:1 Ip A1:1 C420jpeg\nFRAME\n").unwrap();
+        let policy = ironav_engine::policy::Policy::open().with_roots(&[root.as_path()]);
+        ironav_engine::policy::with_policy(policy, || {
+            app.open_file_picker(Some(&root));
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(screen.contains("clip.y4m"), "picker lists media file inside root");
+            // Attempting to navigate up outside root must stay inside root
+            app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

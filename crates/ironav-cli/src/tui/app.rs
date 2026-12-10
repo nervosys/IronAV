@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -105,6 +105,23 @@ enum BgKind {
 enum BgMsg {
     Progress { id: u64, text: String },
     Done { id: u64, kind: BgKind, tool: String, result: Result<Value>, ms: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct FileEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    is_media: bool,
+}
+
+#[derive(Default)]
+struct FilePicker {
+    open: bool,
+    dir: PathBuf,
+    entries: Vec<FileEntry>,
+    selected: usize,
+    media_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +220,9 @@ pub struct TuiApp {
     // Agent / MCP activity
     pub local_events: VecDeque<LinkEvent>,
     pub agent_scroll: u16,
+
+    // Policy-aware modal file picker (`o`)
+    picker: FilePicker,
 }
 
 impl TuiApp {
@@ -258,6 +278,7 @@ impl TuiApp {
             onto_scroll: 0,
             local_events: VecDeque::new(),
             agent_scroll: 0,
+            picker: FilePicker::default(),
         };
         app.refresh_ontology();
         if let Some(path) = cfg.file {
@@ -692,10 +713,119 @@ impl TuiApp {
         }
     }
 
+    /// Open the policy-aware modal file browser starting at `dir` (or active media dir / `IRONAV_ROOTS`).
+    pub fn open_file_picker(&mut self, start_dir: Option<&Path>) {
+        let pol = ironav_engine::policy::current();
+        let initial = start_dir
+            .map(Path::to_path_buf)
+            .or_else(|| self.active_path.as_deref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf)).filter(|p| !p.as_os_str().is_empty()))
+            .or_else(|| pol.roots().and_then(|r| r.first().cloned()))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if self.load_picker_dir(&initial) {
+            self.picker.open = true;
+            self.video_cache.clear();
+        }
+    }
+
+    fn load_picker_dir(&mut self, dir: &Path) -> bool {
+        let pol = ironav_engine::policy::current();
+        if let Err(e) = pol.read(&dir.to_string_lossy()) {
+            self.say(e.message);
+            return false;
+        }
+        let read = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) => {
+                self.say(format!("cannot read {}: {e}", dir.display()));
+                return false;
+            }
+        };
+        let mut entries = Vec::new();
+        if let Some(parent) = dir.parent() {
+            if pol.read(&parent.to_string_lossy()).is_ok() {
+                entries.push(FileEntry {
+                    name: "..".into(),
+                    path: parent.to_path_buf(),
+                    is_dir: true,
+                    is_media: false,
+                });
+            }
+        }
+        let mut children: Vec<FileEntry> = read
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let path = e.path();
+                let is_dir = e.metadata().ok().is_some_and(|m| m.is_dir());
+                let is_media = !is_dir && is_media_ext(&path);
+                if self.picker.media_only && !is_dir && !is_media {
+                    return None;
+                }
+                Some(FileEntry { name, path, is_dir, is_media })
+            })
+            .collect();
+        children.sort_by(|a, b| (!a.is_dir).cmp(&!b.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        entries.extend(children);
+        self.picker.dir = dir.to_path_buf();
+        self.picker.entries = entries;
+        self.picker.selected = 0;
+        true
+    }
+
+    fn handle_picker_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.picker.open = false;
+                self.video_cache.clear();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.picker.selected = self.picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.picker.selected + 1 < self.picker.entries.len() {
+                    self.picker.selected += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(parent) = self.picker.dir.parent().map(Path::to_path_buf) {
+                    self.load_picker_dir(&parent);
+                }
+            }
+            KeyCode::Char('m') => {
+                self.picker.media_only = !self.picker.media_only;
+                let dir = self.picker.dir.clone();
+                self.load_picker_dir(&dir);
+            }
+            KeyCode::Enter => {
+                let Some(entry) = self.picker.entries.get(self.picker.selected).cloned() else { return };
+                if entry.is_dir {
+                    self.load_picker_dir(&entry.path);
+                } else {
+                    let path_str = entry.path.display().to_string();
+                    self.picker.open = false;
+                    if let Err(e) = self.open_media(&path_str) {
+                        self.say(format!("open failed: {}", e.message));
+                    } else {
+                        self.tab = Tab::Player;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Handle one key event. Returns `true` to quit the TUI.
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
             return true;
+        }
+        if self.picker.open {
+            self.handle_picker_key(code);
+            return false;
         }
         if self.input_mode != InputMode::Normal {
             self.handle_edit_key(code);
@@ -703,6 +833,10 @@ impl TuiApp {
         }
         match code {
             KeyCode::Char('q') => return true,
+            KeyCode::Char('o') => {
+                self.open_file_picker(None);
+                return false;
+            }
             KeyCode::Char(':') => {
                 self.input_mode = InputMode::Command;
                 self.command_input.clear();
@@ -839,6 +973,16 @@ impl TuiApp {
             KeyCode::Right => pl.seek_by(5.0),
             KeyCode::Char('j') => pl.seek_by(-10.0),
             KeyCode::Char('l') => pl.seek_by(10.0),
+            KeyCode::Char(',') => {
+                let step = pl.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).map_or(1.0 / 30.0, |f| 1.0 / f);
+                pl.pause();
+                pl.seek_by(-step);
+            }
+            KeyCode::Char('.') => {
+                let step = pl.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).map_or(1.0 / 30.0, |f| 1.0 / f);
+                pl.pause();
+                pl.seek_by(step);
+            }
             KeyCode::Home => pl.seek(0.0),
             KeyCode::Char('[') => {
                 let cur = pl.playback_rate().abs();
@@ -1059,7 +1203,48 @@ impl TuiApp {
             Tab::Ontology => self.draw_ontology_tab(f, body),
             Tab::Agent => self.draw_agent_tab(f, body),
         }
+        if self.picker.open {
+            self.pending_graphic = None;
+            self.draw_file_picker(f, body);
+        }
         self.draw_footer(f, footer);
+    }
+
+    fn draw_file_picker(&self, f: &mut Frame, area: Rect) {
+        let w = (area.width * 3 / 4).clamp(40.min(area.width), area.width);
+        let h = (area.height * 3 / 4).clamp(8.min(area.height), area.height);
+        let modal = Rect {
+            x: area.x + area.width.saturating_sub(w) / 2,
+            y: area.y + area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, modal);
+        let filter_tag = if self.picker.media_only { "media only" } else { "all files" };
+        let title = format!(" Open Media — {}  ([m] {filter_tag}  [Enter] open  [Esc] close) ", self.picker.dir.display());
+        let items: Vec<ListItem> = self
+            .picker
+            .entries
+            .iter()
+            .map(|e| {
+                if e.is_dir {
+                    ListItem::new(Line::from(Span::styled(format!("📁 {}/", e.name), Style::new().fg(Color::Cyan))))
+                } else if e.is_media {
+                    ListItem::new(Line::from(Span::styled(format!("▶ {}", e.name), Style::new().fg(Color::Green))))
+                } else {
+                    ListItem::new(Line::from(Span::styled(format!("  {}", e.name), Style::new().fg(Color::DarkGray))))
+                }
+            })
+            .collect();
+        let count = items.len();
+        let mut state = ListState::default().with_selected((count > 0).then(|| self.picker.selected.min(count - 1)));
+        f.render_stateful_widget(
+            List::new(items)
+                .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::new().fg(Color::Rgb(249, 115, 22))))
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+            modal,
+            &mut state,
+        );
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
@@ -1167,8 +1352,8 @@ impl TuiApp {
             let welcome = vec![
                 Line::from(""),
                 Line::from(Span::styled("IronAV Agentic TUI", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))).centered(),
-                Line::from("No media loaded. Press `:` then type `open <file>`, or pass a file to `ironav tui <file>`.").centered(),
-                Line::from("Switch tabs with `Tab` / `1-6` for Analyze, Tools (30), Convert, Ontology, and Agent/MCP.").centered(),
+                Line::from("No media loaded. Press `o` to browse files, `:` then `open <file>`, or pass a file to `ironav tui <file>`.").centered(),
+                Line::from("Switch tabs with `Tab` / `F1–F6` for Analyze, Tools (30), Convert, Ontology, and Agent/MCP.").centered(),
             ];
             f.render_widget(Paragraph::new(welcome).style(Style::new().fg(Color::Gray)), canvas);
         }
@@ -1517,7 +1702,7 @@ impl TuiApp {
             }
         }
         let help = match self.tab {
-            Tab::Player => " space play  ←/→ 5s  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  Tab tabs  q quit",
+            Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  u subs  a dock  J json  M mcp  : cmd  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  : cmd  Tab tabs  q quit",
             Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  p plan (dry-run)  r run  x cancel  : cmd  Tab tabs  q quit",
@@ -1533,6 +1718,29 @@ impl TuiApp {
         events.sort_by(|a, b| b.ts.cmp(&a.ts));
         events
     }
+}
+
+fn is_media_ext(path: &Path) -> bool {
+    static EXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let exts = EXTS.get_or_init(|| {
+        ironav_engine::call_tool("capabilities", &json!({}))
+            .ok()
+            .and_then(|v| v["formats"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter(|f| f["demux"].as_bool().unwrap_or(false))
+            .flat_map(|f| {
+                f["extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_ascii_lowercase))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
+    exts.iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 fn default_out(input: &str) -> String {

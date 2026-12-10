@@ -73,6 +73,12 @@ fn watch_answers_commands_on_stdin() {
     let r = reply(&mut lines, "query", &mut seen);
     assert_eq!(r["result"]["matched"], 1, "{r}");
 
+    // New `chunks` command on watch --commands (maps to stream_chunks)
+    writeln!(stdin, "chunks mode=time seconds=1 include=audio").unwrap();
+    let r = reply(&mut lines, "chunks", &mut seen);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["chunks"].is_array(), "{r}");
+
     writeln!(stdin, "rewind").unwrap();
     let r = reply(&mut lines, "rewind", &mut seen);
     assert_eq!(r["ok"], false, "{r}");
