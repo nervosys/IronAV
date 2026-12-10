@@ -62,7 +62,7 @@ fn help() -> Value {
         ],
         "commands": {
             "capabilities": "what this build can do (start here)",
-            "call <tool> [JSON|@file.json|-] [--progress]": "invoke any registered agent tool directly by name with a JSON argument object (inline, '@path.json' from a file, '-' for stdin, or omitted for {})",
+            "call <tool> [JSON|@file.json|-] [--progress] | call --batch": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, or omitted for {}), or stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line)",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
@@ -351,6 +351,46 @@ fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
     };
     let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "done": done, "total": total, "message": message }));
     call_tool_with(&tool, &args, &progress_ctx(progress, &report))
+}
+
+fn call_batch(progress: bool) -> Result<()> {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: std::result::Result<Value, _> = serde_json::from_str(trimmed);
+        let reply = match req {
+            Err(e) => json!({ "ok": false, "error": Error::invalid_arg(format!("invalid JSON line: {e}")) }),
+            Ok(v) => {
+                let id = v.get("id").cloned();
+                let tool = v.get("tool").or_else(|| v.get("name")).and_then(Value::as_str);
+                let args = v.get("arguments").or_else(|| v.get("args")).cloned().unwrap_or_else(|| json!({}));
+                let mut env = match tool {
+                    None => json!({ "ok": false, "error": Error::invalid_arg("missing \"tool\" field").hint("send {\"tool\":\"capabilities\",\"arguments\":{}} per line") }),
+                    Some(name) if !args.is_object() => json!({ "tool": name, "ok": false, "error": Error::invalid_arg("tool arguments must be a JSON object") }),
+                    Some(name) => {
+                        let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "tool": name, "done": done, "total": total, "message": message }));
+                        match call_tool_with(name, &args, &progress_ctx(progress, &report)) {
+                            Ok(res) => json!({ "tool": name, "ok": true, "result": res }),
+                            Err(e) => json!({ "tool": name, "ok": false, "error": e }),
+                        }
+                    }
+                };
+                if let Some(id) = id {
+                    env["id"] = id;
+                }
+                env
+            }
+        };
+        writeln!(out, "{reply}")?;
+        out.flush()?;
+    }
+    Ok(())
 }
 
 fn analyze(mut a: Args, progress: bool) -> Result<Value> {
@@ -781,6 +821,19 @@ fn main() {
     }
 
     match rest.first().map(String::as_str) {
+        Some("call") if rest.get(1).is_some_and(|s| s == "--batch" || s == "--jsonl") => {
+            if let Some(extra) = rest.get(2) {
+                let e = Error::invalid_arg(format!("unexpected argument '{extra}'"));
+                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                std::process::exit(e.code.exit_code());
+            }
+            if let Err(e) = call_batch(progress) {
+                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                std::process::exit(e.code.exit_code());
+            }
+            ironav_engine::sidecar::shutdown_codecmem_workers();
+            return;
+        }
         Some("mcp") => {
             let mut a = Args { rest: rest.split_off(1) };
             let attach = a.switch(&["--attach"]);

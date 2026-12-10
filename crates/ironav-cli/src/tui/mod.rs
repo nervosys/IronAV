@@ -573,12 +573,16 @@ mod tests {
         assert!(pl_app.command_input.is_empty());
         pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
-        // `I` toggles the live playback Stats HUD overlay on 1:Player
+        // `I` toggles the live playback Stats HUD overlay and `w` toggles the audio spectrum dock on 1:Player
         pl_app.handle_key(KeyCode::Char('I'), KeyModifiers::NONE);
         assert!(pl_app.show_stats);
+        pl_app.handle_key(KeyCode::Char('w'), KeyModifiers::NONE);
+        assert!(pl_app.show_audio_dock);
         term.draw(|f| pl_app.draw(f)).unwrap();
         let hud_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(hud_screen.contains("Stats HUD") && hud_screen.contains("Frames:"), "Stats HUD should render over player");
+        pl_app.handle_key(KeyCode::Char('w'), KeyModifiers::NONE);
+        assert!(!pl_app.show_audio_dock);
         pl_app.handle_key(KeyCode::Char('I'), KeyModifiers::NONE);
         assert!(!pl_app.show_stats);
 

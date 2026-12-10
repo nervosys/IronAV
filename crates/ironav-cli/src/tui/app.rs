@@ -174,6 +174,7 @@ pub struct TuiApp {
     pub show_agent_dock: bool,
     pub dock_raw_json: bool,
     pub show_stats: bool,
+    pub show_audio_dock: bool,
     open_opts: OpenOptions,
     player: Option<Arc<Player>>,
     last_frame: Option<Arc<TimedFrame>>,
@@ -269,6 +270,7 @@ impl TuiApp {
             show_agent_dock: cfg.show_agent_dock,
             dock_raw_json: false,
             show_stats: false,
+            show_audio_dock: false,
             open_opts: cfg.open_opts,
             player: None,
             last_frame: None,
@@ -412,7 +414,7 @@ impl TuiApp {
 
     pub fn open_media(&mut self, path: &str) -> Result<()> {
         let pl = Arc::new(Player::open(path, &self.open_opts)?);
-        if !pl.has_video() && pl.has_audio() {
+        if (!pl.has_video() || self.show_audio_dock) && pl.has_audio() {
             pl.set_audio_visualization(true);
         }
         if let Some(link) = &self.link {
@@ -1459,6 +1461,17 @@ impl TuiApp {
                 self.video_cache.clear();
                 return;
             }
+            KeyCode::Char('w') => {
+                self.show_audio_dock = !self.show_audio_dock;
+                if let Some(pl) = &self.player {
+                    if pl.has_audio() {
+                        pl.set_audio_visualization(self.show_audio_dock || !pl.has_video());
+                    }
+                }
+                self.video_cache.clear();
+                self.say(format!("audio spectrum dock {}", if self.show_audio_dock { "on" } else { "off" }));
+                return;
+            }
             KeyCode::Char('y') if self.show_command_output => {
                 if let Some(out) = self.command_output.clone() {
                     self.pending_osc52 = Some(out);
@@ -1897,7 +1910,7 @@ impl TuiApp {
             Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  0–9 (jump %)"),
             Line::from("  [/]  J/K/L                Speed / reverse |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG"),
             Line::from("  v                         Cycle 6 video renderers: half-block → quadrant → braille → ascii → sixel → kitty"),
-            Line::from("  u / a / J                 Cycle subtitles / toggle Agent Dock / raw player status JSON"),
+            Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
             Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · Enter seeks player · y copy"),
@@ -2009,6 +2022,12 @@ impl TuiApp {
                 if let Some(fr) = pl.frame() {
                     self.last_frame = Some(fr);
                 }
+                let (video_region, audio_strip) = if self.show_audio_dock && pl.has_audio() && canvas.height >= 12 {
+                    let [vr, ar] = Layout::vertical([Constraint::Min(6), Constraint::Length(6)]).areas(canvas);
+                    (vr, Some(ar))
+                } else {
+                    (canvas, None)
+                };
                 let sub_lines: Vec<String> = self
                     .subtitles
                     .as_ref()
@@ -2017,11 +2036,11 @@ impl TuiApp {
                         cue.lines().map(str::to_string).collect()
                     })
                     .unwrap_or_default();
-                let (hud_strip, rest_canvas) = if self.show_stats && self.renderer.is_pixel_protocol() && canvas.height >= 6 {
-                    let [hc, rc] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(canvas);
+                let (hud_strip, rest_canvas) = if self.show_stats && self.renderer.is_pixel_protocol() && video_region.height >= 6 {
+                    let [hc, rc] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(video_region);
                     (Some(hc), rc)
                 } else {
-                    (None, canvas)
+                    (None, video_region)
                 };
                 let (video_canvas, sub_strip) = if self.renderer.is_pixel_protocol() && !sub_lines.is_empty() && rest_canvas.height >= 4 {
                     let strip_h = sub_lines.len().min(2) as u16;
@@ -2037,12 +2056,12 @@ impl TuiApp {
                 }
                 if let Some(hc) = hud_strip {
                     self.draw_stats_hud(f, st, hc, false);
-                } else if self.show_stats && canvas.width >= 36 && canvas.height >= 6 {
+                } else if self.show_stats && video_region.width >= 36 && video_region.height >= 6 {
                     let hud_rect = Rect {
-                        x: canvas.x + 1,
-                        y: canvas.y + 1,
-                        width: 54.min(canvas.width.saturating_sub(2)),
-                        height: 6.min(canvas.height.saturating_sub(2)),
+                        x: video_region.x + 1,
+                        y: video_region.y + 1,
+                        width: 54.min(video_region.width.saturating_sub(2)),
+                        height: 6.min(video_region.height.saturating_sub(2)),
                     };
                     self.draw_stats_hud(f, st, hud_rect, true);
                 }
@@ -2055,7 +2074,10 @@ impl TuiApp {
                     f.render_widget(Paragraph::new(text).style(Style::new().bg(Color::Black)), sc);
                 } else if !self.renderer.is_pixel_protocol() && !sub_lines.is_empty() {
                     let refs: Vec<&str> = sub_lines.iter().map(String::as_str).collect();
-                    draw_subtitle_overlay(f, &refs, canvas);
+                    draw_subtitle_overlay(f, &refs, video_region);
+                }
+                if let Some(ar) = audio_strip {
+                    draw_audio_visualizer(f, &pl, st, &mut self.spectrum, ar);
                 }
             } else {
                 draw_audio_visualizer(f, &pl, st, &mut self.spectrum, canvas);

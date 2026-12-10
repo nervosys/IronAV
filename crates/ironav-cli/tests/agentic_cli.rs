@@ -17,7 +17,7 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     let (ok, help, _) = ironav(&["help"]);
     assert!(ok);
     assert!(help["result"]["agent_workflow"].is_array());
-    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-] [--progress]").is_some());
+    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-] [--progress] | call --batch").is_some());
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
 
     let (ok, all, _) = ironav(&["tools"]);
@@ -119,6 +119,33 @@ fn generic_call_invokes_any_tool_via_inline_json_stdin_and_compact_mode() {
     assert!(!ok);
     assert_eq!(err["error"]["code"], "not-found");
     assert!(err["error"]["alternatives"].as_array().unwrap().iter().any(|v| v == "capabilities"));
+
+    // Resident NDJSON batch mode (`ironav call --batch`) handles multiple calls + per-line errors in one process
+    let mut batch = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    batch
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"id\":1,\"tool\":\"capabilities\"}\n{\"id\":2,\"tool\":\"bogus_tool\"}\n{\"id\":3,\"tool\":\"ontology_describe\",\"arguments\":{\"id\":\"codec/h264\"}}\n",
+        )
+        .unwrap();
+    let bout = batch.wait_with_output().unwrap();
+    assert!(bout.status.success());
+    let lines: Vec<Value> = String::from_utf8(bout.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!((&lines[0]["id"], &lines[0]["ok"], &lines[0]["result"]["name"]), (&serde_json::json!(1), &serde_json::json!(true), &serde_json::json!("IronAV")));
+    assert_eq!((&lines[1]["id"], &lines[1]["ok"], &lines[1]["error"]["code"]), (&serde_json::json!(2), &serde_json::json!(false), &serde_json::json!("not-found")));
+    assert_eq!((&lines[2]["id"], &lines[2]["ok"], &lines[2]["result"]["entity"]["id"]), (&serde_json::json!(3), &serde_json::json!(true), &serde_json::json!("codec/h264")));
 }
 
 #[test]
