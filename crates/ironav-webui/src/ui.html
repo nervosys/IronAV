@@ -445,6 +445,7 @@ function pAgent(){
       h('h2',{},'Arguments (JSON)'),argsEl,
       h('div',{class:'flex',style:'margin:6px 0'},
         h('button',{class:'primary',disabled:A.toolBusy,onclick:execWorkbenchTool},A.toolBusy?'Running…':'Run Tool'),
+        h('button',{class:'small',onclick:()=>{let c=A.argsText.trim();try{c=JSON.stringify(JSON.parse(c||'{}'))}catch{}copyText(!c||c==='{}'?'ironav call '+cur.name:"ironav call "+cur.name+" '"+c.replaceAll("'","'\\''")+"'")}},'Copy CLI'),
         A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolOut)},'Copy Result'):''),
       A.toolOut?h('pre',{},A.toolOut):''):h('div',{class:'note'},'No matching tools.');
     return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,listEl),right));

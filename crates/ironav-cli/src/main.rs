@@ -76,7 +76,7 @@ fn help() -> Value {
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
             "tools [name]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema)",
-            "mcp [--attach] [--mcp-file PATH]": "serve tools over the Model Context Protocol on stdio, or use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player",
+            "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
             "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all six video renderers, frame stepping, speed control), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
             "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] | gui --web [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
@@ -837,6 +837,23 @@ fn main() {
         Some("mcp") => {
             let mut a = Args { rest: rest.split_off(1) };
             let attach = a.switch(&["--attach"]);
+            let print_cfg = a.switch(&["--print-config", "--config"]);
+            if print_cfg {
+                let res = (|| -> Result<Value> {
+                    let mcp_file = a.flag(&["--mcp-file"])?;
+                    if let Some(extra) = a.rest.first() {
+                        return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                    }
+                    mcp::print_config(attach, mcp_file.as_deref())
+                })();
+                let (envelope, code) = match res {
+                    Ok(v) => (json!({ "ok": true, "result": v }), 0),
+                    Err(e) => (json!({ "ok": false, "error": e }), e.code.exit_code()),
+                };
+                let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
+                println!("{}", text.unwrap_or_default());
+                std::process::exit(code);
+            }
             let result = (|| -> Result<()> {
                 let mcp_file = a.flag(&["--mcp-file"])?;
                 if let Some(extra) = a.rest.first() {

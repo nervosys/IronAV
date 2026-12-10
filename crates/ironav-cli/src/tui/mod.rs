@@ -605,6 +605,53 @@ mod tests {
         drop(dir_app);
         let _ = std::fs::remove_dir_all(&media_dir);
 
+        // Seek-bar analysis markers (`◆`), `{`/`}` marker jumping, mouse drag scrub, `:save-job`/`:load-job`, and `4:Tools` `c` Copy CLI
+        pl_app.analyze_items = vec![
+            app::TimelineItem { time: 0.2, label: "intro".into(), detail: "{}".into() },
+            app::TimelineItem { time: 1.0, label: "scene cut".into(), detail: "{}".into() },
+            app::TimelineItem { time: 1.8, label: "outro".into(), detail: "{}".into() },
+        ];
+        pl_app.tab = Tab::Player;
+        pl_app.player().unwrap().seek(0.0);
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let marker_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(marker_screen.contains('◆'), "analysis markers should render directly on the seek bar");
+        pl_app.handle_key(KeyCode::Char('}'), KeyModifiers::NONE);
+        assert!((pl_app.player().unwrap().position() - 1.0).abs() < 0.15, "}} jumps forward to next marker");
+        pl_app.handle_key(KeyCode::Char('{'), KeyModifiers::NONE);
+        assert!((pl_app.player().unwrap().position() - 0.2).abs() < 0.15, "{{ jumps back to previous marker");
+
+        // Mouse drag scrubbing across seek bar seeks playback cleanly
+        pl_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 40,
+            row: 34,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(pl_app.player().unwrap().position() > 0.3, "mouse drag scrub on seek bar updates position");
+
+        // Interactive `:save-job` and `:load-job` round-trip (and honor read-only policy)
+        let saved_job = std::env::temp_dir().join(format!("ironav-tui-saved-job-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&saved_job);
+        pl_app.execute_command(&format!("save-job {}", saved_job.display()));
+        assert!(saved_job.exists(), ":save-job writes validated Job JSON");
+        let mut ro = ironav_engine::policy::Policy::open();
+        ro.read_only = true;
+        ironav_engine::policy::with_policy(ro, || {
+            assert!(pl_app.save_job_file(&saved_job.display().to_string()).is_err(), "read-only policy blocks save-job");
+        });
+        pl_app.execute_command(&format!("load-job {}", saved_job.display()));
+        assert_eq!(pl_app.tab, Tab::Convert, ":load-job switches to 5:Convert");
+        let _ = std::fs::remove_file(&saved_job);
+
+        // `4:Tools` pressing `c` emits OSC 52 with `ironav call <tool>`
+        pl_app.tab = Tab::Tools;
+        pl_app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        let mut cli_osc = Vec::new();
+        pl_app.flush_post_draw(&mut cli_osc).unwrap();
+        let cli_osc_str = String::from_utf8(cli_osc).unwrap();
+        assert!(cli_osc_str.starts_with("\x1b]52;c;") && cli_osc_str.ends_with('\x07'), "{cli_osc_str}");
+
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);

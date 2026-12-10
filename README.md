@@ -38,7 +38,7 @@ Each release carries a CycloneDX SBOM of the locked dependency graph, made by `t
 | GUI (browser) | `ironav gui --web` | same agentic layout (1-click presets, live form-synced lossless Job JSON with Load/Download, 30-tool workbench, MCP config, encoder & fragmentation controls, cancellable queue, multi-stream codecs) as a loopback-only web app |
 | Analysis | `ironav analyze file [--level digest\|events\|raw] [--inline-thumbnails N] [--jsonl]` | what is in a file, as typed observations (see below) |
 | Chunking | `ironav chunk file [--mode time\|scene] [--seconds N] [--cursor C]`, `ironav chunk-media file --id ID [--frames N]` | a long file as stable, addressable chunks, and the pictures, sound or clip of one (see below) |
-| MCP | `ironav mcp [--attach] [--mcp-file PATH]` | agents; resident process with tools, resources (`ironav://capabilities.json`, ontology, tool schemas, chunks) and workflow prompts (`transcode_safely`, `analyze_media`, `watch_live_stream`, `control_live_player`), or `--attach` (via `IRONAV_GUI_ATTACH` or `--mcp-file PATH`) to a live GUI/TUI player |
+| MCP | `ironav mcp [--attach] [--mcp-file PATH] [--print-config]` | agents; resident process with tools, resources (`ironav://capabilities.json`, ontology, tool schemas, chunks) and workflow prompts (`transcode_safely`, `analyze_media`, `watch_live_stream`, `control_live_player`), `--attach` (via `IRONAV_GUI_ATTACH` or `--mcp-file PATH`) to a live GUI/TUI player, or `--print-config` for ready-to-paste client JSON |
 | Tool schemas | `ironav tools [name]` | JSON Schemas, CLI equivalents and MCP annotations for function-calling APIs (pass a name for a single tool) |
 
 Every CLI command prints one JSON envelope: `{"ok":true,"result":…}` or
@@ -69,18 +69,18 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   2×2 sub-pixel `quadrant` (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█` with optimal per-cell 2-color RGB partitioning), 2×4 `braille`
   (`⠀`–`⣿`), `ascii`, pixel-exact **Sixel** (Windows Terminal, WezTerm, xterm, foot, Konsole), and pixel-exact **Kitty
   Graphics Protocol** (Kitty, Ghostty, WezTerm). Supports live subtitle overlays across all six renderers (reserved
-  bottom strip for Sixel/Kitty, `u` / `:sub <file.srt>`), mouse-clickable seek bar, speed/reverse control (`[`/`]`,
-  `J`/`L`), live audio level meter, HDR badge, live playback Stats HUD (`I`), dockable live 64-band audio spectrum (`w`), PNG snapshots (`s` / `S`), `?` keybindings modal, and a live 64-band spectrum visualizer for audio-only media. Passing a directory (`ironav tui ./clips`) auto-expands its media files into a playlist (`n`/`N`).
+  bottom strip for Sixel/Kitty, `u` / `:sub <file.srt>`), clickable & draggable seek bar with `◆` scene/analysis timeline markers (`{`/`}` jump), speed/reverse shuttle (`[`/`]`,
+  `H`/`L`), live audio level meter, HDR badge, live playback Stats HUD (`I`), high-resolution dockable 64-band audio spectrum (`w`), PNG snapshots (`s` / `S`), `?` keybindings modal, and a live 64-band spectrum visualizer for audio-only media. Passing a directory (`ironav tui ./clips`) auto-expands its media files into a playlist (`n`/`N`).
 - **Live MCP attach & Agent Dock** (`M` / `--mcp` / `--mcp-file PATH`, `a` to toggle dock, `J` for raw status JSON, `y`
   on `7:Agent` to copy config via OSC 52): starts the same authenticated loopback `desktop::Link` as the native
   player so an external agent (`ironav mcp --attach`) can inspect `play_status`, seek, change `rate`, and grab inline
   snapshots while every call appears live in the TUI. `--mcp-file` writes the live attach JSON config with private
   permissions and deletes it cleanly on exit.
-- **Universal command bar** (`:` with `↑`/`↓` history, `Tab` completion for commands, renderers, and all 30 `!` tools, and an auto-opening scrollable Command Output drawer toggled via `O` / dismissed via `Esc`): runs player commands (`seek to=5`, `rate 2`, `next`/`prev`, `{"cmd":"pause"}`), opens media (`open clip.mp4`), loads subtitles (`sub captions.srt`), starts watching a live source (`watch rtsp://…`), switches renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously (`!probe {"path":"clip.mp4"}`, `!capabilities`).
+- **Universal command bar** (`:` with `↑`/`↓` history, `Tab` completion for commands, renderers, and all 30 `!` tools, and an auto-opening scrollable Command Output drawer toggled via `O` / dismissed via `Esc`): runs player commands (`seek to=5`, `rate 2`, `next`/`prev`, `{"cmd":"pause"}`), opens media (`open clip.mp4`), loads subtitles (`sub captions.srt`), loads/saves Job JSON (`load-job`/`save-job`, policy-checked), starts watching a live source (`watch rtsp://…`), switches renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously (`!probe {"path":"clip.mp4"}`, `!capabilities`).
 - **Seven integrated tabs** (`Tab` / `F1`–`F7`): `1:Player` (with `o` policy-aware file browser and `,`/`.` frame
   stepping), `2:Analyze` (run `probe`/`analyze`/`chunk` and press `Enter` on any scene, event or chunk to seek the live
   terminal video directly there), `3:Live` (real-time `stream_open` / `stream_events` / `stream_chunks` / `devices`
-  watcher with live in-terminal video preview across all six renderers via `v`), `4:Tools` (all 30 tools with filtering, annotations, JSON Schema viewer and async cancel),
+  watcher with live in-terminal video preview across all six renderers via `v`), `4:Tools` (all 30 tools with filtering, annotations, JSON Schema viewer, `c` copy `ironav call` CLI, `y` copy JSON, and async cancel),
   `5:Convert` (editable `Job` JSON with `P` codec presets, live equivalent CLI preview + OSC 52 copy `y`, `plan` dry-run and `run`), `6:Ontology`
   (interactive knowledge graph browser), and `7:Agent` (ready-to-paste MCP configs with OSC 52 copy `y`, policy status,
   and unified activity log).

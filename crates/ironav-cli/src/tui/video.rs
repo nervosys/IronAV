@@ -664,16 +664,32 @@ pub fn draw_audio_visualizer(f: &mut Frame, pl: &Player, status: &Value, spectru
     );
 
     if let Some(latest) = spectrum.last() {
-        let bar_h = area.height.saturating_sub(5).clamp(2, 18);
-        let header_y = area.y + area.height.saturating_sub(bar_h + 4) / 2;
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(name, Style::new().fg(Color::White).add_modifier(Modifier::BOLD))).centered(),
-                Line::from(Span::styled(meta, Style::new().fg(Color::DarkGray))).centered(),
-            ]),
-            Rect { x: area.x, y: header_y, width: area.width, height: 2 },
-        );
-        let plot_y = header_y + 2;
+        let compact = area.height <= 8;
+        let (plot_y, bar_h, meter_y) = if compact {
+            let meter_w = area.width.saturating_sub(meta.len() as u16 + 8).min(24) as usize;
+            let n = (level.sqrt() * meter_w as f64).round() as usize;
+            let meter: String = (0..meter_w).map(|i| if i < n { '█' } else { '░' }).collect();
+            let header = Line::from(vec![
+                Span::styled(" ♪ ", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+                Span::styled(meta, Style::new().fg(Color::DarkGray)),
+                Span::raw("  "),
+                Span::styled(meter, Style::new().fg(Color::Green)),
+            ])
+            .centered();
+            f.render_widget(Paragraph::new(header), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+            (area.y + 1, area.height.saturating_sub(1).max(1), area.y + area.height)
+        } else {
+            let bar_h = area.height.saturating_sub(5).clamp(2, 18);
+            let header_y = area.y + area.height.saturating_sub(bar_h + 4) / 2;
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(name, Style::new().fg(Color::White).add_modifier(Modifier::BOLD))).centered(),
+                    Line::from(Span::styled(meta, Style::new().fg(Color::DarkGray))).centered(),
+                ]),
+                Rect { x: area.x, y: header_y, width: area.width, height: 2 },
+            );
+            (header_y + 2, bar_h, header_y + 2 + bar_h + 1)
+        };
         let cols = (area.width.saturating_sub(4) as usize).min(latest.bands.len()).max(1);
         let x0 = area.x + area.width.saturating_sub(cols as u16) / 2;
         let buf = f.buffer_mut();
@@ -694,7 +710,6 @@ pub fn draw_audio_visualizer(f: &mut Frame, pl: &Player, status: &Value, spectru
                 }
             }
         }
-        let meter_y = plot_y + bar_h + 1;
         if meter_y < area.y + area.height {
             let w = area.width.saturating_sub(8) as usize;
             let n = (level.sqrt() * w as f64).round() as usize;

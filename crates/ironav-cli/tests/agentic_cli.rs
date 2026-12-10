@@ -62,6 +62,26 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert_eq!(call_probe_help["result"]["annotations"]["readOnlyHint"], true);
     assert!(call_probe_help["result"]["input_schema"]["properties"]["path"].is_object());
 
+    // `ironav mcp --print-config` outputs ready-to-paste client MCP configuration + policy + resources + prompts
+    let (ok, mcp_cfg, _) = ironav(&["--compact", "mcp", "--print-config"]);
+    assert!(ok, "{mcp_cfg}");
+    assert_eq!(mcp_cfg["result"]["mode"], "server");
+    assert!(mcp_cfg["result"]["tools_count"].as_u64().unwrap() >= 25);
+    assert!(mcp_cfg["result"]["mcp_config"]["mcpServers"]["ironav"].is_object());
+    assert!(mcp_cfg["result"]["prompts"].as_array().unwrap().iter().any(|p| p == "transcode_safely"));
+
+    let mcp_file = std::env::temp_dir().join(format!("ironav-cli-mcp-cfg-{}.json", std::process::id()));
+    let fake_cfg = ironav_engine::desktop::mcp_server_config("ironav-tui", Some("45678:0123456789abcdef0123456789abcdef"));
+    std::fs::write(&mcp_file, serde_json::to_string_pretty(&fake_cfg).unwrap()).unwrap();
+    let (ok, attach_cfg, _) = ironav(&["mcp", "--attach", "--mcp-file", &mcp_file.display().to_string(), "--print-config"]);
+    let _ = std::fs::remove_file(&mcp_file);
+    assert!(ok, "{attach_cfg}");
+    assert_eq!(attach_cfg["result"]["mode"], "attach");
+    assert_eq!(
+        attach_cfg["result"]["mcp_config"]["mcpServers"]["ironav-player"]["env"]["IRONAV_GUI_ATTACH"],
+        "45678:0123456789abcdef0123456789abcdef"
+    );
+
     // Sibling `ironav-gui --help` and `--version` return clean JSON without opening a display window
     #[cfg(feature = "native-gui")]
     {

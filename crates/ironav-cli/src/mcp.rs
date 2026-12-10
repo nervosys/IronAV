@@ -118,6 +118,52 @@ fn attach_from_file(path: &str) -> Result<String> {
         .hint("expected a config file written by `ironav tui --mcp-file` or `ironav gui --play --mcp-file`"))
 }
 
+pub fn print_config(attach: bool, mcp_file: Option<&str>) -> Result<Value> {
+    if attach || mcp_file.is_some() {
+        let value = match mcp_file {
+            Some(path) => attach_from_file(path)?,
+            None => std::env::var(desktop::CONNECTION_ENV).map_err(|_| {
+                Error::invalid_arg(format!("missing {}", desktop::CONNECTION_ENV))
+                    .hint("copy the MCP config from `ironav tui --mcp` / `ironav gui --play --mcp`, or pass `--mcp-file PATH`")
+            })?,
+        };
+        let _ = Client::parse(&value)?;
+        return Ok(json!({
+            "mode": "attach",
+            "protocol_version": PROTOCOL_VERSION,
+            "tools": ["play_control", "play_status"],
+            "env": desktop::CONNECTION_ENV,
+            "mcp_config": desktop::mcp_server_config("ironav-player", Some(&value))
+        }));
+    }
+    let pol = ironav_engine::policy::current();
+    Ok(json!({
+        "mode": "server",
+        "protocol_version": PROTOCOL_VERSION,
+        "tools_count": tools().len(),
+        "resources": [
+            "ironav://capabilities.json",
+            "ironav://ontology.jsonld",
+            "ironav://tools.json"
+        ],
+        "resource_templates": [ironav_engine::chunk::URI_TEMPLATE],
+        "prompts": [
+            "transcode_safely",
+            "analyze_media",
+            "watch_live_stream",
+            "control_live_player"
+        ],
+        "mcp_config": desktop::mcp_server_config("ironav", None),
+        "policy": {
+            "read_only": pol.read_only,
+            "devices": pol.devices,
+            "cookies": pol.cookies,
+            "roots": pol.roots().map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "audit_log": std::env::var(ironav_engine::audit::AUDIT_VAR).ok()
+        }
+    }))
+}
+
 pub fn serve(attach: bool, mcp_file: Option<&str>) -> Result<()> {
     let client = if attach || mcp_file.is_some() {
         let value = match mcp_file {

@@ -1069,9 +1069,12 @@ impl App {
             }
             if ui.small_button("Save Job…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_title("Save Job JSON").set_file_name("job.json").add_filter("JSON", &["json"]).save_file() {
-                    match std::fs::write(&p, &self.agent.job_text) {
-                        Ok(()) => self.agent.job_status = Some((true, format!("Saved Job JSON to {}", p.display()))),
-                        Err(e) => self.agent.job_status = Some((false, format!("Save failed: {e}"))),
+                    let path_str = p.display().to_string();
+                    let res = ironav_engine::policy::check_write(&path_str)
+                        .and_then(|()| std::fs::write(&p, &self.agent.job_text).map_err(Error::from));
+                    match res {
+                        Ok(()) => self.agent.job_status = Some((true, format!("Saved Job JSON to {path_str}"))),
+                        Err(e) => self.agent.job_status = Some((false, format!("Save failed: {}", e.message))),
                     }
                 }
             }
@@ -1151,6 +1154,18 @@ impl App {
                     let running = self.agent.tool_running.is_some();
                     if ui.add_enabled(!running, egui::Button::new(RichText::new("Run Tool").strong())).clicked() {
                         invoke = Some((t.name.to_string(), self.agent.tool_args.clone()));
+                    }
+                    if ui.small_button("Copy CLI").clicked() {
+                        let compact = serde_json::from_str::<Value>(&self.agent.tool_args)
+                            .ok()
+                            .and_then(|v| serde_json::to_string(&v).ok())
+                            .unwrap_or_else(|| self.agent.tool_args.trim().to_string());
+                        let cli = if compact.is_empty() || compact == "{}" {
+                            format!("ironav call {}", t.name)
+                        } else {
+                            format!("ironav call {} '{}'", t.name, compact.replace('\'', "'\\''"))
+                        };
+                        ui.ctx().copy_text(cli);
                     }
                     if let Some((_, ref name, _, ref status)) = self.agent.tool_running {
                         if ui.button("Cancel").clicked() {

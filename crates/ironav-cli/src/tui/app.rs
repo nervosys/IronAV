@@ -412,6 +412,41 @@ impl TuiApp {
         Ok(())
     }
 
+    pub fn save_job_file(&mut self, path: &str) -> Result<()> {
+        ironav_engine::policy::check_write(path)?;
+        let job: Job = serde_json::from_str(&self.convert_job)
+            .map_err(|e| Error::invalid_arg(format!("invalid Job JSON: {e}")))?;
+        let text = serde_json::to_string_pretty(&job)?;
+        std::fs::write(path, text)?;
+        self.say(format!("saved job {path}"));
+        Ok(())
+    }
+
+    pub fn jump_timeline_marker(&mut self, forward: bool) {
+        let Some(pl) = self.player.clone() else { return };
+        if self.analyze_items.is_empty() {
+            self.say("no analysis markers yet (run 2:Analyze -> [d]/[e]/[c])");
+            return;
+        }
+        let pos = pl.position();
+        let mut order: Vec<(usize, f64)> = self.analyze_items.iter().enumerate().map(|(i, it)| (i, it.time)).collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let chosen = if forward {
+            order.iter().position(|(_, t)| *t > pos + 0.25)
+        } else {
+            order.iter().rposition(|(_, t)| *t < pos - 0.25)
+        };
+        let Some(ord_idx) = chosen else {
+            self.say(if forward { "at last analysis marker" } else { "at first analysis marker" });
+            return;
+        };
+        let (orig_idx, time) = order[ord_idx];
+        pl.seek(time);
+        self.analyze_selected = orig_idx;
+        let label = self.analyze_items[orig_idx].label.clone();
+        self.say(format!("{label} @ {} ({}/{})", fmt_time(time), ord_idx + 1, order.len()));
+    }
+
     pub fn open_media(&mut self, path: &str) -> Result<()> {
         let pl = Arc::new(Player::open(path, &self.open_opts)?);
         if (!pl.has_video() || self.show_audio_dock) && pl.has_audio() {
@@ -944,6 +979,10 @@ impl TuiApp {
                     self.picker.selected = self.picker.selected.saturating_sub(1);
                     return;
                 }
+                if self.show_command_output && self.command_output.is_some() {
+                    self.command_output_scroll = self.command_output_scroll.saturating_sub(3);
+                    return;
+                }
                 match self.tab {
                     Tab::Player => {
                         if let Some(pl) = &self.player {
@@ -968,6 +1007,10 @@ impl TuiApp {
                     }
                     return;
                 }
+                if self.show_command_output && self.command_output.is_some() {
+                    self.command_output_scroll = self.command_output_scroll.saturating_add(3);
+                    return;
+                }
                 match self.tab {
                     Tab::Player => {
                         if let Some(pl) = &self.player {
@@ -982,6 +1025,23 @@ impl TuiApp {
                     Tab::Convert => self.convert_scroll = self.convert_scroll.saturating_add(3),
                     Tab::Ontology => self.onto_scroll = self.onto_scroll.saturating_add(3),
                     Tab::Agent => self.agent_scroll = self.agent_scroll.saturating_add(3),
+                }
+                return;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if !self.picker.open
+                    && !self.show_help
+                    && self.tab == Tab::Player
+                    && self.bar_rect.width > 0
+                    && m.row == self.bar_rect.y
+                    && m.column >= self.bar_rect.x
+                    && m.column < self.bar_rect.x + self.bar_rect.width
+                {
+                    if let Some(pl) = &self.player {
+                        if let Some(d) = pl.info().duration {
+                            pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+                        }
+                    }
                 }
                 return;
             }
@@ -1111,6 +1171,27 @@ impl TuiApp {
                 self.say(format!("renderer: {}", rend.name()));
             } else {
                 self.say("unknown renderer (try auto, half, quadrant, braille, ascii, sixel, kitty)");
+            }
+            return;
+        }
+        if let Some(path) = line.strip_prefix("load-job ").map(str::trim).filter(|s| !s.is_empty()) {
+            match self.load_job_file(path) {
+                Ok(()) => self.tab = Tab::Convert,
+                Err(e) => {
+                    self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                    self.show_command_output = true;
+                    self.command_output_scroll = 0;
+                    self.say(e.message);
+                }
+            }
+            return;
+        }
+        if let Some(path) = line.strip_prefix("save-job ").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(e) = self.save_job_file(path) {
+                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.show_command_output = true;
+                self.command_output_scroll = 0;
+                self.say(e.message);
             }
             return;
         }
@@ -1505,6 +1586,14 @@ impl TuiApp {
                 self.prev_playlist_item();
                 return;
             }
+            KeyCode::Char('{') => {
+                self.jump_timeline_marker(false);
+                return;
+            }
+            KeyCode::Char('}') => {
+                self.jump_timeline_marker(true);
+                return;
+            }
             _ => {}
         }
         let Some(pl) = self.player.clone() else { return };
@@ -1537,7 +1626,7 @@ impl TuiApp {
                 let sign = if pl.playback_rate() < 0.0 { -1.0 } else { 1.0 };
                 if let Err(e) = pl.play_at_rate(next * sign) { self.say(e.message); } else { self.say(format!("rate {}×", next * sign)); }
             }
-            KeyCode::Char('J') => {
+            KeyCode::Char('H') => {
                 let r = pl.playback_rate();
                 let next = if r >= 0.0 { -1.0 } else { -SPEEDS.iter().copied().find(|&s| s > r.abs()).unwrap_or(4.0) };
                 if let Err(e) = pl.play_at_rate(next) { self.say(e.message); } else { self.say(format!("rate {next}×")); }
@@ -1739,6 +1828,21 @@ impl TuiApp {
                     self.say("copied tool JSON output via OSC 52");
                 }
             }
+            KeyCode::Char('c') => {
+                if let Some(t) = self.selected_tool() {
+                    let compact = serde_json::from_str::<Value>(&self.tool_args)
+                        .ok()
+                        .and_then(|v| serde_json::to_string(&v).ok())
+                        .unwrap_or_else(|| self.tool_args.trim().to_string());
+                    let cli = if compact.is_empty() || compact == "{}" {
+                        format!("ironav call {}", t.name)
+                    } else {
+                        format!("ironav call {} '{}'", t.name, compact.replace('\'', "'\\''"))
+                    };
+                    self.pending_osc52 = Some(cli);
+                    self.say("copied `ironav call` CLI via OSC 52");
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.tool_selected > 0 {
                     self.tool_selected -= 1;
@@ -1902,19 +2006,19 @@ impl TuiApp {
             Line::from(Span::styled("Global", Style::new().fg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD))),
             Line::from("  Tab / Shift-Tab / F1–F7   Switch tabs (1:Player 2:Analyze 3:Live 4:Tools 5:Convert 6:Ontology 7:Agent)"),
             Line::from("  o                         Policy-aware file browser (respects IRONAV_ROOTS, m toggles media filter)"),
-            Line::from("  :                         Command bar (seek to=5 | rate 2 | open FILE/URL | watch SRC | sub SRT | renderer R | !<tool> {json})"),
+            Line::from("  :                         Command bar (seek to=5 | rate 2 | open FILE/URL | watch SRC | sub SRT | load-job/save-job | !<tool> {json})"),
             Line::from("  M                         Toggle live loopback MCP attach listener (ironav mcp --attach)"),
             Line::from("  ? / Esc / q               Toggle help / close modal / quit"),
             Line::from(""),
             Line::from(Span::styled("1:Player & 3:Live Video", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
-            Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  0–9 (jump %)"),
-            Line::from("  [/]  J/K/L                Speed / reverse |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG"),
+            Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  {/} (scene markers)  0–9 (jump %)"),
+            Line::from("  [/]  H/L                  Speed / shuttle |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG  drag seek bar"),
             Line::from("  v                         Cycle 6 video renderers: half-block → quadrant → braille → ascii → sixel → kitty"),
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
             Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · Enter seeks player · y copy"),
-            Line::from("  4:Tools                   / filter · i edit args · Enter/R run · S JSON Schema · x cancel · y copy output"),
+            Line::from("  4:Tools                   / filter · i edit args · Enter/R run · S JSON Schema · c copy CLI · y copy JSON · x cancel"),
             Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
             Line::from("  7:Agent                   M toggle MCP attach · y copy MCP config via OSC 52"),
         ];
@@ -2126,9 +2230,33 @@ impl TuiApp {
             f.render_widget(Paragraph::new(Line::from(spans)), info_area);
 
             let frac = dur.filter(|d| *d > 0.0).map_or(0.0, |d| (pos / d).clamp(0.0, 1.0));
-            let filled = (frac * bar_area.width as f64).round() as usize;
-            let track: String = (0..bar_area.width as usize).map(|i| if i < filled { '━' } else { '─' }).collect();
-            f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar_area);
+            let w = bar_area.width as usize;
+            let filled = (frac * w as f64).round() as usize;
+            if self.analyze_items.is_empty() || dur.is_none_or(|d| d <= 0.0) || w == 0 {
+                let track: String = (0..w).map(|i| if i < filled { '━' } else { '─' }).collect();
+                f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar_area);
+            } else {
+                let d = dur.unwrap();
+                let mut markers = vec![false; w];
+                for it in &self.analyze_items {
+                    let col = ((it.time / d).clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64).round() as usize;
+                    if col < w {
+                        markers[col] = true;
+                    }
+                }
+                let spans: Vec<Span> = (0..w)
+                    .map(|i| {
+                        if markers[i] {
+                            Span::styled("◆", Style::new().fg(if i < filled { Color::Rgb(249, 115, 22) } else { Color::Yellow }))
+                        } else if i < filled {
+                            Span::styled("━", Style::new().fg(Color::Cyan))
+                        } else {
+                            Span::styled("─", Style::new().fg(Color::DarkGray))
+                        }
+                    })
+                    .collect();
+                f.render_widget(Paragraph::new(Line::from(spans)), bar_area);
+            }
         } else {
             let welcome = vec![
                 Line::from(""),
@@ -2398,7 +2526,7 @@ impl TuiApp {
         .areas(right);
 
         if let Some(t) = self.selected_tool() {
-            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [Enter/R] run  [S] toggle schema  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
+            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [Enter/R] run  [S] toggle schema  [c] copy CLI  [y] copy JSON  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
             f.render_widget(Paragraph::new(desc).block(Block::default().title(format!(" {} ", t.name)).borders(Borders::ALL)).wrap(Wrap { trim: true }), desc_area);
         }
 
@@ -2591,7 +2719,7 @@ impl TuiApp {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  y copy  : cmd  Tab tabs  q quit",
             Tab::Live => " i edit source  s/Enter watch  v render  R rec  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
-            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  y copy  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  c copy CLI  y copy JSON  x cancel  : cmd  Tab tabs  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
@@ -2627,7 +2755,7 @@ impl TuiApp {
             return;
         }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "sub ", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();
