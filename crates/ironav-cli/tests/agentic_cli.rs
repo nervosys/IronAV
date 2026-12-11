@@ -17,7 +17,7 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     let (ok, help, _) = ironav(&["help"]);
     assert!(ok);
     assert!(help["result"]["agent_workflow"].is_array());
-    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-] [--progress] | call --batch").is_some());
+    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch").is_some());
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
 
     let (ok, all, _) = ironav(&["tools"]);
@@ -38,6 +38,17 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert_eq!(single["result"]["name"], "probe");
     assert_eq!(single["result"]["read_only"], true);
     assert_eq!(single["result"]["annotations"]["readOnlyHint"], true);
+
+    // Filtered / low-token tool discovery: --summary, --read-only, --search
+    let (ok, summary, _) = ironav(&["--compact", "tools", "--summary", "--read-only", "--search", "ontology"]);
+    assert!(ok, "{summary}");
+    let slist = summary["result"].as_array().unwrap();
+    assert!(!slist.is_empty());
+    for t in slist {
+        assert_eq!(t["read_only"], true);
+        assert!(t.get("input_schema").is_none(), "--summary omits full JSON schema");
+        assert!(t["name"].as_str().unwrap().contains("ontology") || t["description"].as_str().unwrap().to_ascii_lowercase().contains("ontology"));
+    }
 
     let (ok, missing, _) = ironav(&["tools", "does_not_exist"]);
     assert!(!ok);
@@ -108,10 +119,18 @@ fn generic_call_invokes_any_tool_via_inline_json_stdin_and_compact_mode() {
     assert_eq!(caps["result"]["name"], "IronAV");
     assert_eq!(raw.trim().lines().count(), 1, "--compact must emit single-line JSON");
 
-    // Inline JSON argument and @file.json argument
+    // Inline JSON argument, key=value shorthand, and @file.json argument
     let (ok, desc, _) = ironav(&["call", "ontology_describe", r#"{"id":"codec/h264"}"#]);
     assert!(ok, "{desc}");
     assert_eq!(desc["result"]["entity"]["id"], "codec/h264");
+
+    let (ok, kv_desc, _) = ironav(&["call", "ontology_describe", "id=codec/h264"]);
+    assert!(ok, "{kv_desc}");
+    assert_eq!(kv_desc["result"]["entity"]["id"], "codec/h264");
+
+    let (ok, kv_search, _) = ironav(&["call", "ontology_search", "query=hevc", "limit=3"]);
+    assert!(ok, "{kv_search}");
+    assert!(kv_search["result"]["results"].as_array().unwrap().len() <= 3);
 
     let args_file = std::env::temp_dir().join(format!("ironav-call-args-{}.json", std::process::id()));
     std::fs::write(&args_file, r#"{"id":"codec/hevc"}"#).unwrap();

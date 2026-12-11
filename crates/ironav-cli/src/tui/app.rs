@@ -195,6 +195,10 @@ pub struct TuiApp {
     header_badge_rect: Rect,
     video_rect: Rect,
     bar_rect: Rect,
+    analyze_list_rect: Rect,
+    tools_list_rect: Rect,
+    onto_list_rect: Rect,
+    picker_list_rect: Rect,
     toast: Option<(String, Instant)>,
 
     // Command bar
@@ -291,6 +295,10 @@ impl TuiApp {
             header_badge_rect: Rect::default(),
             video_rect: Rect::default(),
             bar_rect: Rect::default(),
+            analyze_list_rect: Rect::default(),
+            tools_list_rect: Rect::default(),
+            onto_list_rect: Rect::default(),
+            picker_list_rect: Rect::default(),
             toast: None,
             command_input: String::new(),
             command_output: None,
@@ -1077,7 +1085,23 @@ impl TuiApp {
             _ => return,
         }
 
-        if self.picker.open || self.show_help {
+        if self.show_help {
+            self.show_help = false;
+            self.video_cache.clear();
+            return;
+        }
+        if self.picker.open {
+            let r = self.picker_list_rect;
+            if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
+                let idx = (m.row - r.y) as usize;
+                if idx < self.picker.entries.len() {
+                    if self.picker.selected == idx {
+                        self.handle_picker_key(KeyCode::Enter);
+                    } else {
+                        self.picker.selected = idx;
+                    }
+                }
+            }
             return;
         }
         // Top header bar: click any tab to switch, or click the right MCP badge to toggle MCP attach.
@@ -1100,30 +1124,66 @@ impl TuiApp {
             }
             return;
         }
-        if self.tab == Tab::Player {
-            if self.bar_rect.width > 0
-                && m.row == self.bar_rect.y
-                && m.column >= self.bar_rect.x
-                && m.column < self.bar_rect.x + self.bar_rect.width
-            {
-                if let Some(pl) = &self.player {
-                    if let Some(d) = pl.info().duration {
-                        pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+        match self.tab {
+            Tab::Player => {
+                if self.bar_rect.width > 0
+                    && m.row == self.bar_rect.y
+                    && m.column >= self.bar_rect.x
+                    && m.column < self.bar_rect.x + self.bar_rect.width
+                {
+                    if let Some(pl) = &self.player {
+                        if let Some(d) = pl.info().duration {
+                            pl.seek((m.column - self.bar_rect.x) as f64 / self.bar_rect.width as f64 * d);
+                        }
+                    }
+                    return;
+                }
+                if self.video_rect.width > 0
+                    && self.video_rect.height > 0
+                    && m.column >= self.video_rect.x
+                    && m.column < self.video_rect.x + self.video_rect.width
+                    && m.row >= self.video_rect.y
+                    && m.row < self.video_rect.y + self.video_rect.height
+                {
+                    if let Some(pl) = &self.player {
+                        pl.toggle();
                     }
                 }
-                return;
             }
-            if self.video_rect.width > 0
-                && self.video_rect.height > 0
-                && m.column >= self.video_rect.x
-                && m.column < self.video_rect.x + self.video_rect.width
-                && m.row >= self.video_rect.y
-                && m.row < self.video_rect.y + self.video_rect.height
-            {
-                if let Some(pl) = &self.player {
-                    pl.toggle();
+            Tab::Analyze => {
+                let r = self.analyze_list_rect;
+                if !self.analyze_show_json && r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
+                    let idx = (m.row - r.y) as usize;
+                    if idx < self.analyze_items.len() {
+                        if self.analyze_selected == idx {
+                            self.handle_analyze_key(KeyCode::Enter);
+                        } else {
+                            self.analyze_selected = idx;
+                        }
+                    }
                 }
             }
+            Tab::Tools => {
+                let r = self.tools_list_rect;
+                if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
+                    let idx = (m.row - r.y) as usize;
+                    if idx < self.filtered_tools().len() {
+                        self.tool_selected = idx;
+                        self.reseed_tool_args();
+                    }
+                }
+            }
+            Tab::Ontology => {
+                let r = self.onto_list_rect;
+                if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
+                    let idx = (m.row - r.y) as usize;
+                    if idx < self.onto_results.len() {
+                        self.onto_selected = idx;
+                        self.refresh_ontology_detail();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2058,7 +2118,7 @@ impl TuiApp {
         );
     }
 
-    fn draw_file_picker(&self, f: &mut Frame, area: Rect) {
+    fn draw_file_picker(&mut self, f: &mut Frame, area: Rect) {
         let w = (area.width * 3 / 4).clamp(40.min(area.width), area.width);
         let h = (area.height * 3 / 4).clamp(8.min(area.height), area.height);
         let modal = Rect {
@@ -2070,6 +2130,8 @@ impl TuiApp {
         f.render_widget(Clear, modal);
         let filter_tag = if self.picker.media_only { "media only" } else { "all files" };
         let title = format!(" Open Media — {}  ([m] {filter_tag}  [Enter] open  [Esc] close) ", self.picker.dir.display());
+        let block = Block::default().title(title).borders(Borders::ALL).border_style(Style::new().fg(Color::Rgb(249, 115, 22)));
+        self.picker_list_rect = block.inner(modal);
         let items: Vec<ListItem> = self
             .picker
             .entries
@@ -2088,7 +2150,7 @@ impl TuiApp {
         let mut state = ListState::default().with_selected((count > 0).then(|| self.picker.selected.min(count - 1)));
         f.render_stateful_widget(
             List::new(items)
-                .block(Block::default().title(title).borders(Borders::ALL).border_style(Style::new().fg(Color::Rgb(249, 115, 22))))
+                .block(block)
                 .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
             modal,
             &mut state,
@@ -2405,7 +2467,7 @@ impl TuiApp {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
-    fn draw_analyze_tab(&self, f: &mut Frame, area: Rect) {
+    fn draw_analyze_tab(&mut self, f: &mut Frame, area: Rect) {
         let [top, main] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
         let status = match &self.bg_running {
             Some((_, name, _, msg)) => format!("Running {name}: {msg} (x to cancel)"),
@@ -2417,6 +2479,7 @@ impl TuiApp {
         );
 
         if self.analyze_show_json || self.analyze_items.is_empty() {
+            self.analyze_list_rect = Rect::default();
             let text = if self.analyze_json.is_empty() {
                 "Press [p] Probe, [d] Analyze Digest, [e] Analyze Events, or [c] Scene Chunks to inspect media.\nDiscovered scenes/events become clickable timestamps that seek the live terminal video player."
             } else {
@@ -2433,6 +2496,8 @@ impl TuiApp {
         }
 
         let [left, right] = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(main);
+        let list_block = Block::default().title(" Timeline (Enter/click → seek) ").borders(Borders::ALL);
+        self.analyze_list_rect = list_block.inner(left);
         let items: Vec<ListItem> = self
             .analyze_items
             .iter()
@@ -2441,7 +2506,7 @@ impl TuiApp {
         let mut state = ListState::default().with_selected(Some(self.analyze_selected.min(self.analyze_items.len().saturating_sub(1))));
         f.render_stateful_widget(
             List::new(items)
-                .block(Block::default().title(" Timeline (Enter → seek) ").borders(Borders::ALL))
+                .block(list_block)
                 .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
             left,
             &mut state,
@@ -2509,7 +2574,7 @@ impl TuiApp {
         );
     }
 
-    fn draw_tools_tab(&self, f: &mut Frame, area: Rect) {
+    fn draw_tools_tab(&mut self, f: &mut Frame, area: Rect) {
         let [left, right] = Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(66)]).areas(area);
         let [search_area, list_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(left);
 
@@ -2521,6 +2586,8 @@ impl TuiApp {
         );
 
         let filtered = self.filtered_tools();
+        let list_block = Block::default().title(format!(" Tools ({}/{}) ", filtered.len(), tools().len())).borders(Borders::ALL);
+        self.tools_list_rect = list_block.inner(list_area);
         let items: Vec<ListItem> = filtered
             .iter()
             .map(|t| {
@@ -2535,7 +2602,7 @@ impl TuiApp {
         let mut state = ListState::default().with_selected((!filtered.is_empty()).then(|| self.tool_selected.min(filtered.len() - 1)));
         f.render_stateful_widget(
             List::new(items)
-                .block(Block::default().title(format!(" Tools ({}/{}) ", filtered.len(), tools().len())).borders(Borders::ALL))
+                .block(list_block)
                 .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
             list_area,
             &mut state,
@@ -2624,7 +2691,7 @@ impl TuiApp {
         );
     }
 
-    fn draw_ontology_tab(&self, f: &mut Frame, area: Rect) {
+    fn draw_ontology_tab(&mut self, f: &mut Frame, area: Rect) {
         let [left, right] = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area);
         let [search_area, list_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(left);
         let kind_name = if self.onto_kind_idx == 0 { "all" } else { Kind::ALL[self.onto_kind_idx - 1].prefix() };
@@ -2645,10 +2712,12 @@ impl TuiApp {
             })
             .collect();
         let count = items.len();
+        let list_block = Block::default().title(format!(" Entities ({count}) ")).borders(Borders::ALL);
+        self.onto_list_rect = list_block.inner(list_area);
         let mut state = ListState::default().with_selected((count > 0).then(|| self.onto_selected.min(count - 1)));
         f.render_stateful_widget(
             List::new(items)
-                .block(Block::default().title(format!(" Entities ({count}) ")).borders(Borders::ALL))
+                .block(list_block)
                 .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
             list_area,
             &mut state,

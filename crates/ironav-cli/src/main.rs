@@ -62,7 +62,7 @@ fn help() -> Value {
         ],
         "commands": {
             "capabilities": "what this build can do (start here)",
-            "call <tool> [JSON|@file.json|-] [--progress] | call --batch": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, or omitted for {}), or stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line)",
+            "call <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, 'key=value' pairs, or omitted for {}), or stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line)",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
@@ -75,10 +75,10 @@ fn help() -> Value {
             "run <job.json|->": "execute a JSON job",
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
-            "tools [name]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema)",
+            "tools [name] [--summary] [--read-only] [--search TEXT]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, or --search TEXT)",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
-            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, frame stepping, speed control), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
+            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, frame stepping, speed control, optional live --mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
             "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] | gui --web [FILE] [--agent] [--job JOB.json] [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
@@ -284,6 +284,9 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 .alternatives(["summary", "search", "describe", "convert", "jsonld"])),
         },
         "tools" => {
+            let summary = a.switch(&["--summary", "--compact-schema"]);
+            let read_only = a.switch(&["--read-only"]);
+            let search = a.flag(&["--search", "-q"])?.map(|s| s.to_ascii_lowercase());
             if let Some(name) = a.rest.first().cloned() {
                 a.rest.remove(0);
                 if let Some(extra) = a.rest.first() {
@@ -292,9 +295,19 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 let t = tools().iter().find(|t| t.name == name).ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, format!("unknown tool '{name}'")).alternatives(tools().iter().map(|t| t.name))
                 })?;
-                Ok(tool_json(t))
+                Ok(tool_json(t, !summary))
             } else {
-                Ok(json!(tools().iter().map(tool_json).collect::<Vec<_>>()))
+                let list: Vec<Value> = tools()
+                    .iter()
+                    .filter(|t| !read_only || t.read_only)
+                    .filter(|t| {
+                        search.as_deref().is_none_or(|q| {
+                            t.name.to_ascii_lowercase().contains(q) || t.description.to_ascii_lowercase().contains(q)
+                        })
+                    })
+                    .map(|t| tool_json(t, !summary))
+                    .collect();
+                Ok(json!(list))
             }
         }
         other => Err(Error::invalid_arg(format!("unknown command '{other}'"))
@@ -303,10 +316,10 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
     }
 }
 
-fn tool_json(t: &ironav_engine::Tool) -> Value {
+fn tool_json(t: &ironav_engine::Tool, include_schema: bool) -> Value {
     let destructive = !t.read_only && t.destructive();
     let open_world = t.open_world();
-    json!({
+    let mut obj = json!({
         "name": t.name,
         "description": t.description,
         "cli": t.cli,
@@ -319,14 +332,28 @@ fn tool_json(t: &ironav_engine::Tool) -> Value {
             "idempotentHint": t.read_only,
             "openWorldHint": open_world,
         },
-        "input_schema": t.input_schema,
-    })
+    });
+    if include_schema {
+        obj["input_schema"] = t.input_schema.clone();
+    }
+    obj
 }
 
 fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
     let tool = a.positional("tool name (see `ironav tools`)")?;
     let args = if a.rest.is_empty() {
         json!({})
+    } else if a.rest[0] != "-" && !a.rest[0].starts_with('@') && !a.rest[0].trim_start().starts_with('{') && a.rest[0].contains('=') {
+        let mut map = serde_json::Map::new();
+        for tok in std::mem::take(&mut a.rest) {
+            let Some((k, raw)) = tok.split_once('=') else {
+                return Err(Error::invalid_arg(format!("'{tok}' is not key=value"))
+                    .hint(format!("pass JSON or key=value pairs; run `ironav call {tool} --help` for its schema")));
+            };
+            let val = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
+            map.insert(k.to_string(), val);
+        }
+        Value::Object(map)
     } else {
         let raw = a.rest.remove(0);
         if let Some(extra) = a.rest.first() {

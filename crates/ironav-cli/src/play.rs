@@ -5,9 +5,12 @@
 
 use crate::tui::video::{draw_audio_visualizer, draw_video, PendingGraphic, VideoCache, VideoRenderer};
 use ironav_core::{Error, ErrorCode, Result};
+use ironav_engine::desktop::Link;
 use ironav_player::{to_png, OpenOptions, Player, SpectrumFrame, State};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -19,6 +22,9 @@ pub struct PlayArgs {
     pub tui: Option<bool>,
     /// JSON mode: keep playing to the end after stdin closes instead of exiting.
     pub until_end: bool,
+    /// Optional loopback MCP attach listener in TUI mode (`--mcp` / `--mcp-file`).
+    pub enable_mcp: bool,
+    pub mcp_file: Option<PathBuf>,
 }
 
 pub fn run(a: PlayArgs) -> Result<()> {
@@ -89,6 +95,7 @@ struct Ui {
     pending_graphic: Option<PendingGraphic>,
     spectrum: Vec<SpectrumFrame>,
     bar: Rect,
+    mcp_port: Option<u16>,
 }
 
 impl Default for Ui {
@@ -100,8 +107,22 @@ impl Default for Ui {
             pending_graphic: None,
             spectrum: Vec::new(),
             bar: Rect::default(),
+            mcp_port: None,
         }
     }
+}
+
+fn write_private_mcp(path: &std::path::Path, cfg: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(cfg)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(text.as_bytes())?;
+    Ok(())
 }
 
 fn fmt_time(s: f64) -> String {
@@ -110,13 +131,25 @@ fn fmt_time(s: f64) -> String {
 }
 
 fn tui(a: PlayArgs) -> Result<()> {
-    let pl = Player::open(&a.path, &a.opts)?;
+    let pl = Arc::new(Player::open(&a.path, &a.opts)?);
     if !pl.has_video() && pl.has_audio() {
         pl.set_audio_visualization(true);
     }
+    let mut mcp_file_written = false;
+    let link = if a.enable_mcp || a.mcp_file.is_some() {
+        let l = Link::start(Arc::new(|| {}))?;
+        l.set_player(Some(&pl));
+        if let Some(p) = &a.mcp_file {
+            write_private_mcp(p, &l.mcp_config("ironav-play"))?;
+            mcp_file_written = true;
+        }
+        Some(l)
+    } else {
+        None
+    };
     let mut term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    let mut ui = Ui { renderer: a.renderer, ..Default::default() };
+    let mut ui = Ui { renderer: a.renderer, mcp_port: link.as_ref().map(Link::port), ..Default::default() };
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
@@ -128,7 +161,13 @@ fn tui(a: PlayArgs) -> Result<()> {
                             return Ok(());
                         }
                     }
-                    Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) && ui.bar.width > 0 && m.row == ui.bar.y && m.column >= ui.bar.x && m.column < ui.bar.x + ui.bar.width => {
+                    Event::Mouse(m)
+                        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left))
+                            && ui.bar.width > 0
+                            && m.row == ui.bar.y
+                            && m.column >= ui.bar.x
+                            && m.column < ui.bar.x + ui.bar.width =>
+                    {
                         if let Some(d) = pl.info().duration {
                             pl.seek((m.column - ui.bar.x) as f64 / ui.bar.width as f64 * d);
                         }
@@ -139,6 +178,12 @@ fn tui(a: PlayArgs) -> Result<()> {
             }
         }
     })();
+    drop(link);
+    if mcp_file_written {
+        if let Some(p) = &a.mcp_file {
+            let _ = std::fs::remove_file(p);
+        }
+    }
     let _ = ui.cache.clear_terminal_graphics(&mut std::io::stdout());
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
     ratatui::restore();
@@ -205,11 +250,11 @@ fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
         }
         KeyCode::Char('s') => {
             let name = format!("ironav-{}.png", pl.position() as u64);
-            let m = match pl.snapshot_png(None, None) {
-                Ok((_, _, png)) => match std::fs::write(&name, png) {
-                    Ok(()) => format!("saved {name}"),
-                    Err(e) => format!("cannot write {name}: {e}"),
-                },
+            let m = match ironav_engine::policy::check_write(&name)
+                .and_then(|()| pl.snapshot_png(None, None))
+                .and_then(|(_, _, png)| std::fs::write(&name, png).map_err(Error::from))
+            {
+                Ok(()) => format!("saved {name}"),
                 Err(e) => e.message,
             };
             say(ui, m);
@@ -253,6 +298,9 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
         Span::raw(format!("  vol {}%{}", (st["volume"].as_f64().unwrap_or(1.0) * 100.0).round(), if st["muted"] == true { " (muted)" } else { "" })),
         Span::styled(format!("  [{}]", ui.renderer.name()), Style::new().fg(Color::Cyan)),
     ];
+    if let Some(port) = ui.mcp_port {
+        line.push(Span::styled(format!("  MCP :{port}"), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)));
+    }
     let rate = pl.playback_rate();
     if (rate - 1.0).abs() > 1e-3 {
         line.push(Span::styled(format!("  {rate:.1}×"), Style::new().fg(Color::Cyan)));
@@ -318,11 +366,13 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     };
     let tui = if a.switch(&["--tui"]) { Some(true) } else if a.switch(&["--json"]) { Some(false) } else { None };
     let until_end = a.switch(&["--until-end"]);
+    let mcp_file = a.flag(&["--mcp-file"])?.map(PathBuf::from);
+    let enable_mcp = a.switch(&["--mcp"]) || mcp_file.is_some();
     let path = a.positional("file to play")?;
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
     }
-    Ok(PlayArgs { path, opts, renderer, tui, until_end })
+    Ok(PlayArgs { path, opts, renderer, tui, until_end, enable_mcp, mcp_file })
 }
 
 #[allow(dead_code)]
@@ -377,10 +427,15 @@ mod tests {
         assert_eq!(ui.renderer, VideoRenderer::Quadrant);
         assert!(key(&pl, &mut ui, KeyCode::Char('q'), KeyModifiers::NONE), "q quits");
 
-        // Verify `--renderer` CLI parsing and alternatives
-        let mut ok_args = crate::Args { rest: vec!["--renderer".into(), "kitty".into(), "clip.mp4".into()] };
-        assert_eq!(parse(&mut ok_args).unwrap().renderer, VideoRenderer::Kitty);
+        // Verify `--renderer` and `--mcp` / `--mcp-file` CLI parsing and alternatives
+        let mut ok_args = crate::Args {
+            rest: vec!["--renderer".into(), "kitty".into(), "--mcp".into(), "--mcp-file".into(), "play.json".into(), "clip.mp4".into()],
+        };
+        let parsed = parse(&mut ok_args).unwrap();
+        assert_eq!(parsed.renderer, VideoRenderer::Kitty);
+        assert!(parsed.enable_mcp);
+        assert_eq!(parsed.mcp_file.as_deref(), Some(std::path::Path::new("play.json")));
         let mut bad_args = crate::Args { rest: vec!["--renderer".into(), "bogus".into(), "clip.mp4".into()] };
-        assert!(parse(&mut bad_args).unwrap_err().alternatives.iter().any(|s| s == "sixel"));
+        assert!(parse(&mut bad_args).unwrap_err().alternatives.iter().any(|s| s == "iterm2"));
     }
 }

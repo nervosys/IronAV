@@ -668,13 +668,32 @@ mod tests {
         assert_eq!(pl_app.tab, Tab::Convert, ":load-job switches to 5:Convert");
         let _ = std::fs::remove_file(&saved_job);
 
-        // `4:Tools` pressing `c` emits OSC 52 with `ironav call <tool>`
+        // `4:Tools` mouse click selects tool row and `c` emits OSC 52 with `ironav call <tool>`
         pl_app.tab = Tab::Tools;
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        pl_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(pl_app.tool_selected, 2, "clicking row in 4:Tools list selects that tool");
         pl_app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
         let mut cli_osc = Vec::new();
         pl_app.flush_post_draw(&mut cli_osc).unwrap();
         let cli_osc_str = String::from_utf8(cli_osc).unwrap();
         assert!(cli_osc_str.starts_with("\x1b]52;c;") && cli_osc_str.ends_with('\x07'), "{cli_osc_str}");
+
+        // Clicking while `?` help overlay is open dismisses it cleanly
+        pl_app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(pl_app.show_help);
+        pl_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!pl_app.show_help, "clicking dismisses help overlay");
 
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
