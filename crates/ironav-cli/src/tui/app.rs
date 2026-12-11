@@ -234,6 +234,8 @@ pub struct TuiApp {
     pub analyze_items: Vec<TimelineItem>,
     pub analyze_selected: usize,
     pub analyze_json: String,
+    /// The file the running Analyze tool was started on: a result for another file is not shown.
+    analyze_for: Option<String>,
     pub analyze_show_json: bool,
     pub analyze_scroll: u16,
 
@@ -341,6 +343,7 @@ impl TuiApp {
             analyze_items: Vec::new(),
             analyze_selected: 0,
             analyze_json: String::new(),
+            analyze_for: None,
             analyze_show_json: false,
             analyze_scroll: 0,
             live_source: String::new(),
@@ -1014,6 +1017,9 @@ impl TuiApp {
         self.next_bg_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.bg_running = Some((id, tool.clone(), cancel.clone(), "running…".into()));
+        if matches!(kind, BgKind::Analyze) {
+            self.analyze_for = self.active_path.clone();
+        }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
@@ -1261,6 +1267,10 @@ impl TuiApp {
                         }
                     };
                     match kind {
+                        BgKind::Analyze if self.analyze_for != self.active_path => {
+                            // Started on a file since replaced: its scenes and times would mark and seek this one.
+                            self.say(format!("{tool} finished for a file no longer open; result discarded"));
+                        }
                         BgKind::Analyze => {
                             self.analyze_json = display_pretty;
                             self.analyze_scroll = 0;
