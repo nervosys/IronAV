@@ -1276,11 +1276,17 @@ impl TuiApp {
         }
         if let Some(rest) = line.strip_prefix('!') {
             let rest = rest.trim();
-            let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, "{}"), |(n, a)| (n, a.trim()));
+            let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
             let args = if args_str.is_empty() {
-                Ok(json!({}))
+                let p = self.active_path.as_deref().unwrap_or("");
+                Ok(match name {
+                    "probe" if !p.is_empty() => json!({ "path": p }),
+                    "analyze" if !p.is_empty() => json!({ "input": p, "level": "digest" }),
+                    "chunk" if !p.is_empty() => json!({ "input": p, "mode": "scene" }),
+                    _ => json!({}),
+                })
             } else {
-                serde_json::from_str::<Value>(args_str).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))
+                parse_tool_args_str(args_str)
             };
             match args {
                 Ok(v) => self.spawn_tool(BgKind::CommandTool, name.to_string(), v),
@@ -3063,6 +3069,29 @@ fn default_out(input: &str) -> String {
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn parse_tool_args_str(args_str: &str) -> Result<Value> {
+    let trimmed = args_str.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("tool arguments must be a JSON object"));
+        }
+        return Ok(v);
+    }
+    let mut map = serde_json::Map::new();
+    for tok in trimmed.split_whitespace() {
+        let Some((k, raw)) = tok.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{tok}' is not JSON or key=value")));
+        };
+        let val = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
+        map.insert(k.to_string(), val);
+    }
+    Ok(Value::Object(map))
 }
 
 fn parse_player_cmd(line: &str) -> Result<Value> {

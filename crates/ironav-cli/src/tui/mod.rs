@@ -725,6 +725,24 @@ mod tests {
         });
         assert!(!pl_app.show_help, "clicking dismisses help overlay");
 
+        // Command bar `!<tool> key=value` shorthand and bare `!probe` active-media auto-seeding
+        pl_app.execute_command("!ontology_describe id=codec/h264");
+        let t0 = Instant::now();
+        while pl_app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
+            pl_app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pl_app.poll_bg();
+        assert!(pl_app.command_output.as_deref().unwrap_or("").contains("codec/h264"), "{:?}", pl_app.command_output);
+        pl_app.execute_command("!probe");
+        let t0 = Instant::now();
+        while pl_app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
+            pl_app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pl_app.poll_bg();
+        assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"y4m\""), "{:?}", pl_app.command_output);
+
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);

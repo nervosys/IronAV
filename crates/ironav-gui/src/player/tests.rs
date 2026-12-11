@@ -464,14 +464,52 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     assert_eq!(player.playback_rate(), 1.5);
     assert_eq!(app.local_events.len(), 2);
 
-    // Direct engine tool invocation (`!probe`) from the player Agent console
+    // Direct engine tool invocation (`!probe` and `!<tool> key=value`) from the player Agent console
     app.path = path.clone();
     app.console_input = "!probe".into();
     app.run_console_command();
     assert!(app.console_output.contains("\"y4m\""), "{}", app.console_output);
     assert_eq!(app.local_events.len(), 3);
     assert!(app.local_events[2].ok);
-    assert_eq!(app.console_history, vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe"]);
+
+    app.console_input = "!ontology_describe id=codec/h264".into();
+    app.run_console_command();
+    assert!(app.console_output.contains("codec/h264"), "{}", app.console_output);
+    assert_eq!(app.local_events.len(), 4);
+    assert!(app.local_events[3].ok);
+    assert_eq!(
+        app.console_history,
+        vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe", "!ontology_describe id=codec/h264"]
+    );
+
+    // Desktop player `,`/`.` ±1 frame stepping and `R` repeat toggle shortcuts
+    player.pause();
+    let pos0 = player.position();
+    let step_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Period,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: step_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert!(player.position() > pos0, "`.` steps forward by one frame");
+    let rep0 = player.looping();
+    let rep_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::R,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: rep_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert_ne!(player.looping(), rep0, "`R` toggles repeat");
 
     // `--mcp-file` writes a live discovery file and cleans it up on Drop
     let mcp_file = dir.join("player-mcp.json");

@@ -305,9 +305,26 @@ impl PlayerApp {
                     "chunk" => serde_json::json!({ "input": self.path, "mode": "scene" }),
                     _ => serde_json::json!({}),
                 })
-            } else {
+            } else if args_str.starts_with('{') {
                 serde_json::from_str::<serde_json::Value>(args_str)
                     .map_err(|e| Error::invalid_arg(format!("invalid JSON arguments: {e}")))
+            } else {
+                let mut map = serde_json::Map::new();
+                let mut err = None;
+                for tok in args_str.split_whitespace() {
+                    if let Some((k, raw)) = tok.split_once('=') {
+                        let val = serde_json::from_str::<serde_json::Value>(raw)
+                            .unwrap_or_else(|_| serde_json::json!(raw));
+                        map.insert(k.to_string(), val);
+                    } else {
+                        err = Some(Error::invalid_arg(format!("'{tok}' is not JSON or key=value")));
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(serde_json::Value::Object(map)),
+                }
             };
             let res = args.and_then(|v| ironav_engine::call_tool(name, &v));
             let ms = t0.elapsed().as_millis() as u64;
@@ -511,7 +528,7 @@ impl PlayerApp {
             }
         }
         let Some(p) = &self.player else { return };
-        let (toggle, left, right, up, down, mute, snap, home) = ctx.input(|i| {
+        let (toggle, left, right, up, down, mute, snap, home, repeat, step_back, step_fwd) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -521,6 +538,9 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::M),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::Comma),
+                i.key_pressed(egui::Key::Period),
             )
         });
         let vol = p.volume();
@@ -533,6 +553,11 @@ impl PlayerApp {
         if right {
             p.seek_by(5.0);
         }
+        if step_back || step_fwd {
+            let step = p.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).map_or(1.0 / 30.0, |f| 1.0 / f);
+            p.pause();
+            p.seek_by(if step_fwd { step } else { -step });
+        }
         if home {
             p.seek(0.0);
         }
@@ -544,6 +569,9 @@ impl PlayerApp {
         }
         if mute {
             p.set_muted(!p.muted());
+        }
+        if repeat {
+            p.set_looping(!p.looping());
         }
         if snap {
             self.snapshot();
