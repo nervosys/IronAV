@@ -132,6 +132,29 @@ fn generic_call_invokes_any_tool_via_inline_json_stdin_and_compact_mode() {
     assert!(ok, "{kv_search}");
     assert!(kv_search["result"]["results"].as_array().unwrap().len() <= 3);
 
+    // `ironav convert --emit-job` translates CLI flags directly into a declarative Job JSON without disk I/O
+    let (ok, emitted, _) = ironav(&[
+        "--compact",
+        "convert",
+        "-i",
+        "virtual-in.mp4",
+        "-o",
+        "virtual-out.mp4",
+        "--vcodec",
+        "hevc",
+        "--qp",
+        "24",
+        "--filter",
+        "scale:width=1280,height=720",
+        "--emit-job",
+    ]);
+    assert!(ok, "{emitted}");
+    assert_eq!(emitted["result"]["input"], "virtual-in.mp4");
+    assert_eq!(emitted["result"]["output"], "virtual-out.mp4");
+    assert_eq!(emitted["result"]["video"]["codec"], "hevc");
+    assert_eq!(emitted["result"]["video"]["qp"], 24);
+    assert_eq!(emitted["result"]["filters"][0]["name"], "scale");
+
     let args_file = std::env::temp_dir().join(format!("ironav-call-args-{}.json", std::process::id()));
     std::fs::write(&args_file, r#"{"id":"codec/hevc"}"#).unwrap();
     let (ok, desc_f, _) = ironav(&["call", "ontology_describe", &format!("@{}", args_file.display())]);

@@ -113,16 +113,83 @@ pub struct PendingGraphic {
     pub frame_key: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoScale {
+    /// Preserve aspect ratio inside the canvas (letterboxed/pillarboxed).
+    #[default]
+    Fit,
+    /// Preserve aspect ratio and center-crop to fill 100% of the terminal canvas.
+    Fill,
+}
+
+impl VideoScale {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Fill => "fill",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Fit,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fit" | "letterbox" | "contain" => Some(Self::Fit),
+            "fill" | "crop" | "cover" | "zoom" => Some(Self::Fill),
+            _ => None,
+        }
+    }
+}
+
 /// Caches the last RGB-converted and scaled video frame plus pixel-protocol overlay state.
 #[derive(Default)]
 pub struct VideoCache {
-    key: Option<(usize, u32, u32)>,
+    pub scale: VideoScale,
+    key: Option<(usize, u32, u32, VideoScale)>,
     w: u32,
     h: u32,
     rgb: Vec<u8>,
-    last_graphic: Option<(usize, Rect, VideoRenderer)>,
+    last_graphic: Option<(usize, Rect, VideoRenderer, VideoScale)>,
     kitty_active: bool,
     cell_graphic_area: Option<Rect>,
+}
+
+/// Aspect-preserving center-crop + resample of an RGB24 buffer to fill `(dst_w, dst_h)` exactly.
+pub fn fill_crop_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let (dst_w, dst_h) = (dst_w.max(2), dst_h.max(2));
+    if src_w == 0 || src_h == 0 {
+        return vec![0u8; dst_w as usize * dst_h as usize * 3];
+    }
+    let src_ar = src_w as f64 / src_h as f64;
+    let dst_ar = dst_w as f64 / dst_h as f64;
+    let (crop_w, crop_h, ox, oy) = if src_ar > dst_ar {
+        let cw = (src_h as f64 * dst_ar).clamp(1.0, src_w as f64);
+        (cw, src_h as f64, (src_w as f64 - cw) * 0.5, 0.0)
+    } else {
+        let ch = (src_w as f64 / dst_ar).clamp(1.0, src_h as f64);
+        (src_w as f64, ch, 0.0, (src_h as f64 - ch) * 0.5)
+    };
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize * 3];
+    let sw = src_w as usize;
+    let max_x = src_w.saturating_sub(1) as usize;
+    let max_y = src_h.saturating_sub(1) as usize;
+    for y in 0..dst_h as usize {
+        let sy = ((oy + (y as f64 + 0.5) * crop_h / dst_h as f64).floor() as usize).min(max_y);
+        let src_row = sy * sw * 3;
+        let dst_row = y * dst_w as usize * 3;
+        for x in 0..dst_w as usize {
+            let sx = ((ox + (x as f64 + 0.5) * crop_w / dst_w as f64).floor() as usize).min(max_x);
+            let si = src_row + sx * 3;
+            let di = dst_row + x * 3;
+            out[di..di + 3].copy_from_slice(&src[si..si + 3]);
+        }
+    }
+    out
 }
 
 impl VideoCache {
@@ -130,9 +197,18 @@ impl VideoCache {
         let ptr = Arc::as_ptr(fr) as usize;
         let max_w = max_w.max(2);
         let max_h = max_h.max(2);
-        if self.key != Some((ptr, max_w, max_h)) {
-            let (w, h, rgb) = rgb_frame_with(&fr.frame, fr.color, fr.hdr, Some(max_w), Some(max_h));
-            self.key = Some((ptr, max_w, max_h));
+        let scale = self.scale;
+        if self.key != Some((ptr, max_w, max_h, scale)) {
+            let (w, h, rgb) = match scale {
+                VideoScale::Fit => rgb_frame_with(&fr.frame, fr.color, fr.hdr, Some(max_w), Some(max_h)),
+                VideoScale::Fill => {
+                    let cap_w = (max_w.saturating_mul(2)).max(64);
+                    let cap_h = (max_h.saturating_mul(2)).max(64);
+                    let (sw, sh, srgb) = rgb_frame_with(&fr.frame, fr.color, fr.hdr, Some(cap_w), Some(cap_h));
+                    (max_w, max_h, fill_crop_rgb(&srgb, sw, sh, max_w, max_h))
+                }
+            };
+            self.key = Some((ptr, max_w, max_h, scale));
             self.w = w;
             self.h = h;
             self.rgb = rgb;
@@ -174,7 +250,7 @@ impl VideoCache {
         if p.area.width == 0 || p.area.height == 0 {
             return self.clear_terminal_graphics(out);
         }
-        let sig = (p.frame_key, p.area, p.renderer);
+        let sig = (p.frame_key, p.area, p.renderer, self.scale);
         if self.last_graphic == Some(sig) {
             return Ok(());
         }
@@ -795,5 +871,12 @@ mod tests {
         assert!(iterm.starts_with("\x1b7\x1b[3;5H\x1b]1337;File=inline=1;size="), "{iterm}");
         assert!(iterm.contains(";width=2;height=1;preserveAspectRatio=1:iVBORw0KGgo"), "base64 PNG header present: {iterm}");
         assert!(iterm.ends_with("\x07\x1b8"));
+
+        // VideoScale::Fill center-crops cleanly to exact target dimensions
+        let cropped = fill_crop_rgb(&rgb, w, h, 24, 8);
+        assert_eq!(cropped.len(), 24 * 8 * 3);
+        // Top row of wide center-crop samples from the top half (red), bottom row from bottom half (blue)
+        assert_eq!(&cropped[0..3], &[255, 0, 0]);
+        assert_eq!(&cropped[(24 * 7) * 3..(24 * 7) * 3 + 3], &[0, 0, 255]);
     }
 }

@@ -66,7 +66,7 @@ fn help() -> Value {
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
-            "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--progress]": "convert, handbrake/ffmpeg style",
+            "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--emit-job] [--progress]": "convert, handbrake/ffmpeg style (--dry-run validates with plan; --emit-job prints the declarative Job JSON without reading or writing)",
             "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--inline-thumbnails N] [--thumbnail-seconds S] [--thumbnail-width N] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
             "chunk FILE [--mode time|scene] [--seconds N] [--min-seconds N] [--max-seconds N] [--from S] [--to S] [--cursor C] [--limit N] [--budget-tokens N] [--include thumbnail,audio,transcript,stats] [--sidecars a,b] [--thumbnail-width N] [--hwaccel P]": "cut a file into stable, addressable chunks (fixed windows or scenes), each with an id, a time range and optional thumbnail, audio figures, stats and transcript; page with --cursor",
             "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--codecmem [--sample-fps N] [--quality-db N] [--tubelets-per-window N] [--max-tubelets N] [--codecmem-sidecar NAME] [--codecmem-metadata-only]] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, CodecMem tubelets, model observations, WAV audio or a small MP4 clip of a chunk or time range",
@@ -158,6 +158,7 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
         "watch" => watch(a),
         "convert" => {
             let dry = a.switch(&["--dry-run", "-n"]);
+            let emit_job = a.switch(&["--emit-job", "--print-job"]);
             let overwrite = a.switch(&["-y", "--overwrite"]);
             let mut inputs = a.flags(&["-i", "--input"])?;
             if inputs.is_empty() {
@@ -253,7 +254,13 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
             }
             let v = serde_json::to_value(&job)?;
-            if dry { call_tool("plan", &v) } else { run_job(v, progress) }
+            if emit_job {
+                Ok(v)
+            } else if dry {
+                call_tool("plan", &v)
+            } else {
+                run_job(v, progress)
+            }
         }
         "hw" => match a.positional("hw subcommand (probe|select)")?.as_str() {
             "probe" => call_tool("hardware_probe", &json!({})),

@@ -1,7 +1,7 @@
 //! Stateful, headless-testable core of the agentic-first IronAV Rust TUI.
 
 use crate::tui::video::{
-    draw_audio_visualizer, draw_subtitle_overlay, draw_video, PendingGraphic, VideoCache, VideoRenderer,
+    draw_audio_visualizer, draw_subtitle_overlay, draw_video, PendingGraphic, VideoCache, VideoRenderer, VideoScale,
 };
 use ironav_core::{Error, Result};
 use ironav_engine::desktop::{mcp_server_config, Link, LinkEvent, CONNECTION_ENV};
@@ -260,8 +260,11 @@ pub struct TuiApp {
     pub local_events: VecDeque<LinkEvent>,
     pub agent_scroll: u16,
 
-    // Policy-aware modal file picker (`o`) and `?` cheatsheet overlay
+    // Policy-aware modal file picker (`o`), playlist modal (`P`), and `?` cheatsheet overlay
     picker: FilePicker,
+    pub show_playlist: bool,
+    playlist_cursor: usize,
+    playlist_list_rect: Rect,
     pub show_help: bool,
 }
 
@@ -345,6 +348,9 @@ impl TuiApp {
             local_events: VecDeque::new(),
             agent_scroll: 0,
             picker: FilePicker::default(),
+            show_playlist: false,
+            playlist_cursor: 0,
+            playlist_list_rect: Rect::default(),
             show_help: false,
         };
         app.refresh_ontology();
@@ -430,6 +436,65 @@ impl TuiApp {
         std::fs::write(path, text)?;
         self.say(format!("saved job {path}"));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn video_scale(&self) -> VideoScale {
+        self.video_cache.scale
+    }
+
+    pub fn open_playlist_modal(&mut self) {
+        if self.playlist.is_empty() {
+            self.say("playlist is empty (open files with `o` or pass multiple paths/a directory)");
+            return;
+        }
+        self.playlist_cursor = self.playlist_idx.min(self.playlist.len().saturating_sub(1));
+        self.show_playlist = true;
+        self.video_cache.clear();
+    }
+
+    fn handle_playlist_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('P' | 'q') => {
+                self.show_playlist = false;
+                self.video_cache.clear();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.playlist_cursor = self.playlist_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.playlist_cursor + 1 < self.playlist.len() {
+                    self.playlist_cursor += 1;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if self.playlist_cursor < self.playlist.len() {
+                    let removed = self.playlist.remove(self.playlist_cursor);
+                    if self.playlist.is_empty() {
+                        self.playlist_idx = 0;
+                        self.playlist_cursor = 0;
+                        self.show_playlist = false;
+                    } else {
+                        if self.playlist_idx >= self.playlist.len() {
+                            self.playlist_idx = self.playlist.len() - 1;
+                        } else if self.playlist_cursor < self.playlist_idx {
+                            self.playlist_idx -= 1;
+                        }
+                        if self.playlist_cursor >= self.playlist.len() {
+                            self.playlist_cursor = self.playlist.len() - 1;
+                        }
+                    }
+                    self.say(format!("removed from playlist: {removed}"));
+                }
+            }
+            KeyCode::Enter => {
+                let idx = self.playlist_cursor;
+                self.show_playlist = false;
+                self.video_cache.clear();
+                self.open_playlist_index(idx);
+            }
+            _ => {}
+        }
     }
 
     pub fn on_resize(&mut self) {
@@ -1081,6 +1146,10 @@ impl TuiApp {
                     self.picker.selected = self.picker.selected.saturating_sub(1);
                     return;
                 }
+                if self.show_playlist {
+                    self.playlist_cursor = self.playlist_cursor.saturating_sub(1);
+                    return;
+                }
                 if self.show_command_output && self.command_output.is_some() {
                     self.command_output_scroll = self.command_output_scroll.saturating_sub(3);
                     return;
@@ -1106,6 +1175,12 @@ impl TuiApp {
                 if self.picker.open {
                     if self.picker.selected + 1 < self.picker.entries.len() {
                         self.picker.selected += 1;
+                    }
+                    return;
+                }
+                if self.show_playlist {
+                    if self.playlist_cursor + 1 < self.playlist.len() {
+                        self.playlist_cursor += 1;
                     }
                     return;
                 }
@@ -1167,6 +1242,23 @@ impl TuiApp {
                         self.picker.selected = idx;
                     }
                 }
+            }
+            return;
+        }
+        if self.show_playlist {
+            let r = self.playlist_list_rect;
+            if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
+                let idx = (m.row - r.y) as usize;
+                if idx < self.playlist.len() {
+                    if self.playlist_cursor == idx {
+                        self.handle_playlist_key(KeyCode::Enter);
+                    } else {
+                        self.playlist_cursor = idx;
+                    }
+                }
+            } else {
+                self.show_playlist = false;
+                self.video_cache.clear();
             }
             return;
         }
@@ -1272,6 +1364,20 @@ impl TuiApp {
         }
         if line == "prev" {
             self.prev_playlist_item();
+            return;
+        }
+        if line == "playlist" {
+            self.open_playlist_modal();
+            return;
+        }
+        if let Some(z) = line.strip_prefix("zoom ").map(str::trim) {
+            if let Some(scale) = VideoScale::parse(z) {
+                self.video_cache.scale = scale;
+                self.video_cache.clear();
+                self.say(format!("video scale: {}", scale.name()));
+            } else {
+                self.say("unknown zoom mode (try `fit` or `fill`)");
+            }
             return;
         }
         if let Some(rest) = line.strip_prefix('!') {
@@ -1548,6 +1654,10 @@ impl TuiApp {
             self.handle_picker_key(code);
             return false;
         }
+        if self.show_playlist {
+            self.handle_playlist_key(code);
+            return false;
+        }
         if self.input_mode != InputMode::Normal {
             self.handle_edit_key(code);
             return false;
@@ -1790,6 +1900,16 @@ impl TuiApp {
                 self.renderer = self.renderer.next();
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", self.renderer.name()));
+                return;
+            }
+            KeyCode::Char('z') => {
+                self.video_cache.scale = self.video_cache.scale.toggle();
+                self.video_cache.clear();
+                self.say(format!("video scale: {}", self.video_cache.scale.name()));
+                return;
+            }
+            KeyCode::Char('P') => {
+                self.open_playlist_modal();
                 return;
             }
             KeyCode::Char('n') | KeyCode::Char('>') => {
@@ -2184,6 +2304,10 @@ impl TuiApp {
             self.pending_graphic = None;
             self.draw_file_picker(f, body);
         }
+        if self.show_playlist {
+            self.pending_graphic = None;
+            self.draw_playlist_modal(f, body);
+        }
         if self.show_help {
             self.pending_graphic = None;
             self.draw_help_overlay(f, body);
@@ -2213,7 +2337,7 @@ impl TuiApp {
             Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  {/} (scene markers)  0–9 (jump %)"),
             Line::from("  [/]  H/L                  Speed / shuttle |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG  drag seek bar"),
             Line::from("  A / B / C / X             Set A–B loop in / out / clear / inspect [A,B] range via chunk_media"),
-            Line::from("  v                         Cycle 7 video renderers: half-block → quadrant → braille → ascii → sixel → kitty → iterm2"),
+            Line::from("  v / z / P                 Cycle 7 video renderers · zoom fit/fill · interactive playlist modal (n/N next/prev)"),
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
@@ -2265,6 +2389,40 @@ impl TuiApp {
             .collect();
         let count = items.len();
         let mut state = ListState::default().with_selected((count > 0).then(|| self.picker.selected.min(count - 1)));
+        f.render_stateful_widget(
+            List::new(items)
+                .block(block)
+                .highlight_style(Style::new().fg(Color::Black).bg(Color::Rgb(249, 115, 22)).add_modifier(Modifier::BOLD)),
+            modal,
+            &mut state,
+        );
+    }
+
+    fn draw_playlist_modal(&mut self, f: &mut Frame, area: Rect) {
+        let w = (area.width * 3 / 4).clamp(44.min(area.width), area.width);
+        let h = (area.height * 3 / 4).clamp(8.min(area.height), area.height);
+        let modal = Rect {
+            x: area.x + area.width.saturating_sub(w) / 2,
+            y: area.y + area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, modal);
+        let title = format!(" Playlist ({} items)  ([Enter/click] play  [d] remove  [Esc/P] close) ", self.playlist.len());
+        let block = Block::default().title(title).borders(Borders::ALL).border_style(Style::new().fg(Color::Yellow));
+        self.playlist_list_rect = block.inner(modal);
+        let items: Vec<ListItem> = self
+            .playlist
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let marker = if i == self.playlist_idx { "▶ " } else { "  " };
+                let style = if i == self.playlist_idx { Style::new().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::White) };
+                ListItem::new(Line::from(Span::styled(format!("{marker}{}. {p}", i + 1), style)))
+            })
+            .collect();
+        let count = items.len();
+        let mut state = ListState::default().with_selected((count > 0).then(|| self.playlist_cursor.min(count - 1)));
         f.render_stateful_widget(
             List::new(items)
                 .block(block)
@@ -2404,7 +2562,14 @@ impl TuiApp {
                 Span::raw(format!("{} / {}", fmt_time(pos), dur.map_or("?".into(), fmt_time))),
                 Span::styled(format!("  {rate}×"), Style::new().fg(if rate == 1.0 { Color::DarkGray } else { Color::Cyan })),
                 Span::raw(format!("  vol {}%{}", (pl.volume() * 100.0).round(), if pl.muted() { " (muted)" } else { "" })),
-                Span::styled(format!("  [{}]", self.renderer.name()), Style::new().fg(Color::Cyan)),
+                Span::styled(
+                    if self.video_cache.scale == VideoScale::Fill {
+                        format!("  [{}·fill]", self.renderer.name())
+                    } else {
+                        format!("  [{}]", self.renderer.name())
+                    },
+                    Style::new().fg(Color::Cyan),
+                ),
             ];
             if let Some(lvl) = st["audio"]["level"].as_f64() {
                 let (bars, col) = audio_meter(lvl);
@@ -2984,8 +3149,18 @@ impl TuiApp {
             }
             return;
         }
+        if let Some(z_prefix) = trimmed.strip_prefix("zoom ") {
+            let needle = z_prefix.trim().to_ascii_lowercase();
+            for z in ["fit", "fill"] {
+                if z.starts_with(&needle) {
+                    self.command_input = format!("zoom {z}");
+                    break;
+                }
+            }
+            return;
+        }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "snap ", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "sub ", "snap ", "zoom ", "playlist", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();

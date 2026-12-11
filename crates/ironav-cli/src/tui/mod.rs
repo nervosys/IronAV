@@ -742,6 +742,28 @@ mod tests {
         }
         pl_app.poll_bg();
         assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"y4m\""), "{:?}", pl_app.command_output);
+        pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // `z` toggles VideoScale::Fit <-> Fill, and `P` opens interactive Playlist modal
+        pl_app.tab = Tab::Player;
+        assert_eq!(pl_app.video_scale(), video::VideoScale::Fit);
+        pl_app.handle_key(KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(pl_app.video_scale(), video::VideoScale::Fill);
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let fill_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(fill_screen.contains("·fill]"), "Fill mode badge shown in player info bar");
+        pl_app.execute_command("zoom fit");
+        assert_eq!(pl_app.video_scale(), video::VideoScale::Fit);
+
+        pl_app.handle_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        assert!(pl_app.show_playlist);
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let pl_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(pl_screen.contains("Playlist (2 items)"), "Playlist modal renders all tracks");
+        pl_app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        pl_app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!pl_app.show_playlist);
+        assert_eq!(pl_app.playlist_idx, 1, "Enter in playlist modal jumps to selected track");
 
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);

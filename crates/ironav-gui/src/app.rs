@@ -524,10 +524,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            self.open(&path.display().to_string(), true);
+            let p = path.display().to_string();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                self.load_job_file(&p);
+            } else {
+                self.open(&p, true);
+            }
         }
 
         let mut action: Option<ToolbarAction> = None;
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O)))
+        {
+            action = Some(ToolbarAction::Open);
+        }
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("IronAV").color(ACCENT));
