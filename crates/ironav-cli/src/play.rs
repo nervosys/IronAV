@@ -18,6 +18,7 @@ pub struct PlayArgs {
     pub path: String,
     pub opts: OpenOptions,
     pub renderer: VideoRenderer,
+    pub scale: VideoScale,
     /// `Some(true)` forces the TUI, `Some(false)` forces JSON lines.
     pub tui: Option<bool>,
     /// JSON mode: keep playing to the end after stdin closes instead of exiting.
@@ -183,7 +184,12 @@ fn tui(a: PlayArgs) -> Result<()> {
     };
     let mut term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    let mut ui = Ui { renderer: a.renderer, mcp_port: link.as_ref().map(Link::port), ..Default::default() };
+    let mut ui = Ui {
+        renderer: a.renderer,
+        cache: VideoCache::with_scale(a.scale),
+        mcp_port: link.as_ref().map(Link::port),
+        ..Default::default()
+    };
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
@@ -410,6 +416,10 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
         })?,
         None => VideoRenderer::HalfBlock,
     };
+    let scale = match a.flag(&["--scale", "--zoom"])? {
+        Some(s) => VideoScale::parse(&s).ok_or_else(|| Error::invalid_arg(format!("unknown --scale '{s}'")).alternatives(["fit", "fill"]))?,
+        None => VideoScale::Fit,
+    };
     let tui = if a.switch(&["--tui"]) { Some(true) } else if a.switch(&["--json"]) { Some(false) } else { None };
     let until_end = a.switch(&["--until-end"]);
     let mcp_file = a.flag(&["--mcp-file"])?.map(PathBuf::from);
@@ -418,7 +428,7 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
     }
-    Ok(PlayArgs { path, opts, renderer, tui, until_end, enable_mcp, mcp_file })
+    Ok(PlayArgs { path, opts, renderer, scale, tui, until_end, enable_mcp, mcp_file })
 }
 
 #[allow(dead_code)]
@@ -482,12 +492,22 @@ mod tests {
         assert_eq!(parse_json_line("pause").unwrap(), json!({ "cmd": "pause" }));
         assert_eq!(parse_json_line(r#"{"cmd":"status"}"#).unwrap(), json!({ "cmd": "status" }));
 
-        // Verify `--renderer` and `--mcp` / `--mcp-file` CLI parsing and alternatives
+        // Verify `--renderer`, `--scale`, and `--mcp` / `--mcp-file` CLI parsing and alternatives
         let mut ok_args = crate::Args {
-            rest: vec!["--renderer".into(), "kitty".into(), "--mcp".into(), "--mcp-file".into(), "play.json".into(), "clip.mp4".into()],
+            rest: vec![
+                "--renderer".into(),
+                "kitty".into(),
+                "--scale".into(),
+                "fill".into(),
+                "--mcp".into(),
+                "--mcp-file".into(),
+                "play.json".into(),
+                "clip.mp4".into(),
+            ],
         };
         let parsed = parse(&mut ok_args).unwrap();
         assert_eq!(parsed.renderer, VideoRenderer::Kitty);
+        assert_eq!(parsed.scale, VideoScale::Fill);
         assert!(parsed.enable_mcp);
         assert_eq!(parsed.mcp_file.as_deref(), Some(std::path::Path::new("play.json")));
         let mut bad_args = crate::Args { rest: vec!["--renderer".into(), "bogus".into(), "clip.mp4".into()] };

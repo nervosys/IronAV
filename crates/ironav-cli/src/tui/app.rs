@@ -144,6 +144,7 @@ pub struct TuiConfig {
     pub job_file: Option<String>,
     pub open_opts: OpenOptions,
     pub renderer: VideoRenderer,
+    pub scale: VideoScale,
     pub initial_tab: Tab,
     pub enable_mcp: bool,
     /// Optional path where the live MCP attach JSON config is written while MCP is active (removed on exit).
@@ -159,6 +160,7 @@ impl Default for TuiConfig {
             job_file: None,
             open_opts: OpenOptions::default(),
             renderer: VideoRenderer::HalfBlock,
+            scale: VideoScale::Fit,
             initial_tab: Tab::Player,
             enable_mcp: false,
             mcp_file: None,
@@ -282,7 +284,7 @@ impl TuiApp {
             open_opts: cfg.open_opts,
             player: None,
             last_frame: None,
-            video_cache: VideoCache::default(),
+            video_cache: VideoCache::with_scale(cfg.scale),
             pending_graphic: None,
             pending_osc52: None,
             subtitles: None,
@@ -2033,6 +2035,24 @@ impl TuiApp {
             KeyCode::Char('e') => self.spawn_tool(BgKind::Analyze, "analyze".into(), json!({ "input": path, "level": "events" })),
             KeyCode::Char('c') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "scene" })),
             KeyCode::Char('t') => self.spawn_tool(BgKind::Analyze, "chunk".into(), json!({ "input": path, "mode": "time", "seconds": 5 })),
+            KeyCode::Char('m') => {
+                if let Some(item) = self.analyze_items.get(self.analyze_selected).cloned() {
+                    let parsed = serde_json::from_str::<Value>(&item.detail).ok();
+                    let args = if let Some(id) = parsed.as_ref().and_then(|v| v.get("id")).and_then(Value::as_str) {
+                        json!({ "input": path, "id": id, "frames": 2 })
+                    } else {
+                        let t_end = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("t_end").or_else(|| v.get("to")).and_then(Value::as_f64))
+                            .filter(|&e| e > item.time)
+                            .unwrap_or(item.time + 2.0);
+                        json!({ "input": path, "t": item.time, "t_end": t_end, "frames": 2 })
+                    };
+                    self.spawn_tool(BgKind::CommandTool, "chunk_media".into(), args);
+                } else {
+                    self.say("run [d]/[e]/[c]/[t] first to pick a timeline item");
+                }
+            }
             KeyCode::Char('J') => self.analyze_show_json = !self.analyze_show_json,
             KeyCode::Char('y') => {
                 if !self.analyze_json.is_empty() {
@@ -2081,6 +2101,11 @@ impl TuiApp {
                 self.renderer = self.renderer.next();
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", self.renderer.name()));
+            }
+            KeyCode::Char('z') => {
+                self.video_cache.scale = self.video_cache.scale.toggle();
+                self.video_cache.clear();
+                self.say(format!("video scale: {}", self.video_cache.scale.name()));
             }
             KeyCode::Char('R') => {
                 let Some(id) = self.live_session.clone() else {
@@ -2157,6 +2182,10 @@ impl TuiApp {
             KeyCode::Char('/') => self.input_mode = InputMode::ToolSearch,
             KeyCode::Char('i') => self.input_mode = InputMode::ToolArgs,
             KeyCode::Char('S') => self.tool_show_schema = !self.tool_show_schema,
+            KeyCode::Char('r') => {
+                self.reseed_tool_args();
+                self.say("reset tool arguments to defaults");
+            }
             KeyCode::Char('y') => {
                 if !self.tool_output.is_empty() {
                     self.pending_osc52 = Some(self.tool_output.clone());
@@ -2357,8 +2386,8 @@ impl TuiApp {
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
-            Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · Enter seeks player · y copy"),
-            Line::from("  4:Tools                   / filter · i edit args · Enter/R run · S JSON Schema · c copy CLI · y copy JSON · x cancel"),
+            Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · Enter seek · y copy"),
+            Line::from("  4:Tools                   / filter · i edit args · r reset args · Enter/R run · S Schema · c copy CLI · y copy JSON · x cancel"),
             Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
             Line::from("  7:Agent                   M toggle MCP attach · y copy MCP config via OSC 52"),
         ];
@@ -2790,7 +2819,7 @@ impl TuiApp {
         let [top, main] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
         let status = match &self.bg_running {
             Some((_, name, _, msg)) => format!("Running {name}: {msg} (x to cancel)"),
-            None => format!("Active media: {}  |  [p] probe  [d] digest  [e] events  [c] scene chunks  [t] time chunks  [Enter] seek player  [J] raw JSON", self.active_path.as_deref().unwrap_or("(none)")),
+            None => format!("Active media: {}  |  [p] probe  [d] digest  [e] events  [c] scene chunks  [t] time chunks  [m] chunk_media  [Enter] seek  [J] JSON", self.active_path.as_deref().unwrap_or("(none)")),
         };
         f.render_widget(
             Paragraph::new(status).block(Block::default().title(" Analyze & Seek ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
@@ -2935,7 +2964,7 @@ impl TuiApp {
         .areas(right);
 
         if let Some(t) = self.selected_tool() {
-            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [Enter/R] run  [S] toggle schema  [c] copy CLI  [y] copy JSON  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
+            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [r] reset  [Enter/R] run  [S] schema  [c] copy CLI  [y] copy JSON  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
             f.render_widget(Paragraph::new(desc).block(Block::default().title(format!(" {} ", t.name)).borders(Borders::ALL)).wrap(Wrap { trim: true }), desc_area);
         }
 
@@ -3128,9 +3157,9 @@ impl TuiApp {
         }
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
-            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  Enter seek  J json  y copy  : cmd  Tab tabs  q quit",
-            Tab::Live => " i edit source  s/Enter watch  v render  R rec  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  Tab tabs  q quit",
-            Tab::Tools => " / filter  ↑/↓ select  i edit args  Enter/R run  S schema  c copy CLI  y copy JSON  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  m chunk_media  Enter seek  J json  y copy  : cmd  q quit",
+            Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  q quit",
+            Tab::Tools => " / filter  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  x cancel  : cmd  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",

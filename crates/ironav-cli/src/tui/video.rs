@@ -50,8 +50,13 @@ impl VideoRenderer {
     }
 
     /// Best-effort terminal capability detection for `--renderer auto`.
+    /// Inside `tmux` or `screen`, defaults to true-color `Quadrant` because raw pixel protocols
+    /// require explicit `allow-passthrough`; users can still force `--renderer sixel|kitty|iterm2`.
     pub fn detect() -> Self {
         let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        if std::env::var_os("TMUX").is_some() || term.starts_with("tmux") || term.starts_with("screen") {
+            return Self::Quadrant;
+        }
         let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
         let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default().to_ascii_lowercase();
         if std::env::var_os("KITTY_WINDOW_ID").is_some()
@@ -193,6 +198,10 @@ pub fn fill_crop_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
 }
 
 impl VideoCache {
+    pub fn with_scale(scale: VideoScale) -> Self {
+        Self { scale, ..Default::default() }
+    }
+
     fn get<'a>(&'a mut self, fr: &Arc<TimedFrame>, max_w: u32, max_h: u32) -> (u32, u32, &'a [u8]) {
         let ptr = Arc::as_ptr(fr) as usize;
         let max_w = max_w.max(2);

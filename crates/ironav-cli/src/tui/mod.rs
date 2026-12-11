@@ -6,7 +6,7 @@ pub mod app;
 pub mod video;
 
 pub use app::{Tab, TuiApp, TuiConfig};
-pub use video::VideoRenderer;
+pub use video::{VideoRenderer, VideoScale};
 
 use ironav_core::{Error, ErrorCode, Result};
 use ironav_player::{AudioMode, OpenOptions};
@@ -47,6 +47,10 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         })?,
         None => VideoRenderer::HalfBlock,
     };
+    let scale = match a.flag(&["--scale", "--zoom"])? {
+        Some(s) => VideoScale::parse(&s).ok_or_else(|| Error::invalid_arg(format!("unknown --scale '{s}'")).alternatives(["fit", "fill"]))?,
+        None => VideoScale::Fit,
+    };
     let job_file = a.flag(&["--job"])?;
     let explicit_tab = a.flag(&["--tab"])?;
     let initial_tab = match explicit_tab {
@@ -66,6 +70,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         job_file,
         open_opts: opts,
         renderer,
+        scale,
         initial_tab,
         enable_mcp,
         mcp_file,
@@ -162,6 +167,7 @@ mod tests {
             job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
+            scale: VideoScale::Fit,
             initial_tab: Tab::Player,
             enable_mcp: false,
             mcp_file: None,
@@ -272,6 +278,7 @@ mod tests {
             job_file: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
+            scale: VideoScale::Fit,
             initial_tab: Tab::Player,
             enable_mcp: true,
             mcp_file: Some(mcp_file.clone()),
@@ -357,7 +364,7 @@ mod tests {
             }
         }
 
-        // Run time chunks from Analyze tab and jump via Enter to seek the player
+        // Run time chunks from Analyze tab, inspect selected chunk via `m` (`chunk_media`), and jump via Enter to seek the player
         app.tab = Tab::Analyze;
         app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
         let t0 = Instant::now();
@@ -367,6 +374,15 @@ mod tests {
         }
         app.poll_bg();
         assert!(!app.analyze_items.is_empty(), "chunking populates timeline items");
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        let t0 = Instant::now();
+        while app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.poll_bg();
+        assert!(app.show_command_output && app.command_output.as_deref().unwrap_or("").contains("frames"), "m inspects selected chunk via chunk_media");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.tab, Tab::Player);
 
@@ -698,7 +714,7 @@ mod tests {
         assert_eq!(pl_app.tab, Tab::Convert, ":load-job switches to 5:Convert");
         let _ = std::fs::remove_file(&saved_job);
 
-        // `4:Tools` mouse click selects tool row and `c` emits OSC 52 with `ironav call <tool>`
+        // `4:Tools` mouse click selects tool row, `r` resets edited args, and `c` emits OSC 52 with `ironav call <tool>`
         pl_app.tab = Tab::Tools;
         term.draw(|f| pl_app.draw(f)).unwrap();
         pl_app.handle_mouse(MouseEvent {
@@ -708,6 +724,10 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(pl_app.tool_selected, 2, "clicking row in 4:Tools list selects that tool");
+        let orig_args = pl_app.tool_args.clone();
+        pl_app.tool_args = "{\"edited\":true}".into();
+        pl_app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(pl_app.tool_args, orig_args, "r resets tool args to defaults");
         pl_app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
         let mut cli_osc = Vec::new();
         pl_app.flush_post_draw(&mut cli_osc).unwrap();
@@ -783,6 +803,10 @@ mod tests {
         assert!(m3u_app.active_path.as_deref().unwrap_or("").ends_with("one.y4m"));
         drop(m3u_app);
         let _ = std::fs::remove_dir_all(&m3u_dir);
+
+        // `--scale fill` CLI flag parsing
+        let mut scale_args = crate::Args { rest: vec!["--scale".into(), "fill".into(), clip.clone()] };
+        assert_eq!(parse(&mut scale_args).unwrap().scale, VideoScale::Fill);
 
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
