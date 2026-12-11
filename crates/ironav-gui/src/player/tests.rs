@@ -520,6 +520,11 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     let mut out = ctx.run_ui(egui::RawInput { events: clear_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
     out.textures_delta.clear();
     assert_eq!(app.ab_loop, (None, None), "`C` clears A-B loop");
+    // A later local console command replaces what Copy copies too, not just the display.
+    app.console_input = "ab off".into();
+    app.run_console_command();
+    assert!(app.console_output.contains("\"ab_loop\""), "{}", app.console_output);
+    assert_eq!(app.console_raw_output, app.console_output, "Copy must not return the previous command's JSON");
 
     // Desktop player `,`/`.` ±1 frame stepping and `R` repeat toggle shortcuts
     player.pause();

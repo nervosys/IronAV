@@ -129,6 +129,14 @@ fn compact_media_blobs(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+impl PlayerApp {
+    /// Show `v` in the Console with inline media compacted, keeping the full JSON for Copy.
+    fn set_console_output(&mut self, v: &serde_json::Value) {
+        self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
+        self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
+    }
+}
+
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
@@ -374,7 +382,7 @@ impl PlayerApp {
             let rest = rest.trim();
             if rest.is_empty() || matches!(rest, "off" | "clear" | "none") {
                 self.ab_loop = (None, None);
-                self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "ab_loop": null })).unwrap_or_default();
+                self.set_console_output(&serde_json::json!({ "ok": true, "ab_loop": null }));
                 self.say("A–B loop cleared");
                 return;
             }
@@ -383,17 +391,16 @@ impl PlayerApp {
                 if let (Ok(a), Ok(b)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
                     if a.is_finite() && b.is_finite() && a >= 0.0 && b > a {
                         self.ab_loop = (Some(a), Some(b));
-                        self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "a": a, "b": b })).unwrap_or_default();
+                        self.set_console_output(&serde_json::json!({ "ok": true, "a": a, "b": b }));
                         self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(b)));
                         return;
                     }
                 }
             }
-            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+            self.set_console_output(&serde_json::json!({
                 "ok": false,
                 "error": { "code": "invalid-argument", "message": "usage: ab <start_s> <end_s> | ab off" }
-            }))
-            .unwrap_or_default();
+            }));
             return;
         }
         // `!tool [JSON|key=value]` invokes any engine tool asynchronously so video playback never stalls.
@@ -444,7 +451,7 @@ impl PlayerApp {
             };
             match args {
                 Err(e) => {
-                    self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                    self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
                     if self.local_events.len() >= 64 {
                         self.local_events.remove(0);
                     }
@@ -482,11 +489,10 @@ impl PlayerApp {
                             self.console_job = Some(ConsoleJob { tool: tool_name, cancel, status: "running…".into(), rx });
                         }
                         Err(e) => {
-                            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+                            self.set_console_output(&serde_json::json!({
                                 "ok": false,
                                 "error": { "code": "internal", "message": format!("cannot start tool: {e}") }
-                            }))
-                            .unwrap_or_default();
+                            }));
                         }
                     }
                 }
@@ -495,11 +501,10 @@ impl PlayerApp {
             return;
         }
         let Some(player) = &self.player else {
-            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+            self.set_console_output(&serde_json::json!({
                 "ok": false,
                 "error": { "code": "not-found", "message": "No media is open in the player." }
-            }))
-            .unwrap_or_default();
+            }));
             return;
         };
         let t0 = Instant::now();
@@ -514,14 +519,11 @@ impl PlayerApp {
         let ms = t0.elapsed().as_millis() as u64;
         let (ok, error) = match &res {
             Ok(v) => {
-                self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
-                self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
+                self.set_console_output(v);
                 (true, None)
             }
             Err(e) => {
-                let err_json = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
-                self.console_raw_output = err_json.clone();
-                self.console_output = err_json;
+                self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
                 (false, Some(e.message.clone()))
             }
         };
@@ -648,14 +650,11 @@ impl PlayerApp {
             self.console_job = None;
             let (ok, error) = match &result {
                 Ok(v) => {
-                    self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
-                    self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
+                    self.set_console_output(v);
                     (true, None)
                 }
                 Err(e) => {
-                    let err_json = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
-                    self.console_raw_output = err_json.clone();
-                    self.console_output = err_json;
+                    self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
                     (false, Some(e.message.clone()))
                 }
             };
@@ -1100,12 +1099,7 @@ impl PlayerApp {
                             submit = true;
                         }
                         if !self.console_output.is_empty() && ui.small_button("Copy").clicked() {
-                            let full = if self.console_raw_output.is_empty() {
-                                self.console_output.clone()
-                            } else {
-                                self.console_raw_output.clone()
-                            };
-                            ui.ctx().copy_text(full);
+                            ui.ctx().copy_text(self.console_raw_output.clone());
                             self.say("Copied console output");
                         }
                     });
