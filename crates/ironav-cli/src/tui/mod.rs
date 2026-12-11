@@ -811,8 +811,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         pl_app.poll_bg();
-        assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"frames\""), "{:?}", pl_app.command_output);
+        let cm_out = pl_app.command_output.as_deref().unwrap_or("");
+        assert!(cm_out.contains("\"frames\""), "{cm_out}");
+        assert!(cm_out.contains("<inline jpeg_base64") || cm_out.contains("<inline png_base64"), "display compacts base64 blobs: {cm_out}");
         pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // `5:Convert` `Y` copies declarative Job JSON via OSC 52
+        pl_app.tab = Tab::Convert;
+        pl_app.handle_key(KeyCode::Char('Y'), KeyModifiers::NONE);
+        let mut job_osc = Vec::new();
+        pl_app.flush_post_draw(&mut job_osc).unwrap();
+        let job_osc_str = String::from_utf8(job_osc).unwrap();
+        assert!(job_osc_str.starts_with("\x1b]52;c;") && job_osc_str.ends_with('\x07'), "{job_osc_str}");
 
         // `z` toggles VideoScale::Fit <-> Fill, and `P` opens interactive Playlist modal
         pl_app.tab = Tab::Player;

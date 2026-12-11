@@ -336,8 +336,9 @@ fn body_len(req: &Request) -> Option<usize> {
 }
 
 /// The Content-Security-Policy with `script_src` for scripts; nothing else may load or run.
+/// `img-src data:` permits rendering inline PNG/JPEG thumbnails returned by local tool calls.
 fn csp(script_src: &str) -> String {
-    format!("default-src 'none'; {script_src}; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+    format!("default-src 'none'; {script_src}; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'")
 }
 
 fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
@@ -715,6 +716,7 @@ mod tests {
         let answer = raw_request(port, &format!("GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains(&format!("Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}';")), "{answer}");
+        assert!(answer.contains("img-src data:;"), "CSP permits inline data: thumbnails for tool outputs: {answer}");
         assert!(!answer.contains("script-src 'unsafe-inline'"), "{answer}");
         assert!(answer.contains(&format!("<script nonce=\"{nonce}\">")), "the page's script carries the nonce");
         assert!(!answer.contains("__IRONAV_NONCE__") && !answer.contains("__IRONAV_TOKEN__"));

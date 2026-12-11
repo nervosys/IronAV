@@ -210,6 +210,7 @@ pub struct TuiApp {
     // Command bar
     pub command_input: String,
     pub command_output: Option<String>,
+    command_output_raw: Option<String>,
     pub show_command_output: bool,
     command_output_scroll: u16,
     command_history: Vec<String>,
@@ -246,6 +247,7 @@ pub struct TuiApp {
     pub tool_args: String,
     pub tool_show_schema: bool,
     pub tool_output: String,
+    tool_output_raw: String,
     pub tool_scroll: u16,
 
     // Convert tab
@@ -313,6 +315,7 @@ impl TuiApp {
             toast: None,
             command_input: String::new(),
             command_output: None,
+            command_output_raw: None,
             show_command_output: false,
             command_output_scroll: 0,
             command_history: Vec::new(),
@@ -341,6 +344,7 @@ impl TuiApp {
             tool_args: "{}".into(),
             tool_show_schema: false,
             tool_output: String::new(),
+            tool_output_raw: String::new(),
             tool_scroll: 0,
             convert_job: serde_json::to_string_pretty(&Job::default()).unwrap_or_default(),
             convert_output: String::new(),
@@ -1131,33 +1135,42 @@ impl TuiApp {
                         Ok(_) => self.record_event(&tool, format!("{kind:?}").to_lowercase(), true, ms, None),
                         Err(e) => self.record_event(&tool, format!("{kind:?}").to_lowercase(), false, ms, Some(e.message.clone())),
                     }
-                    let pretty = match &result {
-                        Ok(v) => serde_json::to_string_pretty(v).unwrap_or_default(),
-                        Err(e) => serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default(),
+                    let (raw_pretty, display_pretty) = match &result {
+                        Ok(v) => (
+                            serde_json::to_string_pretty(v).unwrap_or_default(),
+                            serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default(),
+                        ),
+                        Err(e) => {
+                            let s = serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                            (s.clone(), s)
+                        }
                     };
                     match kind {
                         BgKind::Analyze => {
-                            self.analyze_json = pretty;
+                            self.analyze_json = display_pretty;
                             self.analyze_scroll = 0;
                             self.analyze_selected = 0;
                             self.analyze_items = result.as_ref().map(extract_timeline).unwrap_or_default();
                             self.say(format!("{tool} finished in {ms} ms ({} items)", self.analyze_items.len()));
                         }
                         BgKind::Tool => {
-                            self.tool_output = pretty;
+                            self.tool_output_raw = raw_pretty;
+                            self.tool_output = display_pretty;
                             self.tool_scroll = 0;
                             self.say(format!("{tool} finished in {ms} ms"));
                         }
                         BgKind::ConvertPlan | BgKind::ConvertRun => {
-                            self.convert_output = pretty;
+                            self.convert_output = display_pretty;
                             self.convert_scroll = 0;
                             self.say(format!("{tool} finished in {ms} ms"));
                         }
                         BgKind::CommandTool => {
-                            self.command_output = Some(pretty.clone());
+                            self.command_output_raw = Some(raw_pretty.clone());
+                            self.command_output = Some(display_pretty.clone());
                             self.show_command_output = true;
                             self.command_output_scroll = 0;
-                            self.tool_output = pretty;
+                            self.tool_output_raw = raw_pretty;
+                            self.tool_output = display_pretty;
                             self.say(format!("!{tool} finished in {ms} ms"));
                         }
                     }
@@ -1563,7 +1576,8 @@ impl TuiApp {
         match res {
             Ok(v) => {
                 self.record_event("command", &detail, true, ms, None);
-                self.command_output = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                self.command_output_raw = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default());
                 if matches!(detail.as_str(), "status" | "help" | "snapshot") {
                     self.show_command_output = true;
                     self.command_output_scroll = 0;
@@ -1904,7 +1918,7 @@ impl TuiApp {
             }
             KeyCode::Char('y') => {
                 if self.show_command_output {
-                    if let Some(out) = self.command_output.clone() {
+                    if let Some(out) = self.command_output_raw.clone().or_else(|| self.command_output.clone()) {
                         self.pending_osc52 = Some(out);
                         self.say("copied command output via OSC 52");
                     }
@@ -2258,7 +2272,12 @@ impl TuiApp {
             }
             KeyCode::Char('y') => {
                 if !self.tool_output.is_empty() {
-                    self.pending_osc52 = Some(self.tool_output.clone());
+                    let full = if self.tool_output_raw.is_empty() {
+                        self.tool_output.clone()
+                    } else {
+                        self.tool_output_raw.clone()
+                    };
+                    self.pending_osc52 = Some(full);
                     self.say("copied tool JSON output via OSC 52");
                 }
             }
@@ -2320,6 +2339,12 @@ impl TuiApp {
                 if let Ok(j) = serde_json::from_str::<Job>(&self.convert_job) {
                     self.pending_osc52 = Some(job_cli_line(&j));
                     self.say("copied equivalent CLI command via OSC 52");
+                }
+            }
+            KeyCode::Char('Y') => {
+                if !self.convert_job.is_empty() {
+                    self.pending_osc52 = Some(self.convert_job.clone());
+                    self.say("copied Job JSON via OSC 52");
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.convert_scroll = self.convert_scroll.saturating_sub(1),
@@ -2464,7 +2489,7 @@ impl TuiApp {
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
             Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · a loop A–B · Enter seek · y copy"),
             Line::from("  4:Tools                   / filter · f read-only · i edit args · r reset · Enter/R run · S Schema · c CLI · y JSON · x cancel"),
-            Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
+            Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y CLI · Y Job JSON"),
             Line::from("  6:Ontology / 7:Agent      / search · k kind · y copy JSON / MCP config via OSC 52 · M toggle MCP attach"),
         ];
         f.render_widget(
@@ -3093,7 +3118,7 @@ impl TuiApp {
             Paragraph::new(self.convert_job.as_str())
                 .block(
                     Block::default()
-                        .title(" Declarative Job JSON  ([i] edit  [P] preset  [p] plan  [r] run  [y] copy CLI  [x] cancel) ")
+                        .title(" Declarative Job JSON  ([i] edit  [P] preset  [p] plan  [r] run  [y] CLI  [Y] JSON  [x] cancel) ")
                         .borders(Borders::ALL)
                         .border_style(Style::new().fg(border)),
                 )
@@ -3237,7 +3262,7 @@ impl TuiApp {
             Tab::Analyze => " p probe  d digest  e events  c scenes  t time  m chunk_media  a loop A–B  Enter seek  J json  y copy  : cmd  q quit",
             Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  y copy  x close  : cmd  q quit",
             Tab::Tools => " / filter  f read-only  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  : cmd  q quit",
-            Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
+            Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  Y copy JSON  x cancel  : cmd  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  y copy JSON  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
         };
@@ -3448,6 +3473,29 @@ fn parse_player_cmd(line: &str) -> Result<Value> {
         obj[k] = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
     }
     Ok(obj)
+}
+
+/// Compact large inline base64 media payloads (`png_base64`, `jpeg_base64`, `wav_base64`, `mp4_base64`)
+/// for readable terminal display while keeping the full raw JSON intact for OSC 52 copy.
+pub(crate) fn compact_media_blobs(v: &Value) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_media_blobs).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
+                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
+                        let approx = s.len() * 3 / 4;
+                        out.insert(k.clone(), json!(format!("<inline {k}, ~{} KiB — press y for full JSON>", approx.div_ceil(1024))));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), compact_media_blobs(val));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Extract seekable timeline entries from `analyze`, `chunk`, or `probe` (chapters) JSON results.

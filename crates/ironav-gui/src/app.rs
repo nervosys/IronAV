@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, RichText};
 use ironav_codec::FILTERS;
 use ironav_core::{Error, MediaType};
 use ironav_engine::desktop::mcp_server_config;
-use ironav_engine::{call_tool, call_tool_with, ontology, tools, Ctx, Job, Latency};
+use ironav_engine::{call_tool, call_tool_with, ontology, tools, Ctx, Job, Latency, ProResProfile};
 use ironav_formats::FORMATS;
 use ironav_hwaccel::{linked_backends, probe_all, Platform, ProbeResult, ProbeState, PROVIDERS};
 use ironav_ontology::Kind;
@@ -107,6 +107,7 @@ struct AgentState {
     tool_running: Option<(u64, String, Arc<AtomicBool>, String)>,
     next_tool_run: u64,
     tool_output: String,
+    tool_raw_output: String,
     tool_ok: Option<bool>,
     tool_ms: Option<u64>,
     mcp_config_text: String,
@@ -130,6 +131,7 @@ impl AgentState {
             tool_running: None,
             next_tool_run: 1,
             tool_output: String::new(),
+            tool_raw_output: String::new(),
             tool_ok: None,
             tool_ms: None,
             mcp_config_text,
@@ -174,6 +176,27 @@ enum ToolbarAction {
     Plan,
     Enqueue,
     Start,
+}
+
+fn compact_media_blobs(v: &Value) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_media_blobs).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
+                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
+                        let approx = s.len() * 3 / 4;
+                        out.insert(k.clone(), json!(format!("<inline {k}, ~{} KiB — Copy Result copies full JSON>", approx.div_ceil(1024))));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), compact_media_blobs(val));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn seed_tool_args(tool: &str, src: Option<&Source>, settings: Option<&Settings>) -> String {
@@ -397,7 +420,9 @@ impl App {
             Err(e) => {
                 self.agent.tool_ok = Some(false);
                 self.agent.tool_ms = Some(0);
-                self.agent.tool_output = serde_json::to_string_pretty(&json!({ "error": { "code": "invalid-argument", "message": format!("Invalid JSON arguments: {e}") } })).unwrap_or_default();
+                let err_json = serde_json::to_string_pretty(&json!({ "error": { "code": "invalid-argument", "message": format!("Invalid JSON arguments: {e}") } })).unwrap_or_default();
+                self.agent.tool_raw_output = err_json.clone();
+                self.agent.tool_output = err_json;
                 return;
             }
         };
@@ -480,12 +505,15 @@ impl App {
                     match result {
                         Ok(v) => {
                             self.agent.tool_ok = Some(true);
-                            self.agent.tool_output = serde_json::to_string_pretty(&v).unwrap_or_default();
+                            self.agent.tool_raw_output = serde_json::to_string_pretty(&v).unwrap_or_default();
+                            self.agent.tool_output = serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default();
                             self.agent.log(tool, true, ms, "ok");
                         }
                         Err(e) => {
                             self.agent.tool_ok = Some(false);
-                            self.agent.tool_output = serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                            let err_json = serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                            self.agent.tool_raw_output = err_json.clone();
+                            self.agent.tool_output = err_json;
                             self.agent.log(tool, false, ms, e.message);
                         }
                     }
@@ -876,6 +904,33 @@ impl App {
                     }
                 });
                 ui.end_row();
+
+                if s.vcodec == "prores" {
+                    ui.label("ProRes profile");
+                    let cur_label = match s.prores_profile {
+                        None => "default (hq)",
+                        Some(ProResProfile::Proxy) => "proxy",
+                        Some(ProResProfile::Lt) => "lt",
+                        Some(ProResProfile::Standard) => "standard",
+                        Some(ProResProfile::Hq) => "hq",
+                        Some(ProResProfile::Fourfour) => "4444",
+                        Some(ProResProfile::FourfourXq) => "4444xq",
+                    };
+                    egui::ComboBox::from_id_salt("prores-profile").selected_text(cur_label).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.prores_profile, None, "default (hq)");
+                        for (val, name) in [
+                            (ProResProfile::Proxy, "proxy"),
+                            (ProResProfile::Lt, "lt"),
+                            (ProResProfile::Standard, "standard"),
+                            (ProResProfile::Hq, "hq"),
+                            (ProResProfile::Fourfour, "4444"),
+                            (ProResProfile::FourfourXq, "4444xq"),
+                        ] {
+                            ui.selectable_value(&mut s.prores_profile, Some(val), name);
+                        }
+                    });
+                    ui.end_row();
+                }
             });
         } else if media == MediaType::Audio && s.acodec == "opus" {
             ui.add_space(6.0);
@@ -1011,6 +1066,10 @@ impl App {
                 }
                 if ui.small_button("Chunk (scenes)").clicked() {
                     self.run_quick_tool("chunk");
+                    return;
+                }
+                if ui.small_button("Frames (chunk_media)").clicked() {
+                    self.run_quick_tool("chunk_media");
                 }
             });
             ui.add_space(4.0);
@@ -1192,7 +1251,12 @@ impl App {
                         ui.colored_label(if ok { OK } else { BAD }, format!("{} · {ms} ms", if ok { "ok" } else { "error" }));
                     }
                     if !self.agent.tool_output.is_empty() && ui.small_button("Copy Result").clicked() {
-                        ui.ctx().copy_text(self.agent.tool_output.clone());
+                        let full = if self.agent.tool_raw_output.is_empty() {
+                            self.agent.tool_output.clone()
+                        } else {
+                            self.agent.tool_raw_output.clone()
+                        };
+                        ui.ctx().copy_text(full);
                     }
                 });
                 if !self.agent.tool_output.is_empty() {

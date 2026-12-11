@@ -81,7 +81,7 @@ and visualizes audio directly in any true-color terminal alongside live agent to
   stepping), `2:Analyze` (run `probe` (including container chapters)/`analyze`/`chunk`, press `m` to inspect the selected item via `chunk_media`, `a` to bind `1:Player`'s A–B loop to the selected scene/chunk/chapter, or `Enter` to seek the live
   terminal video directly there), `3:Live` (real-time `stream_open` / `stream_events` / `stream_chunks` / `devices`
   watcher with live in-terminal video preview across all seven renderers via `v`, zoom `z`, and `y` OSC 52 copy), `4:Tools` (all 30 tools with search & `f` read-only filtering, annotations, JSON Schema viewer, `r` reset args, `c` copy `ironav call` CLI, `y` copy JSON, and async cancel),
-  `5:Convert` (editable `Job` JSON with `P` codec presets, live equivalent CLI preview + OSC 52 copy `y`, `plan` dry-run and `run`), `6:Ontology`
+  `5:Convert` (editable `Job` JSON with `P` codec presets, live equivalent CLI preview + OSC 52 copy `y` CLI / `Y` Job JSON, `plan` dry-run and `run`), `6:Ontology`
   (interactive knowledge graph browser with `y` OSC 52 JSON copy), and `7:Agent` (ready-to-paste MCP configs with OSC 52 copy `y`, policy status,
   and unified activity log).
 

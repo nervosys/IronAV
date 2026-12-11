@@ -43,6 +43,9 @@ pre{padding:10px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wra
 .list div{padding:5px 10px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.list div:hover,.list div.sel{background:var(--bg)}
 .list div.sel{border-left:3px solid var(--accent);font-weight:600}
 .flex{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.gallery{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.thumb{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:4px;max-width:220px}
+.thumb img{display:block;max-width:208px;max-height:140px;border-radius:4px;object-fit:contain;background:#000}
 footer{padding:8px 16px;color:var(--mute);font-size:12px;text-align:center}
 @media (max-width:720px){.row,.split{grid-template-columns:1fr}}
 </style>
@@ -77,7 +80,7 @@ const copyText=t=>navigator.clipboard&&navigator.clipboard.writeText(t).catch(()
 
 let caps=null,toolList=[],mcpInfo=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
 const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false,fragment_seconds:'',vbitrate_kbps:'',qp:'',latency:'',keyint:'',prores_profile:'',abitrate_kbps:'',extra_inputs:[],extra_video:{},extra_audio:{}};
-const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',readOnly:false,toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
+const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',readOnly:false,toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',toolRaw:'',toolImages:[],activity:[]};
 
 async function tool(n,a){
   const t0=performance.now();
@@ -365,11 +368,36 @@ async function runQuickTool(name){
   A.toolName=name;A.argsText=seedToolArgs(name);A.sub='tools';tab='agent';render();
   await execWorkbenchTool();
 }
+function splitMedia(val){
+  const imgs=[];
+  const walk=(node,label)=>{
+    if(Array.isArray(node))return node.map((x,i)=>walk(x,(label?label+' ':'')+'#'+(i+1)));
+    if(!node||typeof node!=='object')return node;
+    const out={};
+    const tLabel=typeof node.t==='number'?node.t.toFixed(2)+'s':label;
+    for(const[k,v]of Object.entries(node)){
+      if((k==='png_base64'||k==='jpeg_base64')&&typeof v==='string'&&v.length>16){
+        const mime=k==='png_base64'?'image/png':'image/jpeg';
+        const ext=k==='png_base64'?'png':'jpg';
+        const idx=imgs.length;
+        imgs.push({mime,ext,data:v,label:tLabel||('image #'+(idx+1))});
+        out[k]='[inline '+ext+' #'+idx+', ~'+Math.round(v.length*3/4/1024)+' KiB]';
+      }else if((k==='wav_base64'||k==='mp4_base64')&&typeof v==='string'&&v.length>16){
+        out[k]='[inline '+k.slice(0,3)+', ~'+Math.round(v.length*3/4/1024)+' KiB]';
+      }else{
+        out[k]=walk(v,tLabel);
+      }
+    }
+    return out;
+  };
+  return {clean:walk(val,''),images:imgs};
+}
 async function execWorkbenchTool(){
-  let parsed;try{parsed=JSON.parse(A.argsText||'{}')}catch(e){A.toolOut=JSON.stringify({ok:false,error:{code:'invalid-argument',message:'Invalid JSON: '+e.message}},null,2);render();return}
+  let parsed;try{parsed=JSON.parse(A.argsText||'{}')}catch(e){A.toolOut=A.toolRaw=JSON.stringify({ok:false,error:{code:'invalid-argument',message:'Invalid JSON: '+e.message}},null,2);A.toolImages=[];render();return}
   A.toolBusy=true;render();
   const r=await tool(A.toolName,parsed);
-  A.toolBusy=false;A.toolOut=JSON.stringify(r,null,2);render();
+  const {clean,images}=splitMedia(r);
+  A.toolBusy=false;A.toolRaw=JSON.stringify(r,null,2);A.toolOut=JSON.stringify(clean,null,2);A.toolImages=images;render();
 }
 
 function pAgent(){
@@ -398,7 +426,8 @@ function pAgent(){
     const quick=src?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Quick inspect:'),
       h('button',{class:'small',onclick:()=>runQuickTool('probe')},'Probe'),
       h('button',{class:'small',onclick:()=>runQuickTool('analyze')},'Analyze (digest)'),
-      h('button',{class:'small',onclick:()=>runQuickTool('chunk')},'Chunk (scenes)')):'';
+      h('button',{class:'small',onclick:()=>runQuickTool('chunk')},'Chunk (scenes)'),
+      h('button',{class:'small',onclick:()=>runQuickTool('chunk_media')},'Frames (chunk_media)')):'';
     return h('div',{},bar,quick,fileIn,
       h('div',{class:'flex'},h('h2',{style:'margin:0'},'Equivalent CLI'),h('button',{class:'small',onclick:()=>copyText(cliPre.textContent)},'Copy')),
       cliPre,
@@ -461,7 +490,15 @@ function pAgent(){
       h('div',{class:'flex',style:'margin:6px 0'},
         h('button',{class:'primary',disabled:A.toolBusy,onclick:execWorkbenchTool},A.toolBusy?'Running…':'Run Tool'),
         h('button',{class:'small',onclick:()=>{let c=A.argsText.trim();try{c=JSON.stringify(JSON.parse(c||'{}'))}catch{}copyText(!c||c==='{}'?'ironav call '+cur.name:"ironav call "+cur.name+" '"+c.replaceAll("'","'\\''")+"'")}},'Copy CLI'),
-        A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolOut)},'Copy Result'):''),
+        A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolRaw||A.toolOut)},'Copy Result'):''),
+      A.toolImages.length?h('div',{class:'gallery'},A.toolImages.map((im,idx)=>{
+        const srcUrl='data:'+im.mime+';base64,'+im.data;
+        return h('div',{class:'thumb'},
+          h('img',{src:srcUrl,alt:im.label}),
+          h('div',{class:'flex',style:'justify-content:space-between;font-size:12px'},
+            h('span',{class:'note',style:'margin:0'},im.label),
+            h('a',{href:srcUrl,download:'ironav-frame-'+idx+'.'+im.ext,class:'note',style:'margin:0'},'Save')));
+      })):'',
       A.toolOut?h('pre',{},A.toolOut):''):h('div',{class:'note'},'No matching tools.');
     return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,h('label',{class:'flex',style:'margin-top:6px;font-size:12px'},roCb,'Read-only only ('+visible.length+'/'+toolList.length+')'),listEl),right));
   }
