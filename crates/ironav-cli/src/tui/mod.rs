@@ -914,4 +914,76 @@ mod tests {
         let _ = std::fs::remove_file(&srt);
         let _ = std::fs::remove_file(&clip);
     }
+    #[test]
+    fn playlist_index_nested_playlists_scrolled_list_clicks_and_stale_analysis() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let key = |app: &mut TuiApp, c: KeyCode| {
+            app.handle_key(c, KeyModifiers::NONE);
+        };
+        let (a, b, c, d) = (write_split_y4m("fix-a"), write_split_y4m("fix-b"), write_split_y4m("fix-c"), write_split_y4m("fix-d"));
+        let mut app = TuiApp::new(parse(&mut crate::Args { rest: vec![a.clone(), b.clone(), c.clone()] }).unwrap()).unwrap();
+        assert_eq!((app.playlist_idx, app.active_path.as_deref()), (0, Some(a.as_str())));
+
+        // Removing the playing item: the item after it plays next, and nothing is marked as playing meanwhile.
+        key(&mut app, KeyCode::Char('P'));
+        assert!(app.show_playlist);
+        key(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.playlist, vec![b.clone(), c.clone()]);
+        assert!(app.playlist_detached, "the playing item is no longer listed");
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.active_path.as_deref(), Some(b.as_str()), "n plays the item after the removed one, not the one after that");
+        assert_eq!(app.playlist_idx, 0);
+        assert!(!app.playlist_detached);
+
+        // A file opened from outside the playlist joins it, so the index stays on what is playing.
+        app.open_media(&d).unwrap();
+        assert_eq!(app.playlist.last(), Some(&d));
+        assert_eq!(app.playlist_idx, app.playlist.len() - 1);
+
+        // A playlist whose first entry is itself is refused instead of recursing until the stack overflows.
+        let m3u = std::env::temp_dir().join(format!("ironav-self-{}.m3u", std::process::id()));
+        std::fs::write(&m3u, format!("{}\n{a}\n", m3u.display())).unwrap();
+        let err = app.open_media(&m3u.display().to_string()).expect_err("nested playlist");
+        assert!(err.message.contains("nested playlists"), "{}", err.message);
+
+        // An analysis that finishes after another file was opened is dropped; one for the open file is kept.
+        let analyze = |app: &mut TuiApp, switch_to: Option<&str>| {
+            app.tab = Tab::Analyze;
+            key(app, KeyCode::Char('t'));
+            if let Some(other) = switch_to {
+                app.open_media(other).unwrap();
+            }
+            let t0 = Instant::now();
+            while app.analyze_items.is_empty() && t0.elapsed() < Duration::from_secs(5) {
+                app.poll_bg();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        app.open_media(&a).unwrap();
+        analyze(&mut app, Some(&b));
+        assert!(app.analyze_items.is_empty(), "a's time chunks must not land on b");
+        analyze(&mut app, None);
+        assert!(!app.analyze_items.is_empty(), "an analysis of the open file is shown");
+
+        // Clicking a row of a list scrolled to keep the selection in view picks that row, not one off screen.
+        app.tab = Tab::Tools;
+        app.tool_selected = 15;
+        let mut term = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        // The selected row is the one drawn in the list's orange highlight.
+        let buf = term.backend().buffer().clone();
+        let row = (0..buf.area.height).find(|&y| buf[(3, y)].bg == Color::Rgb(249, 115, 22)).expect("selected tool visible in the list");
+        assert!(row < 15, "the list scrolled (row {row}), so clicks must add its offset");
+        let click = |app: &mut TuiApp, y: u16| {
+            app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 3, row: y, modifiers: KeyModifiers::NONE });
+        };
+        click(&mut app, row - 1);
+        assert_eq!(app.tool_selected, 14, "the row above the selection is tool 14");
+
+        let _ = std::fs::remove_file(&m3u);
+        for f in [a, b, c, d] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
