@@ -1037,7 +1037,15 @@ impl eframe::App for PlayerApp {
             self.pick();
         }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            self.open(&p.display().to_string());
+            let is_sub = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt" | "ass" | "ssa" | "sup"));
+            if is_sub && self.player.as_deref().is_some_and(Player::has_video) {
+                self.subtitles.open_file(p);
+            } else {
+                self.open(&p.display().to_string());
+            }
         }
         if let Some((purpose, path)) = self.picker.poll() {
             match purpose {

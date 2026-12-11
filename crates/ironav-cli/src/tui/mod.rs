@@ -765,6 +765,25 @@ mod tests {
         assert!(!pl_app.show_playlist);
         assert_eq!(pl_app.playlist_idx, 1, "Enter in playlist modal jumps to selected track");
 
+        // Passing an `.m3u` playlist file expands its entries directly into TuiApp::playlist
+        let m3u_dir = std::env::temp_dir().join(format!("ironav-tui-m3u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&m3u_dir);
+        std::fs::create_dir_all(&m3u_dir).unwrap();
+        std::fs::copy(&clip, m3u_dir.join("one.y4m")).unwrap();
+        std::fs::copy(&clip2, m3u_dir.join("two.y4m")).unwrap();
+        let m3u_path = m3u_dir.join("list.m3u");
+        std::fs::write(&m3u_path, "#EXTM3U\none.y4m\ntwo.y4m\n").unwrap();
+        let m3u_app = TuiApp::new(TuiConfig {
+            file: Some(m3u_path.display().to_string()),
+            open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(m3u_app.playlist.len(), 2, "M3U playlist expands into TUI playlist");
+        assert!(m3u_app.active_path.as_deref().unwrap_or("").ends_with("one.y4m"));
+        drop(m3u_app);
+        let _ = std::fs::remove_dir_all(&m3u_dir);
+
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);
         let _ = std::fs::remove_file(&srt);

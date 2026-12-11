@@ -3,7 +3,7 @@
 //! conversation, one command per stdin line and one JSON envelope per reply on stdout, which is
 //! what an agent drives.
 
-use crate::tui::video::{draw_audio_visualizer, draw_video, PendingGraphic, VideoCache, VideoRenderer};
+use crate::tui::video::{draw_audio_visualizer, draw_video, PendingGraphic, VideoCache, VideoRenderer, VideoScale};
 use ironav_core::{Error, ErrorCode, Result};
 use ironav_engine::desktop::Link;
 use ironav_player::{to_png, OpenOptions, Player, SpectrumFrame, State};
@@ -43,6 +43,42 @@ fn envelope(r: Result<Value>) -> Value {
     }
 }
 
+/// Parse one `ironav play --json` stdin line: JSON object (`{"cmd":"seek","to":5}`),
+/// bare command (`pause`), `key=value` (`seek to=5`), or 1-arg shortcut (`seek 5`, `rate 2`).
+fn parse_json_line(line: &str) -> Result<Value> {
+    if line.starts_with('{') {
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| Error::invalid_arg(format!("not valid JSON: {e}")).hint("send one JSON object per line, e.g. {\"cmd\":\"status\"}"))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("command JSON must be an object"));
+        }
+        return Ok(v);
+    }
+    let mut words = line.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let mut obj = json!({ "cmd": cmd });
+    let rest: Vec<&str> = words.collect();
+    if rest.len() == 1 && !rest[0].contains('=') {
+        let val = serde_json::from_str::<Value>(rest[0]).unwrap_or_else(|_| json!(rest[0]));
+        let key = match cmd {
+            "seek" => "to",
+            "seek_by" => "delta",
+            "rate" | "volume" => "value",
+            "mute" | "loop" => "on",
+            _ => return Err(Error::invalid_arg(format!("'{}' is not key=value", rest[0]))),
+        };
+        obj[key] = val;
+        return Ok(obj);
+    }
+    for w in rest {
+        let Some((k, raw)) = w.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
+        };
+        obj[k] = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
+    }
+    Ok(obj)
+}
+
 fn json_lines(a: PlayArgs) -> Result<()> {
     let pl = Player::open(&a.path, &a.opts)?;
     let mut out = std::io::stdout().lock();
@@ -56,10 +92,8 @@ fn json_lines(a: PlayArgs) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        // A bare word is a command with no arguments: `pause`, `status`.
-        let req: std::result::Result<Value, _> = if line.starts_with('{') { serde_json::from_str(line) } else { Ok(json!({ "cmd": line })) };
-        let reply = match req {
-            Err(e) => envelope(Err(Error::invalid_arg(format!("not valid JSON: {e}")).hint("send one JSON object per line, e.g. {\"cmd\":\"status\"}"))),
+        let reply = match parse_json_line(line) {
+            Err(e) => envelope(Err(e)),
             Ok(r) if matches!(r.get("cmd").and_then(Value::as_str), Some("quit" | "stop" | "exit")) => {
                 writeln!(out, "{}", envelope(Ok(json!({ "stopped": true }))))?;
                 return Ok(());
@@ -238,6 +272,11 @@ fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
             ui.cache.clear();
             say(ui, format!("renderer {}", ui.renderer.name()));
         }
+        KeyCode::Char('z') => {
+            ui.cache.scale = ui.cache.scale.toggle();
+            ui.cache.clear();
+            say(ui, format!("scale {}", ui.cache.scale.name()));
+        }
         KeyCode::Char('[') => {
             let r = (pl.playback_rate().abs() / 1.5).clamp(0.5, 4.0);
             let _ = pl.play_at_rate(if pl.playback_rate() < 0.0 { -r } else { r });
@@ -296,7 +335,14 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
         Span::styled(format!(" {icon} "), Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(format!("{} / {}", fmt_time(pos), dur.map_or("?".into(), fmt_time))),
         Span::raw(format!("  vol {}%{}", (st["volume"].as_f64().unwrap_or(1.0) * 100.0).round(), if st["muted"] == true { " (muted)" } else { "" })),
-        Span::styled(format!("  [{}]", ui.renderer.name()), Style::new().fg(Color::Cyan)),
+        Span::styled(
+            if ui.cache.scale == VideoScale::Fill {
+                format!("  [{}·fill]", ui.renderer.name())
+            } else {
+                format!("  [{}]", ui.renderer.name())
+            },
+            Style::new().fg(Color::Cyan),
+        ),
     ];
     if let Some(port) = ui.mcp_port {
         line.push(Span::styled(format!("  MCP :{port}"), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)));
@@ -425,7 +471,16 @@ mod tests {
         assert!(!key(&pl, &mut ui, KeyCode::Char('.'), KeyModifiers::NONE), "dot steps one frame");
         assert!(!key(&pl, &mut ui, KeyCode::Char('v'), KeyModifiers::NONE), "v cycles video renderer");
         assert_eq!(ui.renderer, VideoRenderer::Quadrant);
+        assert!(!key(&pl, &mut ui, KeyCode::Char('z'), KeyModifiers::NONE), "z toggles fit/fill scale");
+        assert_eq!(ui.cache.scale, VideoScale::Fill);
         assert!(key(&pl, &mut ui, KeyCode::Char('q'), KeyModifiers::NONE), "q quits");
+
+        // Verify `--json` shorthand parsing (`seek 5`, `rate 2`, `seek to=1.5`, bare `pause`, JSON object)
+        assert_eq!(parse_json_line("seek 5").unwrap(), json!({ "cmd": "seek", "to": 5 }));
+        assert_eq!(parse_json_line("rate 2.0").unwrap(), json!({ "cmd": "rate", "value": 2.0 }));
+        assert_eq!(parse_json_line("seek to=1.5").unwrap(), json!({ "cmd": "seek", "to": 1.5 }));
+        assert_eq!(parse_json_line("pause").unwrap(), json!({ "cmd": "pause" }));
+        assert_eq!(parse_json_line(r#"{"cmd":"status"}"#).unwrap(), json!({ "cmd": "status" }));
 
         // Verify `--renderer` and `--mcp` / `--mcp-file` CLI parsing and alternatives
         let mut ok_args = crate::Args {

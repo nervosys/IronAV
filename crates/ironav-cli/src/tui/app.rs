@@ -383,6 +383,8 @@ impl TuiApp {
                 } else {
                     playlist.extend(found);
                 }
+            } else if let Some(items) = expand_playlist_file(&entry)? {
+                playlist.extend(items);
             } else {
                 playlist.push(entry);
             }
@@ -604,6 +606,20 @@ impl TuiApp {
     }
 
     pub fn open_media(&mut self, path: &str) -> Result<()> {
+        if let Some(items) = expand_playlist_file(path)? {
+            if items.is_empty() {
+                return Err(Error::invalid_arg(format!("playlist '{path}' contains no entries")));
+            }
+            self.playlist = items;
+            self.playlist_idx = 0;
+            let first = self.playlist[0].clone();
+            if is_live_source(&first) {
+                self.start_live_stream(&first);
+                self.tab = Tab::Live;
+                return Ok(());
+            }
+            return self.open_media(&first);
+        }
         let pl = Arc::new(Player::open(path, &self.open_opts)?);
         if (!pl.has_video() || self.show_audio_dock) && pl.has_audio() {
             pl.set_audio_visualization(true);
@@ -3209,10 +3225,34 @@ fn audio_meter(level: f64) -> (&'static str, Color) {
     (bars, col)
 }
 
+fn expand_playlist_file(path: &str) -> Result<Option<Vec<String>>> {
+    if is_live_source(path) {
+        return Ok(None);
+    }
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !matches!(ext.to_ascii_lowercase().as_str(), "m3u" | "m3u8" | "pls") {
+        return Ok(None);
+    }
+    match ironav_engine::call_tool("probe", &json!({ "path": path })) {
+        Ok(v) => {
+            if let Some(entries) = v.get("entries").and_then(Value::as_array) {
+                let locs: Vec<String> = entries
+                    .iter()
+                    .filter_map(|e| e.get("location").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                return Ok(Some(locs));
+            }
+            Ok(None)
+        }
+        Err(e) if e.message.contains("HLS") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_media_ext(path: &Path) -> bool {
     static EXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let exts = EXTS.get_or_init(|| {
-        ironav_engine::call_tool("capabilities", &json!({}))
+        let mut all: Vec<String> = ironav_engine::call_tool("capabilities", &json!({}))
             .ok()
             .and_then(|v| v["formats"].as_array().cloned())
             .into_iter()
@@ -3226,7 +3266,9 @@ fn is_media_ext(path: &Path) -> bool {
                     .filter_map(|e| e.as_str().map(str::to_ascii_lowercase))
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        all.extend(["m3u".into(), "m3u8".into(), "pls".into()]);
+        all
     });
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
     exts.iter().any(|e| e.eq_ignore_ascii_case(ext))

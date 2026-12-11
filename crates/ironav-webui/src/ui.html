@@ -542,6 +542,21 @@ $('plan').onclick=async()=>{planOut=await tool('plan',buildJob());tab='summary';
 $('addq').onclick=()=>{queue.push({job:buildJob(),label:src.path.slice(dirOf(src.path).length)+' → '+S.output.slice(dirOf(S.output).length),size:src.size_bytes,state:'queued'});render()};
 $('start').onclick=runQueue;
 $('agentBtn').onclick=()=>{tab='agent';render()};
+document.body.addEventListener('dragover',e=>{e.preventDefault()});
+document.body.addEventListener('drop',e=>{
+  e.preventDefault();
+  const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0];
+  if(!f||!f.name.toLowerCase().endsWith('.json'))return;
+  const rd=new FileReader();
+  rd.addEventListener('load',async()=>{
+    const txt=String(rd.result||'');
+    A.jobText=txt;A.sub='job';tab='agent';
+    try{const j=JSON.parse(txt);await applyJobObj(j);A.jobMsg={ok:true,text:'Loaded dropped job '+f.name}}
+    catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:'Invalid JSON in '+f.name+': '+err.message}}
+    render();
+  });
+  rd.readAsText(f);
+});
 
 (async()=>{
   const [rc,rt,rm]=await Promise.all([tool('capabilities'),api('/api/tools'),api('/api/mcp-config')]);
