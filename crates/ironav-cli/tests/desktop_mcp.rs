@@ -240,6 +240,9 @@ fn mcp_config_handshake_drives_rate_seek_snapshot_and_records_link_activity() {
     let cli_denied_json: Value = serde_json::from_slice(&cli_denied.stdout).unwrap();
     assert_eq!(cli_denied_json["ok"], false);
 
+    // `rate 1.5` above also plays (it is "play at this rate"): pause, so the position checked after the batch
+    // seek is where the seek put it, not wherever playback has got to on a slow machine.
+    pl.pause();
     // Batch NDJSON `ironav call --batch --mcp-file <path>` drives the live player in one resident process
     let mut batch = Command::new(env!("CARGO_BIN_EXE_ironav"))
         .args(["call", "--batch", "--mcp-file", mcp_file.to_str().unwrap()])

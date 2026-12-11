@@ -248,6 +248,19 @@ impl PlayerApp {
     }
 
     /// Take the player the open thread has finished, if it has.
+    /// Back to A at B, or when the clip ends first because B is at or past its end (`ab 5 9999`).
+    /// Reverse playback ends at 0 as usual.
+    fn keep_ab_loop(&self) {
+        if let (Some(p), (Some(a), Some(b))) = (&self.player, self.ab_loop) {
+            if b > a && p.state() == State::Playing && p.position() >= b {
+                p.seek(a);
+            } else if b > a && p.state() == State::Ended && p.playback_rate() > 0.0 {
+                p.play();
+                p.seek(a);
+            }
+        }
+    }
+
     fn finish_open(&mut self) {
         let Some(o) = &self.opening else { return };
         let r = match o.rx.try_recv() {
@@ -1257,11 +1270,7 @@ impl eframe::App for PlayerApp {
         self.finish_open();
         self.finish_snapshot();
         self.finish_console_tool();
-        if let (Some(p), (Some(a), Some(b))) = (&self.player, self.ab_loop) {
-            if b > a && p.state() == State::Playing && p.position() >= b {
-                p.seek(a);
-            }
-        }
+        self.keep_ab_loop();
         self.keys(&ctx);
         if let Some(player) = self.player.as_deref().filter(|_| self.plot_fullscreen) {
             // Advance the same playback clock and release stale video frames while the plot fills the window.

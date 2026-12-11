@@ -597,3 +597,37 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_ab_loop_ending_past_the_clip_loops_forward_and_reverse_play_still_ends() {
+    let dir = std::env::temp_dir().join(format!("ironav-gui-ab-end-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = fixture(&dir, "ab-end.y4m"); // 6 s
+    let player = Arc::new(Player::open(&path, &OpenOptions { audio: AudioMode::Off, autoplay: false, ..Default::default() }).unwrap());
+    let mut app = PlayerApp::new(None, false, egui::Context::default(), None);
+    app.player = Some(player.clone());
+    app.console_input = "ab 0.5 9999".into();
+    app.run_console_command();
+    assert_eq!(app.ab_loop, (Some(0.5), Some(9999.0)));
+    let run_until = |app: &PlayerApp, done: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !done() && t0.elapsed() < Duration::from_secs(5) {
+            app.keep_ab_loop();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    player.seek(5.7);
+    player.play();
+    run_until(&app, &|| player.state() != State::Ended && (0.5..1.5).contains(&player.position()));
+    assert!(player.state() != State::Ended && (0.5..1.5).contains(&player.position()), "should be back at A instead of ended (state {:?}, at {})", player.state(), player.position());
+
+    player.seek(0.3);
+    player.play_at_rate(-1.0).unwrap();
+    run_until(&app, &|| player.state() == State::Ended);
+    for _ in 0..20 {
+        app.keep_ab_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(player.state(), State::Ended, "reverse playback ends at 0 (at {})", player.position());
+    let _ = std::fs::remove_dir_all(&dir);
+}
