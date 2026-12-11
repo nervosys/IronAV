@@ -790,7 +790,7 @@ impl TuiApp {
         link.set_player(self.player.as_ref());
         let port = link.port();
         if let Some(path) = &self.mcp_file {
-            write_private_mcp_file(path, &link.mcp_config("ironav-tui"))?;
+            ironav_engine::desktop::write_mcp_file(path, &link.mcp_config("ironav-tui"))?;
             self.mcp_file_written = true;
         }
         self.link = Some(link);
@@ -852,7 +852,7 @@ impl TuiApp {
     /// Show `v` in the Command Output drawer with inline media compacted, keeping the full JSON for `y`.
     fn set_command_output(&mut self, v: &Value) {
         self.command_output_raw = Some(serde_json::to_string_pretty(v).unwrap_or_default());
-        self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default());
+        self.command_output = Some(serde_json::to_string_pretty(&ironav_engine::compact_inline_media(v, "press y for full JSON")).unwrap_or_default());
     }
 
     fn say(&mut self, msg: impl Into<String>) {
@@ -1253,7 +1253,7 @@ impl TuiApp {
                     let (raw_pretty, display_pretty) = match &result {
                         Ok(v) => (
                             serde_json::to_string_pretty(v).unwrap_or_default(),
-                            serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default(),
+                            serde_json::to_string_pretty(&ironav_engine::compact_inline_media(v, "press y for full JSON")).unwrap_or_default(),
                         ),
                         Err(e) => {
                             let s = serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default();
@@ -3572,29 +3572,6 @@ fn fmt_time(s: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-/// Compact large inline base64 media payloads (`png_base64`, `jpeg_base64`, `wav_base64`, `mp4_base64`)
-/// for readable terminal display while keeping the full raw JSON intact for OSC 52 copy.
-pub(crate) fn compact_media_blobs(v: &Value) -> Value {
-    match v {
-        Value::Array(arr) => Value::Array(arr.iter().map(compact_media_blobs).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, val) in map {
-                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
-                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
-                        let approx = s.len() * 3 / 4;
-                        out.insert(k.clone(), json!(format!("<inline {k}, ~{} KiB — press y for full JSON>", approx.div_ceil(1024))));
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), compact_media_blobs(val));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 /// Extract seekable timeline entries from `analyze`, `chunk`, or `probe` (chapters) JSON results.
 pub(crate) fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
     let mut out = Vec::new();
@@ -3652,20 +3629,6 @@ impl Drop for TuiApp {
         self.close_live_stream();
         self.cleanup_mcp_file();
     }
-}
-
-fn write_private_mcp_file(path: &Path, config: &Value) -> Result<()> {
-    let text = serde_json::to_string_pretty(config)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    f.write_all(text.as_bytes())?;
-    Ok(())
 }
 
 fn job_cli_line(j: &Job) -> String {

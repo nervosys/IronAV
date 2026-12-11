@@ -104,6 +104,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- ironav-gui, ironav-webui: applying or dropping a job whose input file cannot be opened no longer puts its settings on the source already shown (and, on the desktop, regenerates the job with that source's path); the job is kept as loaded and the error says which input failed. The browser GUI also takes a job inside the CLI envelope.
+- ironav-cli, ironav-gui: the `--mcp-file` connection file, which holds the attach key, is made readable by its owner only (0600) on Unix when it already exists as well; before, only a newly created file got that mode.
 - ironav-cli, ironav-engine, ironav-gui, ironav-webui: `ironav run`, `plan`, the MCP `run`/`plan` tools and the TUI, desktop and browser job loaders accept a job inside the CLI's `{"ok":true,"result":...}` envelope, so `ironav convert ... --emit-job > job.json && ironav run job.json` works.
 - ironav-cli, ironav-engine, ironav-gui: `key=value` tool arguments (`ironav call`, and `!tool` in the TUI and the desktop player console) keep a value as text when the tool's schema says it is a string, so `path=2024` or `query=true` are no longer sent as a number or boolean. `call --batch` answers a line that is not UTF-8 with an error instead of ending the batch.
 - ironav-player, ironav-cli, ironav-gui: typed player commands share one parser. `mute off` and `loop off` turn the setting off instead of toggling it, `seek +5` / `seek -5` and `seek_by 5` seek relative to the position, and an unknown on/off word or a non-number is refused. Startup `--start` and `--volume` (`tui`, `play`, `ironav-gui`) refuse `inf`, `nan` and values outside the player commands' ranges.

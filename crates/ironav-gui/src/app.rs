@@ -178,27 +178,6 @@ enum ToolbarAction {
     Start,
 }
 
-fn compact_media_blobs(v: &Value) -> Value {
-    match v {
-        Value::Array(arr) => Value::Array(arr.iter().map(compact_media_blobs).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, val) in map {
-                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
-                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
-                        let approx = s.len() * 3 / 4;
-                        out.insert(k.clone(), json!(format!("<inline {k}, ~{} KiB — Copy Result copies full JSON>", approx.div_ceil(1024))));
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), compact_media_blobs(val));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 fn seed_tool_args(tool: &str, src: Option<&Source>, settings: Option<&Settings>) -> String {
     let path = src.map(|s| s.path.as_str());
     let v = match tool {
@@ -285,6 +264,14 @@ impl App {
     fn apply_job_to_form(&mut self, job: &Job) {
         if !job.input.is_empty() && self.src.as_ref().is_none_or(|s| s.path != job.input) {
             self.open(&job.input, false);
+            if self.src.as_ref().is_none_or(|s| s.path != job.input) {
+                // The job's input did not open: applying its settings to the source still shown would
+                // describe a conversion of the wrong file. Keep the job text as loaded and say why.
+                let why = self.open_error.as_ref().map_or(String::new(), |e| format!(": {}", e.message));
+                self.agent.job_dirty = true;
+                self.agent.job_status = Some((false, format!("Could not open the job's input '{}'{why}. The form still shows the previous source.", job.input)));
+                return;
+            }
         }
         if let Some(s) = &mut self.s {
             match s.apply_job(job) {
@@ -506,7 +493,7 @@ impl App {
                         Ok(v) => {
                             self.agent.tool_ok = Some(true);
                             self.agent.tool_raw_output = serde_json::to_string_pretty(&v).unwrap_or_default();
-                            self.agent.tool_output = serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default();
+                            self.agent.tool_output = serde_json::to_string_pretty(&ironav_engine::compact_inline_media(&v, "Copy Result copies full JSON")).unwrap_or_default();
                             self.agent.log(tool, true, ms, "ok");
                         }
                         Err(e) => {

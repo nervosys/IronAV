@@ -146,6 +146,30 @@ pub fn tool_args_from_pairs<'a>(tool: &str, pairs: impl IntoIterator<Item = &'a 
     Ok(Value::Object(map))
 }
 
+/// `v` with each long inline media payload a tool returns (`png_base64`, `jpeg_base64`, `wav_base64`,
+/// `mp4_base64`) replaced by a short note of its size and `how_to_copy`, for showing results to people.
+/// Front ends keep the original for copying.
+pub fn compact_inline_media(v: &Value, how_to_copy: &str) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(arr.iter().map(|x| compact_inline_media(x, how_to_copy)).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
+                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
+                        let kib = (s.len() * 3 / 4).div_ceil(1024);
+                        out.insert(k.clone(), json!(format!("<inline {k}, ~{kib} KiB — {how_to_copy}>")));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), compact_inline_media(val, how_to_copy));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn call_tool(name: &str, args: &Value) -> Result<Value> {
     call_tool_with(name, args, &Ctx::default())
 }

@@ -108,32 +108,11 @@ pub struct PlayerApp {
     theme_changed: bool,
 }
 
-fn compact_media_blobs(v: &serde_json::Value) -> serde_json::Value {
-    match v {
-        serde_json::Value::Array(arr) => serde_json::Value::Array(arr.iter().map(compact_media_blobs).collect()),
-        serde_json::Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, val) in map {
-                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
-                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
-                        let approx = s.len() * 3 / 4;
-                        out.insert(k.clone(), serde_json::json!(format!("<inline {k}, ~{} KiB — Copy copies full JSON>", approx.div_ceil(1024))));
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), compact_media_blobs(val));
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 impl PlayerApp {
     /// Show `v` in the Console with inline media compacted, keeping the full JSON for Copy.
     fn set_console_output(&mut self, v: &serde_json::Value) {
         self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
-        self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
+        self.console_output = serde_json::to_string_pretty(&ironav_engine::compact_inline_media(v, "Copy copies full JSON")).unwrap_or_default();
     }
 }
 
@@ -187,7 +166,7 @@ impl PlayerApp {
                 Ok(link) => {
                     let config = link.mcp_config("ironav-player");
                     if let Some(path) = a.mcp_file.clone() {
-                        match write_private_mcp_file(&path, &config) {
+                        match ironav_engine::desktop::write_mcp_file(&path, &config) {
                             Ok(()) => a.mcp_file_written = true,
                             Err(e) => a.say(format!("Could not write MCP file ({e})")),
                         }
@@ -508,7 +487,7 @@ impl PlayerApp {
                     Ok(link) => {
                         link.set_player(self.player.as_ref());
                         if let Some(path) = self.mcp_file.clone() {
-                            if write_private_mcp_file(&path, &link.mcp_config("ironav-player")).is_ok() {
+                            if ironav_engine::desktop::write_mcp_file(&path, &link.mcp_config("ironav-player")).is_ok() {
                                 self.mcp_file_written = true;
                             }
                         }
@@ -1440,19 +1419,6 @@ impl PlayerApp {
             self.mcp_file_written = false;
         }
     }
-}
-
-fn write_private_mcp_file(path: &std::path::Path, config: &serde_json::Value) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    f.write_all(text.as_bytes())
 }
 
 #[allow(dead_code)]

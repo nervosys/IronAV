@@ -192,6 +192,26 @@ impl Link {
     }
 }
 
+/// Write a player's MCP connection config (it holds the attach key) where only this user can read it:
+/// mode 0600 on Unix, applied to an existing file too, since `mode` on open only covers a new one.
+pub fn write_mcp_file(path: &std::path::Path, config: &Value) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);

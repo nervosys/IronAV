@@ -149,7 +149,7 @@ impl Ui {
                 l.set_player(Some(pl));
                 let port = l.port();
                 if let Some(p) = &self.mcp_file {
-                    if write_private_mcp(p, &l.mcp_config("ironav-play")).is_ok() {
+                    if ironav_engine::desktop::write_mcp_file(p, &l.mcp_config("ironav-play")).is_ok() {
                         self.mcp_file_written = true;
                     }
                 }
@@ -209,19 +209,6 @@ impl Ui {
     }
 }
 
-fn write_private_mcp(path: &std::path::Path, cfg: &Value) -> Result<()> {
-    let text = serde_json::to_string_pretty(cfg)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?.write_all(text.as_bytes())?;
-    Ok(())
-}
-
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
@@ -248,7 +235,7 @@ fn tui(a: PlayArgs) -> Result<()> {
         let l = Link::start(Arc::new(|| {}))?;
         l.set_player(Some(&pl));
         if let Some(p) = &a.mcp_file {
-            write_private_mcp(p, &l.mcp_config("ironav-play"))?;
+            ironav_engine::desktop::write_mcp_file(p, &l.mcp_config("ironav-play"))?;
             ui.mcp_file_written = true;
         }
         ui.link = Some(l);

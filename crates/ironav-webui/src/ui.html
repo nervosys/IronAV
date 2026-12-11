@@ -345,8 +345,12 @@ async function openSourcePath(p,keepTab){
   if(!f){src=null;return false}
   S.format=f.name;S.vcodec=S.acodec='copy';S.fragment_seconds=S.vbitrate_kbps=S.qp=S.latency=S.keyint=S.prores_profile=S.abitrate_kbps='';S.extra_inputs=[];S.extra_video={};S.extra_audio={};defaultOutput();syncJobText(true);A.argsText=seedToolArgs(A.toolName);if(!keepTab)tab='summary';render();return true;
 }
+// Apply a job to the form. Takes it bare or as `ironav convert --emit-job` prints it, in the CLI's {ok,result} envelope.
+// Throws, leaving the form alone, when the job's input does not open: its settings would describe the wrong file.
 async function applyJobObj(j){
-  if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(r.ok)src=r.result}
+  if(j&&j.ok===true&&j.result&&typeof j.result==='object'&&Object.keys(j).length===2)j=j.result;
+  if(!j||typeof j!=='object'||Array.isArray(j))throw new Error('a job must be a JSON object');
+  if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(!r.ok)throw new Error("could not open the job's input '"+j.input+"'"+(r.error?.message?': '+r.error.message:''));src=r.result}
   if(j.format)S.format=j.format;if(j.output)S.output=j.output;
   S.extra_inputs=Array.isArray(j.extra_inputs)?[...j.extra_inputs]:[];
   S.fragment_seconds=j.fragment_seconds!=null?String(j.fragment_seconds):'';
@@ -442,7 +446,7 @@ function pAgent(){
         h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText(true);A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
         h('button',{class:'small',onclick:async()=>{
           let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
-          await applyJobObj(j);
+          try{await applyJobObj(j)}catch(e){A.jobDirty=true;A.jobMsg={ok:false,text:e.message};render();return}
           A.jobMsg={ok:true,text:'Applied Job JSON to form.'};render();
         }},'Apply to Form'),
         h('button',{class:'small',onclick:async()=>{
@@ -602,8 +606,9 @@ document.body.addEventListener('drop',e=>{
   rd.addEventListener('load',async()=>{
     const txt=String(rd.result||'');
     A.jobText=txt;A.sub='job';tab='agent';
-    try{const j=JSON.parse(txt);await applyJobObj(j);A.jobMsg={ok:true,text:'Loaded dropped job '+f.name}}
-    catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:'Invalid JSON in '+f.name+': '+err.message}}
+    let j;try{j=JSON.parse(txt)}catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:'Invalid JSON in '+f.name+': '+err.message};render();return}
+    try{await applyJobObj(j);A.jobMsg={ok:true,text:'Loaded dropped job '+f.name}}
+    catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:f.name+': '+err.message}}
     render();
   });
   rd.readAsText(f);
@@ -618,7 +623,7 @@ document.body.addEventListener('drop',e=>{
   S.format=(caps.formats.find(f=>f.mux)||{}).name||'';
   if(mcpInfo?.initial_job){
     A.jobText=JSON.stringify(mcpInfo.initial_job,null,2);
-    await applyJobObj(mcpInfo.initial_job);
+    try{await applyJobObj(mcpInfo.initial_job)}catch(e){A.jobDirty=true;A.jobMsg={ok:false,text:e.message}}
     tab='agent';
   }else if(mcpInfo?.initial_file){
     await openSourcePath(mcpInfo.initial_file,!!mcpInfo.agent_view);

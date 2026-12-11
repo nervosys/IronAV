@@ -27,4 +27,4 @@ pub use job::{FilterCall, Job, Latency, OpusJob, OpusMode, OpusSignal, ProResPro
 pub use plan::{plan, Plan};
 pub use run::{run, Progress, Report};
 pub use analyze::{analyze, AnalyzeJob};
-pub use tools::{call_tool, call_tool_with, ontology, tool_args_from_pairs, tool_args_from_text, tools, Ctx, Tool};
+pub use tools::{call_tool, call_tool_with, compact_inline_media, ontology, tool_args_from_pairs, tool_args_from_text, tools, Ctx, Tool};
