@@ -1378,3 +1378,41 @@ impl App {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_whose_input_does_not_open_leaves_the_shown_source_alone() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../ironav-engine/tests/data/");
+        let (shown, other) = (format!("{data}bframes_aac.mkv"), format!("{data}h264_b_pyr.mp4"));
+        let dir = std::env::temp_dir();
+        let write_job = |name: &str, text: String| {
+            let p = dir.join(format!("ironav-gui-{}-{name}.json", std::process::id()));
+            std::fs::write(&p, text).unwrap();
+            p.display().to_string()
+        };
+        let start = |job: &str| App::with_options(egui::Context::default(), GuiOptions { initial_file: Some(shown.clone()), initial_job: Some(job.into()), agent_view: false });
+
+        // The input is missing: the form keeps the source it shows and the status says which input failed.
+        let missing = write_job("missing", serde_json::json!({ "input": "no-such-clip.mkv", "output": "out.mp4", "video": { "codec": "h264", "qp": 30 } }).to_string());
+        let app = start(&missing);
+        assert_eq!(app.src.as_ref().map(|s| s.path.as_str()), Some(shown.as_str()));
+        let (ok, msg) = app.agent.job_status.clone().expect("a status for the failed job");
+        assert!(!ok && msg.contains("no-such-clip.mkv"), "{msg}");
+        assert!(app.agent.job_dirty, "the job text is kept as loaded, not regenerated from the form");
+        assert_ne!(app.s.as_ref().unwrap().qp, Some(30), "the job's settings did not land on the shown source");
+
+        // The same job inside the CLI envelope (`ironav convert --emit-job`), with an input that opens, applies.
+        let wrapped = write_job("wrapped", serde_json::json!({ "ok": true, "result": { "input": other, "output": "out.mp4", "video": { "codec": "h264", "qp": 30 } } }).to_string());
+        let app = start(&wrapped);
+        assert_eq!(app.src.as_ref().map(|s| s.path.as_str()), Some(other.as_str()));
+        assert_eq!(app.s.as_ref().unwrap().qp, Some(30));
+        assert!(app.agent.job_status.as_ref().is_some_and(|(ok, _)| *ok));
+
+        for p in [missing, wrapped] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
