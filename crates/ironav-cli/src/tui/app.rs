@@ -1053,6 +1053,77 @@ impl TuiApp {
         }
     }
 
+    pub fn show_live_status(&mut self) {
+        let Some(id) = self.live_session.clone() else {
+            self.say("start a live session first ([s])");
+            return;
+        };
+        let t0 = Instant::now();
+        match ironav_engine::call_tool("stream_status", &json!({ "session": id })) {
+            Ok(v) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                self.record_event("stream_status", &id, true, ms, None);
+                self.command_output_raw = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default());
+                self.show_command_output = true;
+                self.command_output_scroll = 0;
+                self.say(format!("live status for {id} ({ms} ms)"));
+            }
+            Err(e) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                self.record_event("stream_status", &id, false, ms, Some(e.message.clone()));
+                self.say(e.message);
+            }
+        }
+    }
+
+    pub fn export_live_clip(&mut self, custom_output: Option<&str>) {
+        let Some(id) = self.live_session.clone() else {
+            self.say("start a live session first ([s])");
+            return;
+        };
+        let st = match ironav_engine::call_tool("stream_status", &json!({ "session": id })) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(e.message);
+                return;
+            }
+        };
+        let (Some(r_from), Some(r_to)) = (st["retained"]["from"].as_f64(), st["retained"]["to"].as_f64()) else {
+            self.say("no retained packets yet — wait for media to flow");
+            return;
+        };
+        let from = r_from;
+        let to = (r_to + 0.05).max(from + 0.05);
+        let out = custom_output
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ironav-clip-{id}.{}", clip_ext_for_live_status(&st)));
+        let t0 = Instant::now();
+        match ironav_engine::call_tool(
+            "stream_clip",
+            &json!({ "session": id, "from": from, "to": to, "output": out, "overwrite": true }),
+        ) {
+            Ok(v) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                self.record_event("stream_clip", &out, true, ms, None);
+                let raw = serde_json::to_string_pretty(&v).unwrap_or_default();
+                self.command_output_raw = Some(raw.clone());
+                self.command_output = Some(raw);
+                self.live_events.push_front(format!("clip: {v}"));
+                let pkts = v["packets"].as_u64().unwrap_or(0);
+                self.say(format!("exported clip {out} ({pkts} pkts, {ms} ms)"));
+            }
+            Err(e) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                self.record_event("stream_clip", &out, false, ms, Some(e.message.clone()));
+                self.live_events.push_front(format!("clip error: {}", e.message));
+                self.say(format!("clip failed: {}", e.message));
+            }
+        }
+    }
+
     fn poll_live_stream(&mut self) -> bool {
         let Some(id) = self.live_session.clone() else { return false };
         let mut changed = false;
@@ -1508,6 +1579,11 @@ impl TuiApp {
                 self.command_output_scroll = 0;
                 self.say(e.message);
             }
+            return;
+        }
+        if line == "clip" || line.starts_with("clip ") {
+            let custom = line.strip_prefix("clip").map(str::trim).filter(|s| !s.is_empty());
+            self.export_live_clip(custom);
             return;
         }
         if let Some(path) = line.strip_prefix("load-job ").map(str::trim).filter(|s| !s.is_empty()) {
@@ -2212,6 +2288,8 @@ impl TuiApp {
                     self.say(e.message);
                 }
             }
+            KeyCode::Char('g') => self.show_live_status(),
+            KeyCode::Char('K') => self.export_live_clip(None),
             KeyCode::Char('d') => {
                 let t0 = Instant::now();
                 match ironav_engine::call_tool("devices", &json!({})) {
@@ -2486,8 +2564,9 @@ impl TuiApp {
             Line::from("  v / z / P                 Cycle 7 video renderers · zoom fit/fill · interactive playlist modal (n/N next/prev)"),
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
-            Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled("Agent Workbench (2:Analyze · 3:Live · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
             Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · a loop A–B · Enter seek · y copy"),
+            Line::from("  3:Live                    i edit source · s/Enter watch · R record · K export clip · S snap · g status · c chunks · d devices · y copy · x close"),
             Line::from("  4:Tools                   / filter · f read-only · i edit args · r reset · Enter/R run · S Schema · c CLI · y JSON · x cancel"),
             Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y CLI · Y Job JSON"),
             Line::from("  6:Ontology / 7:Agent      / search · k kind · y copy JSON / MCP config via OSC 52 · M toggle MCP attach"),
@@ -2982,14 +3061,14 @@ impl TuiApp {
         let border = if self.input_mode == InputMode::LiveSource { Color::Yellow } else if self.live_session.is_some() { Color::Green } else { Color::DarkGray };
         let rec_tag = self.live_recording.as_deref().map(|p| format!("  ● REC {p}")).unwrap_or_default();
         let header = format!(
-            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [R] rec  [S] snap  [c] chunks  [d] devices  [x] close)\nStatus: {}{rec_tag}",
+            "Source: {}   ([i] edit  [s/Enter] watch  [v] render:{}  [R] rec  [K] clip  [S] snap  [g] status  [c] chunks  [d] devices  [x] close)\nStatus: {}{rec_tag}",
             if self.live_source.is_empty() { "(empty — e.g. clip.y4m?pace=realtime, rtsp://..., srt://..., device://video/0)" } else { &self.live_source },
             self.renderer.name(),
             if self.live_status.is_empty() { "idle" } else { &self.live_status }
         );
         f.render_widget(
             Paragraph::new(header)
-                .block(Block::default().title(" Live Stream Watcher (stream_open / stream_events / stream_chunks) ").borders(Borders::ALL).border_style(Style::new().fg(border)))
+                .block(Block::default().title(" Live Stream Watcher (stream_open / stream_events / stream_chunks / stream_clip) ").borders(Borders::ALL).border_style(Style::new().fg(border)))
                 .wrap(Wrap { trim: true }),
             src_area,
         );
@@ -3260,7 +3339,7 @@ impl TuiApp {
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scenes  t time  m chunk_media  a loop A–B  Enter seek  J json  y copy  : cmd  q quit",
-            Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  y copy  x close  : cmd  q quit",
+            Tab::Live => " i edit  s watch  v render  z zoom  R rec  K clip  S snap  g status  c chunks  d devices  y copy  x close  : cmd  q quit",
             Tab::Tools => " / filter  f read-only  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  : cmd  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  Y copy JSON  x cancel  : cmd  q quit",
             Tab::Ontology => " / search  k kind  ↑/↓ select  y copy JSON  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
@@ -3307,7 +3386,7 @@ impl TuiApp {
             return;
         }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "snap ", "zoom ", "playlist", "tools ", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "clip ", "sub ", "snap ", "zoom ", "playlist", "tools ", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();
@@ -3321,6 +3400,32 @@ impl TuiApp {
         events.extend(self.local_events.iter().cloned());
         events.sort_by(|a, b| b.ts.cmp(&a.ts));
         events
+    }
+}
+
+fn clip_ext_for_live_status(status: &Value) -> &'static str {
+    match status["format"].as_str().unwrap_or("") {
+        "y4m" => "y4m",
+        "wav" => "wav",
+        "flac" => "flac",
+        "mp3" => "mp3",
+        "aac" => "aac",
+        "ac3" => "ac3",
+        "ogg" => "ogg",
+        "h264" => "h264",
+        "hevc" => "hevc",
+        "m2v" => "m2v",
+        "webm" => "webm",
+        "mp4" => "mp4",
+        "mov" => "mov",
+        "mkv" => "mkv",
+        "mpegts" => "ts",
+        _ => {
+            let has_raw = status["streams"]
+                .as_array()
+                .is_some_and(|ss| ss.iter().any(|s| s["codec"].as_str() == Some("rawvideo")));
+            if has_raw { "y4m" } else { "mkv" }
+        }
     }
 }
 

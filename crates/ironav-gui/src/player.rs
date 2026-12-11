@@ -92,6 +92,7 @@ pub struct PlayerApp {
     agent_tab: AgentTab,
     console_input: String,
     console_output: String,
+    console_raw_output: String,
     console_history: Vec<String>,
     console_hist_idx: Option<usize>,
     console_job: Option<ConsoleJob>,
@@ -105,6 +106,27 @@ pub struct PlayerApp {
     theme: &'static Theme,
     theme_file: Option<PathBuf>,
     theme_changed: bool,
+}
+
+fn compact_media_blobs(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Array(arr) => serde_json::Value::Array(arr.iter().map(compact_media_blobs).collect()),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if matches!(k.as_str(), "png_base64" | "jpeg_base64" | "wav_base64" | "mp4_base64") {
+                    if let Some(s) = val.as_str().filter(|s| s.len() > 64) {
+                        let approx = s.len() * 3 / 4;
+                        out.insert(k.clone(), serde_json::json!(format!("<inline {k}, ~{} KiB — Copy copies full JSON>", approx.div_ceil(1024))));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), compact_media_blobs(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn fmt_time(s: f64) -> String {
@@ -181,6 +203,7 @@ impl PlayerApp {
             agent_tab: AgentTab::Status,
             console_input: String::new(),
             console_output: String::new(),
+            console_raw_output: String::new(),
             console_history: Vec::new(),
             console_hist_idx: None,
             console_job: None,
@@ -491,11 +514,14 @@ impl PlayerApp {
         let ms = t0.elapsed().as_millis() as u64;
         let (ok, error) = match &res {
             Ok(v) => {
-                self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
                 (true, None)
             }
             Err(e) => {
-                self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                let err_json = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                self.console_raw_output = err_json.clone();
+                self.console_output = err_json;
                 (false, Some(e.message.clone()))
             }
         };
@@ -622,11 +648,14 @@ impl PlayerApp {
             self.console_job = None;
             let (ok, error) = match &result {
                 Ok(v) => {
-                    self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                    self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                    self.console_output = serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default();
                     (true, None)
                 }
                 Err(e) => {
-                    self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                    let err_json = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                    self.console_raw_output = err_json.clone();
+                    self.console_output = err_json;
                     (false, Some(e.message.clone()))
                 }
             };
@@ -956,19 +985,42 @@ impl PlayerApp {
                 AgentTab::Status => {
                     if let Some(status) = &status {
                         let mut json = serde_json::to_string_pretty(status).unwrap_or_default();
+                        let mut copied = false;
                         egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                            if status_height >= 48.0 && ui.small_button("Copy Status JSON").clicked() {
+                                ui.ctx().copy_text(json.clone());
+                                copied = true;
+                            }
                             ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_width(f32::INFINITY).interactive(false));
                         });
+                        if copied {
+                            self.say("Copied player status JSON");
+                        }
                     }
                 }
                 AgentTab::Activity => {
                     let mut events = self.link.as_ref().map(Link::recent_events).unwrap_or_default();
                     events.extend(self.local_events.iter().cloned());
                     events.sort_by(|a, b| b.ts.cmp(&a.ts));
+                    let mut copied = false;
+                    let mut cleared = false;
                     egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
                         if events.is_empty() {
                             ui.weak("No MCP or console commands yet. Enable MCP or run a command in the Console tab.");
                         } else {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Copy JSON").clicked() {
+                                    let log: Vec<serde_json::Value> = events
+                                        .iter()
+                                        .map(|e| serde_json::json!({ "ts": e.ts, "tool": e.tool, "detail": e.detail, "ok": e.ok, "ms": e.ms, "error": e.error }))
+                                        .collect();
+                                    ui.ctx().copy_text(serde_json::to_string_pretty(&log).unwrap_or_default());
+                                    copied = true;
+                                }
+                                if !self.local_events.is_empty() && ui.small_button("Clear Local").clicked() {
+                                    cleared = true;
+                                }
+                            });
                             for ev in &events {
                                 let status_txt = if ev.ok { "ok" } else { "err" };
                                 let detail = if ev.detail.is_empty() { String::new() } else { format!(" ({})", ev.detail) };
@@ -978,6 +1030,12 @@ impl PlayerApp {
                             }
                         }
                     });
+                    if copied {
+                        self.say("Copied activity log JSON");
+                    }
+                    if cleared {
+                        self.local_events.clear();
+                    }
                 }
                 AgentTab::Console => {
                     let mut submit = false;
@@ -1042,7 +1100,12 @@ impl PlayerApp {
                             submit = true;
                         }
                         if !self.console_output.is_empty() && ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(self.console_output.clone());
+                            let full = if self.console_raw_output.is_empty() {
+                                self.console_output.clone()
+                            } else {
+                                self.console_raw_output.clone()
+                            };
+                            ui.ctx().copy_text(full);
                             self.say("Copied console output");
                         }
                     });

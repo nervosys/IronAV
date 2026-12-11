@@ -497,6 +497,11 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     app.run_console_command();
     wait_console(&mut app);
     assert!(app.console_output.contains("\"frames\""), "{}", app.console_output);
+    assert!(app.console_output.contains("<inline "), "console display should compact inline base64 blobs: {}", app.console_output);
+    assert!(
+        app.console_raw_output.contains("\"frames\"") && !app.console_raw_output.contains("<inline "),
+        "console raw output should preserve full uncompacted JSON for Copy"
+    );
     assert_eq!(app.local_events.len(), 5);
     assert!(app.local_events[4].ok);
     assert_eq!(
@@ -571,6 +576,10 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let started_player = app_file.player.as_ref().expect("initial_file opened with startup options");
+    let t_buf = Instant::now();
+    while started_player.state() == State::Buffering && t_buf.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(started_player.state(), State::Paused, "--paused keeps initial playback paused");
     assert!((started_player.position() - 1.0).abs() < 0.1, "pos={}", started_player.position());
     assert!(started_player.looping(), "--loop enables looping");

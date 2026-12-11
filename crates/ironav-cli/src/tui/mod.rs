@@ -519,6 +519,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(saw_live, "auto-routed live source must render live terminal video");
+        // `g` opens `stream_status` in the Command Output drawer, and `:clip` / `K` exports a rolling clip via `stream_clip`
+        live_app.handle_key(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert!(live_app.show_command_output, "g should open stream_status in Command Output drawer");
+        term.draw(|f| live_app.draw(f)).unwrap();
+        let st_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(st_screen.contains("Command Output") && st_screen.contains("\"analyzed\""), "{st_screen}");
+        let st_json = live_app.command_output.as_deref().unwrap_or("");
+        assert!(st_json.contains("\"media_seconds\"") && st_json.contains("\"retained\""), "{st_json}");
+        live_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        let live_clip_out = std::env::temp_dir().join(format!("ironav-tui-live-clip-{}.y4m", std::process::id()));
+        live_app.execute_command(&format!("clip {}", live_clip_out.display()));
+        let clip_bytes = std::fs::read(&live_clip_out).expect("`:clip` must export retained packets via stream_clip");
+        assert!(clip_bytes.starts_with(b"YUV4MPEG2"), "exported clip must be valid Y4M");
+        let _ = std::fs::remove_file(&live_clip_out);
+
+        live_app.handle_key(KeyCode::Char('K'), KeyModifiers::NONE);
+        let default_clip_out = live_app
+            .command_output
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v["output"].as_str().map(str::to_string))
+            .expect("K should record stream_clip JSON with output path");
+        let default_bytes = std::fs::read(&default_clip_out).expect("K should write default rolling clip file");
+        let _ = std::fs::remove_file(&default_clip_out);
+        assert!(default_bytes.starts_with(b"YUV4MPEG2"), "K default clip must match live format");
         drop(live_app);
 
         // Pixel-protocol (Kitty) video + subtitles reserve a bottom strip so both render cleanly

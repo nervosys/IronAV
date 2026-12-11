@@ -64,6 +64,31 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
         assert!(t["name"].as_str().unwrap().contains("ontology") || t["description"].as_str().unwrap().to_ascii_lowercase().contains("ontology"));
     }
 
+    // Native LLM function-calling schema exports: --format openai | anthropic | mcp
+    let (ok, openai, _) = ironav(&["--compact", "tools", "--format", "openai", "--read-only"]);
+    assert!(ok, "{openai}");
+    let olist = openai["result"].as_array().unwrap();
+    assert!(olist.iter().any(|t| t["type"] == "function" && t["function"]["name"] == "probe" && t["function"]["parameters"]["type"] == "object"));
+    assert!(!olist.iter().any(|t| t["function"]["name"] == "run"), "--read-only must omit write tools");
+
+    let (ok, anth, _) = ironav(&["--compact", "tools", "probe", "--format", "anthropic"]);
+    assert!(ok, "{anth}");
+    assert_eq!(anth["result"]["name"], "probe");
+    assert!(anth["result"]["input_schema"]["properties"]["path"].is_object());
+    assert!(anth["result"].get("cli").is_none(), "anthropic tool format stays strictly schema-clean");
+
+    let (ok, mcp_fmt, _) = ironav(&["--compact", "tools", "probe", "--format", "mcp"]);
+    assert!(ok, "{mcp_fmt}");
+    assert_eq!(mcp_fmt["result"]["name"], "probe");
+    assert!(mcp_fmt["result"]["inputSchema"]["properties"]["path"].is_object());
+    assert_eq!(mcp_fmt["result"]["annotations"]["readOnlyHint"], true);
+
+    let (ok, bad_fmt, _) = ironav(&["tools", "--format", "bogus"]);
+    assert!(!ok);
+    assert_eq!(bad_fmt["error"]["code"], "invalid-argument");
+    let alts = bad_fmt["error"]["alternatives"].as_array().unwrap();
+    assert!(alts.iter().any(|v| v == "openai") && alts.iter().any(|v| v == "anthropic") && alts.iter().any(|v| v == "mcp"));
+
     let (ok, missing, _) = ironav(&["tools", "does_not_exist"]);
     assert!(!ok);
     assert_eq!(missing["error"]["code"], "not-found");

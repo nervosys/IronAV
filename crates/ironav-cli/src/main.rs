@@ -75,7 +75,7 @@ fn help() -> Value {
             "run <job.json|->": "execute a JSON job",
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
-            "tools [name] [--summary] [--read-only] [--search TEXT]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, or --search TEXT)",
+            "tools [name] [--summary] [--read-only] [--search TEXT] [--format ironav|openai|anthropic|mcp]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, --search TEXT, or --format openai|anthropic|mcp for ready-to-pass LLM function-calling payloads)",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--sub FILE.srt] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
             "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, subtitles across all renderers, frame stepping, speed control, live M/--mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
@@ -294,6 +294,16 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
             let summary = a.switch(&["--summary", "--compact-schema"]);
             let read_only = a.switch(&["--read-only"]);
             let search = a.flag(&["--search", "-q"])?.map(|s| s.to_ascii_lowercase());
+            let fmt = match a.flag(&["--format", "-f"])?.as_deref() {
+                None | Some("ironav") => "ironav",
+                Some("openai") => "openai",
+                Some("anthropic") => "anthropic",
+                Some("mcp") => "mcp",
+                Some(other) => {
+                    return Err(Error::invalid_arg(format!("unknown --format '{other}'"))
+                        .alternatives(["ironav", "openai", "anthropic", "mcp"]));
+                }
+            };
             if let Some(name) = a.rest.first().cloned() {
                 a.rest.remove(0);
                 if let Some(extra) = a.rest.first() {
@@ -302,7 +312,7 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 let t = tools().iter().find(|t| t.name == name).ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, format!("unknown tool '{name}'")).alternatives(tools().iter().map(|t| t.name))
                 })?;
-                Ok(tool_json(t, !summary))
+                Ok(tool_json(t, !summary, fmt))
             } else {
                 let list: Vec<Value> = tools()
                     .iter()
@@ -312,7 +322,7 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                             t.name.to_ascii_lowercase().contains(q) || t.description.to_ascii_lowercase().contains(q)
                         })
                     })
-                    .map(|t| tool_json(t, !summary))
+                    .map(|t| tool_json(t, !summary, fmt))
                     .collect();
                 Ok(json!(list))
             }
@@ -323,27 +333,57 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
     }
 }
 
-fn tool_json(t: &ironav_engine::Tool, include_schema: bool) -> Value {
+fn tool_json(t: &ironav_engine::Tool, include_schema: bool, fmt: &str) -> Value {
     let destructive = !t.read_only && t.destructive();
     let open_world = t.open_world();
-    let mut obj = json!({
-        "name": t.name,
-        "description": t.description,
-        "cli": t.cli,
-        "read_only": t.read_only,
-        "destructive": destructive,
-        "open_world": open_world,
-        "annotations": {
-            "readOnlyHint": t.read_only,
-            "destructiveHint": destructive,
-            "idempotentHint": t.read_only,
-            "openWorldHint": open_world,
-        },
+    let annotations = json!({
+        "readOnlyHint": t.read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": t.read_only,
+        "openWorldHint": open_world,
     });
-    if include_schema {
-        obj["input_schema"] = t.input_schema.clone();
+    match fmt {
+        "openai" => {
+            let mut f = json!({ "name": t.name, "description": t.description });
+            if include_schema {
+                f["parameters"] = t.input_schema.clone();
+            }
+            json!({ "type": "function", "function": f })
+        }
+        "anthropic" => {
+            let mut obj = json!({ "name": t.name, "description": t.description });
+            if include_schema {
+                obj["input_schema"] = t.input_schema.clone();
+            }
+            obj
+        }
+        "mcp" => {
+            let mut obj = json!({
+                "name": t.name,
+                "description": t.description,
+                "annotations": annotations,
+            });
+            if include_schema {
+                obj["inputSchema"] = t.input_schema.clone();
+            }
+            obj
+        }
+        _ => {
+            let mut obj = json!({
+                "name": t.name,
+                "description": t.description,
+                "cli": t.cli,
+                "read_only": t.read_only,
+                "destructive": destructive,
+                "open_world": open_world,
+                "annotations": annotations,
+            });
+            if include_schema {
+                obj["input_schema"] = t.input_schema.clone();
+            }
+            obj
+        }
     }
-    obj
 }
 
 fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
