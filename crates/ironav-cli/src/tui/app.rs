@@ -193,8 +193,12 @@ pub struct TuiApp {
     pub active_path: Option<String>,
     pub playlist: Vec<String>,
     pub playlist_idx: usize,
-    /// The playing item was removed from the playlist: `playlist_idx` names the item that takes its turn next.
+    /// The playing item was removed from the playlist: `playlist_idx` names the item that takes its turn next
+    /// (equal to the length when it was the last one, so nothing follows).
     pub playlist_detached: bool,
+    /// A live stream is what was opened last: the file player left behind it has ended, which is no reason
+    /// for the playlist to advance.
+    playlist_on_live: bool,
     pub ab_loop: (Option<f64>, Option<f64>),
     link: Option<Link>,
     mcp_file: Option<PathBuf>,
@@ -311,6 +315,7 @@ impl TuiApp {
             playlist: Vec::new(),
             playlist_idx: 0,
             playlist_detached: false,
+            playlist_on_live: false,
             ab_loop: (None, None),
             link: None,
             mcp_file: cfg.mcp_file,
@@ -514,9 +519,9 @@ impl TuiApp {
                             // What plays now is no longer listed; the item after it inherits its slot and plays next.
                             self.playlist_detached = true;
                         }
-                        if self.playlist_idx >= self.playlist.len() {
-                            self.playlist_idx = self.playlist.len() - 1;
-                        }
+                        // Detached, one past the end means the removed item was last: nothing plays after it.
+                        let last = self.playlist.len() - usize::from(!self.playlist_detached);
+                        self.playlist_idx = self.playlist_idx.min(last);
                         if self.playlist_cursor >= self.playlist.len() {
                             self.playlist_cursor = self.playlist.len() - 1;
                         }
@@ -683,7 +688,8 @@ impl TuiApp {
         self.analyze_scroll = 0;
         self.active_path = Some(path.to_string());
         // Keep `playlist_idx` on what is playing: a file opened from outside the playlist joins it.
-        match self.playlist.iter().position(|p| p == path) {
+        let same = |p: &String| p == path || std::fs::canonicalize(p).ok().is_some_and(|c| std::fs::canonicalize(path).ok() == Some(c));
+        match self.playlist.iter().position(same) {
             Some(idx) => self.playlist_idx = idx,
             None => {
                 self.playlist.push(path.to_string());
@@ -691,6 +697,7 @@ impl TuiApp {
             }
         }
         self.playlist_detached = false;
+        self.playlist_on_live = false;
         if self.live_source.is_empty() {
             self.live_source = format!("{path}?pace=realtime");
         }
@@ -1055,6 +1062,7 @@ impl TuiApp {
             return;
         }
         self.close_live_stream();
+        self.playlist_on_live = true;
         self.live_source = source.to_string();
         let t0 = Instant::now();
         match ironav_engine::call_tool("stream_open", &json!({ "source": source, "level": "events" })) {
@@ -1216,7 +1224,7 @@ impl TuiApp {
                     if pl.state() == State::Playing && pl.position() >= b {
                         pl.seek(a);
                         changed = true;
-                    } else if pl.state() == State::Ended {
+                    } else if pl.state() == State::Ended && pl.playback_rate() > 0.0 {
                         // B at or past the end: the clip ends before position reaches B. Restart, then go to A
                         // (this also keeps playlist auto-advance below from moving on).
                         pl.play();
@@ -1229,8 +1237,7 @@ impl TuiApp {
         // Advance when the file playing ends, not when a live entry is current (the previous file's
         // player stays Ended behind it).
         let next = self.playlist_idx + usize::from(!self.playlist_detached);
-        let current_is_live = !self.playlist_detached && self.playlist.get(self.playlist_idx).is_some_and(|p| is_live_source(p));
-        if next < self.playlist.len() && !current_is_live {
+        if next < self.playlist.len() && !self.playlist_on_live {
             if let Some(pl) = &self.player {
                 if pl.state() == State::Ended && !pl.looping() {
                     self.open_playlist_index(next);

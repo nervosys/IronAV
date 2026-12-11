@@ -1004,4 +1004,84 @@ mod tests {
         assert!(looped, "playback should go back to A instead of ending (state {:?}, at {})", app.player().unwrap().state(), app.player().unwrap().position());
         let _ = std::fs::remove_file(&clip);
     }
+    #[test]
+    fn removing_the_last_playing_item_ends_the_playlist_and_reverse_play_ignores_an_ab_loop() {
+        let (a, b, c) = (write_split_y4m("last-a"), write_split_y4m("last-b"), write_split_y4m("last-c"));
+        let mut app = TuiApp::new(parse(&mut crate::Args { rest: vec![a.clone(), b.clone(), c.clone()] }).unwrap()).unwrap();
+        for _ in 0..2 {
+            app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        }
+        assert_eq!(app.active_path.as_deref(), Some(c.as_str()));
+        app.handle_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!((app.playlist.len(), app.playlist_idx), (2, 2), "nothing is next after the removed last item");
+        // c plays out: auto-advance must not go back to b.
+        let pl = app.player().unwrap().clone();
+        pl.seek(1.8);
+        pl.play();
+        let t0 = Instant::now();
+        while pl.state() != ironav_player::State::Ended && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..20 {
+            app.poll_bg();
+        }
+        assert_eq!(app.active_path.as_deref(), Some(c.as_str()), "playback stops after the removed last item");
+        app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(app.active_path.as_deref(), Some(a.as_str()), "n wraps to the first item");
+
+        // Played backwards to the start with an A-B loop set, the clip stops at 0 instead of restarting at A.
+        app.ab_loop = (Some(0.5), Some(1.5));
+        let pl = app.player().unwrap().clone();
+        pl.seek(0.3);
+        pl.play_at_rate(-1.0).unwrap();
+        let t0 = Instant::now();
+        while pl.state() != ironav_player::State::Ended && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..20 {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pl.state(), ironav_player::State::Ended, "reverse playback ends at 0 (at {})", pl.position());
+        for f in [a, b, c] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    #[test]
+    fn removing_a_current_live_entry_does_not_start_the_next_file_and_paths_are_not_listed_twice() {
+        let (a, b) = (write_split_y4m("live-a"), write_split_y4m("live-b"));
+        let cam = "rtsp://127.0.0.1:9/cam".to_string();
+        let mut app = TuiApp::new(parse(&mut crate::Args { rest: vec![a.clone(), cam.clone(), b.clone()] }).unwrap()).unwrap();
+        // a plays out and the playlist moves on to the live entry, leaving a's player Ended behind it.
+        let pl = app.player().unwrap().clone();
+        pl.seek(1.8);
+        pl.play();
+        let t0 = Instant::now();
+        while app.playlist_idx != 1 && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.playlist_idx, 1, "the playlist moved on to the live entry");
+        app.open_playlist_modal(); // the cursor starts on the current (live) entry
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        for _ in 0..20 {
+            app.poll_bg();
+        }
+        assert_ne!(app.active_path.as_deref(), Some(b.as_str()), "b waits its turn instead of opening at once");
+
+        // The same file under another spelling is found in the playlist, not appended again.
+        let other_spelling = std::fs::canonicalize(&b).unwrap().display().to_string();
+        assert_ne!(other_spelling, b);
+        app.open_media(&other_spelling).unwrap();
+        assert_eq!((app.playlist.len(), app.playlist_idx), (2, 1), "{:?}", app.playlist);
+        app.close_live_stream();
+        for f in [a, b] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }

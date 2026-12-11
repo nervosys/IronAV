@@ -301,12 +301,17 @@ impl VideoCache {
             VideoRenderer::Kitty | VideoRenderer::ITerm2 => (1280u32, 720u32),
             _ => return Ok(()),
         };
-        // Scale both sides by one factor so the box keeps the canvas's shape: capping them separately
-        // would make Fill crop to the cap's 16:9 instead of filling a wider or taller canvas.
         let (canvas_w, canvas_h) = (p.area.width as u32 * cell_w, p.area.height as u32 * cell_h);
-        let fit = (cap_w as f64 / canvas_w.max(1) as f64).min(cap_h as f64 / canvas_h.max(1) as f64).min(1.0);
-        let max_w = ((canvas_w as f64 * fit) as u32).max(16);
-        let max_h = ((canvas_h as f64 * fit) as u32).max(16);
+        let (max_w, max_h) = if self.scale == VideoScale::Fill {
+            // Fill crops to the box, so the box must keep the canvas's shape: scale both sides by one factor,
+            // or a wide canvas is filled with a crop to the cap's 16:9.
+            let k = (cap_w as f64 / canvas_w.max(1) as f64).min(cap_h as f64 / canvas_h.max(1) as f64).min(1.0);
+            ((canvas_w as f64 * k) as u32, (canvas_h as f64 * k) as u32)
+        } else {
+            // Fit places the picture inside the box: each side capped on its own lets it use the whole cap.
+            (canvas_w.min(cap_w), canvas_h.min(cap_h))
+        };
+        let (max_w, max_h) = (max_w.max(16), max_h.max(16));
         let prev_area = self.cell_graphic_area.take();
         let (w, h, rgb) = self.get(&p.frame, max_w, max_h);
         let cols = (w.div_ceil(cell_w) as u16).clamp(1, p.area.width);
@@ -973,5 +978,13 @@ mod tests {
         let canvas = (wide.width as u32 * cell_w) as f64 / (wide.height as u32 * cell_h) as f64;
         assert!(((w as f64 / h as f64) - canvas).abs() < 0.1, "fill raster {w}x{h} should have the canvas's {canvas:.2}:1 shape");
         assert!(w <= 960 && h <= 540, "still within the Sixel cap: {w}x{h}");
+
+        // Fit on the same wide canvas uses the whole cap: a large 16:9 picture (Fit never enlarges a small one)
+        // is not shrunk to the canvas's height ratio.
+        let mut cache = VideoCache { scale: VideoScale::Fit, ..VideoCache::default() };
+        out.clear();
+        cache.flush_graphic(Some(&PendingGraphic { renderer: VideoRenderer::Sixel, area: wide, frame: frame(1920, 1080), frame_key: 1 }), &mut out).unwrap();
+        let (w, h) = raster(&out);
+        assert!(w >= 900 && (w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.1, "fit raster {w}x{h} should be a full-width 16:9 picture");
     }
 }

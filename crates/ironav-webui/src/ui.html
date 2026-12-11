@@ -115,6 +115,8 @@ function defaultOutput(){
 const numOrNull=(v,intOnly)=>{if(v===''||v==null)return null;const n=intOnly?parseInt(v,10):parseFloat(v);return Number.isFinite(n)?n:null};
 
 // Which video encoders take each encoder-specific option (the planner refuses it for any other).
+// Codec names as the engine reads them: any case, with its aliases.
+const canonCodec=c=>{const k=String(c||'').toLowerCase();return {h265:'hevc',avc:'h264'}[k]||k};
 const VOPTS={keyint:['h264','hevc','vp8','vp9','av1','mpeg4','mpeg2video'],refs:['h264'],bframes:['hevc','mpeg4','mpeg2video'],tiles:['av1'],quarter_mv:['av1'],altref:['av1']};
 function buildJob(){
   const f=curFmt();const j={input:src.path,output:S.output,format:S.format,hwaccel:S.hwaccel,overwrite:S.overwrite};
@@ -124,19 +126,21 @@ function buildJob(){
   const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');
   const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
   if(hasV){
+    // Only for the encoders that take them (`copy` included: any of them turns the copy into a re-encode).
+    const vGated=list=>list.includes(canonCodec(S.vcodec));
     const v={...S.extra_video,codec:S.vcodec};
     const vb=numOrNull(S.vbitrate_kbps,true);if(vb!=null&&vb>0)v.bitrate_kbps=vb;else delete v.bitrate_kbps;
     const qp=numOrNull(S.qp,true);if(qp!=null&&qp>=0)v.qp=qp;else delete v.qp;
     if(S.latency)v.latency=S.latency;else delete v.latency;
-    const ki=numOrNull(S.keyint,true);if(ki!=null&&ki>0&&VOPTS.keyint.includes(S.vcodec))v.keyint=ki;else delete v.keyint;
-    if(S.prores_profile&&S.vcodec==='prores')v.prores_profile=S.prores_profile;else delete v.prores_profile;
+    const ki=numOrNull(S.keyint,true);if(ki!=null&&ki>0&&vGated(VOPTS.keyint))v.keyint=ki;else delete v.keyint;
+    if(S.prores_profile&&vGated(['prores']))v.prores_profile=S.prores_profile;else delete v.prores_profile;
     // Encoder-specific options go only to the encoder that takes them: leftovers from another codec, preset or job stay unsent.
-    for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(!VOPTS[k].includes(S.vcodec))delete v[k];
+    for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(!vGated(VOPTS[k]))delete v[k];
     j.video=v;
   }
   if(hasA){
     const a={...S.extra_audio,codec:S.acodec};
-    if(S.acodec!=='opus')delete a.opus;
+    if(canonCodec(S.acodec)!=='opus')delete a.opus;
     const ab=numOrNull(S.abitrate_kbps,true);if(ab!=null&&ab>0)a.bitrate_kbps=ab;else delete a.bitrate_kbps;
     j.audio=a;
   }

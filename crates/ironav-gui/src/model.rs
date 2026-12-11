@@ -240,7 +240,8 @@ impl Settings {
                 j.video.latency = self.latency;
                 // Encoder-specific options go only to the encoder that takes them (the planner refuses the rest),
                 // so a value left over from another codec, preset or loaded job stays in the form, unsent.
-                let vc = self.vcodec.as_str();
+                // By canonical name: a loaded job may say `h265`, `avc` or `H264`, which the planner accepts.
+                let vc = ironav_core::CodecId::parse(&self.vcodec).map_or(self.vcodec.as_str(), |c| c.name());
                 j.video.keyint = self.keyint.filter(|_| matches!(vc, "h264" | "hevc" | "vp8" | "vp9" | "av1" | "mpeg4" | "mpeg2video"));
                 j.video.refs = self.refs.filter(|_| vc == "h264");
                 j.video.bframes = self.bframes.filter(|_| matches!(vc, "hevc" | "mpeg4" | "mpeg2video"));
@@ -254,7 +255,7 @@ impl Settings {
             j.audio.codec = Some(self.acodec.clone());
             if !matches!(self.acodec.as_str(), "copy" | "none") {
                 j.audio.bitrate_kbps = self.abitrate_kbps;
-                j.audio.opus = self.opus.clone().filter(|_| self.acodec == "opus");
+                j.audio.opus = self.opus.clone().filter(|_| ironav_core::CodecId::parse(&self.acodec).is_ok_and(|c| c.name() == "opus"));
             }
         }
         for f in FILTERS.iter().filter(|f| {
@@ -680,9 +681,19 @@ mod tests {
         // The ProRes preset, then another codec in the Video codec box: its profile stays in the form, unsent.
         let mut s = Settings::for_source(&src).unwrap();
         s.apply_preset(&src, PRESETS.iter().find(|p| p.vcodec == Some("prores")).unwrap());
+        (s.refs, s.bframes, s.opus) = (Some(4), Some(2), Some(OpusJob::default()));
         s.output = out_dir.join("prores-then-h264.mov").display().to_string();
         s.vcodec = "h264".into();
         assert!(ironav_engine::plan(&s.job(&src)).is_ok(), "a hidden ProRes profile must not reach an h264 job");
         assert_eq!(s.prores_profile, Some(ProResProfile::Hq), "switching back to prores finds it again");
+
+        // A loaded job may name codecs by alias or in capitals, as the planner allows: their options still go.
+        s.vcodec = "H265".into();
+        s.acodec = "OPUS".into();
+        let job = s.job(&src);
+        assert_eq!((job.video.bframes, job.video.refs), (Some(2), None), "hevc by its alias keeps B-frames");
+        assert!(job.audio.opus.is_some(), "opus in capitals keeps its settings");
+        s.vcodec = "avc".into();
+        assert_eq!(s.job(&src).video.refs, Some(4), "h264 by its alias keeps refs");
     }
 }

@@ -98,9 +98,10 @@ impl Policy {
         self.roots.as_deref()
     }
 
-    /// The roots as people write them: Windows canonical paths lose their `\\?\` verbatim prefix.
+    /// The roots as people write them: Windows canonical paths lose their verbatim prefix, so
+    /// `\\?\C:\media` shows as `C:\media` and `\\?\UNC\srv\share` as `\\srv\share`.
     pub fn shown_roots(&self) -> Option<Vec<String>> {
-        self.roots.as_ref().map(|r| r.iter().map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string()).collect())
+        self.roots.as_ref().map(|r| r.iter().map(|p| shown_path(&p.display().to_string())).collect())
     }
 
     fn denied(&self, what: &str, shown: &str) -> Error {
@@ -229,6 +230,14 @@ impl Policy {
 }
 
 /// The policy in force on this thread: a test's or embedder's, else the environment's.
+/// `p` without a Windows verbatim prefix (see [`Policy::shown_roots`]).
+fn shown_path(p: &str) -> String {
+    match p.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => format!(r"\\{unc}"),
+        None => p.strip_prefix(r"\\?\").unwrap_or(p).to_string(),
+    }
+}
+
 pub fn current() -> Policy {
     OVERRIDE.with(|o| o.borrow().clone()).unwrap_or_else(|| Policy::from_env(mcp_mode()))
 }
@@ -533,5 +542,12 @@ mod tests {
         assert!(seen.0 && seen.1);
         assert!(OVERRIDE.with(|o| o.borrow().is_none()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn roots_show_without_the_windows_verbatim_prefix() {
+        assert_eq!(shown_path(r"\\?\C:\media"), r"C:\media");
+        assert_eq!(shown_path(r"\\?\UNC\srv\share\clips"), r"\\srv\share\clips");
+        assert_eq!(shown_path("/srv/media"), "/srv/media");
     }
 }
