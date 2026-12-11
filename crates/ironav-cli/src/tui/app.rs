@@ -238,6 +238,7 @@ pub struct TuiApp {
 
     // Tools tab
     pub tool_filter: String,
+    pub tool_read_only: bool,
     pub tool_selected: usize,
     pub tool_args: String,
     pub tool_show_schema: bool,
@@ -332,6 +333,7 @@ impl TuiApp {
             live_frame: None,
             last_live_poll: Instant::now(),
             tool_filter: String::new(),
+            tool_read_only: false,
             tool_selected: 0,
             tool_args: "{}".into(),
             tool_show_schema: false,
@@ -826,6 +828,7 @@ impl TuiApp {
         let needle = self.tool_filter.to_ascii_lowercase();
         tools()
             .iter()
+            .filter(|t| !self.tool_read_only || t.read_only)
             .filter(|t| needle.is_empty() || t.name.to_ascii_lowercase().contains(&needle) || t.description.to_ascii_lowercase().contains(&needle))
             .collect()
     }
@@ -1388,6 +1391,15 @@ impl TuiApp {
             self.open_playlist_modal();
             return;
         }
+        if line == "tools" || line.starts_with("tools ") {
+            let q = line.strip_prefix("tools").map(str::trim).unwrap_or("");
+            self.tool_filter = q.to_string();
+            self.tool_selected = 0;
+            self.reseed_tool_args();
+            self.tab = Tab::Tools;
+            self.say(if q.is_empty() { "4:Tools".into() } else { format!("4:Tools filter: {q}") });
+            return;
+        }
         if let Some(z) = line.strip_prefix("zoom ").map(str::trim) {
             if let Some(scale) = VideoScale::parse(z) {
                 self.video_cache.scale = scale;
@@ -1403,10 +1415,20 @@ impl TuiApp {
             let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
             let args = if args_str.is_empty() {
                 let p = self.active_path.as_deref().unwrap_or("");
+                let (t_start, t_end) = match self.ab_loop {
+                    (Some(a), Some(b)) if b > a => (a, b),
+                    _ => {
+                        let pos = self.player.as_deref().map(Player::position).unwrap_or(0.0);
+                        let dur = self.player.as_deref().and_then(|pl| pl.info().duration);
+                        let end = dur.map_or(pos + 2.0, |d| (pos + 2.0).min(d).max(pos + 0.1));
+                        (pos, end)
+                    }
+                };
                 Ok(match name {
                     "probe" if !p.is_empty() => json!({ "path": p }),
                     "analyze" if !p.is_empty() => json!({ "input": p, "level": "digest" }),
                     "chunk" if !p.is_empty() => json!({ "input": p, "mode": "scene" }),
+                    "chunk_media" if !p.is_empty() => json!({ "input": p, "t": t_start, "t_end": t_end, "frames": 4 }),
                     _ => json!({}),
                 })
             } else {
@@ -2168,6 +2190,17 @@ impl TuiApp {
                     }
                 }
             }
+            KeyCode::Char('y') => {
+                let text = self
+                    .live_events
+                    .front()
+                    .cloned()
+                    .unwrap_or_else(|| self.live_status.clone());
+                if !text.is_empty() {
+                    self.pending_osc52 = Some(text);
+                    self.say("copied latest live observation via OSC 52");
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => self.live_scroll = self.live_scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.live_scroll = self.live_scroll.saturating_add(1),
             KeyCode::PageUp => self.live_scroll = self.live_scroll.saturating_sub(10),
@@ -2180,6 +2213,12 @@ impl TuiApp {
         let len = self.filtered_tools().len();
         match code {
             KeyCode::Char('/') => self.input_mode = InputMode::ToolSearch,
+            KeyCode::Char('f') => {
+                self.tool_read_only = !self.tool_read_only;
+                self.tool_selected = 0;
+                self.reseed_tool_args();
+                self.say(if self.tool_read_only { "tools filter: read-only only" } else { "tools filter: all tools" });
+            }
             KeyCode::Char('i') => self.input_mode = InputMode::ToolArgs,
             KeyCode::Char('S') => self.tool_show_schema = !self.tool_show_schema,
             KeyCode::Char('r') => {
@@ -2277,6 +2316,12 @@ impl TuiApp {
                 if self.onto_selected + 1 < self.onto_results.len() {
                     self.onto_selected += 1;
                     self.refresh_ontology_detail();
+                }
+            }
+            KeyCode::Char('y') => {
+                if !self.onto_detail.is_empty() {
+                    self.pending_osc52 = Some(self.onto_detail.clone());
+                    self.say("copied ontology JSON via OSC 52");
                 }
             }
             KeyCode::PageUp => self.onto_scroll = self.onto_scroll.saturating_sub(8),
@@ -2387,9 +2432,9 @@ impl TuiApp {
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
             Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · Enter seek · y copy"),
-            Line::from("  4:Tools                   / filter · i edit args · r reset args · Enter/R run · S Schema · c copy CLI · y copy JSON · x cancel"),
+            Line::from("  4:Tools                   / filter · f read-only · i edit args · r reset · Enter/R run · S Schema · c CLI · y JSON · x cancel"),
             Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
-            Line::from("  7:Agent                   M toggle MCP attach · y copy MCP config via OSC 52"),
+            Line::from("  6:Ontology / 7:Agent      / search · k kind · y copy JSON / MCP config via OSC 52 · M toggle MCP attach"),
         ];
         f.render_widget(
             Paragraph::new(lines)
@@ -2934,7 +2979,8 @@ impl TuiApp {
         );
 
         let filtered = self.filtered_tools();
-        let list_block = Block::default().title(format!(" Tools ({}/{}) ", filtered.len(), tools().len())).borders(Borders::ALL);
+        let ro_tag = if self.tool_read_only { " · read-only" } else { "" };
+        let list_block = Block::default().title(format!(" Tools ({}/{}{ro_tag}) [f] ", filtered.len(), tools().len())).borders(Borders::ALL);
         self.tools_list_rect = list_block.inner(list_area);
         let items: Vec<ListItem> = filtered
             .iter()
@@ -2964,7 +3010,7 @@ impl TuiApp {
         .areas(right);
 
         if let Some(t) = self.selected_tool() {
-            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [r] reset  [Enter/R] run  [S] schema  [c] copy CLI  [y] copy JSON  [PgUp/PgDn] scroll", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
+            let desc = format!("{}\nCLI: {}\nKeys: [i] edit args  [r] reset  [f] read-only  [Enter/R] run  [S] schema  [c] copy CLI  [y] copy JSON", t.description, if t.cli.is_empty() { "(MCP / ironav call)" } else { t.cli });
             f.render_widget(Paragraph::new(desc).block(Block::default().title(format!(" {} ", t.name)).borders(Borders::ALL)).wrap(Wrap { trim: true }), desc_area);
         }
 
@@ -3072,7 +3118,7 @@ impl TuiApp {
         );
         f.render_widget(
             Paragraph::new(self.onto_detail.as_str())
-                .block(Block::default().title(" Entity Description (JSON) ").borders(Borders::ALL))
+                .block(Block::default().title(" Entity Description (JSON · y copy) ").borders(Borders::ALL))
                 .scroll((self.onto_scroll, 0))
                 .wrap(Wrap { trim: false }),
             right,
@@ -3158,10 +3204,10 @@ impl TuiApp {
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
             Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  m chunk_media  Enter seek  J json  y copy  : cmd  q quit",
-            Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  x close  ↑/↓ scroll  : cmd  q quit",
-            Tab::Tools => " / filter  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  x cancel  : cmd  q quit",
+            Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  y copy  x close  : cmd  q quit",
+            Tab::Tools => " / filter  f read-only  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  : cmd  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
-            Tab::Ontology => " / search  k kind  ↑/↓ select  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
+            Tab::Ontology => " / search  k kind  ↑/↓ select  y copy JSON  PgUp/PgDn scroll  : cmd  Tab tabs  q quit",
             Tab::Agent => " M toggle MCP attach  y copy MCP config (OSC 52)  ↑/↓ scroll  : cmd  Tab tabs  q quit",
         };
         f.render_widget(Paragraph::new(help).style(Style::new().fg(Color::DarkGray)), area);
@@ -3205,7 +3251,7 @@ impl TuiApp {
             return;
         }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "snap ", "zoom ", "playlist", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "sub ", "snap ", "zoom ", "playlist", "tools ", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();

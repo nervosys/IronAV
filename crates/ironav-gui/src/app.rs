@@ -100,6 +100,7 @@ struct AgentState {
     job_dirty: bool,
     job_status: Option<(bool, String)>,
     tool_filter: String,
+    tool_read_only: bool,
     selected_tool: String,
     tool_args: String,
     show_schema: bool,
@@ -122,6 +123,7 @@ impl AgentState {
             job_dirty: false,
             job_status: None,
             tool_filter: String::new(),
+            tool_read_only: false,
             selected_tool: first,
             tool_args: "{}".into(),
             show_schema: false,
@@ -1104,12 +1106,16 @@ impl App {
 
         ui.columns(2, |cols| {
             cols[0].horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.agent.tool_filter).hint_text("filter tools…").desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut self.agent.tool_filter).hint_text("filter tools…").desired_width((ui.available_width() - 92.0).max(80.0)));
+                ui.checkbox(&mut self.agent.tool_read_only, "Read-only");
             });
             cols[0].add_space(4.0);
             let needle = self.agent.tool_filter.to_ascii_lowercase();
             egui::ScrollArea::vertical().id_salt("agent-tool-list").max_height(340.0).show(&mut cols[0], |ui| {
                 for t in all_tools {
+                    if self.agent.tool_read_only && !t.read_only {
+                        continue;
+                    }
                     if !needle.is_empty() && !t.name.to_ascii_lowercase().contains(&needle) && !t.description.to_ascii_lowercase().contains(&needle) {
                         continue;
                     }
@@ -1230,7 +1236,23 @@ impl App {
         ));
 
         ui.add_space(8.0);
-        ui.strong("Session Activity Log");
+        ui.horizontal(|ui| {
+            ui.strong("Session Activity Log");
+            if !self.agent.activity.is_empty() {
+                if ui.small_button("Copy JSON").clicked() {
+                    let entries: Vec<Value> = self
+                        .agent
+                        .activity
+                        .iter()
+                        .map(|e| json!({ "ts": e.ts, "tool": e.tool, "ok": e.ok, "ms": e.ms, "detail": e.detail }))
+                        .collect();
+                    ui.ctx().copy_text(serde_json::to_string_pretty(&entries).unwrap_or_default());
+                }
+                if ui.small_button("Clear").clicked() {
+                    self.agent.activity.clear();
+                }
+            }
+        });
         if self.agent.activity.is_empty() {
             ui.weak("No engine tool calls yet in this session.");
         } else {
@@ -1296,6 +1318,9 @@ impl App {
                 if o.detail.is_empty() {
                     ui.weak("Click an entity for its description and relations.");
                 } else {
+                    if ui.small_button("Copy JSON").clicked() {
+                        ui.ctx().copy_text(o.detail.clone());
+                    }
                     ui.add(egui::Label::new(RichText::new(&o.detail).monospace().size(12.0)).wrap());
                 }
             });

@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(pl_app.tab, Tab::Convert, ":load-job switches to 5:Convert");
         let _ = std::fs::remove_file(&saved_job);
 
-        // `4:Tools` mouse click selects tool row, `r` resets edited args, and `c` emits OSC 52 with `ironav call <tool>`
+        // `4:Tools` mouse click selects tool row, `f` toggles read-only filter, `r` resets edited args, and `c` emits OSC 52 with `ironav call <tool>`
         pl_app.tab = Tab::Tools;
         term.draw(|f| pl_app.draw(f)).unwrap();
         pl_app.handle_mouse(MouseEvent {
@@ -728,11 +728,31 @@ mod tests {
         pl_app.tool_args = "{\"edited\":true}".into();
         pl_app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
         assert_eq!(pl_app.tool_args, orig_args, "r resets tool args to defaults");
+        pl_app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(pl_app.tool_read_only, "f toggles read-only tools filter");
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let ro_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(ro_screen.contains("· read-only"), "read-only badge shown in 4:Tools header");
+        pl_app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(!pl_app.tool_read_only);
         pl_app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
         let mut cli_osc = Vec::new();
         pl_app.flush_post_draw(&mut cli_osc).unwrap();
         let cli_osc_str = String::from_utf8(cli_osc).unwrap();
         assert!(cli_osc_str.starts_with("\x1b]52;c;") && cli_osc_str.ends_with('\x07'), "{cli_osc_str}");
+
+        // `6:Ontology` `y` emits OSC 52 JSON and `:tools probe` switches to filtered 4:Tools
+        pl_app.tab = Tab::Ontology;
+        pl_app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        let mut onto_osc = Vec::new();
+        pl_app.flush_post_draw(&mut onto_osc).unwrap();
+        let onto_osc_str = String::from_utf8(onto_osc).unwrap();
+        assert!(onto_osc_str.starts_with("\x1b]52;c;") && onto_osc_str.ends_with('\x07'), "{onto_osc_str}");
+        pl_app.execute_command("tools probe");
+        assert_eq!(pl_app.tab, Tab::Tools);
+        assert_eq!(pl_app.tool_filter, "probe");
+        pl_app.execute_command("tools");
+        assert!(pl_app.tool_filter.is_empty());
 
         // Clicking while `?` help overlay is open dismisses it cleanly
         pl_app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
@@ -762,6 +782,14 @@ mod tests {
         }
         pl_app.poll_bg();
         assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"y4m\""), "{:?}", pl_app.command_output);
+        pl_app.execute_command("!chunk_media");
+        let t0 = Instant::now();
+        while pl_app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
+            pl_app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pl_app.poll_bg();
+        assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"frames\""), "{:?}", pl_app.command_output);
         pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
         // `z` toggles VideoScale::Fit <-> Fill, and `P` opens interactive Playlist modal

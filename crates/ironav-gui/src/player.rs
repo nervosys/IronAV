@@ -14,6 +14,7 @@ use ironav_formats::FORMATS;
 use ironav_player::{png_frame_with, rgb_frame_with, to_png, AudioMode, OpenOptions, Player, SeekMode, State, TimedFrame};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -28,6 +29,18 @@ const SCRUB_EVERY: Duration = Duration::from_millis(40);
 struct Opening {
     path: String,
     rx: Receiver<ironav_core::Result<Player>>,
+}
+
+enum ConsoleMsg {
+    Progress(String),
+    Done { tool: String, result: ironav_core::Result<serde_json::Value>, ms: u64 },
+}
+
+struct ConsoleJob {
+    tool: String,
+    cancel: Arc<AtomicBool>,
+    status: String,
+    rx: Receiver<ConsoleMsg>,
 }
 
 enum FilePurpose {
@@ -75,6 +88,8 @@ pub struct PlayerApp {
     console_output: String,
     console_history: Vec<String>,
     console_hist_idx: Option<usize>,
+    console_job: Option<ConsoleJob>,
+    ab_loop: (Option<f64>, Option<f64>),
     local_events: Vec<LinkEvent>,
     show_audio_tools: bool,
     audio_tools: AudioTools,
@@ -155,6 +170,8 @@ impl PlayerApp {
             console_output: String::new(),
             console_history: Vec::new(),
             console_hist_idx: None,
+            console_job: None,
+            ab_loop: (None, None),
             local_events: Vec::new(),
             show_audio_tools: false, audio_tools, note: None, fullscreen: false, plot_fullscreen: false,
             theme, theme_file, theme_changed: false,
@@ -209,6 +226,7 @@ impl PlayerApp {
         self.last = None;
         self.scrub = None;
         self.scrub_sent = None;
+        self.ab_loop = (None, None);
         self.error = None;
         self.start_open(path, old);
     }
@@ -293,16 +311,56 @@ impl PlayerApp {
             }
         }
         self.console_hist_idx = None;
-        // `!tool [JSON]` invokes any engine tool directly (auto-seeding the open media path when omitted).
+        // `ab <start> <end>` / `ab off` configures A-B segment looping directly from the console.
+        if let Some(rest) = line.strip_prefix("ab").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            let rest = rest.trim();
+            if rest.is_empty() || matches!(rest, "off" | "clear" | "none") {
+                self.ab_loop = (None, None);
+                self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "ab_loop": null })).unwrap_or_default();
+                self.say("A–B loop cleared");
+                return;
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 2 {
+                if let (Ok(a), Ok(b)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                    if a.is_finite() && b.is_finite() && a >= 0.0 && b > a {
+                        self.ab_loop = (Some(a), Some(b));
+                        self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": true, "a": a, "b": b })).unwrap_or_default();
+                        self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(b)));
+                        return;
+                    }
+                }
+            }
+            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+                "ok": false,
+                "error": { "code": "invalid-argument", "message": "usage: ab <start_s> <end_s> | ab off" }
+            }))
+            .unwrap_or_default();
+            return;
+        }
+        // `!tool [JSON|key=value]` invokes any engine tool asynchronously so video playback never stalls.
         if let Some(rest) = line.strip_prefix('!') {
+            if self.console_job.is_some() {
+                self.say("A console tool is already running (click Cancel first)");
+                return;
+            }
             let rest = rest.trim();
             let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
-            let t0 = Instant::now();
             let args = if args_str.is_empty() {
+                let (t_start, t_end) = match self.ab_loop {
+                    (Some(a), Some(b)) if b > a => (a, b),
+                    _ => {
+                        let pos = self.player.as_deref().map(Player::position).unwrap_or(0.0);
+                        let dur = self.player.as_deref().and_then(|p| p.info().duration);
+                        let end = dur.map_or(pos + 2.0, |d| (pos + 2.0).min(d).max(pos + 0.1));
+                        (pos, end)
+                    }
+                };
                 Ok(match name {
                     "probe" => serde_json::json!({ "path": self.path }),
                     "analyze" => serde_json::json!({ "input": self.path, "level": "digest" }),
                     "chunk" => serde_json::json!({ "input": self.path, "mode": "scene" }),
+                    "chunk_media" => serde_json::json!({ "input": self.path, "t": t_start, "t_end": t_end, "frames": 4 }),
                     _ => serde_json::json!({}),
                 })
             } else if args_str.starts_with('{') {
@@ -326,29 +384,55 @@ impl PlayerApp {
                     None => Ok(serde_json::Value::Object(map)),
                 }
             };
-            let res = args.and_then(|v| ironav_engine::call_tool(name, &v));
-            let ms = t0.elapsed().as_millis() as u64;
-            let (ok, error) = match &res {
-                Ok(v) => {
-                    self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
-                    (true, None)
-                }
+            match args {
                 Err(e) => {
                     self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
-                    (false, Some(e.message.clone()))
+                    if self.local_events.len() >= 64 {
+                        self.local_events.remove(0);
+                    }
+                    self.local_events.push(LinkEvent {
+                        ts: ironav_engine::live::now_iso(),
+                        tool: name.to_string(),
+                        detail: "tool".into(),
+                        ok: false,
+                        ms: 0,
+                        error: Some(e.message),
+                    });
                 }
-            };
-            if self.local_events.len() >= 64 {
-                self.local_events.remove(0);
+                Ok(v) => {
+                    let (tx, rx) = channel();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let tool_name = name.to_string();
+                    let (bg_tool, bg_cancel, ctx) = (tool_name.clone(), Arc::clone(&cancel), self.ctx.clone());
+                    let spawned = std::thread::Builder::new().name("ironav-console-tool".into()).spawn(move || {
+                        let t0 = Instant::now();
+                        let report = |done: f64, total: Option<f64>, msg: &str| {
+                            let text = match total {
+                                Some(t) if t > 0.0 => format!("{:.0}% · {msg}", (done / t * 100.0).clamp(0.0, 100.0)),
+                                _ => msg.to_string(),
+                            };
+                            let _ = tx.send(ConsoleMsg::Progress(text));
+                            ctx.request_repaint();
+                        };
+                        let engine_ctx = ironav_engine::Ctx { progress: Some(&report), cancel: Some(&bg_cancel) };
+                        let result = ironav_engine::call_tool_with(&bg_tool, &v, &engine_ctx);
+                        let _ = tx.send(ConsoleMsg::Done { tool: bg_tool, result, ms: t0.elapsed().as_millis() as u64 });
+                        ctx.request_repaint();
+                    });
+                    match spawned {
+                        Ok(_) => {
+                            self.console_job = Some(ConsoleJob { tool: tool_name, cancel, status: "running…".into(), rx });
+                        }
+                        Err(e) => {
+                            self.console_output = serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": false,
+                                "error": { "code": "internal", "message": format!("cannot start tool: {e}") }
+                            }))
+                            .unwrap_or_default();
+                        }
+                    }
+                }
             }
-            self.local_events.push(LinkEvent {
-                ts: ironav_engine::live::now_iso(),
-                tool: name.to_string(),
-                detail: "tool".into(),
-                ok,
-                ms,
-                error,
-            });
             self.ctx.request_repaint();
             return;
         }
@@ -477,6 +561,55 @@ impl PlayerApp {
         self.say(note);
     }
 
+    fn finish_console_tool(&mut self) {
+        let mut finished = None;
+        if let Some(job) = &mut self.console_job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ConsoleMsg::Progress(msg)) => job.status = msg,
+                    Ok(ConsoleMsg::Done { tool, result, ms }) => {
+                        finished = Some((tool, result, ms));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some((
+                            job.tool.clone(),
+                            Err(Error::new(ironav_core::ErrorCode::Internal, "console tool stopped unexpectedly")),
+                            0,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((tool, result, ms)) = finished {
+            self.console_job = None;
+            let (ok, error) = match &result {
+                Ok(v) => {
+                    self.console_output = serde_json::to_string_pretty(v).unwrap_or_default();
+                    (true, None)
+                }
+                Err(e) => {
+                    self.console_output = serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default();
+                    (false, Some(e.message.clone()))
+                }
+            };
+            if self.local_events.len() >= 64 {
+                self.local_events.remove(0);
+            }
+            self.local_events.push(LinkEvent {
+                ts: ironav_engine::live::now_iso(),
+                tool,
+                detail: "tool".into(),
+                ok,
+                ms,
+                error,
+            });
+            self.ctx.request_repaint();
+        }
+    }
+
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -528,7 +661,7 @@ impl PlayerApp {
             }
         }
         let Some(p) = &self.player else { return };
-        let (toggle, left, right, up, down, mute, snap, home, repeat, step_back, step_fwd) = ctx.input(|i| {
+        let (toggle, left, right, up, down, mute, snap, home, repeat, step_back, step_fwd, ab_a, ab_b, ab_c) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -541,9 +674,13 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::Comma),
                 i.key_pressed(egui::Key::Period),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::C),
             )
         });
         let vol = p.volume();
+        let pos = p.position();
         if toggle {
             p.toggle();
         }
@@ -575,6 +712,27 @@ impl PlayerApp {
         }
         if snap {
             self.snapshot();
+        }
+        if ab_a {
+            self.ab_loop.0 = Some(pos);
+            if self.ab_loop.1.is_some_and(|b| b <= pos) {
+                self.ab_loop.1 = None;
+            }
+            self.say(format!("A–B loop start: {}", fmt_time(pos)));
+        }
+        if ab_b {
+            match self.ab_loop.0 {
+                Some(a) if pos > a + 0.05 => {
+                    self.ab_loop.1 = Some(pos);
+                    self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(pos)));
+                }
+                Some(_) => self.say("B point must be after A"),
+                None => self.say("Set A point first (press A)"),
+            }
+        }
+        if ab_c && (self.ab_loop.0.is_some() || self.ab_loop.1.is_some()) {
+            self.ab_loop = (None, None);
+            self.say("A–B loop cleared");
         }
     }
 
@@ -789,13 +947,27 @@ impl PlayerApp {
                 AgentTab::Console => {
                     let mut submit = false;
                     let mut quick: Option<&str> = None;
+                    let mut cancel_job = false;
+                    let busy = self.console_job.is_some();
                     ui.horizontal_wrapped(|ui| {
-                        for label in ["status", "snapshot", "!probe", "!analyze", "!chunk"] {
-                            if ui.small_button(label).clicked() {
+                        for label in ["status", "snapshot", "!probe", "!analyze", "!chunk", "!chunk_media"] {
+                            if ui.add_enabled(!busy || !label.starts_with('!'), egui::Button::new(label).small()).clicked() {
                                 quick = Some(label);
                             }
                         }
+                        if let Some(job) = &self.console_job {
+                            if ui.small_button("Cancel").clicked() {
+                                cancel_job = true;
+                            }
+                            ui.weak(format!("!{}: {}", job.tool, job.status));
+                        }
                     });
+                    if cancel_job {
+                        if let Some(job) = &self.console_job {
+                            job.cancel.store(true, Ordering::Relaxed);
+                            self.say(format!("Cancelling !{}…", job.tool));
+                        }
+                    }
                     if let Some(cmd) = quick {
                         self.console_input = cmd.into();
                         submit = true;
@@ -804,8 +976,8 @@ impl PlayerApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.console_input)
                                 .code_editor()
-                                .hint_text("seek to=5 | rate 2 | !probe | !analyze | {\"cmd\":\"pause\"} (↑/↓ history)")
-                                .desired_width((ui.available_width() - 56.0).max(80.0)),
+                                .hint_text("seek to=5 | rate 2 | ab 1 4 | !probe | !chunk_media (↑/↓ history)")
+                                .desired_width((ui.available_width() - 96.0).max(80.0)),
                         );
                         if resp.has_focus() && !self.console_history.is_empty() {
                             let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
@@ -921,6 +1093,17 @@ impl PlayerApp {
             let shown_frac = self.scrub.map(f64::from).or_else(|| dur.filter(|d| *d > 0.0).map(|d| (pos / d).clamp(0.0, 1.0))).unwrap_or(0.0) as f32;
             let painter = ui.painter();
             painter.rect_filled(track, 2.0, ui.visuals().widgets.inactive.bg_fill);
+            if let Some(d) = dur.filter(|d| *d > 0.0) {
+                let ab_col = Color32::from_rgb(63, 185, 80);
+                if let (Some(a), Some(b)) = self.ab_loop {
+                    let xa = track.left() + track.width() * (a / d).clamp(0.0, 1.0) as f32;
+                    let xb = track.left() + track.width() * (b / d).clamp(0.0, 1.0) as f32;
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(xa, track.top() - 1.0), egui::pos2(xb.max(xa + 2.0), track.bottom() + 1.0)), 2.0, ab_col);
+                } else if let Some(a) = self.ab_loop.0 {
+                    let xa = track.left() + track.width() * (a / d).clamp(0.0, 1.0) as f32;
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(xa - 1.0, track.top() - 2.0), egui::pos2(xa + 1.0, track.bottom() + 2.0)), 1.0, ab_col);
+                }
+            }
             let playhead = track.left() + track.width() * shown_frac;
             if shown_frac > 0.0 {
                 painter.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(playhead, track.bottom())), 2.0, theme.accent);
@@ -1056,6 +1239,12 @@ impl eframe::App for PlayerApp {
         }
         self.finish_open();
         self.finish_snapshot();
+        self.finish_console_tool();
+        if let (Some(p), (Some(a), Some(b))) = (&self.player, self.ab_loop) {
+            if b > a && p.state() == State::Playing && p.position() >= b {
+                p.seek(a);
+            }
+        }
         self.keys(&ctx);
         if let Some(player) = self.player.as_deref().filter(|_| self.plot_fullscreen) {
             // Advance the same playback clock and release stale video frames while the plot fills the window.
@@ -1193,7 +1382,7 @@ impl PlayerApp {
                 _ => {}
             }
         }
-        if self.opening.is_some() || self.snapshot.is_some() {
+        if self.opening.is_some() || self.snapshot.is_some() || self.console_job.is_some() {
             soonest(Duration::from_millis(50));
         }
         if let Some((_, t)) = &self.note {

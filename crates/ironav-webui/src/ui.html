@@ -77,7 +77,7 @@ const copyText=t=>navigator.clipboard&&navigator.clipboard.writeText(t).catch(()
 
 let caps=null,toolList=[],mcpInfo=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
 const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false,fragment_seconds:'',vbitrate_kbps:'',qp:'',latency:'',keyint:'',prores_profile:'',abitrate_kbps:'',extra_inputs:[],extra_video:{},extra_audio:{}};
-const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
+const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',readOnly:false,toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',activity:[]};
 
 async function tool(n,a){
   const t0=performance.now();
@@ -434,13 +434,17 @@ function pAgent(){
   if(A.sub==='tools'){
     const fInput=h('input',{type:'text',placeholder:'filter tools…',value:A.filter});
     fInput.addEventListener('input',()=>{A.filter=fInput.value;render()});
+    const roCb=h('input',{type:'checkbox',checked:A.readOnly});
+    roCb.addEventListener('change',()=>{A.readOnly=roCb.checked;render()});
     const needle=A.filter.toLowerCase();
-    const visible=toolList.filter(t=>!needle||t.name.toLowerCase().includes(needle)||t.description.toLowerCase().includes(needle));
+    const visible=toolList.filter(t=>(!A.readOnly||t.read_only)&&(!needle||t.name.toLowerCase().includes(needle)||t.description.toLowerCase().includes(needle)));
     const cur=toolList.find(t=>t.name===A.toolName)||visible[0]||toolList[0];
     if(cur)A.toolName=cur.name;
     const listEl=h('div',{class:'list'},visible.map(t=>h('div',{class:t.name===A.toolName?'sel':'',onclick:()=>{A.toolName=t.name;A.argsText=seedToolArgs(t.name);render()}},
       h('span',{},t.name),
-      h('span',{class:'pill '+(t.read_only?'ok':t.destructive?'bad':'warn')},t.read_only?'R':t.destructive?'W':'E'))));
+      h('span',{class:'flex'},
+        t.open_world?h('span',{class:'pill warn'},'NET'):'',
+        h('span',{class:'pill '+(t.read_only?'ok':t.destructive?'bad':'warn')},t.read_only?'R':t.destructive?'W':'E')))));
     const argsEl=h('textarea',{class:'code'},A.argsText);
     argsEl.addEventListener('input',()=>{A.argsText=argsEl.value});
     const right=cur?h('div',{},
@@ -459,7 +463,7 @@ function pAgent(){
         h('button',{class:'small',onclick:()=>{let c=A.argsText.trim();try{c=JSON.stringify(JSON.parse(c||'{}'))}catch{}copyText(!c||c==='{}'?'ironav call '+cur.name:"ironav call "+cur.name+" '"+c.replaceAll("'","'\\''")+"'")}},'Copy CLI'),
         A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolOut)},'Copy Result'):''),
       A.toolOut?h('pre',{},A.toolOut):''):h('div',{class:'note'},'No matching tools.');
-    return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,listEl),right));
+    return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,h('label',{class:'flex',style:'margin-top:6px;font-size:12px'},roCb,'Read-only only ('+visible.length+'/'+toolList.length+')'),listEl),right));
   }
 
   const cfgStr=mcpInfo?JSON.stringify(mcpInfo.mcp_config,null,2):'Loading…';
@@ -469,7 +473,10 @@ function pAgent(){
     h('div',{class:'flex'},h('h2',{style:'margin:0'},'MCP Server Configuration'),h('button',{class:'small',onclick:()=>copyText(cfgStr)},'Copy MCP Config')),
     h('pre',{},cfgStr),
     h('div',{class:'note'},polLine),
-    h('h2',{style:'margin-top:10px'},'Session Activity Log'),
+    h('div',{class:'flex',style:'margin-top:10px'},
+      h('h2',{style:'margin:0'},'Session Activity Log'),
+      A.activity.length?h('button',{class:'small',onclick:()=>copyText(JSON.stringify(A.activity,null,2))},'Copy JSON'):'',
+      A.activity.length?h('button',{class:'small',onclick:()=>{A.activity.length=0;render()}},'Clear'):''),
     A.activity.length?h('table',{},h('tr',{},['Time','Tool','Status','Duration','Detail'].map(x=>h('th',{},x))),
       A.activity.map(e=>h('tr',{},h('td',{},e.ts),h('td',{},h('b',{},e.tool)),
         h('td',{},h('span',{class:'pill '+(e.ok?'ok':'bad')},e.ok?'ok':'err')),
@@ -480,14 +487,16 @@ function pOntology(){
   const q=h('input',{type:'text',placeholder:'search codecs, containers, filters, hardware…',value:onto?.q||''});
   const kind=sel(['(all)','codec','container','filter','hw','pixfmt','samplefmt','platform','op'],onto?.kind||'(all)',()=>go());
   const out=h('div',{});
+  let detJson='';
+  const copyBtn=h('button',{class:'small',disabled:true,onclick:()=>detJson&&copyText(detJson)},'Copy JSON');
   async function go(){const r=await tool('ontology_search',{query:q.value,kind:kind.value==='(all)'?undefined:kind.value,limit:40});onto={q:q.value,kind:kind.value};out.replaceChildren();
     if(!r.ok){out.append(errBox(r.error));return}
-    out.append(h('table',{},r.result.results.map(e=>h('tr',{style:'cursor:pointer',onclick:async()=>{const d=await tool('ontology_describe',{id:e.id});det.textContent=JSON.stringify(d.ok?d.result:d.error,null,2)}},
+    out.append(h('table',{},r.result.results.map(e=>h('tr',{style:'cursor:pointer',onclick:async()=>{const d=await tool('ontology_describe',{id:e.id});detJson=JSON.stringify(d.ok?d.result:d.error,null,2);det.textContent=detJson;copyBtn.disabled=false}},
       h('td',{},e.id),h('td',{},e.label),h('td',{},h('span',{class:'pill '+(e.status==='implemented'?'ok':'warn')},e.status))))))}
   q.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
   const det=h('pre',{},'Click a row for its full description and relations.');
   setTimeout(go,0);
-  return h('div',{},h('div',{style:'display:flex;gap:6px'},q,kind,h('button',{onclick:go},'Search')),out,det);
+  return h('div',{},h('div',{style:'display:flex;gap:6px'},q,kind,h('button',{onclick:go},'Search'),copyBtn),out,det);
 }
 
 const TABS=[['summary','Summary'],['video','Video'],['audio','Audio'],['filters','Filters'],['hardware','Hardware'],['agent','Agent'],['ontology','Ontology']];

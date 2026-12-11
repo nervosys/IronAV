@@ -464,23 +464,57 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     assert_eq!(player.playback_rate(), 1.5);
     assert_eq!(app.local_events.len(), 2);
 
-    // Direct engine tool invocation (`!probe` and `!<tool> key=value`) from the player Agent console
+    // Async direct engine tool invocation (`!probe`, `!<tool> key=value`, `ab`, and bare `!chunk_media`) from the player Agent console
+    let wait_console = |app: &mut PlayerApp| {
+        let t0 = Instant::now();
+        while app.console_job.is_some() && t0.elapsed() < Duration::from_secs(5) {
+            app.finish_console_tool();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish_console_tool();
+        assert!(app.console_job.is_none(), "console tool did not finish in time");
+    };
     app.path = path.clone();
     app.console_input = "!probe".into();
     app.run_console_command();
+    wait_console(&mut app);
     assert!(app.console_output.contains("\"y4m\""), "{}", app.console_output);
     assert_eq!(app.local_events.len(), 3);
     assert!(app.local_events[2].ok);
 
     app.console_input = "!ontology_describe id=codec/h264".into();
     app.run_console_command();
+    wait_console(&mut app);
     assert!(app.console_output.contains("codec/h264"), "{}", app.console_output);
     assert_eq!(app.local_events.len(), 4);
     assert!(app.local_events[3].ok);
+
+    // Console `ab` range + bare `!chunk_media` auto-seeding from A-B loop
+    app.console_input = "ab 0.5 1.5".into();
+    app.run_console_command();
+    assert_eq!(app.ab_loop, (Some(0.5), Some(1.5)));
+    app.console_input = "!chunk_media".into();
+    app.run_console_command();
+    wait_console(&mut app);
+    assert!(app.console_output.contains("\"frames\""), "{}", app.console_output);
+    assert_eq!(app.local_events.len(), 5);
+    assert!(app.local_events[4].ok);
     assert_eq!(
         app.console_history,
-        vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe", "!ontology_describe id=codec/h264"]
+        vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe", "!ontology_describe id=codec/h264", "ab 0.5 1.5", "!chunk_media"]
     );
+    let clear_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: clear_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert_eq!(app.ab_loop, (None, None), "`C` clears A-B loop");
 
     // Desktop player `,`/`.` ±1 frame stepping and `R` repeat toggle shortcuts
     player.pause();
