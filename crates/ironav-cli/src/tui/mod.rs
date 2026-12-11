@@ -1084,4 +1084,23 @@ mod tests {
             let _ = std::fs::remove_file(f);
         }
     }
+    #[test]
+    fn a_stream_started_by_hand_does_not_stop_the_playlist() {
+        let (a, b) = (write_split_y4m("hand-a"), write_split_y4m("hand-b"));
+        let mut app = TuiApp::new(parse(&mut crate::Args { rest: vec![a.clone(), b.clone()] }).unwrap()).unwrap();
+        app.start_live_stream("rtsp://127.0.0.1:9/cam");
+        let pl = app.player().unwrap().clone();
+        pl.seek(1.8);
+        pl.play();
+        let t0 = Instant::now();
+        while app.active_path.as_deref() != Some(b.as_str()) && t0.elapsed() < Duration::from_secs(5) {
+            app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.active_path.as_deref(), Some(b.as_str()), "a ends and b plays, whatever the Live tab is watching");
+        app.close_live_stream();
+        for f in [a, b] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }

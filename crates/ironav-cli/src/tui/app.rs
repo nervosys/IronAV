@@ -196,8 +196,8 @@ pub struct TuiApp {
     /// The playing item was removed from the playlist: `playlist_idx` names the item that takes its turn next
     /// (equal to the length when it was the last one, so nothing follows).
     pub playlist_detached: bool,
-    /// A live stream is what was opened last: the file player left behind it has ended, which is no reason
-    /// for the playlist to advance.
+    /// The playlist's current entry is a live stream: the file player left behind it has ended, which is no
+    /// reason to advance. A stream started by hand (Live tab, `:watch`) leaves the playlist going.
     playlist_on_live: bool,
     pub ab_loop: (Option<f64>, Option<f64>),
     link: Option<Link>,
@@ -426,6 +426,7 @@ impl TuiApp {
         if let Some(path) = app.playlist.first().cloned() {
             if is_live_source(&path) || cfg.initial_tab == Tab::Live {
                 app.start_live_stream(&path);
+                app.playlist_on_live = true;
                 app.tab = Tab::Live;
                 app.reseed_tool_args();
             } else {
@@ -656,6 +657,7 @@ impl TuiApp {
             let first = self.playlist[0].clone();
             if is_live_source(&first) {
                 self.start_live_stream(&first);
+                self.playlist_on_live = true;
                 self.tab = Tab::Live;
                 return Ok(());
             }
@@ -731,6 +733,7 @@ impl TuiApp {
         self.playlist_detached = false;
         if is_live_source(&target) {
             self.start_live_stream(&target);
+            self.playlist_on_live = true;
             self.tab = Tab::Live;
         } else if let Err(e) = self.open_media(&target) {
             self.say(format!("playlist open failed: {}", e.message));
@@ -1062,7 +1065,6 @@ impl TuiApp {
             return;
         }
         self.close_live_stream();
-        self.playlist_on_live = true;
         self.live_source = source.to_string();
         let t0 = Instant::now();
         match ironav_engine::call_tool("stream_open", &json!({ "source": source, "level": "events" })) {
