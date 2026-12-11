@@ -435,6 +435,7 @@ impl PlayerApp {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
                 let name = format!("{stem}-{}s.png", frame.time as u64);
                 let target = path.with_file_name(name);
+                ironav_engine::policy::check_write(&target.display().to_string())?;
                 std::fs::write(&target, png_frame_with(&frame.frame, frame.color, frame.hdr, None, None)?.2)?;
                 Ok(format!("Saved {}", target.display()))
             })();
@@ -804,6 +805,10 @@ impl PlayerApp {
                         }
                         if ui.button("Run").clicked() {
                             submit = true;
+                        }
+                        if !self.console_output.is_empty() && ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(self.console_output.clone());
+                            self.say("Copied console output");
                         }
                     });
                     if submit {

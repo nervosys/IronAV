@@ -654,6 +654,36 @@ mod tests {
         });
         assert!(pl_app.player().unwrap().position() > 0.3, "mouse drag scrub on seek bar updates position");
 
+        // A–B loop (`A`/`B`/`C`, `:ab`), seek-bar `┣`/`┫` span rendering, `X` `chunk_media` inspection, and `y` status JSON copy
+        pl_app.player().unwrap().seek(0.2);
+        pl_app.handle_key(KeyCode::Char('A'), KeyModifiers::NONE);
+        pl_app.player().unwrap().seek(1.2);
+        pl_app.handle_key(KeyCode::Char('B'), KeyModifiers::NONE);
+        assert!(pl_app.ab_loop.0.is_some() && pl_app.ab_loop.1.is_some());
+        term.draw(|f| pl_app.draw(f)).unwrap();
+        let ab_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(ab_screen.contains('┣') && ab_screen.contains('┫') && ab_screen.contains("A–B"), "A–B span rendered on seek bar & status");
+        pl_app.handle_key(KeyCode::Char('X'), KeyModifiers::NONE);
+        let t0 = Instant::now();
+        while pl_app.is_bg_running() && t0.elapsed() < Duration::from_secs(5) {
+            pl_app.poll_bg();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pl_app.poll_bg();
+        assert!(pl_app.show_command_output, "X opens Command Output drawer with chunk_media JSON");
+        assert!(pl_app.command_output.as_deref().unwrap_or("").contains("\"frames\""), "{:?}", pl_app.command_output);
+        pl_app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        pl_app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        let mut st_osc = Vec::new();
+        pl_app.flush_post_draw(&mut st_osc).unwrap();
+        assert!(String::from_utf8(st_osc).unwrap().starts_with("\x1b]52;c;"), "y copies player status JSON via OSC 52");
+        pl_app.handle_key(KeyCode::Char('C'), KeyModifiers::NONE);
+        assert_eq!(pl_app.ab_loop, (None, None));
+        pl_app.execute_command("ab 0.3 1.4");
+        assert_eq!(pl_app.ab_loop, (Some(0.3), Some(1.4)));
+        pl_app.execute_command("ab off");
+        assert_eq!(pl_app.ab_loop, (None, None));
+
         // Interactive `:save-job` and `:load-job` round-trip (and honor read-only policy)
         let saved_job = std::env::temp_dir().join(format!("ironav-tui-saved-job-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&saved_job);

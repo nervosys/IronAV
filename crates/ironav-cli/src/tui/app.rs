@@ -188,6 +188,7 @@ pub struct TuiApp {
     pub active_path: Option<String>,
     pub playlist: Vec<String>,
     pub playlist_idx: usize,
+    pub ab_loop: (Option<f64>, Option<f64>),
     link: Option<Link>,
     mcp_file: Option<PathBuf>,
     mcp_file_written: bool,
@@ -288,6 +289,7 @@ impl TuiApp {
             active_path: None,
             playlist: Vec::new(),
             playlist_idx: 0,
+            ab_loop: (None, None),
             link: None,
             mcp_file: cfg.mcp_file,
             mcp_file_written: false,
@@ -483,6 +485,59 @@ impl TuiApp {
         self.say(format!("{label} @ {} ({}/{})", fmt_time(time), ord_idx + 1, order.len()));
     }
 
+    pub fn set_ab_in(&mut self) {
+        let Some(pl) = &self.player else { return };
+        let t = pl.position();
+        let (_, b) = self.ab_loop;
+        self.ab_loop = match b {
+            Some(end) if end < t => (Some(end), Some(t)),
+            other => (Some(t), other),
+        };
+        self.say(format!("A–B in set to {}", fmt_time(self.ab_loop.0.unwrap_or(t))));
+    }
+
+    pub fn set_ab_out(&mut self) {
+        let Some(pl) = &self.player else { return };
+        let t = pl.position();
+        let (a, _) = self.ab_loop;
+        self.ab_loop = match a {
+            Some(start) if t < start => (Some(t), Some(start)),
+            Some(start) => (Some(start), Some(t)),
+            None => (Some(0.0), Some(t)),
+        };
+        if let (Some(s), Some(e)) = self.ab_loop {
+            self.say(format!("A–B loop: {}–{} (X to inspect, C to clear)", fmt_time(s), fmt_time(e)));
+        }
+    }
+
+    pub fn clear_ab_loop(&mut self) {
+        if self.ab_loop != (None, None) {
+            self.ab_loop = (None, None);
+            self.say("A–B loop cleared");
+        }
+    }
+
+    pub fn inspect_ab_range(&mut self) {
+        let Some(path) = self.active_path.clone() else {
+            self.say("open media first");
+            return;
+        };
+        let (t, t_end) = match self.ab_loop {
+            (Some(a), Some(b)) if b > a => (a, b),
+            _ => {
+                let pos = self.player.as_ref().map_or(0.0, |p| p.position());
+                let dur = self.player.as_ref().and_then(|p| p.info().duration).unwrap_or(pos + 2.0);
+                (pos, (pos + 2.0).min(dur).max(pos + 0.1))
+            }
+        };
+        self.spawn_tool(
+            BgKind::CommandTool,
+            "chunk_media".into(),
+            json!({ "input": path, "t": t, "t_end": t_end, "frames": 4 }),
+        );
+        self.say(format!("inspecting {}–{} via chunk_media…", fmt_time(t), fmt_time(t_end)));
+    }
+
     pub fn open_media(&mut self, path: &str) -> Result<()> {
         let pl = Arc::new(Player::open(path, &self.open_opts)?);
         if (!pl.has_video() || self.show_audio_dock) && pl.has_audio() {
@@ -499,6 +554,7 @@ impl TuiApp {
         self.sub_track_idx = None;
         self.sub_label.clear();
         self.spectrum.clear();
+        self.ab_loop = (None, None);
         self.active_path = Some(path.to_string());
         if self.playlist.is_empty() {
             self.playlist.push(path.to_string());
@@ -942,9 +998,19 @@ impl TuiApp {
         changed
     }
 
-    /// Drain completed background tool calls, poll any active live stream, and auto-advance playlists.
+    /// Drain completed background tool calls, poll any active live stream, enforce A–B loops, and auto-advance playlists.
     pub fn poll_bg(&mut self) -> bool {
         let mut changed = self.poll_live_stream();
+        if let (Some(a), Some(b)) = self.ab_loop {
+            if b > a {
+                if let Some(pl) = &self.player {
+                    if pl.state() == State::Playing && pl.position() >= b {
+                        pl.seek(a);
+                        changed = true;
+                    }
+                }
+            }
+        }
         if self.playlist.len() > 1 && self.playlist_idx + 1 < self.playlist.len() {
             if let Some(pl) = &self.player {
                 if pl.state() == State::Ended && !pl.looping() {
@@ -1291,6 +1357,28 @@ impl TuiApp {
                 self.command_output_scroll = 0;
                 self.say(e.message);
             }
+            return;
+        }
+        if line == "inspect-ab" {
+            self.inspect_ab_range();
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("ab").map(str::trim) {
+            if rest.is_empty() || matches!(rest, "off" | "clear" | "none") {
+                self.clear_ab_loop();
+                return;
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 2 {
+                if let (Ok(a), Ok(b)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                    if a.is_finite() && b.is_finite() && a >= 0.0 && b > a {
+                        self.ab_loop = (Some(a), Some(b));
+                        self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(b)));
+                        return;
+                    }
+                }
+            }
+            self.say("usage: `:ab <start_s> <end_s>` or `:ab off`");
             return;
         }
         if matches!(line, "mcp on" | "mcp enable") {
@@ -1651,11 +1739,33 @@ impl TuiApp {
                 self.say(format!("audio spectrum dock {}", if self.show_audio_dock { "on" } else { "off" }));
                 return;
             }
-            KeyCode::Char('y') if self.show_command_output => {
-                if let Some(out) = self.command_output.clone() {
-                    self.pending_osc52 = Some(out);
-                    self.say("copied command output via OSC 52");
+            KeyCode::Char('y') => {
+                if self.show_command_output {
+                    if let Some(out) = self.command_output.clone() {
+                        self.pending_osc52 = Some(out);
+                        self.say("copied command output via OSC 52");
+                    }
+                } else if let Some(pl) = &self.player {
+                    let st = serde_json::to_string_pretty(&pl.status()).unwrap_or_default();
+                    self.pending_osc52 = Some(st);
+                    self.say("copied live player status JSON via OSC 52");
                 }
+                return;
+            }
+            KeyCode::Char('A') => {
+                self.set_ab_in();
+                return;
+            }
+            KeyCode::Char('B') => {
+                self.set_ab_out();
+                return;
+            }
+            KeyCode::Char('C') => {
+                self.clear_ab_loop();
+                return;
+            }
+            KeyCode::Char('X') => {
+                self.inspect_ab_range();
                 return;
             }
             KeyCode::PageUp if self.show_command_output => {
@@ -2096,6 +2206,7 @@ impl TuiApp {
             Line::from(Span::styled("1:Player & 3:Live Video", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
             Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  {/} (scene markers)  0–9 (jump %)"),
             Line::from("  [/]  H/L                  Speed / shuttle |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG  drag seek bar"),
+            Line::from("  A / B / C / X             Set A–B loop in / out / clear / inspect [A,B] range via chunk_media"),
             Line::from("  v                         Cycle 7 video renderers: half-block → quadrant → braille → ascii → sixel → kitty → iterm2"),
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
@@ -2309,6 +2420,11 @@ impl TuiApp {
             if self.playlist.len() > 1 {
                 spans.push(Span::styled(format!("  [{}/{}]", self.playlist_idx + 1, self.playlist.len()), Style::new().fg(Color::Yellow)));
             }
+            if let (Some(a), Some(b)) = self.ab_loop {
+                spans.push(Span::styled(format!("  A–B {}–{}", fmt_time(a), fmt_time(b)), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)));
+            } else if let Some(a) = self.ab_loop.0 {
+                spans.push(Span::styled(format!("  A {}", fmt_time(a)), Style::new().fg(Color::Green)));
+            }
             if pl.looping() {
                 spans.push(Span::styled("  repeat", Style::new().fg(Color::Green)));
             }
@@ -2317,22 +2433,38 @@ impl TuiApp {
             let frac = dur.filter(|d| *d > 0.0).map_or(0.0, |d| (pos / d).clamp(0.0, 1.0));
             let w = bar_area.width as usize;
             let filled = (frac * w as f64).round() as usize;
-            if self.analyze_items.is_empty() || dur.is_none_or(|d| d <= 0.0) || w == 0 {
+            let has_ab = self.ab_loop.0.is_some() || self.ab_loop.1.is_some();
+            if (self.analyze_items.is_empty() && !has_ab) || dur.is_none_or(|d| d <= 0.0) || w == 0 {
                 let track: String = (0..w).map(|i| if i < filled { '━' } else { '─' }).collect();
                 f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar_area);
             } else {
                 let d = dur.unwrap();
+                let to_col = |t: f64| ((t / d).clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64).round() as usize;
                 let mut markers = vec![false; w];
                 for it in &self.analyze_items {
-                    let col = ((it.time / d).clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64).round() as usize;
+                    let col = to_col(it.time);
                     if col < w {
                         markers[col] = true;
                     }
                 }
+                let ab_a = self.ab_loop.0.map(to_col);
+                let ab_b = self.ab_loop.1.map(to_col);
                 let spans: Vec<Span> = (0..w)
                     .map(|i| {
-                        if markers[i] {
+                        if ab_a == Some(i) {
+                            Span::styled("┣", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+                        } else if ab_b == Some(i) {
+                            Span::styled("┫", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+                        } else if markers[i] {
                             Span::styled("◆", Style::new().fg(if i < filled { Color::Rgb(249, 115, 22) } else { Color::Yellow }))
+                        } else if let (Some(a), Some(b)) = (ab_a, ab_b) {
+                            if i > a && i < b {
+                                Span::styled(if i < filled { "━" } else { "─" }, Style::new().fg(Color::Green))
+                            } else if i < filled {
+                                Span::styled("━", Style::new().fg(Color::Cyan))
+                            } else {
+                                Span::styled("─", Style::new().fg(Color::DarkGray))
+                            }
                         } else if i < filled {
                             Span::styled("━", Style::new().fg(Color::Cyan))
                         } else {
@@ -2847,7 +2979,7 @@ impl TuiApp {
             return;
         }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "snap ", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "sub ", "snap ", "ab ", "inspect-ab", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();
