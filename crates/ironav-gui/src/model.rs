@@ -654,4 +654,35 @@ mod tests {
         assert_eq!(fj.format.as_deref(), Some("flac"));
         assert_eq!(fj.audio.codec.as_deref(), Some("flac"));
     }
+    #[test]
+    fn every_preset_plans_on_a_real_clip_even_with_another_encoders_options_left_over() {
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/../ironav-engine/tests/data/bframes_aac.mkv");
+        let src = Source::open(clip).unwrap();
+        let out_dir = std::env::temp_dir();
+        for p in PRESETS.iter().filter(|p| p.fits(&src)) {
+            let mut s = Settings::for_source(&src).unwrap();
+            // What a loaded job or an earlier codec choice can leave behind: options only one encoder takes.
+            s.refs = Some(4);
+            s.bframes = Some(2);
+            s.tiles = Some("2x1".into());
+            s.quarter_mv = true;
+            s.altref = Some(4);
+            s.prores_profile = Some(ProResProfile::Hq);
+            s.opus = Some(OpusJob::default());
+            s.apply_preset(&src, p);
+            let name = Path::new(&s.output).file_name().unwrap().to_owned();
+            s.output = out_dir.join(name).display().to_string();
+            let job = s.job(&src);
+            if let Err(e) = ironav_engine::plan(&job) {
+                panic!("preset {:?} builds a job the planner refuses: {}\n{}", p.name, e.message, serde_json::to_string_pretty(&job).unwrap());
+            }
+        }
+        // The ProRes preset, then another codec in the Video codec box: its profile stays in the form, unsent.
+        let mut s = Settings::for_source(&src).unwrap();
+        s.apply_preset(&src, PRESETS.iter().find(|p| p.vcodec == Some("prores")).unwrap());
+        s.output = out_dir.join("prores-then-h264.mov").display().to_string();
+        s.vcodec = "h264".into();
+        assert!(ironav_engine::plan(&s.job(&src)).is_ok(), "a hidden ProRes profile must not reach an h264 job");
+        assert_eq!(s.prores_profile, Some(ProResProfile::Hq), "switching back to prores finds it again");
+    }
 }

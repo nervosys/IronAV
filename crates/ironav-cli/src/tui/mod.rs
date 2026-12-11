@@ -986,4 +986,22 @@ mod tests {
             let _ = std::fs::remove_file(f);
         }
     }
+    #[test]
+    fn an_ab_loop_ending_past_the_clip_loops_instead_of_stopping() {
+        let clip = write_split_y4m("ab-past-end"); // 2 s
+        let mut app = TuiApp::new(parse(&mut crate::Args { rest: vec![clip.clone()] }).unwrap()).unwrap();
+        app.ab_loop = (Some(0.5), Some(9999.0));
+        let pl = app.player().unwrap();
+        pl.seek(1.7);
+        pl.play();
+        let (t0, mut looped) = (Instant::now(), false);
+        while t0.elapsed() < Duration::from_secs(5) && !looped {
+            app.poll_bg();
+            let pl = app.player().unwrap();
+            looped = pl.state() != ironav_player::State::Ended && (0.5..1.2).contains(&pl.position());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(looped, "playback should go back to A instead of ending (state {:?}, at {})", app.player().unwrap().state(), app.player().unwrap().position());
+        let _ = std::fs::remove_file(&clip);
+    }
 }

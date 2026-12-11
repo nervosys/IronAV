@@ -927,4 +927,51 @@ mod tests {
         let c2 = smooth[6];
         assert!(c1 > 20 && c1 < 120 && c2 > 135 && c2 < 235, "expected smooth bilinear ramp, got c1={c1} c2={c2}");
     }
+    #[test]
+    fn sixel_pictures_are_erased_when_their_box_changes_and_fill_takes_the_canvas_shape() {
+        use ironav_core::{PixelFormat, VideoFrame};
+        let frame = |w: u32, h: u32| {
+            let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+            Arc::new(TimedFrame {
+                time: 0.0,
+                frame: VideoFrame { width: w, height: h, pix_fmt: PixelFormat::Yuv420p, pts: 0, planes: vec![vec![120; (w * h) as usize], vec![128; cw * ch], vec![128; cw * ch]] },
+                color: None,
+                hdr: None,
+            })
+        };
+        let erases = |out: &[u8]| out.windows(6).any(|w| w == b"\x1b7\x1b[0m");
+        let raster = |out: &[u8]| -> (u32, u32) {
+            let s = String::from_utf8_lossy(out);
+            let rest = &s[s.find("\"1;1;").expect("sixel raster attributes") + 5..];
+            let mut it = rest.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        };
+        let (cell_w, cell_h) = terminal_cell_pixels();
+        // A box about as tall as it is wide, in pixels, so a 16:9 picture letterboxes when fitted.
+        let area = Rect::new(0, 0, 40, (40 * cell_w / cell_h) as u16);
+        let pic = frame(64, 36);
+        let mut cache = VideoCache { scale: VideoScale::Fill, ..VideoCache::default() };
+        let pending = |key| PendingGraphic { renderer: VideoRenderer::Sixel, area, frame: pic.clone(), frame_key: key };
+
+        let mut out = Vec::new();
+        cache.flush_graphic(Some(&pending(1)), &mut out).unwrap();
+        assert!(!erases(&out), "nothing to erase before the first picture");
+        out.clear();
+        cache.flush_graphic(Some(&pending(2)), &mut out).unwrap();
+        assert!(!erases(&out), "a new frame in the same box is drawn over the old one, without a flicker");
+        cache.scale = VideoScale::Fit;
+        out.clear();
+        cache.flush_graphic(Some(&pending(2)), &mut out).unwrap();
+        assert!(erases(&out), "Fill to Fit shrinks the picture: the old one must be erased from the bars");
+
+        // Fill on a canvas past the 960x540 Sixel cap keeps the canvas's shape, not the cap's 16:9.
+        let wide = Rect::new(0, 0, (2400 / cell_w) as u16, (800 / cell_h) as u16);
+        let mut cache = VideoCache { scale: VideoScale::Fill, ..VideoCache::default() };
+        out.clear();
+        cache.flush_graphic(Some(&PendingGraphic { renderer: VideoRenderer::Sixel, area: wide, frame: pic.clone(), frame_key: 1 }), &mut out).unwrap();
+        let (w, h) = raster(&out);
+        let canvas = (wide.width as u32 * cell_w) as f64 / (wide.height as u32 * cell_h) as f64;
+        assert!(((w as f64 / h as f64) - canvas).abs() < 0.1, "fill raster {w}x{h} should have the canvas's {canvas:.2}:1 shape");
+        assert!(w <= 960 && h <= 540, "still within the Sixel cap: {w}x{h}");
+    }
 }
