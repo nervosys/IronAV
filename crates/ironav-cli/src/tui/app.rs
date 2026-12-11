@@ -2072,14 +2072,38 @@ impl TuiApp {
                     } else {
                         let t_end = parsed
                             .as_ref()
-                            .and_then(|v| v.get("t_end").or_else(|| v.get("to")).and_then(Value::as_f64))
+                            .and_then(|v| v.get("t_end").or_else(|| v.get("to")).or_else(|| v.get("end")).and_then(Value::as_f64))
                             .filter(|&e| e > item.time)
                             .unwrap_or(item.time + 2.0);
                         json!({ "input": path, "t": item.time, "t_end": t_end, "frames": 2 })
                     };
                     self.spawn_tool(BgKind::CommandTool, "chunk_media".into(), args);
                 } else {
-                    self.say("run [d]/[e]/[c]/[t] first to pick a timeline item");
+                    self.say("run [p]/[d]/[e]/[c]/[t] first to pick a timeline item");
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(item) = self.analyze_items.get(self.analyze_selected).cloned() {
+                    let parsed = serde_json::from_str::<Value>(&item.detail).ok();
+                    let t_end = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("t_end").or_else(|| v.get("to")).or_else(|| v.get("end")).and_then(Value::as_f64))
+                        .filter(|&e| e > item.time + 0.05)
+                        .or_else(|| {
+                            self.analyze_items
+                                .get(self.analyze_selected + 1)
+                                .map(|n| n.time)
+                                .filter(|&e| e > item.time + 0.05)
+                        })
+                        .unwrap_or(item.time + 2.0);
+                    self.ab_loop = (Some(item.time), Some(t_end));
+                    if let Some(pl) = &self.player {
+                        pl.seek(item.time);
+                    }
+                    self.tab = Tab::Player;
+                    self.say(format!("A–B loop: {}–{} ({})", fmt_time(item.time), fmt_time(t_end), item.label));
+                } else {
+                    self.say("run [p]/[d]/[e]/[c]/[t] first to pick a timeline item");
                 }
             }
             KeyCode::Char('J') => self.analyze_show_json = !self.analyze_show_json,
@@ -2438,7 +2462,7 @@ impl TuiApp {
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
-            Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · Enter seek · y copy"),
+            Line::from("  2:Analyze                 p probe · d digest · e events · c scene chunks · t time chunks · m chunk_media · a loop A–B · Enter seek · y copy"),
             Line::from("  4:Tools                   / filter · f read-only · i edit args · r reset · Enter/R run · S Schema · c CLI · y JSON · x cancel"),
             Line::from("  5:Convert                 i edit Job JSON · P cycle codec presets · p plan (dry-run) · r run · y copy CLI"),
             Line::from("  6:Ontology / 7:Agent      / search · k kind · y copy JSON / MCP config via OSC 52 · M toggle MCP attach"),
@@ -2871,7 +2895,7 @@ impl TuiApp {
         let [top, main] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
         let status = match &self.bg_running {
             Some((_, name, _, msg)) => format!("Running {name}: {msg} (x to cancel)"),
-            None => format!("Active media: {}  |  [p] probe  [d] digest  [e] events  [c] scene chunks  [t] time chunks  [m] chunk_media  [Enter] seek  [J] JSON", self.active_path.as_deref().unwrap_or("(none)")),
+            None => format!("Active media: {}  |  [p] probe  [d] digest  [e] events  [c] scenes  [t] time  [m] chunk_media  [a] loop A–B  [Enter] seek  [J] JSON", self.active_path.as_deref().unwrap_or("(none)")),
         };
         f.render_widget(
             Paragraph::new(status).block(Block::default().title(" Analyze & Seek ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
@@ -3210,7 +3234,7 @@ impl TuiApp {
         }
         let help = match self.tab {
             Tab::Player => " o open  space play  ←/→ 5s  ,/. step  [/] rate  v render  I stats  u subs  a dock  M mcp  : cmd  ? help  q quit",
-            Tab::Analyze => " p probe  d digest  e events  c scene chunks  t time chunks  m chunk_media  Enter seek  J json  y copy  : cmd  q quit",
+            Tab::Analyze => " p probe  d digest  e events  c scenes  t time  m chunk_media  a loop A–B  Enter seek  J json  y copy  : cmd  q quit",
             Tab::Live => " i edit source  s/Enter watch  v render  z zoom  R rec  S snap  c chunks  d devices  y copy  x close  : cmd  q quit",
             Tab::Tools => " / filter  f read-only  ↑/↓ select  i edit args  r reset  Enter/R run  S schema  c copy CLI  y copy JSON  : cmd  q quit",
             Tab::Convert => " i edit job JSON  P preset  p plan (dry-run)  r run  y copy CLI  x cancel  : cmd  Tab tabs  q quit",
@@ -3426,9 +3450,21 @@ fn parse_player_cmd(line: &str) -> Result<Value> {
     Ok(obj)
 }
 
-/// Extract seekable timeline entries from `analyze`, `chunk`, or `probe` JSON results.
-fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
+/// Extract seekable timeline entries from `analyze`, `chunk`, or `probe` (chapters) JSON results.
+pub(crate) fn extract_timeline(v: &Value) -> Vec<TimelineItem> {
     let mut out = Vec::new();
+    if let Some(chapters) = v.get("chapters").and_then(Value::as_array) {
+        for (idx, ch) in chapters.iter().enumerate() {
+            let start = ch["start"].as_f64().unwrap_or(0.0);
+            let title = ch["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("chapter");
+            let span = ch["end"].as_f64().map(|e| format!(" ({:.1}s–{:.1}s)", start, e)).unwrap_or_default();
+            out.push(TimelineItem {
+                time: start,
+                label: format!("ch {}: {title}{span}", idx + 1),
+                detail: serde_json::to_string_pretty(ch).unwrap_or_default(),
+            });
+        }
+    }
     if let Some(chunks) = v.get("chunks").and_then(Value::as_array) {
         for c in chunks {
             let t = c["t"].as_f64().unwrap_or(0.0);

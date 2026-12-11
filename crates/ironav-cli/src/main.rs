@@ -941,7 +941,13 @@ fn main() {
                     let open_browser = !a.switch(&["--no-open"]);
                     let agent_view = a.switch(&["--agent", "--agent-view"]);
                     let initial_job = a.flag(&["--job"])?;
-                    let initial_file = a.rest.first().cloned();
+                    if let Some(bad) = a.rest.iter().find(|s| s.starts_with('-')) {
+                        return Err(Error::invalid_arg(format!("unknown option '{bad}'")).hint("run `ironav gui --help` for usage"));
+                    }
+                    let initial_file = if a.rest.is_empty() { None } else { Some(a.rest.remove(0)) };
+                    if let Some(extra) = a.rest.first() {
+                        return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                    }
                     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::WebUi);
                     return ironav_webui::serve(ironav_webui::Options {
                         port: port.unwrap_or(0),

@@ -343,7 +343,7 @@ mod tests {
         assert!(app.show_command_output, "!tool execution auto-opens Command Output drawer");
         term.draw(|f| app.draw(f)).unwrap();
         let drawer_screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(drawer_screen.contains("Command Output") && drawer_screen.contains("IronAV"), "Command Output drawer renders JSON on screen");
+        assert!(drawer_screen.contains("Command Output") && drawer_screen.contains("\"analyzers\""), "Command Output drawer renders JSON on screen");
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
         assert!(!app.show_command_output, "Esc dismisses Command Output drawer");
 
@@ -390,8 +390,23 @@ mod tests {
         app.poll_bg();
         assert!(app.show_command_output && app.command_output.as_deref().unwrap_or("").contains("frames"), "m inspects selected chunk via chunk_media");
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert_eq!(app.tab, Tab::Player, "a binds A-B loop from selected timeline item and switches to 1:Player");
+        assert!(matches!(app.ab_loop, (Some(a), Some(b)) if b > a), "ab_loop={:?}", app.ab_loop);
+        app.tab = Tab::Analyze;
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.tab, Tab::Player);
+
+        // Container chapters from `probe` also populate seekable timeline items
+        let chap_items = app::extract_timeline(&json!({
+            "chapters": [
+                { "start": 0.0, "end": 12.5, "title": "Intro", "depth": 0 },
+                { "start": 12.5, "end": 30.0, "title": "Demo", "depth": 0 }
+            ]
+        }));
+        assert_eq!(chap_items.len(), 2);
+        assert_eq!(chap_items[1].time, 12.5);
+        assert!(chap_items[1].label.contains("Demo"), "{}", chap_items[1].label);
 
         // Live stream tab via `:watch <clip>` opens a live session, renders live video directly in 3:Live, receives events, and closes cleanly
         app.execute_command(&format!("watch {clip}"));

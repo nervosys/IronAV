@@ -225,6 +225,7 @@ fn h_onvif_profiles(args: &Value) -> Result<Value> {
 
 fn h_capabilities(_: &Value) -> Result<Value> {
     let probes = probe_all();
+    let pol = crate::policy::current();
     Ok(json!({
         "name": "IronAV",
         "version": env!("CARGO_PKG_VERSION"),
@@ -250,7 +251,22 @@ fn h_capabilities(_: &Value) -> Result<Value> {
             "providers": PROVIDERS.iter().map(|p| json!({ "backend": p.backend.name(), "direction": p.direction, "codecs": p.codecs.iter().map(|c| c.name()).collect::<Vec<_>>() })).collect::<Vec<_>>(),
             "note": "A backend is usable only if its driver is detected AND a native provider is linked into this build."
         },
-        "tools": tools().iter().map(|t| json!({ "name": t.name, "description": t.description, "cli": t.cli, "read_only": t.read_only })).collect::<Vec<_>>(),
+        "tools": tools().iter().map(|t| json!({
+            "name": t.name,
+            "description": t.description,
+            "cli": t.cli,
+            "read_only": t.read_only,
+            "destructive": !t.read_only && t.destructive(),
+            "open_world": t.open_world(),
+        })).collect::<Vec<_>>(),
+        "policy": {
+            "caller": crate::audit::caller(),
+            "read_only": pol.read_only,
+            "devices": pol.devices,
+            "cookies": pol.cookies,
+            "roots": pol.roots().map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "audit_log": std::env::var(crate::audit::AUDIT_VAR).ok(),
+        },
         "analyzers": ironav_analyze::ANALYZERS.iter().map(|a| json!({ "name": a.name, "consumes": a.consumes, "description": a.description, "emits": a.emits })).collect::<Vec<_>>(),
         "sidecars": match crate::sidecar::configured() {
             Ok(list) => json!(list.keys().collect::<Vec<_>>()),

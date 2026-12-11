@@ -20,6 +20,20 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("call ") && k.contains("--attach") && k.contains("--batch")));
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
 
+    // `ironav capabilities` exposes active policy guardrails and per-tool destructive/open_world annotations in one call
+    let (ok, caps, _) = ironav(&["--compact", "capabilities"]);
+    assert!(ok, "{caps}");
+    assert!(caps["result"]["policy"]["read_only"].is_boolean());
+    assert!(caps["result"]["policy"]["devices"].is_boolean());
+    let cap_run = caps["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run").unwrap();
+    assert_eq!(cap_run["destructive"], true);
+    assert_eq!(cap_run["open_world"], false);
+
+    // `ironav gui --web` rejects unknown flags cleanly with structured JSON
+    let (ok, web_bad, _) = ironav(&["gui", "--web", "--bogus-flag"]);
+    assert!(!ok);
+    assert_eq!(web_bad["error"]["code"], "invalid-argument");
+
     let (ok, all, _) = ironav(&["tools"]);
     assert!(ok);
     let list = all["result"].as_array().unwrap();
