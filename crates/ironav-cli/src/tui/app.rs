@@ -142,6 +142,8 @@ pub struct TuiConfig {
     pub playlist: Vec<String>,
     /// Optional declarative Job JSON file to load into `5:Convert` (and open its input if present).
     pub job_file: Option<String>,
+    /// Optional external subtitle file (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sup`) to load on startup.
+    pub subtitle: Option<String>,
     pub open_opts: OpenOptions,
     pub renderer: VideoRenderer,
     pub scale: VideoScale,
@@ -158,6 +160,7 @@ impl Default for TuiConfig {
             file: None,
             playlist: Vec::new(),
             job_file: None,
+            subtitle: None,
             open_opts: OpenOptions::default(),
             renderer: VideoRenderer::HalfBlock,
             scale: VideoScale::Fit,
@@ -407,6 +410,9 @@ impl TuiApp {
             if let Some(dir) = browse_dir {
                 app.open_file_picker(Some(&dir));
             }
+        }
+        if let Some(sub) = cfg.subtitle {
+            app.load_subtitle_file(&sub)?;
         }
         if cfg.enable_mcp {
             app.enable_mcp()?;
@@ -688,6 +694,7 @@ impl TuiApp {
     }
 
     pub fn load_subtitle_file(&mut self, path: &str) -> Result<()> {
+        ironav_engine::policy::check_read(path)?;
         let cancel = AtomicBool::new(false);
         let track = SubtitleTrack::load(Path::new(path), None, &cancel)?;
         let label = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();

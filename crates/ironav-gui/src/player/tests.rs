@@ -545,14 +545,36 @@ fn player_options_enable_mcp_and_console_commands_drive_playback() {
     out.textures_delta.clear();
     assert_ne!(player.looping(), rep0, "`R` toggles repeat");
 
-    // `--mcp-file` writes a live discovery file and cleans it up on Drop
+    // `--mcp-file` writes a live discovery file and cleans it up on Drop; startup playback options apply cleanly
     let mcp_file = dir.join("player-mcp.json");
-    let app_file = PlayerApp::with_options(
-        PlayerOptions { mcp_file: Some(mcp_file.clone()), ..Default::default() },
+    let srt_file = dir.join("start.srt");
+    std::fs::write(&srt_file, "1\n00:00:00,000 --> 00:00:05,000\nStart subtitle\n").unwrap();
+    let mut app_file = PlayerApp::with_options(
+        PlayerOptions {
+            initial_file: Some(path.clone()),
+            subtitle: Some(srt_file.display().to_string()),
+            start: 1.0,
+            volume: Some(0.5),
+            looping: true,
+            paused: true,
+            hwaccel: Some("off".into()),
+            mcp_file: Some(mcp_file.clone()),
+            ..Default::default()
+        },
         false,
         ctx,
         None,
     );
+    let t0 = Instant::now();
+    while app_file.player.is_none() && t0.elapsed() < Duration::from_secs(5) {
+        app_file.finish_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started_player = app_file.player.as_ref().expect("initial_file opened with startup options");
+    assert_eq!(started_player.state(), State::Paused, "--paused keeps initial playback paused");
+    assert!((started_player.position() - 1.0).abs() < 0.1, "pos={}", started_player.position());
+    assert!(started_player.looping(), "--loop enables looping");
+    assert!((started_player.volume() - 0.5).abs() < 0.02, "vol={}", started_player.volume());
     let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&mcp_file).unwrap()).unwrap();
     let expected = app_file.link.as_ref().unwrap().connection_value();
     assert_eq!(written["mcpServers"]["ironav-player"]["env"]["IRONAV_GUI_ATTACH"], expected);

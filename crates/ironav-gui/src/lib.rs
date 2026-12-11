@@ -27,6 +27,18 @@ pub struct GuiOptions {
 #[derive(Debug, Clone, Default)]
 pub struct PlayerOptions {
     pub initial_file: Option<String>,
+    /// Optional external subtitle file to load once the initial video opens.
+    pub subtitle: Option<String>,
+    /// Optional starting playback offset in seconds (applied to the initial open).
+    pub start: f64,
+    /// Optional initial playback volume multiplier (`1.0` = 100%).
+    pub volume: Option<f32>,
+    /// Enable repeat/looping on startup.
+    pub looping: bool,
+    /// Open paused instead of auto-playing the initial file.
+    pub paused: bool,
+    /// Hardware acceleration policy (`auto`, `off`, `require`, or backend name).
+    pub hwaccel: Option<String>,
     /// Start the local MCP attach listener immediately so an agent can connect.
     pub enable_mcp: bool,
     /// Open with the Agent panel visible.

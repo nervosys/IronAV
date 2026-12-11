@@ -69,6 +69,12 @@ pub struct PlayerApp {
     opening: Option<Opening>,
     /// A newer selection superseding the open in flight. Options overwrite rather than queue.
     pending: Option<String>,
+    open_hwaccel: Option<String>,
+    open_volume: Option<f32>,
+    open_looping: bool,
+    initial_start: Option<f64>,
+    initial_paused: bool,
+    pending_subtitle: Option<PathBuf>,
     picker: Picker<FilePurpose>,
     snapshot: Option<Receiver<ironav_core::Result<String>>>,
     /// The picture last shown, kept so a seek does not flash black while the next one decodes.
@@ -162,7 +168,14 @@ impl PlayerApp {
         player_style::install(&ctx, theme);
         let mut a = Self {
             ctx, gpu, last: None, link: None, mcp_file: opts.mcp_file.clone(), mcp_file_written: false, player: None, subtitles: Subtitles::default(),
-            opening: None, pending: None, picker: Picker::default(), snapshot: None, path: String::new(),
+            opening: None, pending: None,
+            open_hwaccel: opts.hwaccel.clone(),
+            open_volume: opts.volume,
+            open_looping: opts.looping,
+            initial_start: (opts.start > 0.0).then_some(opts.start),
+            initial_paused: opts.paused,
+            pending_subtitle: opts.subtitle.clone().map(PathBuf::from),
+            picker: Picker::default(), snapshot: None, path: String::new(),
             error: None, tex: None, shown: None, scrub: None, scrub_sent: None,
             show_agent: opts.agent_view || opts.enable_mcp || opts.mcp_file.is_some(),
             agent_tab: AgentTab::Status,
@@ -234,6 +247,17 @@ impl PlayerApp {
     fn start_open(&mut self, path: String, old: Option<Arc<Player>>) {
         let (tx, rx) = channel();
         let (p, ctx) = (path.clone(), self.ctx.clone());
+        let mut open_opts = OpenOptions { audio: AudioMode::Auto, autoplay: false, ..Default::default() };
+        if let Some(start) = self.initial_start.take() {
+            open_opts.start = start;
+        }
+        if let Some(vol) = self.open_volume {
+            open_opts.volume = vol;
+        }
+        open_opts.looping = self.open_looping;
+        if let Some(hw) = &self.open_hwaccel {
+            open_opts.hwaccel = hw.clone();
+        }
         let detach = self.link.as_ref().map(Link::detach_player);
         let spawned = std::thread::Builder::new().name("ironav-open".into()).spawn(move || {
             if let Some(finish) = detach {
@@ -242,7 +266,7 @@ impl PlayerApp {
             // Joining the old decoder can wait on a disk or hardware. Finish it here before
             // opening the next one so they never compete for the same device.
             drop(old);
-            let r = Player::open(&p, &OpenOptions { audio: AudioMode::Auto, autoplay: false, ..Default::default() });
+            let r = Player::open(&p, &open_opts);
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -276,7 +300,18 @@ impl PlayerApp {
                 self.error = None;
                 let p = Arc::new(p);
                 self.audio_tools.attach(&p, self.show_audio_tools || !p.has_video());
-                p.play();
+                if !self.initial_paused {
+                    p.play();
+                }
+                self.initial_paused = false;
+                if let Some(sub) = self.pending_subtitle.take() {
+                    if p.has_video() {
+                        match ironav_engine::policy::check_read(&sub.display().to_string()) {
+                            Ok(()) => self.subtitles.open_file(sub),
+                            Err(e) => self.say(format!("Could not load subtitles ({})", e.message)),
+                        }
+                    }
+                }
                 if let Some(link) = &self.link {
                     link.set_player(Some(&p));
                 }

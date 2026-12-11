@@ -103,11 +103,20 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
         assert_eq!(gh["result"]["name"], "ironav-gui");
         assert!(gh["result"]["flags"].get("--mcp").is_some());
         assert!(gh["result"]["flags"].get("--mcp-file <path>").is_some());
+        assert!(gh["result"]["flags"].get("--sub, --subtitle <path>").is_some());
+        assert!(gh["result"]["flags"].get("--start, -ss <seconds>").is_some());
+        assert!(gh["result"]["flags"].get("--paused").is_some());
 
         let gui_ver = Command::new(env!("CARGO_BIN_EXE_ironav-gui")).arg("--version").output().unwrap();
         assert!(gui_ver.status.success());
         let gv: Value = serde_json::from_slice(&gui_ver.stdout).unwrap();
         assert_eq!(gv["ok"], true);
+
+        let gui_bad = Command::new(env!("CARGO_BIN_EXE_ironav-gui")).arg("--bogus-flag").output().unwrap();
+        assert!(!gui_bad.status.success());
+        let gb: Value = serde_json::from_slice(&gui_bad.stdout).unwrap();
+        assert_eq!(gb["ok"], false);
+        assert_eq!(gb["error"]["code"], "invalid-argument");
     }
 }
 

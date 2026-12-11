@@ -52,6 +52,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         None => VideoScale::Fit,
     };
     let job_file = a.flag(&["--job"])?;
+    let subtitle = a.flag(&["--sub", "--subtitle"])?;
     let explicit_tab = a.flag(&["--tab"])?;
     let initial_tab = match explicit_tab {
         Some(t) => Tab::parse(&t).ok_or_else(|| Error::invalid_arg(format!("unknown --tab '{t}'")).alternatives(["player", "analyze", "live", "tools", "convert", "ontology", "agent"]))?,
@@ -61,6 +62,9 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     let mcp_file = a.flag(&["--mcp-file"])?.map(std::path::PathBuf::from);
     let enable_mcp = a.switch(&["--mcp"]) || mcp_file.is_some();
     let show_agent_dock = !a.switch(&["--no-agent-panel", "--no-agent-dock"]);
+    if let Some(bad) = a.rest.iter().find(|s| s.starts_with('-') && s.len() > 1) {
+        return Err(Error::invalid_arg(format!("unknown option '{bad}'")).hint("run `ironav tui --help` for usage"));
+    }
     let playlist: Vec<String> = std::mem::take(&mut a.rest);
     let file = playlist.first().cloned();
 
@@ -68,6 +72,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
         file,
         playlist,
         job_file,
+        subtitle,
         open_opts: opts,
         renderer,
         scale,
@@ -165,6 +170,7 @@ mod tests {
             file: Some(clip.clone()),
             playlist: Vec::new(),
             job_file: None,
+            subtitle: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
             scale: VideoScale::Fit,
@@ -276,6 +282,7 @@ mod tests {
             file: Some(clip.clone()),
             playlist: Vec::new(),
             job_file: None,
+            subtitle: None,
             open_opts: OpenOptions { audio: AudioMode::Off, autoplay: false, hwaccel: "off".into(), ..Default::default() },
             renderer: VideoRenderer::HalfBlock,
             scale: VideoScale::Fit,
@@ -832,9 +839,15 @@ mod tests {
         drop(m3u_app);
         let _ = std::fs::remove_dir_all(&m3u_dir);
 
-        // `--scale fill` CLI flag parsing
-        let mut scale_args = crate::Args { rest: vec!["--scale".into(), "fill".into(), clip.clone()] };
-        assert_eq!(parse(&mut scale_args).unwrap().scale, VideoScale::Fill);
+        // `--scale fill`, `--sub FILE`, and unknown-option rejection in CLI flag parsing
+        let mut scale_args = crate::Args {
+            rest: vec!["--scale".into(), "fill".into(), "--sub".into(), srt.display().to_string(), clip.clone()],
+        };
+        let parsed = parse(&mut scale_args).unwrap();
+        assert_eq!(parsed.scale, VideoScale::Fill);
+        assert_eq!(parsed.subtitle.as_deref(), Some(srt.to_str().unwrap()));
+        let mut bad_args = crate::Args { rest: vec!["--bogus-flag".into(), clip.clone()] };
+        assert!(parse(&mut bad_args).is_err(), "unknown flag must fail cleanly");
 
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);

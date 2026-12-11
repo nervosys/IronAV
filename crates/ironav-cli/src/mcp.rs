@@ -562,7 +562,7 @@ fn get_prompt(params: &Value) -> std::result::Result<Value, (i32, String)> {
             (
                 "Live TUI / desktop player control workflow",
                 format!(
-                    "Inspect and drive an attached IronAV player (`ironav tui --mcp-file PATH` or `ironav gui --play --mcp-file PATH` with `ironav mcp --attach --mcp-file PATH`). {g}\n\
+                    "Inspect and drive an attached IronAV player (`ironav tui --mcp-file PATH`, `ironav play --mcp-file PATH`, or `ironav gui --play --mcp-file PATH` via `ironav mcp --attach --mcp-file PATH` or one-shot `ironav call --mcp-file PATH play_status|play_control`). {g}\n\
                      1. Call `play_status` to check the open media, state, position, duration, rate, and streams.\n\
                      2. Use `play_control` (`seek`, `rate`, `play`, `pause`, `volume`, `mute`, `loop`) to navigate.\n\
                      3. Call `play_control` with `cmd: \"snapshot\"` to inspect the current frame as an inline PNG image."
