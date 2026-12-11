@@ -257,7 +257,7 @@ impl App {
         let res = (|| -> Result<Job, Error> {
             ironav_engine::policy::check_read(path)?;
             let text = std::fs::read_to_string(path)?;
-            serde_json::from_str::<Job>(&text).map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))
+            Job::from_json_text(&text).map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))
         })();
         match res {
             Ok(job) => {

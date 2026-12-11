@@ -142,45 +142,6 @@ fn fmt_time(s: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-/// Parse one interactive player console line: a JSON object (`{"cmd":"seek","to":5}`),
-/// `cmd key=value ...` (`seek to=5`, `rate value=2`), or a 1-arg shortcut (`seek 5`, `rate 2`).
-fn parse_console_command(line: &str) -> ironav_core::Result<serde_json::Value> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Err(Error::invalid_arg("empty command"));
-    }
-    if line.starts_with('{') {
-        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
-        if !v.is_object() {
-            return Err(Error::invalid_arg("command JSON must be an object"));
-        }
-        return Ok(v);
-    }
-    let mut words = line.split_whitespace();
-    let cmd = words.next().unwrap_or_default();
-    let mut obj = serde_json::json!({ "cmd": cmd });
-    let rest: Vec<&str> = words.collect();
-    if rest.len() == 1 && !rest[0].contains('=') {
-        let val = serde_json::from_str::<serde_json::Value>(rest[0]).unwrap_or_else(|_| serde_json::json!(rest[0]));
-        let key = match cmd {
-            "seek" => "to",
-            "seek_by" => "delta",
-            "rate" | "volume" => "value",
-            "mute" | "loop" => "on",
-            _ => return Err(Error::invalid_arg(format!("'{0}' is not key=value", rest[0]))),
-        };
-        obj[key] = val;
-        return Ok(obj);
-    }
-    for w in rest {
-        let Some((k, raw)) = w.split_once('=') else {
-            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
-        };
-        obj[k] = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_else(|_| serde_json::json!(raw));
-    }
-    Ok(obj)
-}
-
 impl PlayerApp {
     pub(crate) fn with_audio_gpu(mut self, enabled: bool) -> Self {
         self.audio_tools.enable_gpu(enabled);
@@ -317,6 +278,10 @@ impl PlayerApp {
         };
         let path = std::mem::take(&mut self.opening.as_mut().unwrap().path);
         self.opening = None;
+        // Startup --paused and --sub belong to the startup file: spent by its open however it ends, so a file
+        // dropped while it opened, or opened after it failed, does not start paused with its subtitles.
+        let start_paused = std::mem::take(&mut self.initial_paused);
+        let startup_subtitle = self.pending_subtitle.take();
         if let Some(next) = self.pending.take() {
             // A superseded result is never displayed. Dispose of its decoder on the worker.
             self.start_open(next, r.ok().map(Arc::new));
@@ -331,11 +296,10 @@ impl PlayerApp {
                 self.error = None;
                 let p = Arc::new(p);
                 self.audio_tools.attach(&p, self.show_audio_tools || !p.has_video());
-                if !self.initial_paused {
+                if !start_paused {
                     p.play();
                 }
-                self.initial_paused = false;
-                if let Some(sub) = self.pending_subtitle.take() {
+                if let Some(sub) = startup_subtitle {
                     if p.has_video() {
                         match ironav_engine::policy::check_read(&sub.display().to_string()) {
                             Ok(()) => self.subtitles.open_file(sub),
@@ -428,26 +392,8 @@ impl PlayerApp {
                     "chunk_media" => serde_json::json!({ "input": self.path, "t": t_start, "t_end": t_end, "frames": 4 }),
                     _ => serde_json::json!({}),
                 })
-            } else if args_str.starts_with('{') {
-                serde_json::from_str::<serde_json::Value>(args_str)
-                    .map_err(|e| Error::invalid_arg(format!("invalid JSON arguments: {e}")))
             } else {
-                let mut map = serde_json::Map::new();
-                let mut err = None;
-                for tok in args_str.split_whitespace() {
-                    if let Some((k, raw)) = tok.split_once('=') {
-                        let val = serde_json::from_str::<serde_json::Value>(raw)
-                            .unwrap_or_else(|_| serde_json::json!(raw));
-                        map.insert(k.to_string(), val);
-                    } else {
-                        err = Some(Error::invalid_arg(format!("'{tok}' is not JSON or key=value")));
-                        break;
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(serde_json::Value::Object(map)),
-                }
+                ironav_engine::tool_args_from_text(name, args_str)
             };
             match args {
                 Err(e) => {
@@ -508,7 +454,7 @@ impl PlayerApp {
             return;
         };
         let t0 = Instant::now();
-        let req = parse_console_command(&line);
+        let req = ironav_player::parse_command_line(&line);
         let detail = req
             .as_ref()
             .ok()

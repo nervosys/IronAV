@@ -99,7 +99,8 @@ pub const PRESETS: &[Preset] = &[
     Preset { name: "H.264 MP4", format: "mp4", suffix: "-h264.mp4", vcodec: Some("h264"), qp: Some(23), prores_profile: None, acodec: Some("aac"), abitrate_kbps: None },
     Preset { name: "HEVC MP4", format: "mp4", suffix: "-hevc.mp4", vcodec: Some("hevc"), qp: Some(26), prores_profile: None, acodec: Some("aac"), abitrate_kbps: None },
     Preset { name: "VP9 WebM", format: "webm", suffix: "-vp9.webm", vcodec: Some("vp9"), qp: Some(30), prores_profile: None, acodec: Some("opus"), abitrate_kbps: None },
-    Preset { name: "AV1 MP4", format: "mp4", suffix: "-av1.mp4", vcodec: Some("av1"), qp: Some(32), prores_profile: None, acodec: Some("opus"), abitrate_kbps: None },
+    // WebM, not MP4: the MP4 writer takes AV1 only copied from a file with its av1C record, and holds no Opus.
+    Preset { name: "AV1 WebM", format: "webm", suffix: "-av1.webm", vcodec: Some("av1"), qp: Some(32), prores_profile: None, acodec: Some("opus"), abitrate_kbps: None },
     Preset { name: "ProRes HQ MOV", format: "mov", suffix: "-prores.mov", vcodec: Some("prores"), qp: None, prores_profile: Some(ProResProfile::Hq), acodec: Some("pcm_s16le"), abitrate_kbps: None },
     Preset { name: "Opus Ogg", format: "ogg", suffix: "-audio.ogg", vcodec: None, qp: None, prores_profile: None, acodec: Some("opus"), abitrate_kbps: Some(128) },
     Preset { name: "FLAC Lossless", format: "flac", suffix: "-audio.flac", vcodec: None, qp: None, prores_profile: None, acodec: Some("flac"), abitrate_kbps: None },
@@ -237,20 +238,23 @@ impl Settings {
                 j.video.bitrate_kbps = self.vbitrate_kbps;
                 j.video.qp = self.qp;
                 j.video.latency = self.latency;
-                j.video.keyint = self.keyint;
-                j.video.refs = self.refs;
-                j.video.bframes = self.bframes;
-                j.video.tiles = self.tiles.clone();
-                j.video.quarter_mv = self.quarter_mv;
-                j.video.altref = self.altref;
-                j.video.prores_profile = self.prores_profile;
+                // Encoder-specific options go only to the encoder that takes them (the planner refuses the rest),
+                // so a value left over from another codec, preset or loaded job stays in the form, unsent.
+                let vc = self.vcodec.as_str();
+                j.video.keyint = self.keyint.filter(|_| matches!(vc, "h264" | "hevc" | "vp8" | "vp9" | "av1" | "mpeg4" | "mpeg2video"));
+                j.video.refs = self.refs.filter(|_| vc == "h264");
+                j.video.bframes = self.bframes.filter(|_| matches!(vc, "hevc" | "mpeg4" | "mpeg2video"));
+                j.video.tiles = self.tiles.clone().filter(|_| vc == "av1");
+                j.video.quarter_mv = self.quarter_mv && vc == "av1";
+                j.video.altref = self.altref.filter(|_| vc == "av1");
+                j.video.prores_profile = self.prores_profile.filter(|_| vc == "prores");
             }
         }
         if has_audio {
             j.audio.codec = Some(self.acodec.clone());
             if !matches!(self.acodec.as_str(), "copy" | "none") {
                 j.audio.bitrate_kbps = self.abitrate_kbps;
-                j.audio.opus = self.opus.clone();
+                j.audio.opus = self.opus.clone().filter(|_| self.acodec == "opus");
             }
         }
         for f in FILTERS.iter().filter(|f| {

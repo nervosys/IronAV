@@ -32,8 +32,13 @@ fn take_flag(args: &mut Vec<String>, names: &[&str]) -> Result<Option<String>, E
     Ok(Some(args.remove(i)))
 }
 
-fn parse_num(name: &str, v: Option<String>) -> Result<Option<f64>, Error> {
-    v.map(|s| s.parse::<f64>().map_err(|_| Error::invalid_arg(format!("{name} must be a number, got '{s}'")))).transpose()
+/// `v` as a number in `lo..=hi` (the player commands' ranges), so `inf` and `nan` are refused.
+fn parse_num(name: &str, v: Option<String>, lo: f64, hi: f64) -> Result<Option<f64>, Error> {
+    v.map(|s| match s.parse::<f64>() {
+        Ok(n) if n.is_finite() && (lo..=hi).contains(&n) => Ok(n),
+        _ => Err(Error::invalid_arg(if hi.is_finite() { format!("{name} must be a number from {lo} to {hi}, got '{s}'") } else { format!("{name} must be a number of at least {lo}, got '{s}'") })),
+    })
+    .transpose()
 }
 
 fn main() {
@@ -96,11 +101,11 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(e),
     };
-    let start = match take_flag(&mut args, &["--start", "-ss"]).and_then(|v| parse_num("--start", v)) {
+    let start = match take_flag(&mut args, &["--start", "-ss"]).and_then(|v| parse_num("--start", v, 0.0, f64::INFINITY)) {
         Ok(v) => v.unwrap_or(0.0),
         Err(e) => fail(e),
     };
-    let volume = match take_flag(&mut args, &["--volume"]).and_then(|v| parse_num("--volume", v)) {
+    let volume = match take_flag(&mut args, &["--volume"]).and_then(|v| parse_num("--volume", v, 0.0, 2.0)) {
         Ok(v) => v.map(|x| x as f32),
         Err(e) => fail(e),
     };

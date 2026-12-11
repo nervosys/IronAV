@@ -304,6 +304,12 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                         .alternatives(["ironav", "openai", "anthropic", "mcp"]));
                 }
             };
+            if summary && fmt != "ironav" {
+                // Anthropic and MCP require the schema, and an OpenAI function without `parameters` tells the
+                // model it takes no arguments: a schema-less payload would be quietly wrong.
+                return Err(Error::invalid_arg(format!("--summary leaves out the input schemas that --format {fmt} tool definitions need"))
+                    .hint("drop --summary, and narrow the list with a tool name, --read-only or --search instead"));
+            }
             if let Some(name) = a.rest.first().cloned() {
                 a.rest.remove(0);
                 if let Some(extra) = a.rest.first() {
@@ -394,16 +400,9 @@ fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
     let args = if a.rest.is_empty() {
         json!({})
     } else if a.rest[0] != "-" && !a.rest[0].starts_with('@') && !a.rest[0].trim_start().starts_with('{') && a.rest[0].contains('=') {
-        let mut map = serde_json::Map::new();
-        for tok in std::mem::take(&mut a.rest) {
-            let Some((k, raw)) = tok.split_once('=') else {
-                return Err(Error::invalid_arg(format!("'{tok}' is not key=value"))
-                    .hint(format!("pass JSON or key=value pairs; run `ironav call {tool} --help` for its schema")));
-            };
-            let val = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
-            map.insert(k.to_string(), val);
-        }
-        Value::Object(map)
+        let pairs = std::mem::take(&mut a.rest);
+        ironav_engine::tool_args_from_pairs(&tool, pairs.iter().map(String::as_str))
+            .map_err(|e| e.hint(format!("pass JSON or key=value pairs; run `ironav call {tool} --help` for its schema")))?
     } else {
         let raw = a.rest.remove(0);
         if let Some(extra) = a.rest.first() {
@@ -437,15 +436,25 @@ fn call_batch(progress: bool, client: Option<&ironav_engine::desktop::Client>) -
     use std::io::BufRead;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut stdin = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        // Raw bytes, so one line that is not UTF-8 gets an error reply instead of ending the batch.
+        buf.clear();
+        if stdin.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = std::str::from_utf8(&buf);
+        let trimmed = line.map(str::trim).unwrap_or("");
+        if line.is_ok() && trimmed.is_empty() {
             continue;
         }
-        let req: std::result::Result<Value, _> = serde_json::from_str(trimmed);
+        let req: std::result::Result<Value, String> = match line {
+            Err(e) => Err(format!("line is not UTF-8: {e}")),
+            Ok(_) => serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON line: {e}")),
+        };
         let reply = match req {
-            Err(e) => json!({ "ok": false, "error": Error::invalid_arg(format!("invalid JSON line: {e}")) }),
+            Err(e) => json!({ "ok": false, "error": Error::invalid_arg(e) }),
             Ok(v) => {
                 let id = v.get("id").cloned();
                 let tool = v.get("tool").or_else(|| v.get("name")).and_then(Value::as_str);

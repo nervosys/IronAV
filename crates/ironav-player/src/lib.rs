@@ -20,6 +20,7 @@ mod spectrum;
 mod subtitle;
 
 pub use audio_fx::{AudioEffects, EQ_FREQUENCIES};
+pub use command::parse_command_line;
 pub use output::{AudioOutput, NullOutput};
 #[cfg(feature = "audio")]
 pub use output::{device_description, CpalOutput};

@@ -193,6 +193,8 @@ pub struct TuiApp {
     pub active_path: Option<String>,
     pub playlist: Vec<String>,
     pub playlist_idx: usize,
+    /// The playing item was removed from the playlist: `playlist_idx` names the item that takes its turn next.
+    pub playlist_detached: bool,
     pub ab_loop: (Option<f64>, Option<f64>),
     link: Option<Link>,
     mcp_file: Option<PathBuf>,
@@ -205,6 +207,12 @@ pub struct TuiApp {
     tools_list_rect: Rect,
     onto_list_rect: Rect,
     picker_list_rect: Rect,
+    /// First visible row of each list as last drawn: ratatui scrolls them to keep the selection in view.
+    picker_list_offset: usize,
+    playlist_list_offset: usize,
+    analyze_list_offset: usize,
+    tools_list_offset: usize,
+    onto_list_offset: usize,
     toast: Option<(String, Instant)>,
 
     // Command bar
@@ -300,6 +308,7 @@ impl TuiApp {
             active_path: None,
             playlist: Vec::new(),
             playlist_idx: 0,
+            playlist_detached: false,
             ab_loop: (None, None),
             link: None,
             mcp_file: cfg.mcp_file,
@@ -312,6 +321,11 @@ impl TuiApp {
             tools_list_rect: Rect::default(),
             onto_list_rect: Rect::default(),
             picker_list_rect: Rect::default(),
+            picker_list_offset: 0,
+            playlist_list_offset: 0,
+            analyze_list_offset: 0,
+            tools_list_offset: 0,
+            onto_list_offset: 0,
             toast: None,
             command_input: String::new(),
             command_output: None,
@@ -427,7 +441,7 @@ impl TuiApp {
     pub fn load_job_file(&mut self, path: &str) -> Result<()> {
         ironav_engine::policy::check_read(path)?;
         let text = std::fs::read_to_string(path)?;
-        let job: Job = serde_json::from_str(&text)
+        let job: Job = Job::from_json_text(&text)
             .map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))?;
         let input = job.input.clone();
         self.convert_job = serde_json::to_string_pretty(&job)?;
@@ -491,10 +505,14 @@ impl TuiApp {
                         self.playlist_cursor = 0;
                         self.show_playlist = false;
                     } else {
+                        if self.playlist_cursor < self.playlist_idx {
+                            self.playlist_idx -= 1;
+                        } else if self.playlist_cursor == self.playlist_idx && !self.playlist_detached {
+                            // What plays now is no longer listed; the item after it inherits its slot and plays next.
+                            self.playlist_detached = true;
+                        }
                         if self.playlist_idx >= self.playlist.len() {
                             self.playlist_idx = self.playlist.len() - 1;
-                        } else if self.playlist_cursor < self.playlist_idx {
-                            self.playlist_idx -= 1;
                         }
                         if self.playlist_cursor >= self.playlist.len() {
                             self.playlist_cursor = self.playlist.len() - 1;
@@ -626,11 +644,16 @@ impl TuiApp {
             }
             self.playlist = items;
             self.playlist_idx = 0;
+            self.playlist_detached = false;
             let first = self.playlist[0].clone();
             if is_live_source(&first) {
                 self.start_live_stream(&first);
                 self.tab = Tab::Live;
                 return Ok(());
+            }
+            // One level only: a playlist whose first entry is a playlist (even itself) would recurse forever.
+            if expand_playlist_file(&first)?.is_some() {
+                return Err(Error::invalid_arg(format!("playlist '{path}' starts with another playlist '{first}'; nested playlists are not supported")));
             }
             return self.open_media(&first);
         }
@@ -650,13 +673,21 @@ impl TuiApp {
         self.sub_label.clear();
         self.spectrum.clear();
         self.ab_loop = (None, None);
+        // Analysis results describe the previous file: their markers, `{`/`}` jumps and `m` must not apply here.
+        self.analyze_items.clear();
+        self.analyze_json.clear();
+        self.analyze_selected = 0;
+        self.analyze_scroll = 0;
         self.active_path = Some(path.to_string());
-        if self.playlist.is_empty() {
-            self.playlist.push(path.to_string());
-            self.playlist_idx = 0;
-        } else if let Some(idx) = self.playlist.iter().position(|p| p == path) {
-            self.playlist_idx = idx;
+        // Keep `playlist_idx` on what is playing: a file opened from outside the playlist joins it.
+        match self.playlist.iter().position(|p| p == path) {
+            Some(idx) => self.playlist_idx = idx,
+            None => {
+                self.playlist.push(path.to_string());
+                self.playlist_idx = self.playlist.len() - 1;
+            }
         }
+        self.playlist_detached = false;
         if self.live_source.is_empty() {
             self.live_source = format!("{path}?pace=realtime");
         }
@@ -671,7 +702,7 @@ impl TuiApp {
             self.say("no next item in playlist");
             return;
         }
-        let next = (self.playlist_idx + 1) % self.playlist.len();
+        let next = (self.playlist_idx + usize::from(!self.playlist_detached)) % self.playlist.len();
         self.open_playlist_index(next);
     }
 
@@ -687,6 +718,7 @@ impl TuiApp {
     fn open_playlist_index(&mut self, idx: usize) {
         let Some(target) = self.playlist.get(idx).cloned() else { return };
         self.playlist_idx = idx;
+        self.playlist_detached = false;
         if is_live_source(&target) {
             self.start_live_stream(&target);
             self.tab = Tab::Live;
@@ -817,6 +849,12 @@ impl TuiApp {
         self.player.as_ref()
     }
 
+    /// Show `v` in the Command Output drawer with inline media compacted, keeping the full JSON for `y`.
+    fn set_command_output(&mut self, v: &Value) {
+        self.command_output_raw = Some(serde_json::to_string_pretty(v).unwrap_or_default());
+        self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(v)).unwrap_or_default());
+    }
+
     fn say(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
@@ -914,11 +952,11 @@ impl TuiApp {
                 "VP9 + Opus WebM"
             }
             3 => {
-                job.output = out_with("-av1.mp4");
+                job.output = out_with("-av1.webm");
                 job.video.codec = Some("av1".into());
                 job.video.qp = Some(32);
                 job.audio.codec = Some("opus".into());
-                "AV1 + Opus MP4"
+                "AV1 + Opus WebM"
             }
             4 => {
                 job.output = out_with("-prores.mov");
@@ -1063,8 +1101,7 @@ impl TuiApp {
             Ok(v) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 self.record_event("stream_status", &id, true, ms, None);
-                self.command_output_raw = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
-                self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default());
+                self.set_command_output(&v);
                 self.show_command_output = true;
                 self.command_output_scroll = 0;
                 self.say(format!("live status for {id} ({ms} ms)"));
@@ -1108,9 +1145,7 @@ impl TuiApp {
             Ok(v) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 self.record_event("stream_clip", &out, true, ms, None);
-                let raw = serde_json::to_string_pretty(&v).unwrap_or_default();
-                self.command_output_raw = Some(raw.clone());
-                self.command_output = Some(raw);
+                self.set_command_output(&v);
                 self.live_events.push_front(format!("clip: {v}"));
                 let pkts = v["packets"].as_u64().unwrap_or(0);
                 self.say(format!("exported clip {out} ({pkts} pkts, {ms} ms)"));
@@ -1175,14 +1210,23 @@ impl TuiApp {
                     if pl.state() == State::Playing && pl.position() >= b {
                         pl.seek(a);
                         changed = true;
+                    } else if pl.state() == State::Ended {
+                        // B at or past the end: the clip ends before position reaches B. Restart, then go to A
+                        // (this also keeps playlist auto-advance below from moving on).
+                        pl.play();
+                        pl.seek(a);
+                        changed = true;
                     }
                 }
             }
         }
-        if self.playlist.len() > 1 && self.playlist_idx + 1 < self.playlist.len() {
+        // Advance when the file playing ends, not when a live entry is current (the previous file's
+        // player stays Ended behind it).
+        let next = self.playlist_idx + usize::from(!self.playlist_detached);
+        let current_is_live = !self.playlist_detached && self.playlist.get(self.playlist_idx).is_some_and(|p| is_live_source(p));
+        if next < self.playlist.len() && !current_is_live {
             if let Some(pl) = &self.player {
                 if pl.state() == State::Ended && !pl.looping() {
-                    let next = self.playlist_idx + 1;
                     self.open_playlist_index(next);
                     changed = true;
                 }
@@ -1346,7 +1390,7 @@ impl TuiApp {
         if self.picker.open {
             let r = self.picker_list_rect;
             if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
-                let idx = (m.row - r.y) as usize;
+                let idx = (m.row - r.y) as usize + self.picker_list_offset;
                 if idx < self.picker.entries.len() {
                     if self.picker.selected == idx {
                         self.handle_picker_key(KeyCode::Enter);
@@ -1360,7 +1404,7 @@ impl TuiApp {
         if self.show_playlist {
             let r = self.playlist_list_rect;
             if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
-                let idx = (m.row - r.y) as usize;
+                let idx = (m.row - r.y) as usize + self.playlist_list_offset;
                 if idx < self.playlist.len() {
                     if self.playlist_cursor == idx {
                         self.handle_playlist_key(KeyCode::Enter);
@@ -1423,7 +1467,7 @@ impl TuiApp {
             Tab::Analyze => {
                 let r = self.analyze_list_rect;
                 if !self.analyze_show_json && r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
-                    let idx = (m.row - r.y) as usize;
+                    let idx = (m.row - r.y) as usize + self.analyze_list_offset;
                     if idx < self.analyze_items.len() {
                         if self.analyze_selected == idx {
                             self.handle_analyze_key(KeyCode::Enter);
@@ -1436,7 +1480,7 @@ impl TuiApp {
             Tab::Tools => {
                 let r = self.tools_list_rect;
                 if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
-                    let idx = (m.row - r.y) as usize;
+                    let idx = (m.row - r.y) as usize + self.tools_list_offset;
                     if idx < self.filtered_tools().len() {
                         self.tool_selected = idx;
                         self.reseed_tool_args();
@@ -1446,7 +1490,7 @@ impl TuiApp {
             Tab::Ontology => {
                 let r = self.onto_list_rect;
                 if r.width > 0 && r.height > 0 && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height {
-                    let idx = (m.row - r.y) as usize;
+                    let idx = (m.row - r.y) as usize + self.onto_list_offset;
                     if idx < self.onto_results.len() {
                         self.onto_selected = idx;
                         self.refresh_ontology_detail();
@@ -1523,12 +1567,12 @@ impl TuiApp {
                     _ => json!({}),
                 })
             } else {
-                parse_tool_args_str(args_str)
+                ironav_engine::tool_args_from_text(name, args_str)
             };
             match args {
                 Ok(v) => self.spawn_tool(BgKind::CommandTool, name.to_string(), v),
                 Err(e) => {
-                    self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                    self.set_command_output(&json!({ "ok": false, "error": e }));
                     self.show_command_output = true;
                     self.command_output_scroll = 0;
                     self.say(e.message);
@@ -1574,7 +1618,7 @@ impl TuiApp {
         if line == "snap" || line.starts_with("snap ") {
             let custom = line.strip_prefix("snap").map(str::trim).filter(|s| !s.is_empty());
             if let Err(e) = self.save_snapshot(custom) {
-                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.set_command_output(&json!({ "ok": false, "error": e }));
                 self.show_command_output = true;
                 self.command_output_scroll = 0;
                 self.say(e.message);
@@ -1590,7 +1634,7 @@ impl TuiApp {
             match self.load_job_file(path) {
                 Ok(()) => self.tab = Tab::Convert,
                 Err(e) => {
-                    self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                    self.set_command_output(&json!({ "ok": false, "error": e }));
                     self.show_command_output = true;
                     self.command_output_scroll = 0;
                     self.say(e.message);
@@ -1600,7 +1644,7 @@ impl TuiApp {
         }
         if let Some(path) = line.strip_prefix("save-job ").map(str::trim).filter(|s| !s.is_empty()) {
             if let Err(e) = self.save_job_file(path) {
-                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.set_command_output(&json!({ "ok": false, "error": e }));
                 self.show_command_output = true;
                 self.command_output_scroll = 0;
                 self.say(e.message);
@@ -1645,15 +1689,14 @@ impl TuiApp {
             return;
         };
         let t0 = Instant::now();
-        let req = parse_player_cmd(line);
+        let req = ironav_player::parse_command_line(line);
         let detail = req.as_ref().ok().and_then(|v| v["cmd"].as_str()).unwrap_or(line).to_string();
         let res = req.and_then(|v| pl.command(&v));
         let ms = t0.elapsed().as_millis() as u64;
         match res {
             Ok(v) => {
                 self.record_event("command", &detail, true, ms, None);
-                self.command_output_raw = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
-                self.command_output = Some(serde_json::to_string_pretty(&compact_media_blobs(&v)).unwrap_or_default());
+                self.set_command_output(&v);
                 if matches!(detail.as_str(), "status" | "help" | "snapshot") {
                     self.show_command_output = true;
                     self.command_output_scroll = 0;
@@ -1662,7 +1705,7 @@ impl TuiApp {
             }
             Err(e) => {
                 self.record_event("command", &detail, false, ms, Some(e.message.clone()));
-                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.set_command_output(&json!({ "ok": false, "error": e }));
                 self.show_command_output = true;
                 self.command_output_scroll = 0;
                 self.say(e.message);
@@ -1994,7 +2037,7 @@ impl TuiApp {
             }
             KeyCode::Char('y') => {
                 if self.show_command_output {
-                    if let Some(out) = self.command_output_raw.clone().or_else(|| self.command_output.clone()) {
+                    if let Some(out) = self.command_output_raw.clone() {
                         self.pending_osc52 = Some(out);
                         self.say("copied command output via OSC 52");
                     }
@@ -2350,11 +2393,7 @@ impl TuiApp {
             }
             KeyCode::Char('y') => {
                 if !self.tool_output.is_empty() {
-                    let full = if self.tool_output_raw.is_empty() {
-                        self.tool_output.clone()
-                    } else {
-                        self.tool_output_raw.clone()
-                    };
+                    let full = self.tool_output_raw.clone();
                     self.pending_osc52 = Some(full);
                     self.say("copied tool JSON output via OSC 52");
                 }
@@ -2393,7 +2432,9 @@ impl TuiApp {
                 match serde_json::from_str::<Value>(&self.tool_args) {
                     Ok(v) => self.spawn_tool(BgKind::Tool, t.name.to_string(), v),
                     Err(e) => {
-                        self.tool_output = serde_json::to_string_pretty(&json!({ "ok": false, "error": { "code": "invalid-argument", "message": format!("Invalid JSON: {e}") } })).unwrap_or_default();
+                        let err = serde_json::to_string_pretty(&json!({ "ok": false, "error": { "code": "invalid-argument", "message": format!("Invalid JSON: {e}") } })).unwrap_or_default();
+                        self.tool_output_raw = err.clone();
+                        self.tool_output = err;
                     }
                 }
             }
@@ -2621,6 +2662,7 @@ impl TuiApp {
             modal,
             &mut state,
         );
+        self.picker_list_offset = state.offset();
     }
 
     fn draw_playlist_modal(&mut self, f: &mut Frame, area: Rect) {
@@ -2641,8 +2683,9 @@ impl TuiApp {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let marker = if i == self.playlist_idx { "▶ " } else { "  " };
-                let style = if i == self.playlist_idx { Style::new().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::White) };
+                let playing = i == self.playlist_idx && !self.playlist_detached;
+                let marker = if playing { "▶ " } else { "  " };
+                let style = if playing { Style::new().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::White) };
                 ListItem::new(Line::from(Span::styled(format!("{marker}{}. {p}", i + 1), style)))
             })
             .collect();
@@ -2655,6 +2698,7 @@ impl TuiApp {
             modal,
             &mut state,
         );
+        self.playlist_list_offset = state.offset();
     }
 
     fn draw_header(&mut self, f: &mut Frame, area: Rect) {
@@ -2813,7 +2857,7 @@ impl TuiApp {
                     spans.push(Span::styled(format!("  {peak}"), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)));
                 }
             }
-            if self.playlist.len() > 1 {
+            if self.playlist.len() > 1 && !self.playlist_detached {
                 spans.push(Span::styled(format!("  [{}/{}]", self.playlist_idx + 1, self.playlist.len()), Style::new().fg(Color::Yellow)));
             }
             if let (Some(a), Some(b)) = self.ab_loop {
@@ -3039,6 +3083,7 @@ impl TuiApp {
             left,
             &mut state,
         );
+        self.analyze_list_offset = state.offset();
         let detail = self.analyze_items.get(self.analyze_selected).map_or("", |it| it.detail.as_str());
         f.render_widget(
             Paragraph::new(detail)
@@ -3136,6 +3181,7 @@ impl TuiApp {
             list_area,
             &mut state,
         );
+        self.tools_list_offset = state.offset();
 
         let [desc_area, args_area, out_area] = Layout::vertical([
             Constraint::Length(5),
@@ -3251,6 +3297,7 @@ impl TuiApp {
             list_area,
             &mut state,
         );
+        self.onto_list_offset = state.offset();
         f.render_widget(
             Paragraph::new(self.onto_detail.as_str())
                 .block(Block::default().title(" Entity Description (JSON · y copy) ").borders(Borders::ALL))
@@ -3355,11 +3402,12 @@ impl TuiApp {
                 let needle = rest.to_ascii_lowercase();
                 if let Some(t) = tools().iter().find(|t| t.name.starts_with(&needle)) {
                     let path = self.active_path.as_deref().unwrap_or("");
+                    // serde_json escapes Windows backslashes and quotes in the path.
                     let seed = match t.name {
-                        "probe" => format!(" {{\"path\":\"{path}\"}}"),
-                        "analyze" => format!(" {{\"input\":\"{path}\",\"level\":\"digest\"}}"),
-                        "chunk" => format!(" {{\"input\":\"{path}\",\"mode\":\"scene\"}}"),
-                        "stream_open" => format!(" {{\"source\":\"{path}\",\"level\":\"events\"}}"),
+                        "probe" => format!(" {}", json!({ "path": path })),
+                        "analyze" => format!(" {}", json!({ "input": path, "level": "digest" })),
+                        "chunk" => format!(" {}", json!({ "input": path, "mode": "scene" })),
+                        "stream_open" => format!(" {}", json!({ "source": path, "level": "events" })),
                         _ => String::new(),
                     };
                     self.command_input = format!("!{}{seed}", t.name);
@@ -3522,62 +3570,6 @@ fn default_out(input: &str) -> String {
 fn fmt_time(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
-}
-
-fn parse_tool_args_str(args_str: &str) -> Result<Value> {
-    let trimmed = args_str.trim();
-    if trimmed.is_empty() {
-        return Ok(json!({}));
-    }
-    if trimmed.starts_with('{') {
-        let v: Value = serde_json::from_str(trimmed).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
-        if !v.is_object() {
-            return Err(Error::invalid_arg("tool arguments must be a JSON object"));
-        }
-        return Ok(v);
-    }
-    let mut map = serde_json::Map::new();
-    for tok in trimmed.split_whitespace() {
-        let Some((k, raw)) = tok.split_once('=') else {
-            return Err(Error::invalid_arg(format!("'{tok}' is not JSON or key=value")));
-        };
-        let val = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
-        map.insert(k.to_string(), val);
-    }
-    Ok(Value::Object(map))
-}
-
-fn parse_player_cmd(line: &str) -> Result<Value> {
-    if line.starts_with('{') {
-        let v: Value = serde_json::from_str(line).map_err(|e| Error::invalid_arg(format!("invalid JSON: {e}")))?;
-        if !v.is_object() {
-            return Err(Error::invalid_arg("command JSON must be an object"));
-        }
-        return Ok(v);
-    }
-    let mut words = line.split_whitespace();
-    let cmd = words.next().unwrap_or_default();
-    let mut obj = json!({ "cmd": cmd });
-    let rest: Vec<&str> = words.collect();
-    if rest.len() == 1 && !rest[0].contains('=') {
-        let val = serde_json::from_str::<Value>(rest[0]).unwrap_or_else(|_| json!(rest[0]));
-        let key = match cmd {
-            "seek" => "to",
-            "seek_by" => "delta",
-            "rate" | "volume" => "value",
-            "mute" | "loop" => "on",
-            _ => return Err(Error::invalid_arg(format!("'{0}' is not key=value", rest[0]))),
-        };
-        obj[key] = val;
-        return Ok(obj);
-    }
-    for w in rest {
-        let Some((k, raw)) = w.split_once('=') else {
-            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
-        };
-        obj[k] = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
-    }
-    Ok(obj)
 }
 
 /// Compact large inline base64 media payloads (`png_base64`, `jpeg_base64`, `wav_base64`, `mp4_base64`)

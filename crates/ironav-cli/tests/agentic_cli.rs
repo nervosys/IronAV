@@ -83,6 +83,8 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     assert!(mcp_fmt["result"]["inputSchema"]["properties"]["path"].is_object());
     assert_eq!(mcp_fmt["result"]["annotations"]["readOnlyHint"], true);
 
+    let (ok, no_schema, _) = ironav(&["tools", "--summary", "--format", "anthropic"]);
+    assert!(!ok && no_schema["error"]["code"] == "invalid-argument", "{no_schema}");
     let (ok, bad_fmt, _) = ironav(&["tools", "--format", "bogus"]);
     assert!(!ok);
     assert_eq!(bad_fmt["error"]["code"], "invalid-argument");

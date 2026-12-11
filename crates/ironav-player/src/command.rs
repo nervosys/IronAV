@@ -22,6 +22,58 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "list these commands"),
 ];
 
+/// Parse one typed command line into the object [`Player::command`] takes. Accepts a JSON object
+/// (`{"cmd":"seek","to":5}`), a bare command (`pause`), `key=value` pairs (`seek to=5 mode=keyframe`),
+/// or a one-argument shortcut: `seek 5` (to), `seek +5` / `seek -5` (by), `seek_by 5`, `rate 2`,
+/// `volume 0.5`, `mute off`, `loop on`. Every front end with a command line shares this.
+pub fn parse_command_line(line: &str) -> Result<Value> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Err(Error::invalid_arg("empty command"));
+    }
+    if line.starts_with('{') {
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| Error::invalid_arg(format!("not valid JSON: {e}")).hint("send one JSON object per line, e.g. {\"cmd\":\"status\"}"))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("command JSON must be an object"));
+        }
+        return Ok(v);
+    }
+    let mut words = line.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let rest: Vec<&str> = words.collect();
+    let value = |raw: &str| serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
+    if let [arg] = rest[..] {
+        if !arg.contains('=') {
+            let number = || arg.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| Error::invalid_arg(format!("'{arg}' is not a number")));
+            return Ok(match cmd {
+                // A sign makes it relative: `seek -5` steps back rather than clamping to 0.
+                "seek" if arg.starts_with(['+', '-']) => json!({ "cmd": "seek", "by": number()? }),
+                "seek" => json!({ "cmd": "seek", "to": number()? }),
+                "seek_by" => json!({ "cmd": "seek", "by": number()? }),
+                "rate" | "volume" => json!({ "cmd": cmd, "value": number()? }),
+                "mute" | "loop" => {
+                    let on = match arg.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "yes" | "1" => true,
+                        "off" | "false" | "no" | "0" => false,
+                        _ => return Err(Error::invalid_arg(format!("'{arg}' is not on or off")).alternatives(["on", "off"])),
+                    };
+                    json!({ "cmd": cmd, "on": on })
+                }
+                _ => return Err(Error::invalid_arg(format!("'{arg}' is not key=value"))),
+            });
+        }
+    }
+    let mut obj = json!({ "cmd": cmd });
+    for w in rest {
+        let Some((k, raw)) = w.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
+        };
+        obj[k] = value(raw);
+    }
+    Ok(obj)
+}
+
 fn num(v: &Value, key: &str) -> Result<Option<f64>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -206,6 +258,25 @@ fn round3(x: f64) -> f64 {
 mod tests {
     use super::*;
     use ironav_core::MasteringDisplay;
+
+    #[test]
+    fn typed_command_lines_become_command_objects() {
+        let p = |l: &str| parse_command_line(l).unwrap();
+        assert_eq!(p("pause"), json!({ "cmd": "pause" }));
+        assert_eq!(p(r#"{"cmd":"status"}"#), json!({ "cmd": "status" }));
+        assert_eq!(p("seek 5"), json!({ "cmd": "seek", "to": 5.0 }));
+        assert_eq!(p("seek -5"), json!({ "cmd": "seek", "by": -5.0 }));
+        assert_eq!(p("seek +2.5"), json!({ "cmd": "seek", "by": 2.5 }));
+        assert_eq!(p("seek_by 5"), json!({ "cmd": "seek", "by": 5.0 }));
+        assert_eq!(p("seek to=1.5 mode=keyframe"), json!({ "cmd": "seek", "to": 1.5, "mode": "keyframe" }));
+        assert_eq!(p("rate 2"), json!({ "cmd": "rate", "value": 2.0 }));
+        assert_eq!(p("mute off"), json!({ "cmd": "mute", "on": false }));
+        assert_eq!(p("loop on"), json!({ "cmd": "loop", "on": true }));
+        assert_eq!(p("mute"), json!({ "cmd": "mute" }));
+        for bad in ["", "mute maybe", "seek soon", "pause now"] {
+            assert!(parse_command_line(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
 
     #[test]
     fn the_status_colour_reports_the_hdr_metadata_and_the_tone_map_peak() {

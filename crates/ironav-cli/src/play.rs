@@ -49,42 +49,6 @@ fn envelope(r: Result<Value>) -> Value {
     }
 }
 
-/// Parse one `ironav play --json` stdin line: JSON object (`{"cmd":"seek","to":5}`),
-/// bare command (`pause`), `key=value` (`seek to=5`), or 1-arg shortcut (`seek 5`, `rate 2`).
-fn parse_json_line(line: &str) -> Result<Value> {
-    if line.starts_with('{') {
-        let v: Value = serde_json::from_str(line)
-            .map_err(|e| Error::invalid_arg(format!("not valid JSON: {e}")).hint("send one JSON object per line, e.g. {\"cmd\":\"status\"}"))?;
-        if !v.is_object() {
-            return Err(Error::invalid_arg("command JSON must be an object"));
-        }
-        return Ok(v);
-    }
-    let mut words = line.split_whitespace();
-    let cmd = words.next().unwrap_or_default();
-    let mut obj = json!({ "cmd": cmd });
-    let rest: Vec<&str> = words.collect();
-    if rest.len() == 1 && !rest[0].contains('=') {
-        let val = serde_json::from_str::<Value>(rest[0]).unwrap_or_else(|_| json!(rest[0]));
-        let key = match cmd {
-            "seek" => "to",
-            "seek_by" => "delta",
-            "rate" | "volume" => "value",
-            "mute" | "loop" => "on",
-            _ => return Err(Error::invalid_arg(format!("'{}' is not key=value", rest[0]))),
-        };
-        obj[key] = val;
-        return Ok(obj);
-    }
-    for w in rest {
-        let Some((k, raw)) = w.split_once('=') else {
-            return Err(Error::invalid_arg(format!("'{w}' is not key=value")));
-        };
-        obj[k] = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
-    }
-    Ok(obj)
-}
-
 fn json_lines(a: PlayArgs) -> Result<()> {
     let pl = Player::open(&a.path, &a.opts)?;
     let mut out = std::io::stdout().lock();
@@ -98,7 +62,7 @@ fn json_lines(a: PlayArgs) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        let reply = match parse_json_line(line) {
+        let reply = match ironav_player::parse_command_line(line) {
             Err(e) => envelope(Err(e)),
             Ok(r) if matches!(r.get("cmd").and_then(Value::as_str), Some("quit" | "stop" | "exit")) => {
                 writeln!(out, "{}", envelope(Ok(json!({ "stopped": true }))))?;
@@ -566,13 +530,18 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     if let Some(h) = a.flag(&["--hwaccel"])? {
         opts.hwaccel = h;
     }
-    let num = |name: &str, v: Option<String>| -> Result<Option<f64>> {
-        v.map(|s| s.parse::<f64>().map_err(|_| Error::invalid_arg(format!("{name} must be a number, got '{s}'")))).transpose()
+    // Same ranges as the player's own commands: a start of `inf` or a volume of `nan` is refused here.
+    let num = |name: &str, v: Option<String>, lo: f64, hi: f64| -> Result<Option<f64>> {
+        v.map(|s| match s.parse::<f64>() {
+            Ok(n) if n.is_finite() && (lo..=hi).contains(&n) => Ok(n),
+            _ => Err(Error::invalid_arg(if hi.is_finite() { format!("{name} must be a number from {lo} to {hi}, got '{s}'") } else { format!("{name} must be a number of at least {lo}, got '{s}'") })),
+        })
+        .transpose()
     };
-    if let Some(s) = num("--start", a.flag(&["--start", "-ss"])?)? {
+    if let Some(s) = num("--start", a.flag(&["--start", "-ss"])?, 0.0, f64::INFINITY)? {
         opts.start = s;
     }
-    if let Some(v) = num("--volume", a.flag(&["--volume"])?)? {
+    if let Some(v) = num("--volume", a.flag(&["--volume"])?, 0.0, 2.0)? {
         opts.volume = v as f32;
     }
     opts.looping = a.switch(&["--loop"]);
@@ -662,12 +631,7 @@ mod tests {
         assert!(ui.link.is_none());
         assert!(key(&pl, &mut ui, KeyCode::Char('q'), KeyModifiers::NONE), "q quits");
 
-        // Verify `--json` shorthand parsing (`seek 5`, `rate 2`, `seek to=1.5`, bare `pause`, JSON object)
-        assert_eq!(parse_json_line("seek 5").unwrap(), json!({ "cmd": "seek", "to": 5 }));
-        assert_eq!(parse_json_line("rate 2.0").unwrap(), json!({ "cmd": "rate", "value": 2.0 }));
-        assert_eq!(parse_json_line("seek to=1.5").unwrap(), json!({ "cmd": "seek", "to": 1.5 }));
-        assert_eq!(parse_json_line("pause").unwrap(), json!({ "cmd": "pause" }));
-        assert_eq!(parse_json_line(r#"{"cmd":"status"}"#).unwrap(), json!({ "cmd": "status" }));
+        // `--json` shorthand parsing is covered by ironav-player's parse_command_line tests.
 
         // Verify `--renderer`, `--scale`, `--sub`, and `--mcp` / `--mcp-file` CLI parsing and alternatives
         let mut ok_args = crate::Args {

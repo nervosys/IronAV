@@ -28,13 +28,18 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     if let Some(h) = a.flag(&["--hwaccel"])? {
         opts.hwaccel = h;
     }
-    let num = |name: &str, v: Option<String>| -> Result<Option<f64>> {
-        v.map(|s| s.parse::<f64>().map_err(|_| Error::invalid_arg(format!("{name} must be a number, got '{s}'")))).transpose()
+    // Same ranges as the player's own commands: a start of `inf` or a volume of `nan` is refused here.
+    let num = |name: &str, v: Option<String>, lo: f64, hi: f64| -> Result<Option<f64>> {
+        v.map(|s| match s.parse::<f64>() {
+            Ok(n) if n.is_finite() && (lo..=hi).contains(&n) => Ok(n),
+            _ => Err(Error::invalid_arg(if hi.is_finite() { format!("{name} must be a number from {lo} to {hi}, got '{s}'") } else { format!("{name} must be a number of at least {lo}, got '{s}'") })),
+        })
+        .transpose()
     };
-    if let Some(s) = num("--start", a.flag(&["--start", "-ss"])?)? {
+    if let Some(s) = num("--start", a.flag(&["--start", "-ss"])?, 0.0, f64::INFINITY)? {
         opts.start = s;
     }
-    if let Some(v) = num("--volume", a.flag(&["--volume"])?)? {
+    if let Some(v) = num("--volume", a.flag(&["--volume"])?, 0.0, 2.0)? {
         opts.volume = v as f32;
     }
     opts.looping = a.switch(&["--loop"]);
@@ -899,6 +904,10 @@ mod tests {
         assert_eq!(parsed.subtitle.as_deref(), Some(srt.to_str().unwrap()));
         let mut bad_args = crate::Args { rest: vec!["--bogus-flag".into(), clip.clone()] };
         assert!(parse(&mut bad_args).is_err(), "unknown flag must fail cleanly");
+        for (flag, val) in [("--start", "inf"), ("--start", "-1"), ("--volume", "nan"), ("--volume", "3")] {
+            let mut out_of_range = crate::Args { rest: vec![flag.into(), val.into(), clip.clone()] };
+            assert!(parse(&mut out_of_range).is_err(), "{flag} {val} must be refused");
+        }
 
         let _ = std::fs::remove_file(&clip2);
         let _ = std::fs::remove_file(&job_path);

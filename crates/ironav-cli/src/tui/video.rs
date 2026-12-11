@@ -290,7 +290,7 @@ impl VideoCache {
             self.kitty_active = false;
         }
         if let Some(prev) = self.cell_graphic_area {
-            if !matches!(p.renderer, VideoRenderer::Sixel | VideoRenderer::ITerm2) || prev != p.area {
+            if !matches!(p.renderer, VideoRenderer::Sixel | VideoRenderer::ITerm2) {
                 erase_rect(prev, out)?;
                 self.cell_graphic_area = None;
             }
@@ -301,13 +301,24 @@ impl VideoCache {
             VideoRenderer::Kitty | VideoRenderer::ITerm2 => (1280u32, 720u32),
             _ => return Ok(()),
         };
-        let max_w = (p.area.width as u32 * cell_w).min(cap_w).max(16);
-        let max_h = (p.area.height as u32 * cell_h).min(cap_h).max(16);
+        // Scale both sides by one factor so the box keeps the canvas's shape: capping them separately
+        // would make Fill crop to the cap's 16:9 instead of filling a wider or taller canvas.
+        let (canvas_w, canvas_h) = (p.area.width as u32 * cell_w, p.area.height as u32 * cell_h);
+        let fit = (cap_w as f64 / canvas_w.max(1) as f64).min(cap_h as f64 / canvas_h.max(1) as f64).min(1.0);
+        let max_w = ((canvas_w as f64 * fit) as u32).max(16);
+        let max_h = ((canvas_h as f64 * fit) as u32).max(16);
+        let prev_area = self.cell_graphic_area.take();
         let (w, h, rgb) = self.get(&p.frame, max_w, max_h);
         let cols = (w.div_ceil(cell_w) as u16).clamp(1, p.area.width);
         let rows = (h.div_ceil(cell_h) as u16).clamp(1, p.area.height);
         let x0 = p.area.x + p.area.width.saturating_sub(cols) / 2;
         let y0 = p.area.y + p.area.height.saturating_sub(rows) / 2;
+        let drawn = Rect::new(x0, y0, cols, rows);
+        // Sixel/iTerm2 pixels stay until overwritten, and ratatui thinks those cells are already blank: when the
+        // new picture covers a different box (Fill to Fit, a new aspect ratio, a resize), erase the old one first.
+        if let Some(prev) = prev_area.filter(|&prev| prev != drawn) {
+            erase_rect(prev, out)?;
+        }
 
         let payload = match p.renderer {
             VideoRenderer::Sixel => encode_sixel_placement(rgb, w, h, x0, y0),
@@ -318,7 +329,7 @@ impl VideoCache {
         if p.renderer == VideoRenderer::Kitty {
             self.kitty_active = true;
         } else if matches!(p.renderer, VideoRenderer::Sixel | VideoRenderer::ITerm2) {
-            self.cell_graphic_area = Some(p.area);
+            self.cell_graphic_area = Some(drawn);
         }
         out.write_all(&payload)?;
         out.flush()?;

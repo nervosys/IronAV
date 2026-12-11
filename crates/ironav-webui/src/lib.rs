@@ -84,7 +84,7 @@ impl State {
 fn load_startup_job(path: &str) -> Result<(Value, Option<String>)> {
     ironav_engine::policy::check_read(path)?;
     let text = std::fs::read_to_string(path)?;
-    let job: Job = serde_json::from_str(&text)
+    let job: Job = Job::from_json_text(&text)
         .map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))?;
     let input = (!job.input.is_empty()).then(|| job.input.clone());
     Ok((serde_json::to_value(&job)?, input))
@@ -451,7 +451,7 @@ fn mcp_payload(st: &State) -> Value {
             "read_only": pol.read_only,
             "devices": pol.devices,
             "cookies": pol.cookies,
-            "roots": pol.roots().map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "roots": pol.shown_roots(),
             "audit_log": std::env::var(ironav_engine::audit::AUDIT_VAR).ok(),
         }
     })

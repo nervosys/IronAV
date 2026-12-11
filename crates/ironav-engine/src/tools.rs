@@ -113,6 +113,39 @@ pub fn panic_error(what: &str, p: &(dyn std::any::Any + Send)) -> Error {
         .hint("this is a bug in IronAV, probably triggered by the input; the server is still running. Try another input, and report this one")
 }
 
+/// Arguments for `tool` as typed after its name on a command line: nothing, a JSON object, or
+/// `key=value` pairs. A value is read as JSON (`max=3`, `newest_first=true`, `kinds=["cut"]`) unless the
+/// tool's schema says that property is a string, which keeps `path=2024` or `query=true` as text.
+pub fn tool_args_from_text(tool: &str, text: &str) -> Result<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(json!({}));
+    }
+    if text.starts_with('{') {
+        let v: Value = serde_json::from_str(text).map_err(|e| Error::invalid_arg(format!("invalid JSON arguments: {e}")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("tool arguments must be a JSON object"));
+        }
+        return Ok(v);
+    }
+    tool_args_from_pairs(tool, text.split_whitespace())
+}
+
+/// [`tool_args_from_text`] for pairs already split, as a shell passes them (values may hold spaces).
+pub fn tool_args_from_pairs<'a>(tool: &str, pairs: impl IntoIterator<Item = &'a str>) -> Result<Value> {
+    let props = tools().iter().find(|t| t.name == tool).map(|t| &t.input_schema["properties"]);
+    let mut map = serde_json::Map::new();
+    for tok in pairs {
+        let Some((k, raw)) = tok.split_once('=') else {
+            return Err(Error::invalid_arg(format!("'{tok}' is not JSON or key=value")));
+        };
+        let is_string = props.and_then(|p| p[k]["type"].as_str()) == Some("string");
+        let val = if is_string { json!(raw) } else { serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw)) };
+        map.insert(k.to_string(), val);
+    }
+    Ok(Value::Object(map))
+}
+
 pub fn call_tool(name: &str, args: &Value) -> Result<Value> {
     call_tool_with(name, args, &Ctx::default())
 }
@@ -183,7 +216,7 @@ pub fn job_schema() -> Value {
 }
 
 fn parse_job(args: &Value) -> Result<Job> {
-    serde_json::from_value(args.clone()).map_err(|e| {
+    serde_json::from_value(crate::job::unwrap_envelope(args.clone())).map_err(|e| {
         Error::invalid_arg(format!("invalid job: {e}")).hint("the job schema is in `ironav tools` (tool 'plan' → input_schema)")
     })
 }
@@ -264,7 +297,7 @@ fn h_capabilities(_: &Value) -> Result<Value> {
             "read_only": pol.read_only,
             "devices": pol.devices,
             "cookies": pol.cookies,
-            "roots": pol.roots().map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "roots": pol.shown_roots(),
             "audit_log": std::env::var(crate::audit::AUDIT_VAR).ok(),
         },
         "analyzers": ironav_analyze::ANALYZERS.iter().map(|a| json!({ "name": a.name, "consumes": a.consumes, "description": a.description, "emits": a.emits })).collect::<Vec<_>>(),

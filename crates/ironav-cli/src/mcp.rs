@@ -136,7 +136,9 @@ pub fn print_config(attach: bool, mcp_file: Option<&str>) -> Result<Value> {
             "mcp_config": desktop::mcp_server_config("ironav-player", Some(&value))
         }));
     }
-    let pol = ironav_engine::policy::current();
+    // The policy `ironav mcp` serves under (roots = cwd, no devices or cookies unless the env grants them),
+    // not this process's command-line defaults: set_mcp_mode only runs once the server starts.
+    let pol = ironav_engine::policy::Policy::from_env(true);
     Ok(json!({
         "mode": "server",
         "protocol_version": PROTOCOL_VERSION,
@@ -158,7 +160,7 @@ pub fn print_config(attach: bool, mcp_file: Option<&str>) -> Result<Value> {
             "read_only": pol.read_only,
             "devices": pol.devices,
             "cookies": pol.cookies,
-            "roots": pol.roots().map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "roots": pol.shown_roots(),
             "audit_log": std::env::var(ironav_engine::audit::AUDIT_VAR).ok()
         }
     }))
@@ -436,7 +438,7 @@ fn handle(msg: &Value, attached: bool) -> Option<Value> {
             let (mime, body) = match uri {
                 "ironav://capabilities.json" => match ironav_engine::call_tool("capabilities", &json!({})) {
                     Ok(v) => ("application/json", v.to_string()),
-                    Err(e) => return Some(rpc_error(id, -32002, &e.message)),
+                    Err(e) => return Some(rpc_error(id, -32603, &e.message)),
                 },
                 "ironav://ontology.jsonld" => ("application/ld+json", ontology().to_jsonld().to_string()),
                 "ironav://tools.json" => (
@@ -509,10 +511,15 @@ fn get_prompt(params: &Value) -> std::result::Result<Value, (i32, String)> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").and_then(Value::as_object);
     let arg = |k: &str| args.and_then(|m| m.get(k)).and_then(Value::as_str).unwrap_or("");
+    // Arguments prompts/list marks required: a prompt saying "Convert `` to ``" helps nobody.
+    let need = |k: &str| match arg(k) {
+        "" => Err((-32602, format!("prompt '{name}' needs the argument '{k}'"))),
+        v => Ok(v),
+    };
     let (desc, text) = match name {
         "transcode_safely" => {
-            let input = arg("input");
-            let output = arg("output");
+            let input = need("input")?;
+            let output = need("output")?;
             let goal = arg("goal");
             let goal_note = if goal.is_empty() { String::new() } else { format!(" Goal: {goal}.") };
             (
@@ -527,7 +534,7 @@ fn get_prompt(params: &Value) -> std::result::Result<Value, (i32, String)> {
             )
         }
         "analyze_media" => {
-            let input = arg("input");
+            let input = need("input")?;
             let question = arg("question");
             let q = if question.is_empty() { "Summarize structure, audio, and key visual events.".to_string() } else { format!("Answer: {question}") };
             (
@@ -542,7 +549,7 @@ fn get_prompt(params: &Value) -> std::result::Result<Value, (i32, String)> {
             )
         }
         "watch_live_stream" => {
-            let source = arg("source");
+            let source = need("source")?;
             let record = arg("record");
             let rec_note = if record.is_empty() { String::new() } else { format!(" Include `record: \"{record}\"` in `stream_open`.") };
             (
@@ -703,6 +710,8 @@ mod tests {
         let got = handle(&json!({ "jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": { "name": "transcode_safely", "arguments": { "input": "in.mov", "output": "out.mp4" } } }), false).unwrap();
         let prompt_text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(prompt_text.contains("in.mov") && prompt_text.contains("plan"), "{prompt_text}");
+        let missing = handle(&json!({ "jsonrpc": "2.0", "id": 8, "method": "prompts/get", "params": { "name": "transcode_safely", "arguments": { "input": "in.mov" } } }), false).unwrap();
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
         let bad_prompt = handle(&json!({ "jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": { "name": "nope" } }), false).unwrap();
         assert_eq!(bad_prompt["error"]["code"], -32602);
     }

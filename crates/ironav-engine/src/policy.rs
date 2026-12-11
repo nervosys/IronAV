@@ -98,10 +98,15 @@ impl Policy {
         self.roots.as_deref()
     }
 
+    /// The roots as people write them: Windows canonical paths lose their `\\?\` verbatim prefix.
+    pub fn shown_roots(&self) -> Option<Vec<String>> {
+        self.roots.as_ref().map(|r| r.iter().map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string()).collect())
+    }
+
     fn denied(&self, what: &str, shown: &str) -> Error {
         crate::audit::refused("roots", shown);
         let roots = match &self.roots {
-            Some(r) if !r.is_empty() => r.iter().map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string()).collect::<Vec<_>>().join(", "),
+            Some(r) if !r.is_empty() => self.shown_roots().unwrap_or_default().join(", "),
             _ => "none".into(),
         };
         Error::new(ErrorCode::PermissionDenied, format!("{what} '{shown}' is outside the directories this server may use"))
