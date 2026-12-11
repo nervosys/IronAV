@@ -43,7 +43,7 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     let renderer = match a.flag(&["--renderer"])? {
         Some(r) => VideoRenderer::parse(&r).ok_or_else(|| {
             Error::invalid_arg(format!("unknown --renderer '{r}'"))
-                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"])
+                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty", "iterm2"])
         })?,
         None => VideoRenderer::HalfBlock,
     };
@@ -96,6 +96,7 @@ pub fn run(cfg: TuiConfig) -> Result<()> {
                         }
                     }
                     Event::Mouse(m) => app.handle_mouse(m),
+                    Event::Resize(_, _) => app.on_resize(),
                     _ => {}
                 }
             }
@@ -218,7 +219,7 @@ mod tests {
         let sixel_str = String::from_utf8(sixel_out).unwrap();
         assert!(sixel_str.contains("\x1bP0;1q\"1;1;"), "sixel DCS header emitted");
 
-        // 6. Cycle to Kitty Graphics Protocol renderer (erasing previous Sixel rect cleanly) + clean teardown
+        // 6. Cycle to Kitty Graphics Protocol renderer (erasing previous Sixel rect cleanly)
         assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
         assert_eq!(app.renderer, VideoRenderer::Kitty);
         term.draw(|f| app.draw(f)).unwrap();
@@ -228,9 +229,32 @@ mod tests {
         assert!(kitty_str.starts_with("\x1b7\x1b[0m"), "leaving Sixel must erase old pixel cells first");
         assert!(kitty_str.contains("\x1b_Ga=T,f=24,"), "kitty graphics placement emitted");
 
+        // 7. Cycle to iTerm2 Inline Image renderer (OSC 1337, clearing Kitty image first) + clean teardown
+        assert!(!app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.renderer, VideoRenderer::ITerm2);
+        term.draw(|f| app.draw(f)).unwrap();
+        let mut iterm_out = Vec::new();
+        app.flush_post_draw(&mut iterm_out).unwrap();
+        assert!(iterm_out.starts_with(video::KITTY_CLEAR), "leaving Kitty must clear Kitty image first");
+        let iterm_str = String::from_utf8(iterm_out).unwrap();
+        assert!(iterm_str.contains("\x1b]1337;File=inline=1;"), "iTerm2 OSC 1337 placement emitted");
+
         let mut clear_out = Vec::new();
         app.clear_graphics(&mut clear_out).unwrap();
-        assert_eq!(clear_out, video::KITTY_CLEAR);
+        assert!(clear_out.starts_with(b"\x1b7\x1b[0m"), "clearing iTerm2 erases residual pixel cells");
+
+        // Policy-checked `:snap <path.png>` saves a valid PNG and honors read-only policy
+        let snap_path = std::env::temp_dir().join(format!("ironav-tui-snap-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&snap_path);
+        app.execute_command(&format!("snap {}", snap_path.display()));
+        let png_bytes = std::fs::read(&snap_path).expect(":snap writes PNG file");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+        let mut ro = ironav_engine::policy::Policy::open();
+        ro.read_only = true;
+        ironav_engine::policy::with_policy(ro, || {
+            assert!(app.save_snapshot(Some(&snap_path.display().to_string())).is_err(), "read-only policy blocks snapshots");
+        });
+        let _ = std::fs::remove_file(&snap_path);
 
         let _ = std::fs::remove_file(&clip);
     }

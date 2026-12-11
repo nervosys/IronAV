@@ -1,6 +1,6 @@
 //! Terminal video & audio rendering for the IronAV TUI.
 //!
-//! Renders decoded [`TimedFrame`]s directly inside terminals using six switchable renderers:
+//! Renders decoded [`TimedFrame`]s directly inside terminals using seven switchable renderers:
 //! - [`VideoRenderer::HalfBlock`]: 1×2 vertical sub-pixels per cell via `▀` (`fg` top, `bg` bottom).
 //! - [`VideoRenderer::Quadrant`]: 2×2 sub-pixels per cell via Unicode quadrant blocks (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█`)
 //!   using exact minimum-squared-error bipartitioning of the 4 RGB quadrants.
@@ -8,8 +8,9 @@
 //! - [`VideoRenderer::Ascii`]: true-color luminance ramp (` .:-=+*#%@`).
 //! - [`VideoRenderer::Sixel`]: pixel-exact Sixel graphics (Windows Terminal, WezTerm, xterm, foot, Konsole).
 //! - [`VideoRenderer::Kitty`]: pixel-exact Kitty Graphics Protocol (Kitty, Ghostty, WezTerm).
+//! - [`VideoRenderer::ITerm2`]: pixel-exact iTerm2 Inline Images (`OSC 1337`; iTerm2, Warp, WezTerm, Tabby).
 
-use ironav_player::{base64, rgb_frame_with, Player, SpectrumFrame, TimedFrame};
+use ironav_player::{base64, rgb_frame_with, to_png, Player, SpectrumFrame, TimedFrame};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -28,6 +29,7 @@ pub enum VideoRenderer {
     Ascii,
     Sixel,
     Kitty,
+    ITerm2,
 }
 
 impl VideoRenderer {
@@ -39,17 +41,19 @@ impl VideoRenderer {
             Self::Ascii => "ascii",
             Self::Sixel => "sixel",
             Self::Kitty => "kitty",
+            Self::ITerm2 => "iterm2",
         }
     }
 
     pub fn is_pixel_protocol(self) -> bool {
-        matches!(self, Self::Sixel | Self::Kitty)
+        matches!(self, Self::Sixel | Self::Kitty | Self::ITerm2)
     }
 
     /// Best-effort terminal capability detection for `--renderer auto`.
     pub fn detect() -> Self {
         let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
         let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+        let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default().to_ascii_lowercase();
         if std::env::var_os("KITTY_WINDOW_ID").is_some()
             || term.contains("kitty")
             || term.contains("ghostty")
@@ -57,6 +61,9 @@ impl VideoRenderer {
             || prog.contains("wezterm")
         {
             return Self::Kitty;
+        }
+        if prog.contains("iterm") || lc_term.contains("iterm") || prog.contains("warp") {
+            return Self::ITerm2;
         }
         if std::env::var_os("WT_SESSION").is_some()
             || std::env::var_os("KONSOLE_VERSION").is_some()
@@ -79,6 +86,7 @@ impl VideoRenderer {
             "ascii" => Some(Self::Ascii),
             "sixel" => Some(Self::Sixel),
             "kitty" => Some(Self::Kitty),
+            "iterm" | "iterm2" | "osc1337" => Some(Self::ITerm2),
             _ => None,
         }
     }
@@ -90,7 +98,8 @@ impl VideoRenderer {
             Self::Braille => Self::Ascii,
             Self::Ascii => Self::Sixel,
             Self::Sixel => Self::Kitty,
-            Self::Kitty => Self::HalfBlock,
+            Self::Kitty => Self::ITerm2,
+            Self::ITerm2 => Self::HalfBlock,
         }
     }
 }
@@ -113,7 +122,7 @@ pub struct VideoCache {
     rgb: Vec<u8>,
     last_graphic: Option<(usize, Rect, VideoRenderer)>,
     kitty_active: bool,
-    sixel_area: Option<Rect>,
+    cell_graphic_area: Option<Rect>,
 }
 
 impl VideoCache {
@@ -137,7 +146,7 @@ impl VideoCache {
         self.last_graphic = None;
     }
 
-    /// Clear any active Kitty or Sixel graphics placement from the terminal.
+    /// Clear any active Kitty, Sixel, or iTerm2 graphics placement from the terminal.
     pub fn clear_terminal_graphics(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         let mut flushed = false;
         if self.kitty_active {
@@ -145,7 +154,7 @@ impl VideoCache {
             self.kitty_active = false;
             flushed = true;
         }
-        if let Some(area) = self.sixel_area.take() {
+        if let Some(area) = self.cell_graphic_area.take() {
             erase_rect(area, out)?;
             flushed = true;
         }
@@ -156,7 +165,7 @@ impl VideoCache {
         Ok(())
     }
 
-    /// Emit a deferred Sixel or Kitty image directly into `pending.area`, skipping redundant writes
+    /// Emit a deferred Sixel, Kitty, or iTerm2 image directly into `pending.area`, skipping redundant writes
     /// if the exact same frame, area, and renderer are already on screen.
     pub fn flush_graphic(&mut self, pending: Option<&PendingGraphic>, out: &mut impl Write) -> std::io::Result<()> {
         let Some(p) = pending else {
@@ -173,16 +182,16 @@ impl VideoCache {
             out.write_all(KITTY_CLEAR)?;
             self.kitty_active = false;
         }
-        if let Some(prev) = self.sixel_area {
-            if p.renderer != VideoRenderer::Sixel || prev != p.area {
+        if let Some(prev) = self.cell_graphic_area {
+            if !matches!(p.renderer, VideoRenderer::Sixel | VideoRenderer::ITerm2) || prev != p.area {
                 erase_rect(prev, out)?;
-                self.sixel_area = None;
+                self.cell_graphic_area = None;
             }
         }
         let (cell_w, cell_h) = terminal_cell_pixels();
         let (cap_w, cap_h) = match p.renderer {
             VideoRenderer::Sixel => (960u32, 540u32),
-            VideoRenderer::Kitty => (1280u32, 720u32),
+            VideoRenderer::Kitty | VideoRenderer::ITerm2 => (1280u32, 720u32),
             _ => return Ok(()),
         };
         let max_w = (p.area.width as u32 * cell_w).min(cap_w).max(16);
@@ -196,12 +205,13 @@ impl VideoCache {
         let payload = match p.renderer {
             VideoRenderer::Sixel => encode_sixel_placement(rgb, w, h, x0, y0),
             VideoRenderer::Kitty => encode_kitty_placement(rgb, w, h, x0, y0, cols, rows),
+            VideoRenderer::ITerm2 => encode_iterm2_placement(rgb, w, h, x0, y0, cols, rows),
             _ => return Ok(()),
         };
         if p.renderer == VideoRenderer::Kitty {
             self.kitty_active = true;
-        } else if p.renderer == VideoRenderer::Sixel {
-            self.sixel_area = Some(p.area);
+        } else if matches!(p.renderer, VideoRenderer::Sixel | VideoRenderer::ITerm2) {
+            self.cell_graphic_area = Some(p.area);
         }
         out.write_all(&payload)?;
         out.flush()?;
@@ -260,6 +270,22 @@ pub fn encode_kitty_placement(rgb: &[u8], w: u32, h: u32, x0: u16, y0: u16, cols
         }
     }
     out.extend_from_slice(b"\x1b8");
+    out
+}
+
+/// Encode an RGB24 frame into a cursor-positioned iTerm2 Inline Image (`OSC 1337`) stream
+/// using IronAV's fast PNG encoder (supported by iTerm2, Warp, WezTerm, Tabby).
+pub fn encode_iterm2_placement(rgb: &[u8], w: u32, h: u32, x0: u16, y0: u16, cols: u16, rows: u16) -> Vec<u8> {
+    let Ok(png) = to_png(w, h, rgb) else { return Vec::new() };
+    let b64 = base64(&png);
+    let mut out = Vec::with_capacity(b64.len() + 128);
+    let _ = write!(
+        out,
+        "\x1b7\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={cols};height={rows};preserveAspectRatio=1:{b64}\x07\x1b8",
+        y0 + 1,
+        x0 + 1,
+        png.len(),
+    );
     out
 }
 
@@ -507,7 +533,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
     }
     let buf = f.buffer_mut();
     match renderer {
-        VideoRenderer::Sixel | VideoRenderer::Kitty => {
+        VideoRenderer::Sixel | VideoRenderer::Kitty | VideoRenderer::ITerm2 => {
             // Clear the video region so stale Unicode glyphs do not bleed through pixel overlays.
             for y in area.y..area.y + area.height {
                 for x in area.x..area.x + area.width {
@@ -764,5 +790,10 @@ mod tests {
         let kitty = String::from_utf8(encode_kitty_placement(&rgb, w, h, 4, 2, 2, 1)).unwrap();
         assert!(kitty.starts_with("\x1b7\x1b[3;5H\x1b_Ga=T,f=24,s=16,v=12,c=2,r=1,i=1,q=2,C=1,m=0;"), "{kitty}");
         assert!(kitty.ends_with("\x1b\\\x1b8"));
+
+        let iterm = String::from_utf8(encode_iterm2_placement(&rgb, w, h, 4, 2, 2, 1)).unwrap();
+        assert!(iterm.starts_with("\x1b7\x1b[3;5H\x1b]1337;File=inline=1;size="), "{iterm}");
+        assert!(iterm.contains(";width=2;height=1;preserveAspectRatio=1:iVBORw0KGgo"), "base64 PNG header present: {iterm}");
+        assert!(iterm.ends_with("\x07\x1b8"));
     }
 }

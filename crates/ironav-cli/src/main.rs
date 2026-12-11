@@ -77,9 +77,9 @@ fn help() -> Value {
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
             "tools [name]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema)",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
-            "tui [FILE|URL...] [--job JOB.json] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
-            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all six video renderers, frame stepping, speed control), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
-            "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] | gui --web [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
+            "tui [FILE|URL...] [--job JOB.json] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
+            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, frame stepping, speed control), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
+            "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] | gui --web [FILE] [--agent] [--job JOB.json] [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
     })
@@ -888,8 +888,18 @@ fn main() {
             let result = (|| -> Result<()> {
                 if a.switch(&["--web"]) {
                     let port = a.flag(&["--port"])?.map(|p| p.parse::<u16>()).transpose().map_err(|_| Error::invalid_arg("--port must be 0-65535"))?;
+                    let open_browser = !a.switch(&["--no-open"]);
+                    let agent_view = a.switch(&["--agent", "--agent-view"]);
+                    let initial_job = a.flag(&["--job"])?;
+                    let initial_file = a.rest.first().cloned();
                     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::WebUi);
-                    return ironav_webui::serve(ironav_webui::Options { port: port.unwrap_or(0), open_browser: !a.switch(&["--no-open"]) });
+                    return ironav_webui::serve(ironav_webui::Options {
+                        port: port.unwrap_or(0),
+                        open_browser,
+                        initial_file,
+                        initial_job,
+                        agent_view,
+                    });
                 }
                 native_gui(a.rest)
             })();

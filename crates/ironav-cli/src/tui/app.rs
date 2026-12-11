@@ -422,6 +422,34 @@ impl TuiApp {
         Ok(())
     }
 
+    pub fn on_resize(&mut self) {
+        self.video_cache.clear();
+    }
+
+    /// Save the current `1:Player` or `3:Live` video frame as a PNG, enforcing write policy.
+    pub fn save_snapshot(&mut self, custom_path: Option<&str>) -> Result<String> {
+        if self.tab == Tab::Live {
+            let fr = self.live_frame.as_ref().ok_or_else(|| Error::invalid_arg("no live video frame available yet"))?;
+            let path = custom_path
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ironav-live-snapshot-{}.png", fr.time as u64));
+            ironav_engine::policy::check_write(&path)?;
+            let (_, _, png) = ironav_player::png_frame_with(&fr.frame, fr.color, fr.hdr, None, None)?;
+            std::fs::write(&path, png)?;
+            self.say(format!("saved {path}"));
+            return Ok(path);
+        }
+        let pl = self.player.as_ref().ok_or_else(|| Error::invalid_arg("no media open to snapshot"))?;
+        let path = custom_path
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ironav-{}.png", pl.position() as u64));
+        ironav_engine::policy::check_write(&path)?;
+        let (_, _, png) = pl.snapshot_png(None, None)?;
+        std::fs::write(&path, png)?;
+        self.say(format!("saved {path}"));
+        Ok(path)
+    }
+
     pub fn jump_timeline_marker(&mut self, forward: bool) {
         let Some(pl) = self.player.clone() else { return };
         if self.analyze_items.is_empty() {
@@ -1170,7 +1198,17 @@ impl TuiApp {
                 self.video_cache.clear();
                 self.say(format!("renderer: {}", rend.name()));
             } else {
-                self.say("unknown renderer (try auto, half, quadrant, braille, ascii, sixel, kitty)");
+                self.say("unknown renderer (try auto, half, quadrant, braille, ascii, sixel, kitty, iterm2)");
+            }
+            return;
+        }
+        if line == "snap" || line.starts_with("snap ") {
+            let custom = line.strip_prefix("snap").map(str::trim).filter(|s| !s.is_empty());
+            if let Err(e) = self.save_snapshot(custom) {
+                self.command_output = Some(serde_json::to_string_pretty(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                self.show_command_output = true;
+                self.command_output_scroll = 0;
+                self.say(e.message);
             }
             return;
         }
@@ -1657,15 +1695,9 @@ impl TuiApp {
                 self.say(format!("repeat {}", if on { "on" } else { "off" }));
             }
             KeyCode::Char('s') => {
-                let name = format!("ironav-{}.png", pl.position() as u64);
-                let msg = match pl.snapshot_png(None, None) {
-                    Ok((_, _, png)) => match std::fs::write(&name, png) {
-                        Ok(()) => format!("saved {name}"),
-                        Err(e) => format!("cannot write {name}: {e}"),
-                    },
-                    Err(e) => e.message,
-                };
-                self.say(msg);
+                if let Err(e) = self.save_snapshot(None) {
+                    self.say(e.message);
+                }
             }
             KeyCode::Char(c @ '0'..='9') => {
                 if let Some(d) = pl.info().duration {
@@ -1772,17 +1804,8 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('S') => {
-                if let Some(fr) = self.live_frame.as_ref() {
-                    let name = format!("ironav-live-snapshot-{}.png", fr.time as u64);
-                    match ironav_player::png_frame_with(&fr.frame, fr.color, fr.hdr, None, None) {
-                        Ok((_, _, png)) => match std::fs::write(&name, png) {
-                            Ok(()) => self.say(format!("saved {name}")),
-                            Err(e) => self.say(format!("cannot write {name}: {e}")),
-                        },
-                        Err(e) => self.say(e.message),
-                    }
-                } else {
-                    self.say("no live video frame available yet");
+                if let Err(e) = self.save_snapshot(None) {
+                    self.say(e.message);
                 }
             }
             KeyCode::Char('d') => {
@@ -2013,7 +2036,7 @@ impl TuiApp {
             Line::from(Span::styled("1:Player & 3:Live Video", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
             Line::from("  Space / k                 Play / Pause    |  ←/→ (±5s)  j/l (±10s)  ,/. (±1 frame)  {/} (scene markers)  0–9 (jump %)"),
             Line::from("  [/]  H/L                  Speed / shuttle |  ↑/↓ vol  m mute  r repeat  s/S snapshot PNG  drag seek bar"),
-            Line::from("  v                         Cycle 6 video renderers: half-block → quadrant → braille → ascii → sixel → kitty"),
+            Line::from("  v                         Cycle 7 video renderers: half-block → quadrant → braille → ascii → sixel → kitty → iterm2"),
             Line::from("  u / w / I / a / J         Subtitles / audio spectrum dock / Stats HUD / Agent Dock / raw status JSON"),
             Line::from(""),
             Line::from(Span::styled("Agent Workbench (2:Analyze · 4:Tools · 5:Convert · 6:Ontology · 7:Agent)", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))),
@@ -2748,14 +2771,14 @@ impl TuiApp {
         }
         if let Some(r_prefix) = trimmed.strip_prefix("renderer ") {
             let needle = r_prefix.trim().to_ascii_lowercase();
-            const RENDS: &[&str] = &["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"];
+            const RENDS: &[&str] = &["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty", "iterm2"];
             if let Some(r) = RENDS.iter().find(|r| r.starts_with(&needle)) {
                 self.command_input = format!("renderer {r}");
             }
             return;
         }
         const CMDS: &[&str] = &[
-            "open ", "watch ", "sub ", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
+            "open ", "watch ", "sub ", "snap ", "load-job ", "save-job ", "renderer ", "seek to=", "rate ", "volume ",
             "pause", "play", "next", "prev", "snapshot", "mcp on", "mcp off",
         ];
         let needle = trimmed.to_ascii_lowercase();

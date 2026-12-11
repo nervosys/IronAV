@@ -32,10 +32,17 @@ const MAX_FINISHED_JOBS: usize = 64;
 /// How long a connection may stall on a read or a write.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Debug, Default)]
 pub struct Options {
     /// 0 picks a free port.
     pub port: u16,
     pub open_browser: bool,
+    /// Optional media file to probe and open automatically when the page loads.
+    pub initial_file: Option<String>,
+    /// Optional declarative Job JSON file to load into the Agent tab on startup.
+    pub initial_job: Option<String>,
+    /// Start directly on the Agent Control Center tab.
+    pub agent_view: bool,
 }
 
 struct State {
@@ -47,10 +54,18 @@ struct State {
     running: Arc<AtomicUsize>,
     /// The page's one allowed script, so that the page's CSP needs no 'unsafe-inline'.
     nonce: String,
+    initial_file: Option<String>,
+    initial_job: Option<Value>,
+    agent_view: bool,
 }
 
 impl State {
+    #[cfg(test)]
     fn new(port: u16) -> Self {
+        Self::with_startup(port, None, None, false)
+    }
+
+    fn with_startup(port: u16, initial_file: Option<String>, initial_job: Option<Value>, agent_view: bool) -> Self {
         State {
             token: random_token(),
             port,
@@ -59,8 +74,20 @@ impl State {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(AtomicUsize::new(0)),
             nonce: random_hex::<16>(),
+            initial_file,
+            initial_job,
+            agent_view,
         }
     }
+}
+
+fn load_startup_job(path: &str) -> Result<(Value, Option<String>)> {
+    ironav_engine::policy::check_read(path)?;
+    let text = std::fs::read_to_string(path)?;
+    let job: Job = serde_json::from_str(&text)
+        .map_err(|e| Error::invalid_arg(format!("invalid job file '{path}': {e}")))?;
+    let input = (!job.input.is_empty()).then(|| job.input.clone());
+    Ok((serde_json::to_value(&job)?, input))
 }
 
 /// `N` random bytes, hex encoded: the operating system's entropy through IronCrypto's SP 800-90A DRBG.
@@ -84,9 +111,18 @@ fn token_eq(a: &str, b: &str) -> bool {
 }
 
 pub fn serve(opts: Options) -> Result<()> {
+    let (initial_job, job_input) = match opts.initial_job.as_deref() {
+        Some(path) => {
+            let (j, inp) = load_startup_job(path)?;
+            (Some(j), inp)
+        }
+        None => (None, None),
+    };
+    let initial_file = opts.initial_file.or(job_input);
+    let agent_view = opts.agent_view || initial_job.is_some();
     let listener = TcpListener::bind(("127.0.0.1", opts.port))?;
     let port = listener.local_addr()?.port();
-    let state = Arc::new(State::new(port));
+    let state = Arc::new(State::with_startup(port, initial_file, initial_job, agent_view));
     let url = format!("http://127.0.0.1:{port}/?t={}", state.token);
     println!(
         "{}",
@@ -366,7 +402,7 @@ fn handle(mut stream: TcpStream, st: &State) -> std::io::Result<()> {
 
     let out = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/tools") => envelope(Ok(tools_payload())),
-        ("GET", "/api/mcp-config") => envelope(Ok(mcp_payload())),
+        ("GET", "/api/mcp-config") => envelope(Ok(mcp_payload(st))),
         ("POST", p) if p.starts_with("/api/tool/") => envelope(call_tool(&p["/api/tool/".len()..], &body)),
         ("GET", "/api/fs") => envelope(list_dir(req.query.get("path").map(String::as_str))),
         ("POST", "/api/jobs") => envelope(start_job(st, body)),
@@ -402,10 +438,13 @@ fn tools_payload() -> Value {
         .collect::<Vec<_>>())
 }
 
-fn mcp_payload() -> Value {
+fn mcp_payload(st: &State) -> Value {
     let pol = ironav_engine::policy::current();
     json!({
         "mcp_config": mcp_server_config("ironav", None),
+        "initial_file": st.initial_file,
+        "initial_job": st.initial_job,
+        "agent_view": st.agent_view,
         "policy": {
             "caller": ironav_engine::audit::caller(),
             "read_only": pol.read_only,
@@ -748,5 +787,17 @@ mod tests {
         let cancel_json: Value = serde_json::from_str(cancel_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(cancel_json["ok"], false);
         assert_eq!(cancel_json["error"]["code"], "not-found");
+
+        // Startup job / file / agent_view parity (with IRONAV_ROOTS read-policy check)
+        let job_file = std::env::temp_dir().join(format!("ironav-webui-job-{}.json", std::process::id()));
+        std::fs::write(&job_file, r#"{"input":"clip.mp4","output":"out.mp4","video":{"codec":"h264","qp":21}}"#).unwrap();
+        let (job_val, job_inp) = load_startup_job(&job_file.display().to_string()).unwrap();
+        assert_eq!(job_inp.as_deref(), Some("clip.mp4"));
+        let st = State::with_startup(0, job_inp, Some(job_val), true);
+        let payload = mcp_payload(&st);
+        assert_eq!(payload["initial_file"], "clip.mp4");
+        assert_eq!(payload["initial_job"]["video"]["qp"], 21);
+        assert_eq!(payload["agent_view"], true);
+        let _ = std::fs::remove_file(&job_file);
     }
 }

@@ -133,6 +133,7 @@ fn tui(a: PlayArgs) -> Result<()> {
                             pl.seek((m.column - ui.bar.x) as f64 / ui.bar.width as f64 * d);
                         }
                     }
+                    Event::Resize(_, _) => ui.cache.clear(),
                     _ => {}
                 }
             }
@@ -311,7 +312,7 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     let renderer = match a.flag(&["--renderer"])? {
         Some(r) => VideoRenderer::parse(&r).ok_or_else(|| {
             Error::invalid_arg(format!("unknown --renderer '{r}'"))
-                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty"])
+                .alternatives(["auto", "half", "quadrant", "braille", "ascii", "sixel", "kitty", "iterm2"])
         })?,
         None => VideoRenderer::HalfBlock,
     };

@@ -329,6 +329,38 @@ function pHardware(){
         h('td',{},p.linked?'yes':'no'),h('td',{class:'note'},p.evidence)))));
 }
 
+async function openSourcePath(p,keepTab){
+  const r=await tool('probe',{path:p});
+  if(!r.ok){src=null;planOut={ok:false,error:r.error};if(!keepTab)tab='summary';render();return false}
+  src=r.result;planOut=null;
+  const f=fmts().find(x=>x.name===src.format)||fmts()[0];
+  if(!f){src=null;return false}
+  S.format=f.name;S.vcodec=S.acodec='copy';S.fragment_seconds=S.vbitrate_kbps=S.qp=S.latency=S.keyint=S.prores_profile=S.abitrate_kbps='';S.extra_inputs=[];S.extra_video={};S.extra_audio={};defaultOutput();syncJobText(true);A.argsText=seedToolArgs(A.toolName);if(!keepTab)tab='summary';render();return true;
+}
+async function applyJobObj(j){
+  if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(r.ok)src=r.result}
+  if(j.format)S.format=j.format;if(j.output)S.output=j.output;
+  S.extra_inputs=Array.isArray(j.extra_inputs)?[...j.extra_inputs]:[];
+  S.fragment_seconds=j.fragment_seconds!=null?String(j.fragment_seconds):'';
+  const v=j.video||{};
+  if(v.codec)S.vcodec=v.codec;
+  S.vbitrate_kbps=v.bitrate_kbps!=null?String(v.bitrate_kbps):'';
+  S.qp=v.qp!=null?String(v.qp):'';
+  S.latency=v.latency||'';
+  S.keyint=v.keyint!=null?String(v.keyint):'';
+  S.prores_profile=v.prores_profile||'';
+  S.extra_video={};for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(v[k]!=null)S.extra_video[k]=v[k];
+  const au=j.audio||{};
+  if(au.codec)S.acodec=au.codec;
+  S.abitrate_kbps=au.bitrate_kbps!=null?String(au.bitrate_kbps):'';
+  S.extra_audio=au.opus?{opus:au.opus}:{};
+  if(Array.isArray(j.filters)){
+    for(const fl of Object.values(S.filters))fl.on=false;
+    for(const fl of j.filters)S.filters[fl.name]={on:true,args:{...(fl.args||{})}};
+  }
+  if(j.hwaccel)S.hwaccel=j.hwaccel;S.overwrite=!!j.overwrite;
+  A.jobDirty=false;
+}
 async function runQuickTool(name){
   A.toolName=name;A.argsText=seedToolArgs(name);A.sub='tools';tab='agent';render();
   await execWorkbenchTool();
@@ -376,28 +408,7 @@ function pAgent(){
         h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText(true);A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
         h('button',{class:'small',onclick:async()=>{
           let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
-          if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(r.ok)src=r.result}
-          if(j.format)S.format=j.format;if(j.output)S.output=j.output;
-          S.extra_inputs=Array.isArray(j.extra_inputs)?[...j.extra_inputs]:[];
-          S.fragment_seconds=j.fragment_seconds!=null?String(j.fragment_seconds):'';
-          const v=j.video||{};
-          if(v.codec)S.vcodec=v.codec;
-          S.vbitrate_kbps=v.bitrate_kbps!=null?String(v.bitrate_kbps):'';
-          S.qp=v.qp!=null?String(v.qp):'';
-          S.latency=v.latency||'';
-          S.keyint=v.keyint!=null?String(v.keyint):'';
-          S.prores_profile=v.prores_profile||'';
-          S.extra_video={};for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(v[k]!=null)S.extra_video[k]=v[k];
-          const au=j.audio||{};
-          if(au.codec)S.acodec=au.codec;
-          S.abitrate_kbps=au.bitrate_kbps!=null?String(au.bitrate_kbps):'';
-          S.extra_audio=au.opus?{opus:au.opus}:{};
-          if(Array.isArray(j.filters)){
-            for(const fl of Object.values(S.filters))fl.on=false;
-            for(const fl of j.filters)S.filters[fl.name]={on:true,args:{...(fl.args||{})}};
-          }
-          if(j.hwaccel)S.hwaccel=j.hwaccel;S.overwrite=!!j.overwrite;
-          A.jobDirty=false;
+          await applyJobObj(j);
           A.jobMsg={ok:true,text:'Applied Job JSON to form.'};render();
         }},'Apply to Form'),
         h('button',{class:'small',onclick:async()=>{
@@ -525,12 +536,7 @@ function render(){renderSource();renderTabs();renderQueue();renderHdr()}
 
 $('open').onclick=async()=>{
   const p=await pick({mode:'file',start:src?dirOf(src.path):'',title:'Open source'});if(!p)return;
-  const r=await tool('probe',{path:p});
-  if(!r.ok){src=null;planOut={ok:false,error:r.error};tab='summary';render();return}
-  src=r.result;planOut=null;
-  const f=fmts().find(x=>x.name===src.format)||fmts()[0];
-  if(!f){src=null;alert('No writable format matches this source.');return}
-  S.format=f.name;S.vcodec=S.acodec='copy';S.fragment_seconds=S.vbitrate_kbps=S.qp=S.latency=S.keyint=S.prores_profile=S.abitrate_kbps='';S.extra_inputs=[];S.extra_video={};S.extra_audio={};defaultOutput();syncJobText(true);A.argsText=seedToolArgs(A.toolName);tab='summary';render();
+  await openSourcePath(p,false);
 };
 $('plan').onclick=async()=>{planOut=await tool('plan',buildJob());tab='summary';render()};
 $('addq').onclick=()=>{queue.push({job:buildJob(),label:src.path.slice(dirOf(src.path).length)+' → '+S.output.slice(dirOf(S.output).length),size:src.size_bytes,state:'queued'});render()};
@@ -544,6 +550,16 @@ $('agentBtn').onclick=()=>{tab='agent';render()};
   if(rt.ok)toolList=rt.result;
   if(rm.ok)mcpInfo=rm.result;
   S.format=(caps.formats.find(f=>f.mux)||{}).name||'';
+  if(mcpInfo?.initial_job){
+    A.jobText=JSON.stringify(mcpInfo.initial_job,null,2);
+    await applyJobObj(mcpInfo.initial_job);
+    tab='agent';
+  }else if(mcpInfo?.initial_file){
+    await openSourcePath(mcpInfo.initial_file,!!mcpInfo.agent_view);
+    if(mcpInfo.agent_view)tab='agent';
+  }else if(mcpInfo?.agent_view){
+    tab='agent';
+  }
   render();
 })();
 </script>
