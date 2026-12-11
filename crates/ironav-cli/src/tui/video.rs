@@ -164,7 +164,7 @@ pub struct VideoCache {
     cell_graphic_area: Option<Rect>,
 }
 
-/// Aspect-preserving center-crop + resample of an RGB24 buffer to fill `(dst_w, dst_h)` exactly.
+/// Aspect-preserving center-crop + bilinear resample of an RGB24 buffer to fill `(dst_w, dst_h)` exactly.
 pub fn fill_crop_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let (dst_w, dst_h) = (dst_w.max(2), dst_h.max(2));
     if src_w == 0 || src_h == 0 {
@@ -183,15 +183,37 @@ pub fn fill_crop_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
     let sw = src_w as usize;
     let max_x = src_w.saturating_sub(1) as usize;
     let max_y = src_h.saturating_sub(1) as usize;
+    let max_xf = max_x as f64;
+    let max_yf = max_y as f64;
     for y in 0..dst_h as usize {
-        let sy = ((oy + (y as f64 + 0.5) * crop_h / dst_h as f64).floor() as usize).min(max_y);
-        let src_row = sy * sw * 3;
+        let fy = (oy + (y as f64 + 0.5) * crop_h / dst_h as f64 - 0.5).clamp(0.0, max_yf);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let ty = fy - y0 as f64;
+        let row0 = y0 * sw * 3;
+        let row1 = y1 * sw * 3;
         let dst_row = y * dst_w as usize * 3;
         for x in 0..dst_w as usize {
-            let sx = ((ox + (x as f64 + 0.5) * crop_w / dst_w as f64).floor() as usize).min(max_x);
-            let si = src_row + sx * 3;
+            let fx = (ox + (x as f64 + 0.5) * crop_w / dst_w as f64 - 0.5).clamp(0.0, max_xf);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let tx = fx - x0 as f64;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let i00 = row0 + x0 * 3;
+            let i10 = row0 + x1 * 3;
+            let i01 = row1 + x0 * 3;
+            let i11 = row1 + x1 * 3;
             let di = dst_row + x * 3;
-            out[di..di + 3].copy_from_slice(&src[si..si + 3]);
+            for c in 0..3 {
+                let v = src[i00 + c] as f64 * w00
+                    + src[i10 + c] as f64 * w10
+                    + src[i01 + c] as f64 * w01
+                    + src[i11 + c] as f64 * w11;
+                out[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     out
@@ -881,11 +903,17 @@ mod tests {
         assert!(iterm.contains(";width=2;height=1;preserveAspectRatio=1:iVBORw0KGgo"), "base64 PNG header present: {iterm}");
         assert!(iterm.ends_with("\x07\x1b8"));
 
-        // VideoScale::Fill center-crops cleanly to exact target dimensions
+        // VideoScale::Fill center-crops cleanly to exact target dimensions with bilinear smoothing
         let cropped = fill_crop_rgb(&rgb, w, h, 24, 8);
         assert_eq!(cropped.len(), 24 * 8 * 3);
         // Top row of wide center-crop samples from the top half (red), bottom row from bottom half (blue)
         assert_eq!(&cropped[0..3], &[255, 0, 0]);
         assert_eq!(&cropped[(24 * 7) * 3..(24 * 7) * 3 + 3], &[0, 0, 255]);
+        // Bilinear interpolation produces smooth intermediate values between black and white pixels
+        let grad = [0u8, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255];
+        let smooth = fill_crop_rgb(&grad, 2, 2, 4, 4);
+        let c1 = smooth[3];
+        let c2 = smooth[6];
+        assert!(c1 > 20 && c1 < 120 && c2 > 135 && c2 < 235, "expected smooth bilinear ramp, got c1={c1} c2={c2}");
     }
 }

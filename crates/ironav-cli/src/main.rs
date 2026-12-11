@@ -62,7 +62,7 @@ fn help() -> Value {
         ],
         "commands": {
             "capabilities": "what this build can do (start here)",
-            "call <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, 'key=value' pairs, or omitted for {}), or stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line)",
+            "call [--attach] [--mcp-file PATH] <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch [--attach] [--mcp-file PATH]": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, 'key=value' pairs, or omitted for {}), stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line), or pass --attach / --mcp-file PATH to drive a live ironav tui / ironav play / ironav gui --play player (`play_status`, `play_control`) directly from the shell",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
@@ -78,7 +78,7 @@ fn help() -> Value {
             "tools [name] [--summary] [--read-only] [--search TEXT]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, or --search TEXT)",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
-            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, frame stepping, speed control, optional live --mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
+            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, subtitles across all renderers, frame stepping, speed control, live M/--mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
             "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] | gui --web [FILE] [--agent] [--job JOB.json] [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
@@ -347,6 +347,9 @@ fn tool_json(t: &ironav_engine::Tool, include_schema: bool) -> Value {
 }
 
 fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
+    let attach = a.switch(&["--attach"]);
+    let mcp_file = a.flag(&["--mcp-file"])?;
+    let client = mcp::attach_client(attach, mcp_file.as_deref())?;
     let tool = a.positional("tool name (see `ironav tools`)")?;
     let args = if a.rest.is_empty() {
         json!({})
@@ -383,11 +386,14 @@ fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
         }
         v
     };
+    if let Some(client) = client {
+        return client.call(&tool, &args);
+    }
     let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "done": done, "total": total, "message": message }));
     call_tool_with(&tool, &args, &progress_ctx(progress, &report))
 }
 
-fn call_batch(progress: bool) -> Result<()> {
+fn call_batch(progress: bool, client: Option<&ironav_engine::desktop::Client>) -> Result<()> {
     use std::io::BufRead;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -409,7 +415,11 @@ fn call_batch(progress: bool) -> Result<()> {
                     Some(name) if !args.is_object() => json!({ "tool": name, "ok": false, "error": Error::invalid_arg("tool arguments must be a JSON object") }),
                     Some(name) => {
                         let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "tool": name, "done": done, "total": total, "message": message }));
-                        match call_tool_with(name, &args, &progress_ctx(progress, &report)) {
+                        let res = match client {
+                            Some(c) => c.call(name, &args),
+                            None => call_tool_with(name, &args, &progress_ctx(progress, &report)),
+                        };
+                        match res {
                             Ok(res) => json!({ "tool": name, "ok": true, "result": res }),
                             Err(e) => json!({ "tool": name, "ok": false, "error": e }),
                         }
@@ -855,13 +865,19 @@ fn main() {
     }
 
     match rest.first().map(String::as_str) {
-        Some("call") if rest.get(1).is_some_and(|s| s == "--batch" || s == "--jsonl") => {
-            if let Some(extra) = rest.get(2) {
-                let e = Error::invalid_arg(format!("unexpected argument '{extra}'"));
-                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
-            }
-            if let Err(e) = call_batch(progress) {
+        Some("call") if rest[1..].iter().any(|s| s == "--batch" || s == "--jsonl") => {
+            let mut a = Args { rest: rest.split_off(1) };
+            let _ = a.switch(&["--batch", "--jsonl"]);
+            let result = (|| -> Result<()> {
+                let attach = a.switch(&["--attach"]);
+                let mcp_file = a.flag(&["--mcp-file"])?;
+                if let Some(extra) = a.rest.first() {
+                    return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                }
+                let client = mcp::attach_client(attach, mcp_file.as_deref())?;
+                call_batch(progress, client.as_ref())
+            })();
+            if let Err(e) = result {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
                 std::process::exit(e.code.exit_code());
             }

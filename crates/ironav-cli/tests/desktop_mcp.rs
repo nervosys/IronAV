@@ -208,5 +208,64 @@ fn mcp_config_handshake_drives_rate_seek_snapshot_and_records_link_activity() {
     assert_eq!(st["structuredContent"]["session"], "desktop");
     assert_eq!(link.call_count(), 5);
     drop(file_mcp);
+
+    // Verify one-shot CLI `ironav call --mcp-file <path> play_status` and `play_control cmd=rate value=1.5`
+    let cli_status = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "--mcp-file", mcp_file.to_str().unwrap(), "play_status"])
+        .env_remove(CONNECTION_ENV)
+        .output()
+        .unwrap();
+    assert!(cli_status.status.success(), "{}", String::from_utf8_lossy(&cli_status.stdout));
+    let cli_status_json: Value = serde_json::from_slice(&cli_status.stdout).unwrap();
+    assert_eq!(cli_status_json["ok"], true);
+    assert_eq!(cli_status_json["result"]["session"], "desktop");
+
+    let cli_rate = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "--mcp-file", mcp_file.to_str().unwrap(), "play_control", "cmd=rate", "value=1.5"])
+        .env_remove(CONNECTION_ENV)
+        .output()
+        .unwrap();
+    assert!(cli_rate.status.success(), "{}", String::from_utf8_lossy(&cli_rate.stdout));
+    let cli_rate_json: Value = serde_json::from_slice(&cli_rate.stdout).unwrap();
+    assert_eq!(cli_rate_json["result"]["rate"], 1.5);
+    assert!((pl.playback_rate() - 1.5).abs() < 1e-6);
+
+    // Non-player tools remain refused on attached CLI calls
+    let cli_denied = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "--mcp-file", mcp_file.to_str().unwrap(), "capabilities"])
+        .env_remove(CONNECTION_ENV)
+        .output()
+        .unwrap();
+    assert!(!cli_denied.status.success(), "attached call must refuse non-player tools");
+    let cli_denied_json: Value = serde_json::from_slice(&cli_denied.stdout).unwrap();
+    assert_eq!(cli_denied_json["ok"], false);
+
+    // Batch NDJSON `ironav call --batch --mcp-file <path>` drives the live player in one resident process
+    let mut batch = Command::new(env!("CARGO_BIN_EXE_ironav"))
+        .args(["call", "--batch", "--mcp-file", mcp_file.to_str().unwrap()])
+        .env_remove(CONNECTION_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut b_in = batch.stdin.take().unwrap();
+        writeln!(b_in, "{}", json!({ "id": 1, "tool": "play_status", "arguments": {} })).unwrap();
+        writeln!(b_in, "{}", json!({ "id": 2, "tool": "play_control", "arguments": { "cmd": "seek", "to": 0.25 } })).unwrap();
+    }
+    let batch_out = batch.wait_with_output().unwrap();
+    assert!(batch_out.status.success());
+    let batch_lines: Vec<Value> = String::from_utf8(batch_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(batch_lines.len(), 2);
+    assert_eq!(batch_lines[0]["id"], 1);
+    assert_eq!(batch_lines[0]["ok"], true);
+    assert_eq!(batch_lines[1]["id"], 2);
+    assert_eq!(batch_lines[1]["ok"], true);
+    assert!((pl.position() - 0.25).abs() < 0.05);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

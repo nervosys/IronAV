@@ -164,19 +164,22 @@ pub fn print_config(attach: bool, mcp_file: Option<&str>) -> Result<Value> {
     }))
 }
 
-pub fn serve(attach: bool, mcp_file: Option<&str>) -> Result<()> {
-    let client = if attach || mcp_file.is_some() {
-        let value = match mcp_file {
-            Some(path) => attach_from_file(path)?,
-            None => std::env::var(desktop::CONNECTION_ENV).map_err(|_| {
-                Error::invalid_arg(format!("missing {}", desktop::CONNECTION_ENV))
-                    .hint("copy the MCP config from `ironav tui --mcp` / `ironav gui --play --mcp`, or pass `--mcp-file PATH`")
-            })?,
-        };
-        Some(Client::parse(&value)?)
-    } else {
-        None
+pub(crate) fn attach_client(attach: bool, mcp_file: Option<&str>) -> Result<Option<Client>> {
+    if !attach && mcp_file.is_none() {
+        return Ok(None);
+    }
+    let value = match mcp_file {
+        Some(path) => attach_from_file(path)?,
+        None => std::env::var(desktop::CONNECTION_ENV).map_err(|_| {
+            Error::invalid_arg(format!("missing {}", desktop::CONNECTION_ENV))
+                .hint("copy the MCP config from `ironav tui --mcp` / `ironav gui --play --mcp`, or pass `--mcp-file PATH`")
+        })?,
     };
+    Ok(Some(Client::parse(&value)?))
+}
+
+pub fn serve(attach: bool, mcp_file: Option<&str>) -> Result<()> {
+    let client = attach_client(attach, mcp_file)?;
     // From here on the server's defaults are the strict ones: files only under the working directory
     // (or IRONAV_ROOTS), no cameras or microphones, no browser cookies.
     ironav_engine::policy::set_mcp_mode();

@@ -3,13 +3,16 @@
 //! conversation, one command per stdin line and one JSON envelope per reply on stdout, which is
 //! what an agent drives.
 
-use crate::tui::video::{draw_audio_visualizer, draw_video, PendingGraphic, VideoCache, VideoRenderer, VideoScale};
+use crate::tui::video::{
+    draw_audio_visualizer, draw_subtitle_overlay, draw_video, PendingGraphic, VideoCache, VideoRenderer, VideoScale,
+};
 use ironav_core::{Error, ErrorCode, Result};
 use ironav_engine::desktop::Link;
-use ironav_player::{to_png, OpenOptions, Player, SpectrumFrame, State};
+use ironav_player::{base64, to_png, OpenOptions, Player, SpectrumFrame, State, SubtitleTrack, TimedFrame};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +22,8 @@ pub struct PlayArgs {
     pub opts: OpenOptions,
     pub renderer: VideoRenderer,
     pub scale: VideoScale,
+    /// Optional external subtitle file (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sup`).
+    pub subtitle: Option<String>,
     /// `Some(true)` forces the TUI, `Some(false)` forces JSON lines.
     pub tui: Option<bool>,
     /// JSON mode: keep playing to the end after stdin closes instead of exiting.
@@ -127,10 +132,18 @@ struct Ui {
     msg: Option<(String, Instant)>,
     cache: VideoCache,
     renderer: VideoRenderer,
+    last_frame: Option<Arc<TimedFrame>>,
     pending_graphic: Option<PendingGraphic>,
+    pending_osc52: Option<String>,
+    subtitles: Option<SubtitleTrack>,
+    sub_track_idx: Option<usize>,
+    sub_label: String,
     spectrum: Vec<SpectrumFrame>,
+    video: Rect,
     bar: Rect,
-    mcp_port: Option<u16>,
+    link: Option<Link>,
+    mcp_file: Option<PathBuf>,
+    mcp_file_written: bool,
 }
 
 impl Default for Ui {
@@ -139,11 +152,96 @@ impl Default for Ui {
             msg: None,
             cache: VideoCache::default(),
             renderer: VideoRenderer::HalfBlock,
+            last_frame: None,
             pending_graphic: None,
+            pending_osc52: None,
+            subtitles: None,
+            sub_track_idx: None,
+            sub_label: String::new(),
             spectrum: Vec::new(),
+            video: Rect::default(),
             bar: Rect::default(),
-            mcp_port: None,
+            link: None,
+            mcp_file: None,
+            mcp_file_written: false,
         }
+    }
+}
+
+impl Ui {
+    fn toggle_mcp(&mut self, pl: &Arc<Player>) {
+        if self.link.take().is_some() {
+            if self.mcp_file_written {
+                if let Some(p) = &self.mcp_file {
+                    let _ = std::fs::remove_file(p);
+                }
+                self.mcp_file_written = false;
+            }
+            self.msg = Some(("MCP off".into(), Instant::now()));
+            return;
+        }
+        match Link::start(Arc::new(|| {})) {
+            Ok(l) => {
+                l.set_player(Some(pl));
+                let port = l.port();
+                if let Some(p) = &self.mcp_file {
+                    if write_private_mcp(p, &l.mcp_config("ironav-play")).is_ok() {
+                        self.mcp_file_written = true;
+                    }
+                }
+                self.link = Some(l);
+                self.msg = Some((format!("MCP on :{port}"), Instant::now()));
+            }
+            Err(e) => self.msg = Some((format!("MCP error: {}", e.message), Instant::now())),
+        }
+    }
+
+    fn cycle_subtitles(&mut self, pl: &Player) {
+        let tracks: Vec<usize> = pl.subtitle_tracks().iter().map(|s| s.index).collect();
+        if tracks.is_empty() {
+            if self.subtitles.take().is_some() {
+                self.sub_label.clear();
+                self.msg = Some(("subtitles off".into(), Instant::now()));
+            } else {
+                self.msg = Some(("no embedded subtitles (pass --sub FILE)".into(), Instant::now()));
+            }
+            return;
+        }
+        let next = match self.sub_track_idx {
+            None => Some(0),
+            Some(i) if i + 1 < tracks.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        match next {
+            None => {
+                self.subtitles = None;
+                self.sub_track_idx = None;
+                self.sub_label.clear();
+                self.msg = Some(("subtitles off".into(), Instant::now()));
+            }
+            Some(slot) => {
+                let idx = tracks[slot];
+                let cancel = AtomicBool::new(false);
+                match SubtitleTrack::load(Path::new(&pl.info().path), Some(idx), &cancel) {
+                    Ok(tr) => {
+                        self.subtitles = Some(tr);
+                        self.sub_track_idx = Some(slot);
+                        self.sub_label = format!("#{idx}");
+                        self.msg = Some((format!("subtitles #{idx}"), Instant::now()));
+                    }
+                    Err(e) => self.msg = Some((format!("subtitles failed: {}", e.message), Instant::now())),
+                }
+            }
+        }
+    }
+
+    fn flush_osc52(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        if let Some(text) = self.pending_osc52.take() {
+            let b64 = base64(text.as_bytes());
+            write!(out, "\x1b]52;c;{b64}\x07")?;
+            out.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -170,30 +268,34 @@ fn tui(a: PlayArgs) -> Result<()> {
     if !pl.has_video() && pl.has_audio() {
         pl.set_audio_visualization(true);
     }
-    let mut mcp_file_written = false;
-    let link = if a.enable_mcp || a.mcp_file.is_some() {
+    let mut ui = Ui {
+        renderer: a.renderer,
+        cache: VideoCache::with_scale(a.scale),
+        mcp_file: a.mcp_file.clone(),
+        ..Default::default()
+    };
+    if let Some(sub_path) = &a.subtitle {
+        ironav_engine::policy::check_read(sub_path)?;
+        let cancel = AtomicBool::new(false);
+        ui.subtitles = Some(SubtitleTrack::load(Path::new(sub_path), None, &cancel)?);
+        ui.sub_label = Path::new(sub_path).file_name().and_then(|n| n.to_str()).unwrap_or(sub_path).to_string();
+    }
+    if a.enable_mcp || a.mcp_file.is_some() {
         let l = Link::start(Arc::new(|| {}))?;
         l.set_player(Some(&pl));
         if let Some(p) = &a.mcp_file {
             write_private_mcp(p, &l.mcp_config("ironav-play"))?;
-            mcp_file_written = true;
+            ui.mcp_file_written = true;
         }
-        Some(l)
-    } else {
-        None
-    };
+        ui.link = Some(l);
+    }
     let mut term = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    let mut ui = Ui {
-        renderer: a.renderer,
-        cache: VideoCache::with_scale(a.scale),
-        mcp_port: link.as_ref().map(Link::port),
-        ..Default::default()
-    };
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
             let _ = ui.cache.flush_graphic(ui.pending_graphic.as_ref(), &mut std::io::stdout());
+            let _ = ui.flush_osc52(&mut std::io::stdout());
             if event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
@@ -201,25 +303,47 @@ fn tui(a: PlayArgs) -> Result<()> {
                             return Ok(());
                         }
                     }
-                    Event::Mouse(m)
-                        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left))
-                            && ui.bar.width > 0
-                            && m.row == ui.bar.y
-                            && m.column >= ui.bar.x
-                            && m.column < ui.bar.x + ui.bar.width =>
-                    {
-                        if let Some(d) = pl.info().duration {
-                            pl.seek((m.column - ui.bar.x) as f64 / ui.bar.width as f64 * d);
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                            if ui.bar.width > 0
+                                && m.row == ui.bar.y
+                                && m.column >= ui.bar.x
+                                && m.column < ui.bar.x + ui.bar.width =>
+                        {
+                            if let Some(d) = pl.info().duration {
+                                pl.seek((m.column - ui.bar.x) as f64 / ui.bar.width as f64 * d);
+                            }
                         }
-                    }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if ui.video.width > 0
+                                && ui.video.height > 0
+                                && m.column >= ui.video.x
+                                && m.column < ui.video.x + ui.video.width
+                                && m.row >= ui.video.y
+                                && m.row < ui.video.y + ui.video.height =>
+                        {
+                            pl.toggle();
+                        }
+                        MouseEventKind::ScrollUp => {
+                            let v = (pl.volume() + 0.05).min(2.0);
+                            pl.set_volume(v);
+                            ui.msg = Some((format!("volume {}%", (v * 100.0).round()), Instant::now()));
+                        }
+                        MouseEventKind::ScrollDown => {
+                            let v = (pl.volume() - 0.05).max(0.0);
+                            pl.set_volume(v);
+                            ui.msg = Some((format!("volume {}%", (v * 100.0).round()), Instant::now()));
+                        }
+                        _ => {}
+                    },
                     Event::Resize(_, _) => ui.cache.clear(),
                     _ => {}
                 }
             }
         }
     })();
-    drop(link);
-    if mcp_file_written {
+    ui.link = None;
+    if ui.mcp_file_written {
         if let Some(p) = &a.mcp_file {
             let _ = std::fs::remove_file(p);
         }
@@ -231,7 +355,7 @@ fn tui(a: PlayArgs) -> Result<()> {
 }
 
 /// Handle a key; true means quit.
-fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
+fn key(pl: &Arc<Player>, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
     let say = |ui: &mut Ui, m: String| ui.msg = Some((m, Instant::now()));
     let vol = |pl: &Player| pl.status()["volume"].as_f64().unwrap_or(1.0) as f32;
     match code {
@@ -283,6 +407,17 @@ fn key(pl: &Player, ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
             ui.cache.clear();
             say(ui, format!("scale {}", ui.cache.scale.name()));
         }
+        KeyCode::Char('u') => ui.cycle_subtitles(pl),
+        KeyCode::Char('M') => ui.toggle_mcp(pl),
+        KeyCode::Char('y') => {
+            if let Some(l) = &ui.link {
+                ui.pending_osc52 = Some(serde_json::to_string_pretty(&l.mcp_config("ironav-play")).unwrap_or_default());
+                say(ui, "copied MCP config via OSC 52".into());
+            } else {
+                ui.pending_osc52 = Some(serde_json::to_string_pretty(&pl.status()).unwrap_or_default());
+                say(ui, "copied status JSON via OSC 52".into());
+            }
+        }
         KeyCode::Char('[') => {
             let r = (pl.playback_rate().abs() / 1.5).clamp(0.5, 4.0);
             let _ = pl.play_at_rate(if pl.playback_rate() < 0.0 { -r } else { r });
@@ -320,10 +455,40 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     let state = pl.state();
     let pos = pl.position();
 
+    ui.video = video;
     ui.pending_graphic = None;
     if pl.has_video() {
         if let Some(fr) = pl.frame() {
-            ui.pending_graphic = draw_video(f, &fr, &mut ui.cache, ui.renderer, video);
+            ui.last_frame = Some(fr);
+        }
+        let sub_lines: Vec<String> = ui
+            .subtitles
+            .as_ref()
+            .map(|tr| {
+                let (cue, _) = tr.at(pos);
+                cue.lines().map(str::to_string).collect()
+            })
+            .unwrap_or_default();
+        let (video_canvas, sub_strip) = if ui.renderer.is_pixel_protocol() && !sub_lines.is_empty() && video.height >= 4 {
+            let strip_h = sub_lines.len().min(2) as u16;
+            let [vc, sc] = Layout::vertical([Constraint::Min(2), Constraint::Length(strip_h)]).areas(video);
+            (vc, Some(sc))
+        } else {
+            (video, None)
+        };
+        if let Some(fr) = &ui.last_frame {
+            ui.pending_graphic = draw_video(f, fr, &mut ui.cache, ui.renderer, video_canvas);
+        }
+        if let Some(sc) = sub_strip {
+            let text: Vec<Line> = sub_lines
+                .iter()
+                .take(sc.height as usize)
+                .map(|l| Line::from(Span::styled(format!(" {l} "), Style::new().fg(Color::Yellow).bg(Color::Black).add_modifier(Modifier::BOLD))).centered())
+                .collect();
+            f.render_widget(Paragraph::new(text).style(Style::new().bg(Color::Black)), sc);
+        } else if !ui.renderer.is_pixel_protocol() && !sub_lines.is_empty() {
+            let refs: Vec<&str> = sub_lines.iter().map(String::as_str).collect();
+            draw_subtitle_overlay(f, &refs, video);
         }
     } else {
         draw_audio_visualizer(f, pl, &st, &mut ui.spectrum, video);
@@ -350,8 +515,11 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
             Style::new().fg(Color::Cyan),
         ),
     ];
-    if let Some(port) = ui.mcp_port {
-        line.push(Span::styled(format!("  MCP :{port}"), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)));
+    if let Some(l) = &ui.link {
+        line.push(Span::styled(format!("  MCP :{}", l.port()), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)));
+    }
+    if !ui.sub_label.is_empty() {
+        line.push(Span::styled(format!("  sub:{}", ui.sub_label), Style::new().fg(Color::Yellow)));
     }
     let rate = pl.playback_rate();
     if (rate - 1.0).abs() > 1e-3 {
@@ -380,7 +548,7 @@ fn draw(f: &mut Frame, pl: &Player, ui: &mut Ui) {
     f.render_widget(Paragraph::new(track).style(Style::new().fg(Color::Cyan)), bar);
 
     let warn = st["warnings"].as_array().and_then(|w| w.first()).and_then(Value::as_str).unwrap_or("");
-    let text = if warn.is_empty() { " space play  ←/→ 5s  j/l 10s  [/] rate  v render  ↑/↓ vol  m mute  r repeat  0-9 jump  s snap  q quit".to_string() } else { format!(" ! {warn}") };
+    let text = if warn.is_empty() { " space play  ←/→ 5s  ,/. step  [/] rate  v render  z zoom  u sub  M mcp  y copy  s snap  q quit".to_string() } else { format!(" ! {warn}") };
     f.render_widget(Paragraph::new(text).style(Style::new().fg(Color::DarkGray)), help);
 }
 
@@ -420,6 +588,7 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
         Some(s) => VideoScale::parse(&s).ok_or_else(|| Error::invalid_arg(format!("unknown --scale '{s}'")).alternatives(["fit", "fill"]))?,
         None => VideoScale::Fit,
     };
+    let subtitle = a.flag(&["--sub", "--subtitle"])?;
     let tui = if a.switch(&["--tui"]) { Some(true) } else if a.switch(&["--json"]) { Some(false) } else { None };
     let until_end = a.switch(&["--until-end"]);
     let mcp_file = a.flag(&["--mcp-file"])?.map(PathBuf::from);
@@ -428,7 +597,7 @@ pub fn parse(a: &mut crate::Args) -> Result<PlayArgs> {
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
     }
-    Ok(PlayArgs { path, opts, renderer, scale, tui, until_end, enable_mcp, mcp_file })
+    Ok(PlayArgs { path, opts, renderer, scale, subtitle, tui, until_end, enable_mcp, mcp_file })
 }
 
 #[allow(dead_code)]
@@ -458,7 +627,7 @@ mod tests {
     #[test]
     fn the_screen_shows_the_picture_and_the_transport_line_and_keys_drive_the_player() {
         let opts = OpenOptions { audio: AudioMode::Off, autoplay: false, ..Default::default() };
-        let pl = Player::open(&y4m(), &opts).unwrap();
+        let pl = Arc::new(Player::open(&y4m(), &opts).unwrap());
         let mut term = Terminal::new(TestBackend::new(110, 14)).unwrap();
         let mut ui = Ui::default();
         let t = Instant::now();
@@ -483,6 +652,14 @@ mod tests {
         assert_eq!(ui.renderer, VideoRenderer::Quadrant);
         assert!(!key(&pl, &mut ui, KeyCode::Char('z'), KeyModifiers::NONE), "z toggles fit/fill scale");
         assert_eq!(ui.cache.scale, VideoScale::Fill);
+        assert!(!key(&pl, &mut ui, KeyCode::Char('M'), KeyModifiers::NONE), "M toggles MCP attach");
+        assert!(ui.link.is_some());
+        assert!(!key(&pl, &mut ui, KeyCode::Char('y'), KeyModifiers::NONE), "y queues OSC 52 copy");
+        let mut osc = Vec::new();
+        ui.flush_osc52(&mut osc).unwrap();
+        assert!(String::from_utf8(osc).unwrap().starts_with("\x1b]52;c;"));
+        assert!(!key(&pl, &mut ui, KeyCode::Char('M'), KeyModifiers::NONE));
+        assert!(ui.link.is_none());
         assert!(key(&pl, &mut ui, KeyCode::Char('q'), KeyModifiers::NONE), "q quits");
 
         // Verify `--json` shorthand parsing (`seek 5`, `rate 2`, `seek to=1.5`, bare `pause`, JSON object)
@@ -492,13 +669,15 @@ mod tests {
         assert_eq!(parse_json_line("pause").unwrap(), json!({ "cmd": "pause" }));
         assert_eq!(parse_json_line(r#"{"cmd":"status"}"#).unwrap(), json!({ "cmd": "status" }));
 
-        // Verify `--renderer`, `--scale`, and `--mcp` / `--mcp-file` CLI parsing and alternatives
+        // Verify `--renderer`, `--scale`, `--sub`, and `--mcp` / `--mcp-file` CLI parsing and alternatives
         let mut ok_args = crate::Args {
             rest: vec![
                 "--renderer".into(),
                 "kitty".into(),
                 "--scale".into(),
                 "fill".into(),
+                "--sub".into(),
+                "caps.srt".into(),
                 "--mcp".into(),
                 "--mcp-file".into(),
                 "play.json".into(),
@@ -508,6 +687,7 @@ mod tests {
         let parsed = parse(&mut ok_args).unwrap();
         assert_eq!(parsed.renderer, VideoRenderer::Kitty);
         assert_eq!(parsed.scale, VideoScale::Fill);
+        assert_eq!(parsed.subtitle.as_deref(), Some("caps.srt"));
         assert!(parsed.enable_mcp);
         assert_eq!(parsed.mcp_file.as_deref(), Some(std::path::Path::new("play.json")));
         let mut bad_args = crate::Args { rest: vec!["--renderer".into(), "bogus".into(), "clip.mp4".into()] };

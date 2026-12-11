@@ -17,7 +17,7 @@ fn help_and_tools_expose_full_agentic_metadata_and_single_tool_lookup() {
     let (ok, help, _) = ironav(&["help"]);
     assert!(ok);
     assert!(help["result"]["agent_workflow"].is_array());
-    assert!(help["result"]["commands"].get("call <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch").is_some());
+    assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("call ") && k.contains("--attach") && k.contains("--batch")));
     assert!(help["result"]["commands"].as_object().unwrap().keys().any(|k| k.starts_with("tui ")));
 
     let (ok, all, _) = ironav(&["tools"]);
