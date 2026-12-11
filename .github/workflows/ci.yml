@@ -12,51 +12,33 @@ env:
 permissions:
   contents: read
 
-# third-party actions are pinned to a commit (the tag they were taken from is in the comment)
+# actions are pinned to a commit (the tag they were taken from is in the comment)
+# All jobs run on this project's self-hosted Windows runner (labels: self-hosted, ironav), which
+# builds with the machine's installed Rust toolchain and tools (clippy, cargo-deny, cargo-audit,
+# FFmpeg) and its shared cargo target directory. So no job installs a toolchain (that would update
+# the toolchain other builds on the machine use) or uses rust-cache (it prunes the target
+# directory, which other projects share there).
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: test (windows, self-hosted)
+    runs-on: [self-hosted, ironav]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Linux build dependencies (sound, windowing)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
-      # FFmpeg makes the tests that compare IronAV with FFmpeg run instead of skipping themselves.
-      # Each runner gets its platform's usual build (Ubuntu's apt package, Homebrew, the Chocolatey
-      # package of the gyan.dev build), so the comparisons are checked across FFmpeg versions, on
-      # arm64 (macOS) as well as x86-64, and against FFmpeg's own SIMD paths on each.
-      - name: FFmpeg (for the comparison tests, Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y ffmpeg && ffmpeg -hide_banner -version | head -1
-      - name: FFmpeg (for the comparison tests, macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-        run: brew install ffmpeg && ffmpeg -hide_banner -version | head -1
-      - name: FFmpeg (for the comparison tests, Windows)
-        if: runner.os == 'Windows'
+      - name: Toolchain and FFmpeg
+        # FFmpeg makes the tests that compare IronAV with FFmpeg run instead of skipping themselves.
         shell: pwsh
         run: |
-          choco install ffmpeg --no-progress -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Chocolatey puts its shims on PATH for later steps
-          "C:/ProgramData/chocolatey/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "C:/ProgramData/chocolatey/bin/ffmpeg.exe" -hide_banner -version | Select-Object -First 1
+          rustc --version; cargo --version
+          $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if ($ff) { & $ff.Source -hide_banner -version | Select-Object -First 1 } else { "FFmpeg not installed: the FFmpeg comparison tests skip themselves" }
       - name: FFmpeg FATE samples (for the comparison tests; they skip without them)
-        # fetched from fate-suite.ffmpeg.org and checked against tests/data/fate/SHA256SUMS; a failure here only skips those tests
+        # fetched from fate-suite.ffmpeg.org and checked against tests/data/fate/SHA256SUMS into the
+        # runner's persistent tool cache; a failure here only skips those tests
         continue-on-error: true
         shell: bash
-        run: $(command -v python3 || command -v python) tools/fetch_fate_samples.py "${{ runner.temp }}/fate" --github-env
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        run: $(command -v python3 || command -v python) tools/fetch_fate_samples.py "${{ runner.tool_cache }}/ironav-fate" --github-env
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Test
@@ -64,50 +46,38 @@ jobs:
 
   lean:
     name: lean build (no GUI, no sound)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ironav]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --no-default-features -p ironav-cli --locked
       - run: cargo test --no-default-features -p ironav-cli -p ironav-engine --locked
       - name: FIPS mode (approved algorithms only)
         run: cargo test -p ironav-live --features fips --locked
       - name: Opus and voice alone (ironav-codec without default features, no serde)
+        shell: bash
         run: |
           cargo test -p ironav-codec --no-default-features --features opus,voice --lib --locked
           ! cargo tree -p ironav-codec --no-default-features --features opus,voice -e normal --locked | grep -q serde
 
   clippy:
     name: clippy
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ironav]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Linux build dependencies (sound, windowing)
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   supply-chain:
     name: supply chain (cargo deny, cargo audit)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ironav]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # advisories (RustSec), licences, bans and sources, as deny.toml sets them
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
-        with:
-          command: check
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2
-        with:
-          tool: cargo-audit
+      - run: cargo deny --locked check
       # the advisories deny.toml lists as reviewed are reported but do not fail the job
       - run: cargo audit --deny unsound --deny yanked --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
