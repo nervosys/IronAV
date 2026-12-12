@@ -19,9 +19,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # actions are pinned to a commit (the tag they were taken from is in the comment)
+# No step uses `shell: bash`: on this runner it would find WSL's bash.exe in System32.
 # All jobs run on this project's self-hosted Windows runner (labels: self-hosted, ironav), which
 # builds with the machine's installed Rust toolchain and tools (clippy, cargo-deny, cargo-audit,
-# FFmpeg) and its shared cargo target directory. So no job installs a toolchain (that would update
+# FFmpeg) and its shared cargo target directory (CARGO_BUILD_TARGET_DIR in the runner's .env: its
+# work folder is outside the tree where the machine's cargo config is found). So no job installs a toolchain (that would update
 # the toolchain other builds on the machine use) or uses rust-cache (it prunes the target
 # directory, which other projects share there).
 jobs:
@@ -43,8 +45,11 @@ jobs:
         # fetched from fate-suite.ffmpeg.org and checked against tests/data/fate/SHA256SUMS into the
         # runner's persistent tool cache; a failure here only skips those tests
         continue-on-error: true
-        shell: bash
-        run: $(command -v python3 || command -v python) tools/fetch_fate_samples.py "${{ runner.tool_cache }}/ironav-fate" --github-env
+        shell: pwsh
+        run: |
+          $py = Get-Command python, python3 -All -ErrorAction SilentlyContinue | Where-Object Source -notlike '*\WindowsApps\*' | Select-Object -First 1
+          if (-not $py) { "Python not installed: the FATE comparison tests skip themselves"; exit 0 }
+          & $py.Source tools/fetch_fate_samples.py "${{ runner.tool_cache }}/ironav-fate" --github-env
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Test
@@ -62,10 +67,13 @@ jobs:
       - name: FIPS mode (approved algorithms only)
         run: cargo test -p ironav-live --features fips --locked
       - name: Opus and voice alone (ironav-codec without default features, no serde)
-        shell: bash
+        shell: pwsh
         run: |
           cargo test -p ironav-codec --no-default-features --features opus,voice --lib --locked
-          ! cargo tree -p ironav-codec --no-default-features --features opus,voice -e normal --locked | grep -q serde
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tree = cargo tree -p ironav-codec --no-default-features --features opus,voice -e normal --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($tree -match 'serde') { "ironav-codec depends on serde with only opus and voice"; exit 1 }
 
   clippy:
     name: clippy
