@@ -50,6 +50,7 @@ impl SampleFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[non_exhaustive]
 pub enum PixelFormat {
     Gray8,
     Yuv420p,
@@ -269,7 +270,9 @@ macro_rules! codecs {
     ($( $variant:ident => $name:literal, $media:ident; )*) => {
         /// Every codec the ontology knows about. Whether it can actually be decoded or
         /// encoded is reported by `ironav-codec`, not implied by membership here.
+        /// Codecs are added in minor releases, so a `match` outside this crate needs a `_` arm.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[non_exhaustive]
         pub enum CodecId { $($variant),* }
         impl CodecId {
             pub const ALL: &'static [CodecId] = &[$(CodecId::$variant),*];

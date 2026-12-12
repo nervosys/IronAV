@@ -80,6 +80,7 @@ fn to_yuv444(v: &VideoFrame, m: Matrix) -> [Vec<u8>; 3] {
             }
             [y, u, vv]
         }
+        f => unreachable!("{f:?} has no conversion to planar YUV here"),
     }
 }
 
@@ -225,6 +226,7 @@ fn convert8(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
             }
             vec![rgb]
         }
+        f => unreachable!("{f:?} has no conversion from planar YUV here"),
     };
     VideoFrame { width: v.width, height: v.height, pix_fmt: to, pts: v.pts, planes }
 }
