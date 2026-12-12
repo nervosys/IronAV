@@ -168,7 +168,9 @@ fn a_recording_is_started_and_moved_to_a_new_file_while_a_session_runs() {
     assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
     let e = call_tool("stream_configure", &json!({ "session": id, "keep_segments": 2 })).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
-    wait_status(&id, "the first recording to run a while", |st| media(st) >= 0.8);
+    // on the recording's own progress, not the session's: it starts at the first keyframe after the
+    // change, and on a loaded machine the paced source can be well past where it was asked for
+    wait_status(&id, "the first recording to hold a few packets", |st| st["record"]["packets"].as_u64().unwrap_or(0) > 5);
     let c = call_tool("stream_configure", &json!({ "session": id, "stop_recording": true, "record": b.to_str().unwrap() })).unwrap();
     assert_eq!(c["applied"], true, "{c}");
     wait_end(&id);
