@@ -216,9 +216,11 @@ impl Spec {
         }
     }
 
-    /// What decides the table's content: the cache key.
-    fn key(&self, fp: &str) -> String {
-        format!("{fp}|{}|{}|{}|{}", self.id_params(), self.thumb_width, self.sidecars.join(","), self.hwaccel)
+    /// What decides the table's content, and the path it is for: the cache key. Two files with the same
+    /// fingerprint (a copy that kept its time) give the same ids, but each has its own table, so a table's
+    /// `input` is always the path it was asked for.
+    fn key(&self, input: &str, fp: &str) -> String {
+        format!("{input}|{fp}|{}|{}|{}|{}", self.id_params(), self.thumb_width, self.sidecars.join(","), self.hwaccel)
     }
 }
 
@@ -341,9 +343,14 @@ pub fn forget(input: &str) {
     cache().retain(|t| t.input != input);
 }
 
-/// The cached chunk with this id.
+/// The cached chunk with this id, of any file with that content.
 fn find(id: &str) -> Option<(Arc<Table>, usize)> {
     cache().iter().find_map(|t| t.index.get(id).map(|&i| (t.clone(), i)))
+}
+
+/// The cached chunk with this id in a table of `input`.
+fn find_of(id: &str, input: &str) -> Option<(Arc<Table>, usize)> {
+    cache().iter().filter(|t| t.input == input).find_map(|t| t.index.get(id).map(|&i| (t.clone(), i)))
 }
 
 /// `FINGERPRINT-PARAMS-INDEX-T-TEND`: the file, a hash of the mode and its parameters, the chunk's index,
@@ -729,7 +736,7 @@ pub fn chunk(args: &Value, ctx: &Ctx) -> Result<Value> {
     let spec = Spec::parse(&a)?;
     let flags = Flags::parse(&a.include)?;
     let fp = fingerprint(&a.input)?;
-    let key = spec.key(&fp);
+    let key = spec.key(&a.input, &fp);
     let want = flags.have();
     let (table, was_cached) = match cached(&key).filter(|t| t.have.covers(want)) {
         Some(t) => (t, true),
@@ -899,14 +906,9 @@ pub fn chunk_media(args: &Value, ctx: &Ctx) -> Result<Value> {
     crate::policy::check_read(&input)?;
     let (t, t_end) = match (&a.id, a.t, a.t_end) {
         (Some(id), None, None) => {
-            match find(id) {
-                Some((table, i)) => {
-                    if table.input != input {
-                        return Err(Error::invalid_arg(format!("chunk '{id}' belongs to '{}', not '{input}'", table.input)));
-                    }
-                    (table.chunks[i].t, table.chunks[i].t_end)
-                }
-                // not cached: the id carries its range, and says which file content it is for
+            match find_of(id, &input) {
+                Some((table, i)) => (table.chunks[i].t, table.chunks[i].t_end),
+                // not cached for this file: the id carries its range, and says which file content it is for
                 None => match parse_id(id) {
                     Some((fp, t, t_end)) if fp == fingerprint(&input)? => (t, t_end),
                     Some(_) => {

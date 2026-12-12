@@ -278,6 +278,28 @@ fn chunk_media_returns_n_pictures_inside_the_range_and_obeys_max_side() {
 }
 
 #[test]
+fn a_copy_that_kept_its_time_has_the_same_ids_and_its_own_table() {
+    let d = scratch("copy");
+    let (a, b) = (d.join("a.wav"), d.join("copy of a.wav"));
+    tone_silence_tone(&a);
+    std::fs::copy(&a, &b).unwrap();
+    let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&b).unwrap().set_modified(mtime).unwrap();
+    let ra = call_tool("chunk", &json!({ "input": s(&a), "seconds": 2 })).unwrap();
+    let rb = call_tool("chunk", &json!({ "input": s(&b), "seconds": 2 })).unwrap();
+    assert_eq!(ra["fingerprint"], rb["fingerprint"], "same content and time, same fingerprint");
+    assert_eq!(chunks(&ra)[1]["id"], chunks(&rb)[1]["id"]);
+    // but the copy's answer names the copy, not the file that happened to be asked about first
+    assert_eq!(rb["input"], s(&b), "{rb}");
+    assert_eq!(rb["cached"], false);
+    // and its ids fetch from it, though the original's table holds the same ids
+    let id = chunks(&rb)[1]["id"].as_str().unwrap();
+    let m = call_tool("chunk_media", &json!({ "input": s(&b), "id": id, "audio": true })).unwrap();
+    assert_eq!((m["t"].as_f64(), m["t_end"].as_f64()), (Some(2.0), Some(4.0)), "{m}");
+    assert_eq!(m["input"], s(&b));
+}
+
+#[test]
 fn chunk_media_takes_an_id_with_or_without_the_table_and_returns_capped_sound() {
     let d = scratch("audio");
     let wav = d.join("a.wav");

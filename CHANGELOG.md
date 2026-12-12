@@ -104,6 +104,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- ironav-engine: the `chunk` tool keeps a table per file path. A copy with the same content and modification time as a file already chunked gave that file's cached table, so its answer named the other path and `chunk_media` refused the copy's own ids ("belongs to" the other file). The ids stay the same for both, as before.
 - ironav-gui, ironav-webui: applying or dropping a job whose input file cannot be opened no longer puts its settings on the source already shown (and, on the desktop, regenerates the job with that source's path); the job is kept as loaded and the error says which input failed. The browser GUI also takes a job inside the CLI envelope.
 - ironav-cli, ironav-gui: the `--mcp-file` connection file, which holds the attach key, is made readable by its owner only (0600) on Unix when it already exists as well; before, only a newly created file got that mode.
 - ironav-cli, ironav-engine, ironav-gui, ironav-webui: `ironav run`, `plan`, the MCP `run`/`plan` tools and the TUI, desktop and browser job loaders accept a job inside the CLI's `{"ok":true,"result":...}` envelope, so `ironav convert ... --emit-job > job.json && ironav run job.json` works.
