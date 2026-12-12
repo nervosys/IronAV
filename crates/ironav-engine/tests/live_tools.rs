@@ -34,14 +34,17 @@ fn wav(path: &Path, secs: f64) {
     std::fs::write(path, f).unwrap();
 }
 
+/// Waits for the session to end. The bound is generous: a debug build transcoding on a loaded CI machine
+/// can take well over the clip's length.
 fn wait_end(id: &str) {
-    for _ in 0..100 {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(180) {
         let ev = call_tool("stream_events", &json!({ "session": id, "after": u64::MAX, "wait_ms": 200 })).unwrap();
         if !matches!(ev["state"].as_str(), Some("running" | "waiting")) {
             return;
         }
     }
-    panic!("session {id} did not end");
+    panic!("session {id} did not end in {:?}", t0.elapsed());
 }
 
 fn analyzers(status: &Value) -> Vec<String> {
