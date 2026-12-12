@@ -12,6 +12,12 @@ env:
 permissions:
   contents: read
 
+# one runner runs the jobs one after another, so a newer push to a pull request cancels the run
+# still going for the older one (master's runs all finish)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # actions are pinned to a commit (the tag they were taken from is in the comment)
 # All jobs run on this project's self-hosted Windows runner (labels: self-hosted, ironav), which
 # builds with the machine's installed Rust toolchain and tools (clippy, cargo-deny, cargo-audit,
