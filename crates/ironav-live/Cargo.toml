@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Live input for IronAV: byte sources (growing files, pipes, TCP, UDP, RTSP) read as they arrive."
-homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
