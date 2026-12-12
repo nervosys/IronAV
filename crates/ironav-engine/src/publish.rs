@@ -678,10 +678,11 @@ mod tests {
         UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// A receiver on its own thread: everything it gets until told to stop.
-    fn receiver(port: u16) -> (Arc<AtomicBool>, JoinHandle<Vec<u8>>) {
+    /// A receiver on its own thread: everything it gets until told to stop, and how many bytes so far.
+    fn receiver(port: u16) -> (Arc<AtomicBool>, Arc<AtomicU64>, JoinHandle<Vec<u8>>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let got = Arc::new(AtomicU64::new(0));
+        let (flag, count) = (stop.clone(), got.clone());
         let t = std::thread::spawn(move || {
             // A receiver that comes back takes the port the last one left. Its socket can still be closing, or
             // another test can hold the port for a moment, so try for a little while before failing.
@@ -697,14 +698,17 @@ mod tests {
             let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
             while !flag.load(Ordering::Relaxed) {
                 match rx.read(&mut buf, Duration::from_millis(20)).unwrap() {
-                    Chunk::Data(n) => out.extend_from_slice(&buf[..n]),
+                    Chunk::Data(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        count.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                     Chunk::Idle | Chunk::Restart => {}
                     Chunk::End => break,
                 }
             }
             out
         });
-        (stop, t)
+        (stop, got, t)
     }
 
     fn demux(ts: Vec<u8>) -> Vec<Packet> {
@@ -734,34 +738,42 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         publisher.start(&streams);
         let (mut first, mut second) = (Some(first), None);
+        let mut first_left = None;
         let start = Instant::now();
         let t0 = packets.iter().map(|p| p.pts as f64 * tb(p)).fold(f64::MAX, f64::min);
-        for k in 0..2 {
+        // The receivers come and go on what they have received, not at set times: on a loaded machine
+        // the handshake alone can take most of a second. The clip plays again, its times moved on, until
+        // the second receiver has about a second of it.
+        let second_has_enough = |r: &Option<(Arc<AtomicBool>, Arc<AtomicU64>, JoinHandle<Vec<u8>>)>| r.as_ref().is_some_and(|r| r.1.load(Ordering::Relaxed) > 30_000);
+        let mut k = 0;
+        while k < 2 || (!second_has_enough(&second) && start.elapsed() < Duration::from_secs(60)) {
             for p in &packets {
                 let t = p.pts as f64 * tb(p) - t0 + k as f64 * round;
                 let due = Duration::from_secs_f64(t.max(0.0));
                 if let Some(wait) = due.checked_sub(start.elapsed()) {
                     std::thread::sleep(wait);
                 }
-                // the first receiver leaves a little before a second in; a second one is up soon after
-                if start.elapsed() > Duration::from_millis(900) {
-                    if let Some((stop, t)) = first.take() {
-                        stop.store(true, Ordering::Relaxed);
-                        let got = t.join().unwrap();
-                        assert!(!demux(got).is_empty(), "the first receiver got nothing");
-                    }
+                // the first receiver leaves once it has some of the stream; a second one is up soon after
+                if start.elapsed() > Duration::from_millis(900) && first.as_ref().is_some_and(|f| f.1.load(Ordering::Relaxed) >= 16_000) {
+                    let (stop, _, t) = first.take().unwrap();
+                    stop.store(true, Ordering::Relaxed);
+                    let got = t.join().unwrap();
+                    assert!(!demux(got).is_empty(), "the first receiver got nothing");
+                    first_left = Some(Instant::now());
                 }
-                if start.elapsed() > Duration::from_millis(1100) && second.is_none() {
+                if first_left.is_some_and(|t| t.elapsed() > Duration::from_millis(200)) && second.is_none() {
                     second = Some(receiver(port));
                 }
                 let moved = Packet { pts: p.pts + (k as f64 * round / tb(p)).round() as i64, ..p.clone() };
                 let key = ironav_formats::is_keyframe(streams[p.stream].codec, &p.data).unwrap_or(true);
                 publisher.packet(&moved, key);
             }
+            k += 1;
         }
         std::thread::sleep(Duration::from_millis(300));
         publisher.finish();
-        let (stop, t) = second.take().expect("a second receiver");
+        assert!(first.is_none(), "the first receiver never had 16 kB");
+        let (stop, _, t) = second.take().expect("a second receiver");
         stop.store(true, Ordering::Relaxed);
         let got = demux(t.join().unwrap());
         let kinds: Vec<&str> = cell.take_events().iter().map(|e| e.kind).collect();
