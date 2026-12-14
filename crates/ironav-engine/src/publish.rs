@@ -678,23 +678,24 @@ mod tests {
         UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// A receiver on its own thread: everything it gets until told to stop, and how many bytes so far.
-    fn receiver(port: u16) -> (Arc<AtomicBool>, Arc<AtomicU64>, JoinHandle<Vec<u8>>) {
+    /// An SRT receiver listening on `port`, trying for up to `patience` while the port is taken.
+    fn listen(port: u16, patience: Duration) -> ironav_core::Result<Box<dyn ironav_live::Source>> {
+        let url = format!("srt://127.0.0.1:{port}?mode=listener&reconnect=0&{PASS}");
+        let until = Instant::now() + patience;
+        loop {
+            match open_source(&url) {
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+                r => return r,
+            }
+        }
+    }
+
+    /// Reads `rx` on its own thread: everything it gets until told to stop, and how many bytes so far.
+    fn receiver(mut rx: Box<dyn ironav_live::Source>) -> (Arc<AtomicBool>, Arc<AtomicU64>, JoinHandle<Vec<u8>>) {
         let stop = Arc::new(AtomicBool::new(false));
         let got = Arc::new(AtomicU64::new(0));
         let (flag, count) = (stop.clone(), got.clone());
         let t = std::thread::spawn(move || {
-            // A receiver that comes back takes the port the last one left. Its socket can still be closing, or
-            // another test can hold the port for a moment, so try for a little while before failing.
-            let url = format!("srt://127.0.0.1:{port}?mode=listener&reconnect=0&{PASS}");
-            let until = Instant::now() + Duration::from_secs(2);
-            let mut rx = loop {
-                match open_source(&url) {
-                    Ok(rx) => break rx,
-                    Err(e) if Instant::now() >= until => panic!("{e:?}"),
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                }
-            };
             let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
             while !flag.load(Ordering::Relaxed) {
                 match rx.read(&mut buf, Duration::from_millis(20)).unwrap() {
@@ -725,15 +726,20 @@ mod tests {
         let tb = |p: &Packet| streams[p.stream].time_base.as_f64();
         // the fixture lasts 2.03 s: played twice, the second time with its times moved on
         let round = 2.04;
-        let url = {
-            let port = free_port();
-            format!("srt://127.0.0.1:{port}?{PASS}")
-        };
-        let port: u16 = url.split(':').nth(2).unwrap().split('?').next().unwrap().parse().unwrap();
+        // A port found free can be taken before the receiver binds it, by another test or another
+        // process on a busy machine: the first receiver tries other ports, and the publisher calls
+        // the one it got.
+        let (port, rx) = (0..20)
+            .find_map(|_| {
+                let port = free_port();
+                listen(port, Duration::ZERO).ok().map(|rx| (port, rx))
+            })
+            .expect("no free port for the first receiver");
+        let url = format!("srt://127.0.0.1:{port}?{PASS}");
         let plan = check(&url).unwrap();
         let mut publisher = Publisher::new(&url, plan);
         let cell = publisher.cell();
-        let first = receiver(port);
+        let first = receiver(rx);
         // the caller finds it listening
         std::thread::sleep(Duration::from_millis(300));
         publisher.start(&streams);
@@ -762,7 +768,9 @@ mod tests {
                     first_left = Some(Instant::now());
                 }
                 if first_left.is_some_and(|t| t.elapsed() > Duration::from_millis(200)) && second.is_none() {
-                    second = Some(receiver(port));
+                    // it takes the port the first left: that socket can still be closing, or another
+                    // test can hold the port for a moment
+                    second = Some(receiver(listen(port, Duration::from_secs(10)).unwrap()));
                 }
                 let moved = Packet { pts: p.pts + (k as f64 * round / tb(p)).round() as i64, ..p.clone() };
                 let key = ironav_formats::is_keyframe(streams[p.stream].codec, &p.data).unwrap_or(true);
