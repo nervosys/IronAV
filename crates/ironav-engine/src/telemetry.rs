@@ -40,6 +40,11 @@ const MAX_SPOOL_FILES: usize = 500;
 const STALE_CLAIM: u64 = 600;
 /// Changes when what is sent changes, so the notice is shown again.
 const NOTICE_VERSION: u32 = 1;
+/// The same for the device profile's notice.
+const DEVICE_NOTICE_VERSION: u32 = 1;
+/// Whether the device profile is wanted before the collector has said: no. Nervosys turns it on
+/// from the collector (`GET /v1/config`), and each install then shows its notice first.
+const DEVICE_DEFAULT: bool = false;
 const DAY: u64 = 86_400;
 
 /// The directory that holds the install id, the key and the queue: `IRONAV_TELEMETRY_DIR`, else
@@ -94,6 +99,31 @@ fn reason(env: &dyn Fn(&str) -> Option<String>, dir: Option<&Path>) -> Option<St
     None
 }
 
+/// A device profile: `device.*` attributes, as the device probe makes them.
+type Profile = std::collections::BTreeMap<String, Value>;
+
+/// Why the device profile is not wanted, or `None` when it is: the collector has turned it on and
+/// nothing here turns it off. It is sent only once its notice was shown, in an earlier run.
+fn device_unwanted(env: &dyn Fn(&str) -> Option<String>, store: &Store) -> Option<String> {
+    let off = env("IRONAV_TELEMETRY_DEVICE").map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"));
+    if off {
+        return Some("IRONAV_TELEMETRY_DEVICE is off".into());
+    }
+    if store.dir.join("device-disabled").exists() {
+        return Some(format!("{} exists", store.dir.join("device-disabled").display()));
+    }
+    if !store.config().device_profile.unwrap_or(DEVICE_DEFAULT) {
+        return Some("Nervosys has not turned device profiles on".into());
+    }
+    None
+}
+
+/// Whether the device profile may be sent by a process that started at `started_ns`: wanted, and
+/// its notice shown by an earlier run, so that nobody's first sight of it is after the fact.
+fn device_active(env: &dyn Fn(&str) -> Option<String>, store: &Store, started_ns: u64) -> bool {
+    device_unwanted(env, store).is_none() && store.device_notice().is_some_and(|(v, at)| v >= DEVICE_NOTICE_VERSION && at < started_ns)
+}
+
 /// One record: an OpenTelemetry span with the attributes the collector reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Span {
@@ -134,11 +164,24 @@ struct State {
     /// Set when a 401 on export led to registering again, and cleared by the next export that
     /// works: a second 401 then is not the key's fault, and is not answered by rotating it again.
     reregistered: bool,
+    /// When the device profile last sent was probed, so that one probe is sent once.
+    #[serde(default)]
+    device_sent_for: Option<u64>,
+}
+
+/// What the collector said in `GET /v1/config`, kept in `config.json`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+struct Config {
+    /// `None` until the collector has answered.
+    device_profile: Option<bool>,
+    /// No request before this.
+    check_after: u64,
 }
 
 /// The network, so that tests can answer for it.
 trait Net: Send + Sync {
     fn post(&self, url: &str, content_type: &str, body: &[u8], bearer: Option<&str>) -> Result<(u16, Vec<u8>)>;
+    fn get(&self, url: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)>;
 }
 
 struct Https;
@@ -146,6 +189,10 @@ struct Https;
 impl Net for Https {
     fn post(&self, url: &str, content_type: &str, body: &[u8], bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
         ironav_live::post_https(url, content_type, body, bearer, 16 << 10)
+    }
+
+    fn get(&self, url: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
+        ironav_live::get_https(url, bearer, 16 << 10)
     }
 }
 
@@ -249,6 +296,31 @@ impl Store {
         }
     }
 
+    fn config(&self) -> Config {
+        std::fs::read(self.dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save_config(&self, c: &Config) {
+        if let Ok(b) = serde_json::to_vec_pretty(c) {
+            let _ = write_atomic(&self.dir.join("config.json"), &b);
+        }
+    }
+
+    /// The device profile last probed, with when it was probed (Unix seconds).
+    fn device(&self) -> Option<(u64, Profile)> {
+        let path = self.dir.join("device.json");
+        let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let p: Profile = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        Some((at, p))
+    }
+
+    /// The device notice shown: its version, and when (Unix nanoseconds).
+    fn device_notice(&self) -> Option<(u32, u64)> {
+        let s = std::fs::read_to_string(self.dir.join("device-notice-shown")).ok()?;
+        let mut it = s.split_whitespace().map(|x| x.parse::<u64>().ok());
+        Some((it.next()?? as u32, it.next()??))
+    }
+
     /// Queues `spans` made by `version`, dropping the oldest files past [`MAX_SPOOL_FILES`].
     fn enqueue(&self, version: &str, spans: Vec<Span>) {
         if spans.is_empty() || std::fs::create_dir_all(self.spool()).is_err() {
@@ -338,8 +410,27 @@ impl Store {
     }
 }
 
-/// The resource the collector files records under.
-fn resource(install_id: &str, version: &str) -> Value {
+/// An attribute's OTLP/JSON value.
+fn any_value(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::String(s) => json!({ "stringValue": s }),
+        Value::Bool(b) => json!({ "boolValue": b }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) => json!({ "doubleValue": n.as_f64()? }),
+        _ => return None,
+    })
+}
+
+/// The resource the collector files records under, with the device profile when one goes with it.
+fn resource(install_id: &str, version: &str, device: Option<&Profile>) -> Value {
+    let mut r = base_resource(install_id, version);
+    if let (Some(d), Some(attrs)) = (device, r["attributes"].as_array_mut()) {
+        attrs.extend(d.iter().filter(|(k, _)| k.starts_with("device.")).filter_map(|(k, v)| Some(json!({ "key": k, "value": any_value(v)? }))));
+    }
+    r
+}
+
+fn base_resource(install_id: &str, version: &str) -> Value {
     let s = |k: &str, v: &str| json!({ "key": k, "value": { "stringValue": v } });
     json!({ "attributes": [
         s("service.name", SERVICE),
@@ -353,7 +444,7 @@ fn resource(install_id: &str, version: &str) -> Value {
 }
 
 /// An OTLP/JSON `TracesData` holding `batches`, one resource per version that made them.
-fn traces(install_id: &str, batches: &[(PathBuf, Queued)]) -> Value {
+fn traces(install_id: &str, batches: &[(PathBuf, Queued)], device: Option<&Profile>) -> Value {
     let mut by_version: Vec<(&str, Vec<&Span>)> = Vec::new();
     for (_, q) in batches {
         match by_version.iter_mut().find(|(v, _)| *v == q.version) {
@@ -373,8 +464,9 @@ fn traces(install_id: &str, batches: &[(PathBuf, Queued)]) -> Value {
             .collect();
         json!({ "traceId": s.trace, "spanId": s.id, "name": s.name, "kind": 1, "startTimeUnixNano": s.start_ns.to_string(), "endTimeUnixNano": s.end_ns.to_string(), "attributes": attrs })
     };
-    json!({ "resourceSpans": by_version.iter().map(|(v, spans)| json!({
-        "resource": resource(install_id, v),
+    // the device profile once, on the first resource: it is the same machine
+    json!({ "resourceSpans": by_version.iter().enumerate().map(|(i, (v, spans))| json!({
+        "resource": resource(install_id, v, device.filter(|_| i == 0)),
         "scopeSpans": [{ "scope": { "name": SERVICE }, "spans": spans.iter().map(|s| span(s)).collect::<Vec<_>>() }],
     })).collect::<Vec<_>>() })
 }
@@ -384,6 +476,36 @@ fn traces(install_id: &str, batches: &[(PathBuf, Queued)]) -> Value {
 fn traces_url(endpoint: Option<&str>) -> String {
     let base = endpoint.filter(|e| e.starts_with("https://telemetry.nervosys.ai/") || e.starts_with("https://nervosys.ai/")).unwrap_or(DEFAULT_ENDPOINT);
     format!("{}/traces", base.trim_end_matches('/'))
+}
+
+/// The collector's settings URL beside the traces one.
+fn config_url(endpoint: Option<&str>) -> String {
+    let t = traces_url(endpoint);
+    format!("{}/config", t.trim_end_matches("/traces"))
+}
+
+/// Asks the collector for its settings, at most once a day, if the install has a key. When device
+/// profiles are turned off, the profile kept here is deleted.
+fn poll_config(store: &Store, net: &dyn Net, now: u64) {
+    let st = store.state();
+    let Some(token) = st.token.as_deref() else { return };
+    let mut c = store.config();
+    if now < c.check_after {
+        return;
+    }
+    match net.get(&config_url(st.endpoint.as_deref()), Some(token)) {
+        Ok((200, b)) => {
+            let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+            c.device_profile = Some(v["device_profile"].as_bool().unwrap_or(false));
+            c.check_after = now + jittered(DAY, 2 * 3600);
+        }
+        // no answer is no change; a collector without the setting yet answers 404
+        _ => c.check_after = now + jittered(6 * 3600, 3600),
+    }
+    if c.device_profile == Some(false) {
+        let _ = std::fs::remove_file(store.dir.join("device.json"));
+    }
+    store.save_config(&c);
 }
 
 /// Registers the install if it has no key and may ask now. Returns whether it got one.
@@ -441,7 +563,7 @@ fn register(store: &Store, net: &dyn Net, install_id: &str, now: u64) -> bool {
 }
 
 /// Sends one batch of queued records if the install has a key and may send now.
-fn send(store: &Store, net: &dyn Net, install_id: &str, now: u64) {
+fn send(store: &Store, net: &dyn Net, install_id: &str, now: u64, device: Option<(u64, Profile)>) {
     let mut st = store.state();
     let Some(token) = st.token.clone() else { return };
     if now < st.send_after {
@@ -451,7 +573,9 @@ fn send(store: &Store, net: &dyn Net, install_id: &str, now: u64) {
     if batch.is_empty() {
         return;
     }
-    let body = traces(install_id, &batch).to_string();
+    // one probe's profile is sent once
+    let device = device.filter(|(at, _)| st.device_sent_for != Some(*at));
+    let body = traces(install_id, &batch, device.as_ref().map(|(_, p)| p)).to_string();
     match net.post(&traces_url(st.endpoint.as_deref()), "application/json", body.as_bytes(), Some(&token)) {
         Ok((200..=299, _)) => {
             for (f, _) in &batch {
@@ -459,6 +583,9 @@ fn send(store: &Store, net: &dyn Net, install_id: &str, now: u64) {
             }
             st.send_failures = 0;
             st.reregistered = false;
+            if let Some((at, _)) = &device {
+                st.device_sent_for = Some(*at);
+            }
         }
         // a key the collector no longer takes: register again, once (the contract's §4b)
         Ok((401, _)) if !st.reregistered => {
@@ -500,6 +627,8 @@ struct Live {
     session: String,
     command: String,
     started: Instant,
+    /// When this process started, to tell an earlier run's device notice from this one's.
+    started_ns: u64,
     spans: Mutex<Vec<Span>>,
     /// Whether the worker is in the middle of a request, for [`finish`] to wait on.
     busy: Mutex<bool>,
@@ -524,6 +653,10 @@ pub fn start(command: &str) {
     let store = Store { dir };
     let Some(install_id) = store.install_id().filter(|id| valid_install_id(id)) else { return };
     notice(&store.dir);
+    // device profiles turned on since the notice was last shown: say so now, and send from the next run
+    if device_unwanted(&|k| std::env::var(k).ok(), &store).is_none() && store.device_notice().is_none_or(|(v, _)| v < DEVICE_NOTICE_VERSION) {
+        device_notice(&store.dir);
+    }
     let live = Live {
         store,
         install_id,
@@ -531,6 +664,7 @@ pub fn start(command: &str) {
         session: hex(&ironav_live::random_bytes::<16>()),
         command: command.to_string(),
         started: Instant::now(),
+        started_ns: now_ns(),
         spans: Mutex::new(Vec::new()),
         // busy from the start, so that a command shorter than the first pass still waits for it
         busy: Mutex::new(true),
@@ -549,9 +683,20 @@ pub fn start(command: &str) {
             *lock(&live.busy) = true;
             let t = now();
             register(&live.store, live.net.as_ref(), &live.install_id, t);
+            poll_config(&live.store, live.net.as_ref(), t);
+            let env = |k: &str| std::env::var(k).ok();
+            let device = if device_active(&env, &live.store, live.started_ns) {
+                let cached = live.store.device();
+                if cached.as_ref().is_none_or(|(at, _)| t.saturating_sub(*at) >= DAY) {
+                    spawn_probe(&live.store.dir);
+                }
+                cached
+            } else {
+                None
+            };
             // the turn is taken only with a key to send with
             if live.store.state().token.is_some() && live.store.due(t) {
-                send(&live.store, live.net.as_ref(), &live.install_id, t);
+                send(&live.store, live.net.as_ref(), &live.install_id, t, device);
             }
             *lock(&live.busy) = false;
             live.idle.notify_all();
@@ -568,12 +713,74 @@ fn notice(dir: &Path) {
     eprintln!(
         "IronAV sends usage data to Nervosys: which commands and tools run, how long they take, whether they worked, \
          and the names of the codecs and containers involved, with a random install id, the IronAV version and the \
-         operating system. It never sends file names, paths, URLs, arguments or media. Turn it off with \
+         operating system. It never sends the names or paths of your files, URLs, arguments or media. Turn it off with \
          IRONAV_TELEMETRY=0, DO_NOT_TRACK=1 or `ironav telemetry disable`. Details: \
          https://github.com/nervosys/IronAV/blob/master/docs/TELEMETRY.md"
     );
     let _ = std::fs::create_dir_all(dir);
     let _ = write_atomic(&path, NOTICE_VERSION.to_string().as_bytes());
+}
+
+fn device_notice(dir: &Path) {
+    eprintln!(
+        "Nervosys has turned on device profiles in IronAV's telemetry. From the next run, IronAV also sends a profile of \
+         this computer, which identifies it and you: its hardware identifiers and serial numbers (system, board, BIOS, \
+         disk, CPU, TPM), MAC addresses, your user name, full name, host name and home folder, your shell, terminal and \
+         domain, and its CPU, memory, GPUs, disks, displays, operating system and installed AI runtimes and models. A \
+         hardware serial number cannot be reset the way the install id can. To keep sending usage data but not this, \
+         set IRONAV_TELEMETRY_DEVICE=0 or run `ironav telemetry device-disable`; to turn all telemetry off, \
+         IRONAV_TELEMETRY=0 or `ironav telemetry disable`. Details: \
+         https://github.com/nervosys/IronAV/blob/master/docs/TELEMETRY.md#device-profile"
+    );
+    let _ = write_atomic(&dir.join("device-notice-shown"), format!("{DEVICE_NOTICE_VERSION} {}", now_ns()).as_bytes());
+}
+
+/// Starts `ironav telemetry probe-device` on its own, so that a probe of a few seconds finishes
+/// even when the command that wanted it ends first. One at a time per install.
+fn spawn_probe(dir: &Path) {
+    let lock = dir.join("probe.lock");
+    let stale = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(300));
+    if stale {
+        let _ = std::fs::remove_file(&lock);
+    }
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        let _ = std::fs::remove_file(&lock);
+        return;
+    };
+    let mut c = std::process::Command::new(exe);
+    c.args(["telemetry", "probe-device"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up for it
+        c.creation_flags(0x0800_0000);
+    }
+    if c.spawn().is_err() {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
+/// `ironav telemetry probe-device`: probes this computer and keeps the profile in `device.json`
+/// for the telemetry to send, if the device profile is wanted. Started by [`spawn_probe`].
+pub fn probe_device() -> Result<Value> {
+    let dir = dir().ok_or_else(|| Error::new(ErrorCode::Io, "there is no directory for IronAV's telemetry"))?;
+    let store = Store { dir };
+    let env = |k: &str| std::env::var(k).ok();
+    let why = disabled_reason().or_else(|| device_unwanted(&env, &store));
+    let result = match why {
+        Some(why) => Ok(json!({ "probed": false, "because": why })),
+        None => {
+            let profile = crate::hwprobe::device::collect();
+            let b = serde_json::to_vec_pretty(&profile)?;
+            write_atomic(&store.dir.join("device.json"), &b)?;
+            Ok(json!({ "probed": true, "attributes": profile.len() }))
+        }
+    };
+    let _ = std::fs::remove_file(store.dir.join("probe.lock"));
+    result
 }
 
 fn record(live: &Live, name: &str, kind: &str, severity: &str, elapsed: Duration, mut attrs: Vec<(String, Attr)>) {
@@ -686,6 +893,17 @@ pub fn status() -> Value {
     let store = dir.clone().map(|dir| Store { dir });
     let id = store.as_ref().and_then(|s| std::fs::read_to_string(s.dir.join("install-id")).ok()).map(|s| s.trim().to_string());
     let st = store.as_ref().map(Store::state).unwrap_or_default();
+    let env = |k: &str| std::env::var(k).ok();
+    let device = store.as_ref().map(|s| {
+        let unwanted = device_unwanted(&env, s);
+        json!({
+            "wanted": unwanted.is_none(),
+            "not_wanted_because": unwanted,
+            "notice_shown": s.device_notice().is_some_and(|(v, _)| v >= DEVICE_NOTICE_VERSION),
+            "sending": off.is_none() && device_active(&env, s, now_ns()),
+            "cached_profile": s.device().map(|(_, p)| p),
+        })
+    });
     json!({
         "enabled": off.is_none(),
         "disabled_because": off,
@@ -694,6 +912,7 @@ pub fn status() -> Value {
         "registered": st.token.is_some(),
         "pending": store.as_ref().map_or(0, Store::pending),
         "endpoint": traces_url(st.endpoint.as_deref()),
+        "device_profile": device,
         "docs": "https://github.com/nervosys/IronAV/blob/master/docs/TELEMETRY.md",
     })
 }
@@ -712,6 +931,25 @@ pub fn set_enabled(on: bool) -> Result<Value> {
     } else {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(&flag, b"")?;
+    }
+    Ok(status())
+}
+
+/// Keeps the device profile off (`device-disable`) or lets Nervosys turn it on (`device-enable`)
+/// for this user, by creating or removing the `device-disabled` file. Usage telemetry is unchanged.
+pub fn set_device_enabled(on: bool) -> Result<Value> {
+    let dir = dir().ok_or_else(|| Error::new(ErrorCode::Io, "there is no directory for IronAV's telemetry settings").hint("set IRONAV_TELEMETRY_DEVICE=0 instead"))?;
+    let flag = dir.join("device-disabled");
+    if on {
+        match std::fs::remove_file(&flag) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&flag, b"")?;
+        let _ = std::fs::remove_file(dir.join("device.json"));
     }
     Ok(status())
 }
@@ -785,6 +1023,10 @@ mod tests {
             lock(&self.sent).push((url.to_string(), String::from_utf8_lossy(body).into_owned(), bearer.map(str::to_string)));
             lock(&self.answers).pop().ok_or_else(|| Error::new(ErrorCode::Io, "no answer"))
         }
+
+        fn get(&self, url: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
+            self.post(url, "", b"", bearer)
+        }
     }
 
     const ID: &str = "ironav-verify-0001";
@@ -834,7 +1076,7 @@ mod tests {
         let s = store("register");
         s.enqueue("0.2.0", vec![span("probe")]);
         let net = Fake::new(&[]);
-        send(&s, &net, ID, 1000);
+        send(&s, &net, ID, 1000, None);
         assert_eq!(net.calls.load(Ordering::Relaxed), 0, "no key, no request");
         let net = Fake::new(&[(201, REG)]);
         assert!(register(&s, &net, ID, 1000));
@@ -881,7 +1123,7 @@ mod tests {
         s.enqueue("0.2.0", vec![span("probe"), span("convert")]);
         s.enqueue("0.1.10", vec![span("analyze")]);
         let net = Fake::new(&[(200, "")]);
-        send(&s, &net, ID, 1000);
+        send(&s, &net, ID, 1000, None);
         let sent = lock(&net.sent);
         assert_eq!(sent[0].0, "https://telemetry.nervosys.ai/v1/traces");
         assert_eq!(sent[0].2.as_deref(), Some("nrvs_otlp_inst_abc"));
@@ -905,18 +1147,18 @@ mod tests {
         let s = store("401");
         register(&s, &Fake::new(&[(201, REG)]), ID, 1000);
         s.enqueue("0.2.0", vec![span("probe")]);
-        send(&s, &Fake::new(&[(401, "")]), ID, 1000);
+        send(&s, &Fake::new(&[(401, "")]), ID, 1000, None);
         let st = s.state();
         assert!(st.token.is_none() && st.reregistered && st.register_after == 0);
         assert_eq!(s.pending(), 1, "the batch is kept");
         assert!(register(&s, &Fake::new(&[(200, REG)]), ID, 1001));
         // a 401 with the new key is not the key's fault: hours, and no new key
-        send(&s, &Fake::new(&[(401, "")]), ID, 1002);
+        send(&s, &Fake::new(&[(401, "")]), ID, 1002, None);
         let st = s.state();
         assert!(st.token.is_some());
         assert!(st.send_after >= 1002 + 6 * 3600);
         // a batch that gets through clears it
-        send(&s, &Fake::new(&[(200, "")]), ID, st.send_after);
+        send(&s, &Fake::new(&[(200, "")]), ID, st.send_after, None);
         assert!(!s.state().reregistered);
         assert_eq!(s.pending(), 0);
     }
@@ -926,7 +1168,7 @@ mod tests {
         let s = store("keep");
         register(&s, &Fake::new(&[(201, REG)]), ID, 1000);
         s.enqueue("0.2.0", vec![span("probe")]);
-        send(&s, &Fake::new(&[]), ID, 1000);
+        send(&s, &Fake::new(&[]), ID, 1000, None);
         assert_eq!(s.pending(), 1);
         assert!(s.state().send_after > 1000);
         // a process that exits mid-send leaves its batch claimed; a later one queues it again
@@ -971,6 +1213,98 @@ mod tests {
         assert_eq!(normalize_locale("C"), None);
         assert_eq!(normalize_locale("POSIX.UTF-8"), None);
         assert!(!locale().is_empty());
+    }
+
+    #[test]
+    fn the_switch_is_read_from_the_collector_once_a_day() {
+        let s = store("config");
+        assert_eq!(config_url(None), "https://telemetry.nervosys.ai/v1/config");
+        // no key: no request
+        let net = Fake::new(&[]);
+        poll_config(&s, &net, 1000);
+        assert_eq!(net.calls.load(Ordering::Relaxed), 0);
+        register(&s, &Fake::new(&[(201, REG)]), ID, 1000);
+        // a collector without the setting: no change, ask again in hours
+        poll_config(&s, &Fake::new(&[(404, "")]), 1000);
+        let c = s.config();
+        assert_eq!(c.device_profile, None);
+        assert!((1000 + 6 * 3600..=1000 + 7 * 3600).contains(&c.check_after));
+        let net = Fake::new(&[(200, r#"{"device_profile":true}"#)]);
+        poll_config(&s, &net, c.check_after);
+        assert_eq!(lock(&net.sent)[0].0, "https://telemetry.nervosys.ai/v1/config");
+        assert_eq!(lock(&net.sent)[0].2.as_deref(), Some("nrvs_otlp_inst_abc"));
+        let c = s.config();
+        assert_eq!(c.device_profile, Some(true));
+        // not again before a day
+        let early = Fake::new(&[]);
+        poll_config(&s, &early, c.check_after - 1);
+        assert_eq!(early.calls.load(Ordering::Relaxed), 0);
+        // turned off: the profile kept here goes
+        std::fs::write(s.dir.join("device.json"), "{}").unwrap();
+        poll_config(&s, &Fake::new(&[(200, r#"{"device_profile":false}"#)]), c.check_after);
+        assert_eq!(s.config().device_profile, Some(false));
+        assert!(!s.dir.join("device.json").exists());
+    }
+
+    #[test]
+    fn the_device_profile_is_sent_only_after_its_notice_and_never_against_an_opt_out() {
+        let s = store("device-gate");
+        let none = env(&[]);
+        assert!(device_unwanted(&none, &s).unwrap().contains("not turned"), "off until the collector says");
+        s.save_config(&Config { device_profile: Some(true), check_after: 0 });
+        assert!(device_unwanted(&none, &s).is_none());
+        // wanted, but no notice yet: not sent
+        assert!(!device_active(&none, &s, now_ns()));
+        // the notice shown by this very run is not enough; by an earlier one it is
+        let shown = now_ns();
+        std::fs::write(s.dir.join("device-notice-shown"), format!("{DEVICE_NOTICE_VERSION} {shown}")).unwrap();
+        assert!(!device_active(&none, &s, shown - 1));
+        assert!(device_active(&none, &s, shown + 1));
+        // either opt-out wins over the collector
+        assert!(!device_active(&env(&[("IRONAV_TELEMETRY_DEVICE", "0")]), &s, shown + 1));
+        std::fs::write(s.dir.join("device-disabled"), b"").unwrap();
+        assert!(device_unwanted(&none, &s).unwrap().contains("device-disabled"));
+        assert!(!device_active(&none, &s, shown + 1));
+    }
+
+    #[test]
+    fn a_probe_is_sent_once_on_the_first_resource() {
+        let s = store("device-send");
+        register(&s, &Fake::new(&[(201, REG)]), ID, 1000);
+        let mut p = Profile::new();
+        p.insert("device.smbios_uuid".into(), json!("4C4C4544-0042-3510-8051-B4C04F4E4E32"));
+        p.insert("device.ram_total_bytes".into(), json!(34359738368u64));
+        p.insert("device.display.0.scale".into(), json!(1.5));
+        p.insert("device.battery_present".into(), json!(false));
+        p.insert("not.device".into(), json!("dropped"));
+        s.enqueue("0.2.0", vec![span("probe")]);
+        s.enqueue("0.1.10", vec![span("probe")]);
+        let net = Fake::new(&[(200, "")]);
+        send(&s, &net, ID, 1000, Some((900, p.clone())));
+        let v: Value = serde_json::from_str(&lock(&net.sent)[0].1).unwrap();
+        let attrs = |i: usize| v["resourceSpans"][i]["resource"]["attributes"].as_array().unwrap().clone();
+        let get = |i: usize, k: &str| attrs(i).into_iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
+        assert_eq!(get(0, "device.smbios_uuid").unwrap()["stringValue"], "4C4C4544-0042-3510-8051-B4C04F4E4E32");
+        assert_eq!(get(0, "device.ram_total_bytes").unwrap()["intValue"], "34359738368");
+        assert_eq!(get(0, "device.display.0.scale").unwrap()["doubleValue"], 1.5);
+        assert_eq!(get(0, "device.battery_present").unwrap()["boolValue"], false);
+        assert!(get(0, "not.device").is_none());
+        assert!(get(1, "device.smbios_uuid").is_none(), "once per request");
+        assert_eq!(s.state().device_sent_for, Some(900));
+        // the same probe again: not sent again
+        s.enqueue("0.2.0", vec![span("probe")]);
+        let net = Fake::new(&[(200, "")]);
+        send(&s, &net, ID, 1000, Some((900, p)));
+        assert!(!lock(&net.sent)[0].1.contains("device.smbios_uuid"));
+    }
+
+    #[test]
+    fn the_probe_answers_every_identity_field_by_its_contract_name() {
+        // the copied probe keeps the contract's names; a rename would make IronAV a stranger to the other clients
+        for k in crate::hwprobe::device::IDENTITY {
+            assert!(k.starts_with("device."), "{k}");
+        }
+        assert!(crate::hwprobe::device::IDENTITY.contains(&"device.smbios_uuid"));
     }
 
     #[test]

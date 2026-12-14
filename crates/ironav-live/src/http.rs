@@ -247,6 +247,15 @@ pub(crate) fn post(url: &str, content_type: &str, body: &[u8], allow: &Allow, ma
 /// host (IronAV's telemetry) and not for a source a request names. The status and at most `max`
 /// bytes of the answer come back whatever the status.
 pub fn post_https(url: &str, content_type: &str, body: &[u8], bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
+    https_once(url, "POST", Some((content_type, body)), bearer, max)
+}
+
+/// GETs an `https://` URL once, as [`post_https`] posts.
+pub fn get_https(url: &str, bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
+    https_once(url, "GET", None, bearer, max)
+}
+
+fn https_once(url: &str, method: &str, payload: Option<(&str, &[u8])>, bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
     let u = HttpUrl::parse(url)?;
     if !u.tls || u.user.is_some() {
         return Err(Error::invalid_arg(format!("{} is not an https:// URL without credentials", redact(url))));
@@ -258,7 +267,7 @@ pub fn post_https(url: &str, content_type: &str, body: &[u8], bearer: Option<&st
     let allow = Allow::parse("public")?;
     let shown = redact(&u.plain());
     let authz = bearer.map(|t| format!("Bearer {t}"));
-    let (status, headers, conn) = exchange(&u, &shown, "POST", Some((content_type, body)), None, authz.as_deref(), &allow)?;
+    let (status, headers, conn) = exchange(&u, &shown, method, payload, None, authz.as_deref(), &allow)?;
     let body = body_of(status, &headers, &shown)?;
     Ok((status, Response { url: u.full(), conn, body }.bytes(max)?))
 }

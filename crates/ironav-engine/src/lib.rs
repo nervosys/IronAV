@@ -7,6 +7,10 @@ pub mod analyze;
 pub mod audit;
 pub mod chunk;
 mod codecmem;
+// Rodeo's device probe, kept as it was (see its module documentation): parts the telemetry does
+// not call stay, so that it can be compared with Rodeo's.
+#[allow(dead_code, clippy::trim_split_whitespace)]
+mod hwprobe;
 pub mod desktop;
 pub mod job;
 mod limits;

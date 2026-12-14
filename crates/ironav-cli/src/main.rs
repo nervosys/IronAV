@@ -76,7 +76,7 @@ fn help() -> Value {
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
             "tools [name] [--summary] [--read-only] [--search TEXT] [--format ironav|openai|anthropic|mcp]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, --search TEXT, or --format openai|anthropic|mcp for ready-to-pass LLM function-calling payloads)",
-            "telemetry [status|enable|disable]": "usage telemetry: whether it is on (it is by default) and why not, and turning it off or on again for this user; IRONAV_TELEMETRY=0 or DO_NOT_TRACK=1 also turn it off. What is sent: docs/TELEMETRY.md",
+            "telemetry [status|enable|disable|device-enable|device-disable]": "usage telemetry: whether it is on (it is by default) and why not, and turning it off or on again for this user; IRONAV_TELEMETRY=0 or DO_NOT_TRACK=1 also turn it off. device-disable keeps the device profile off even if Nervosys turns it on (as IRONAV_TELEMETRY_DEVICE=0 does); status shows the profile that would be sent. What is sent: docs/TELEMETRY.md",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--sub FILE.srt] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
             "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, subtitles across all renderers, frame stepping, speed control, live M/--mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
@@ -148,7 +148,11 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 "status" => Ok(ironav_engine::telemetry::status()),
                 "enable" => ironav_engine::telemetry::set_enabled(true),
                 "disable" => ironav_engine::telemetry::set_enabled(false),
-                other => Err(Error::invalid_arg(format!("unknown telemetry command '{other}'")).alternatives(["status", "enable", "disable"])),
+                "device-enable" => ironav_engine::telemetry::set_device_enabled(true),
+                "device-disable" => ironav_engine::telemetry::set_device_enabled(false),
+                // started by the telemetry itself, on its own, so that a short command does not cut the probe off
+                "probe-device" => ironav_engine::telemetry::probe_device(),
+                other => Err(Error::invalid_arg(format!("unknown telemetry command '{other}'")).alternatives(["status", "enable", "disable", "device-enable", "device-disable"])),
             }
         }
         "version" | "--version" | "-V" => Ok(json!({ "name": "ironav", "version": env!("CARGO_PKG_VERSION") })),

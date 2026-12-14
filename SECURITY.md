@@ -49,7 +49,8 @@ NIST FIPS 140-3 and CMMC 2.0 / NIST SP 800-171. In short:
 - The `ironav` program sends usage telemetry to Nervosys unless it is turned off (`IRONAV_TELEMETRY=0`,
   `DO_NOT_TRACK=1` or `ironav telemetry disable`): command and tool names, durations, outcomes, and codec and container
   names checked against IronAV's own lists. It never sends file names, paths, URLs, arguments or media; see
-  [docs/TELEMETRY.md](docs/TELEMETRY.md). The libraries send nothing. There is no update check and no crash upload.
+  [docs/TELEMETRY.md](docs/TELEMETRY.md). Nervosys can turn on a device profile from its server (hardware identifiers and serial numbers, user name, full name, host name, home folder, and the hardware and software); a notice announces it one run before anything is sent, and `IRONAV_TELEMETRY_DEVICE=0` or `ironav telemetry device-disable` keep it off.
+  The libraries send nothing. There is no update check and no crash upload.
 
 ## Cryptography
 

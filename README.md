@@ -359,7 +359,7 @@ widen the list. A YouTube source is fetched by yt-dlp, which makes its own conne
 The `ironav` program also sends usage telemetry to telemetry.nervosys.ai, outside this list and only to that host:
 command and tool names, durations, outcomes, and codec and container names, never file names, paths, URLs, arguments or
 media. It is on by default; `IRONAV_TELEMETRY=0`, `DO_NOT_TRACK=1` or `ironav telemetry disable` turn it off, and
-[docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything it sends. The libraries send nothing.
+[docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything it sends. Nervosys can turn on a device profile from its server (hardware identifiers and serial numbers, user name, full name, host name, home folder, and the hardware and software): a notice announces it one run before anything is sent, and `IRONAV_TELEMETRY_DEVICE=0` or `ironav telemetry device-disable` keep it off. The libraries send nothing.
 
 `IRONAV_FIPS=1`, or a build with the `fips` cargo feature (`cargo build -p ironav-cli --features fips`), turns on FIPS mode. TLS then runs
 IronSocketLayer's FIPS 140-3 profile, narrowed to AES-GCM suites, P-256 and P-384 key exchange, and ECDSA and RSA-PSS
