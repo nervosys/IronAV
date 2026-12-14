@@ -19,6 +19,7 @@ pub mod run;
 mod sessions;
 pub mod sidecar;
 pub mod tap;
+pub mod telemetry;
 pub mod tools;
 pub mod transcode;
 pub mod untrusted;

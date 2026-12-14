@@ -318,3 +318,50 @@ fn analyze_inline_thumbnails_and_tui_non_tty_guard_work_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn telemetry_says_why_it_is_off_and_is_turned_off_and_on_for_the_user() {
+    let dir = std::env::temp_dir().join(format!("ironav-cli-telemetry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // only `ironav telemetry` runs with telemetry on: it reports and changes the setting, and never sends
+    let run = |args: &[&str], under_cargo: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ironav"));
+        c.args(args).env("IRONAV_TELEMETRY_DIR", &dir);
+        for k in ["CI", "DO_NOT_TRACK", "IRONAV_TELEMETRY", "NERVOSYS_TELEMETRY"] {
+            c.env_remove(k);
+        }
+        if !under_cargo {
+            c.env_remove("CARGO_PKG_NAME");
+        }
+        let out = c.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        (out.status.success(), v, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // a test run is run by cargo: off, and it says why
+    let (ok, v, _) = run(&["telemetry"], true);
+    assert!(ok, "{v}");
+    assert_eq!(v["result"]["enabled"], false, "{v}");
+    assert_eq!(v["result"]["disabled_because"], "run by cargo", "{v}");
+    // so a command records nothing: no install id, no notice
+    let (ok, _, err) = run(&["version"], true);
+    assert!(ok);
+    assert!(!err.contains("usage data"), "{err}");
+    assert!(!dir.join("install-id").exists());
+    // turned off for the user, it stays off without cargo too
+    let (ok, v, _) = run(&["telemetry", "disable"], true);
+    assert!(ok, "{v}");
+    assert!(dir.join("telemetry-disabled").exists());
+    let (_, v, _) = run(&["telemetry", "status"], false);
+    assert_eq!(v["result"]["enabled"], false, "{v}");
+    assert!(v["result"]["disabled_because"].as_str().unwrap().contains("telemetry-disabled"), "{v}");
+    // and back on
+    let (ok, v, _) = run(&["telemetry", "enable"], false);
+    assert!(ok, "{v}");
+    assert_eq!(v["result"]["enabled"], true, "{v}");
+    assert!(!dir.join("telemetry-disabled").exists());
+    assert_eq!(v["result"]["registered"], false);
+    let (ok, v, _) = run(&["telemetry", "maybe"], false);
+    assert!(!ok);
+    assert_eq!(v["error"]["code"], "invalid-argument", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

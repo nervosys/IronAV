@@ -74,6 +74,7 @@ impl Tool {
             Err(e) => json!(e.code),
         };
         crate::audit::event("tool_end", json!({ "tool": self.name, "outcome": outcome, "duration_ms": t0.elapsed().as_millis() as u64 }));
+        crate::telemetry::tool_call(self.name, &r, t0.elapsed());
         r
     }
 

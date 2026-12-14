@@ -156,7 +156,7 @@ IPsec or TLS tunnel terminated by a validated product, or wait for a validated p
 | Practice | How IronAV supports it | Operator responsibility |
 |---|---|---|
 | AC.L2-3.1.1 / 3.1.2 Limit system access and transactions | The web UI binds to loopback and needs a per-launch token; the MCP server is stdio only | Run IronAV under an account with only the access it needs |
-| AC.L2-3.1.3 Control the flow of CUI | Default-deny network allow-list; metadata endpoints refused; roots limit where data is written | Set `IRONAV_NET_ALLOW` and `IRONAV_ROOTS` to the minimum |
+| AC.L2-3.1.3 Control the flow of CUI | Default-deny network allow-list; metadata endpoints refused; roots limit where data is written | Set `IRONAV_NET_ALLOW` and `IRONAV_ROOTS` to the minimum, and `IRONAV_TELEMETRY=0`: telemetry goes to telemetry.nervosys.ai whatever `IRONAV_NET_ALLOW` says (it carries no file names, paths or media) |
 | AC.L2-3.1.5 Least privilege | Roots, read-only mode, device and cookie opt-ins, sidecars defined only by the operator | Keep the sidecar file writable by the owner only |
 | AC.L2-3.1.7 Prevent non-privileged users from running privileged functions | Agents cannot change the operator settings | Set them in the service environment, not in a user-writable file |
 | AU.L2-3.3.1 / 3.3.2 Create audit records; trace actions to users | `IRONAV_AUDIT_LOG`: one JSON line for each tool call, file write, network source, device open and refusal, with the caller (`cli`, `mcp`, `webui`), outcome and UTC time; no credentials or media | Protect, keep and review the log; send it to a SIEM |
@@ -187,8 +187,13 @@ IPsec or TLS tunnel terminated by a validated product, or wait for a validated p
 ## 7. Private data
 
 The repository and its history were checked for credentials, keys, tokens, personal media and personal paths. None is
-present in the released tree. Commit author addresses are the project address. IronAV sends no telemetry and has no
-update checks, crash upload, or files in the home directory. Test media in the repository is synthetic.
+present in the released tree. Commit author addresses are the project address. Test media in the repository is synthetic.
+
+IronAV has no update checks and no crash upload. The `ironav` program sends usage telemetry unless it is turned off
+([docs/TELEMETRY.md](../TELEMETRY.md)): command and tool names, durations, outcomes, error codes, and codec and container
+names checked against IronAV's own lists, with a random install id. It never sends file names, paths, URLs, arguments,
+error messages or media. It keeps an install id, a key and a queue of records in a telemetry directory under the
+user's local application data (Windows) or configuration directory (elsewhere). The libraries send nothing.
 
 ## 8. Residual risks and future work
 

@@ -356,6 +356,11 @@ The cloud metadata endpoints (169.254.169.254, fd00:ec2::254, 169.254.170.2 and 
 included, unless `IRONAV_NET_ALLOW_METADATA=1` is also set. A refusal names the setting that would allow it. A request cannot
 widen the list. A YouTube source is fetched by yt-dlp, which makes its own connections, outside this check.
 
+The `ironav` program also sends usage telemetry to telemetry.nervosys.ai, outside this list and only to that host:
+command and tool names, durations, outcomes, and codec and container names, never file names, paths, URLs, arguments or
+media. It is on by default; `IRONAV_TELEMETRY=0`, `DO_NOT_TRACK=1` or `ironav telemetry disable` turn it off, and
+[docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything it sends. The libraries send nothing.
+
 `IRONAV_FIPS=1`, or a build with the `fips` cargo feature (`cargo build -p ironav-cli --features fips`), turns on FIPS mode. TLS then runs
 IronSocketLayer's FIPS 140-3 profile, narrowed to AES-GCM suites, P-256 and P-384 key exchange, and ECDSA and RSA-PSS
 signatures (RSA PKCS#1 v1.5 stays only for certificate chains). ChaCha20-Poly1305, X25519 and the hybrid groups are not

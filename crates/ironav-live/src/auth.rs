@@ -11,7 +11,7 @@ use ironav_core::{Error, ErrorCode};
 /// `N` random bytes for a nonce or a cnonce: from the operating system's entropy through IronCrypto's
 /// SP 800-90A DRBG, the generator IronSocketLayer uses for TLS. If the operating system cannot supply
 /// entropy this stops the process rather than answer with a guessable value.
-pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     ic_drbg::Rng::from_os().and_then(|mut rng| rng.random_array()).expect("the operating system's entropy source failed; no random value can be made safely")
 }
 

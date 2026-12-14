@@ -76,6 +76,7 @@ fn help() -> Value {
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
             "tools [name] [--summary] [--read-only] [--search TEXT] [--format ironav|openai|anthropic|mcp]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, --search TEXT, or --format openai|anthropic|mcp for ready-to-pass LLM function-calling payloads)",
+            "telemetry [status|enable|disable]": "usage telemetry: whether it is on (it is by default) and why not, and turning it off or on again for this user; IRONAV_TELEMETRY=0 or DO_NOT_TRACK=1 also turn it off. What is sent: docs/TELEMETRY.md",
             "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
             "tui [FILE|URL...] [--job JOB.json] [--sub FILE.srt] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
             "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, subtitles across all renderers, frame stepping, speed control, live M/--mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
@@ -138,6 +139,18 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
             }),
             None => Ok(help()),
         },
+        "telemetry" => {
+            let what = if a.rest.is_empty() { "status".to_string() } else { a.rest.remove(0) };
+            if let Some(extra) = a.rest.first() {
+                return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+            }
+            match what.as_str() {
+                "status" => Ok(ironav_engine::telemetry::status()),
+                "enable" => ironav_engine::telemetry::set_enabled(true),
+                "disable" => ironav_engine::telemetry::set_enabled(false),
+                other => Err(Error::invalid_arg(format!("unknown telemetry command '{other}'")).alternatives(["status", "enable", "disable"])),
+            }
+        }
         "version" | "--version" | "-V" => Ok(json!({ "name": "ironav", "version": env!("CARGO_PKG_VERSION") })),
         "capabilities" => call_tool("capabilities", &json!({})),
         "call" => invoke_tool_cli(a, progress),
@@ -854,10 +867,21 @@ fn native_gui(args: Vec<String>) -> Result<()> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
     let status = cmd.status().map_err(|e| Error::new(ironav_core::ErrorCode::Io, format!("could not start ironav-gui: {e}")))?;
-    if status.success() { Ok(()) } else { std::process::exit(status.code().unwrap_or(1)) }
+    if status.success() { Ok(()) } else { exit(status.code().unwrap_or(1)) }
 }
 
 fn main() {
+    cli();
+    exit(0);
+}
+
+/// Ends this run's telemetry, then exits with `code`.
+fn exit(code: i32) -> ! {
+    ironav_engine::telemetry::finish(code);
+    std::process::exit(code)
+}
+
+fn cli() {
     let mut rest: Vec<String> = std::env::args().skip(1).collect();
     let mut take = |name: &str| match rest.iter().position(|a| a == name) {
         Some(i) => {
@@ -872,7 +896,14 @@ fn main() {
     // FIPS mode must be up before any TLS connection; if IronCrypto's self-tests fail, stop here
     if let Err(e) = ironav_live::fips::activate() {
         println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-        std::process::exit(e.code.exit_code());
+        exit(e.code.exit_code());
+    }
+    // usage telemetry (docs/TELEMETRY.md), named by the subcommand when it is one of ours; not for
+    // `telemetry` itself, which reports and changes it
+    let command = rest.first().map(String::as_str).unwrap_or("help");
+    if command != "telemetry" {
+        let ours = matches!(command, "help" | "version") || help()["commands"].as_object().is_some_and(|c| c.keys().any(|k| k.split_whitespace().next() == Some(command)));
+        ironav_engine::telemetry::start(if ours { command } else { "other" });
     }
 
     // Support `ironav call <tool> --help|-h` (tool-specific schema) and `ironav <subcommand> --help|-h` everywhere without side effects.
@@ -928,7 +959,7 @@ fn main() {
             })();
             if let Err(e) = result {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             ironav_engine::sidecar::shutdown_codecmem_workers();
             return;
@@ -951,7 +982,7 @@ fn main() {
                 };
                 let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
                 println!("{}", text.unwrap_or_default());
-                std::process::exit(code);
+                exit(code);
             }
             let result = (|| -> Result<()> {
                 let mcp_file = a.flag(&["--mcp-file"])?;
@@ -962,7 +993,7 @@ fn main() {
             })();
             if let Err(e) = result {
                 eprintln!("{}", serde_json::to_string(&e).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -970,7 +1001,7 @@ fn main() {
             let mut a = Args { rest: rest.split_off(1) };
             if let Err(e) = tui::parse(&mut a).and_then(tui::run) {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -978,7 +1009,7 @@ fn main() {
             let mut a = Args { rest: rest.split_off(1) };
             if let Err(e) = play::parse(&mut a).and_then(play::run) {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -1010,7 +1041,7 @@ fn main() {
             })();
             if let Err(e) = result {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -1024,5 +1055,5 @@ fn main() {
     let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
     println!("{}", text.unwrap_or_default());
     ironav_engine::sidecar::shutdown_codecmem_workers();
-    std::process::exit(code);
+    exit(code);
 }

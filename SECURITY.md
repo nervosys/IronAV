@@ -46,7 +46,10 @@ NIST FIPS 140-3 and CMMC 2.0 / NIST SP 800-171. In short:
   `IRONAV_ALLOW_DEVICES`, `IRONAV_ALLOW_COOKIES`, `IRONAV_NET_ALLOW`, with `IRONAV_AUDIT_LOG` as an audit trail.
 - Network sources are checked against an allow-list after name resolution, and on every redirect. TLS is 1.3 only, and
   certificate verification cannot be turned off.
-- There is no telemetry, no update check, and no crash upload.
+- The `ironav` program sends usage telemetry to Nervosys unless it is turned off (`IRONAV_TELEMETRY=0`,
+  `DO_NOT_TRACK=1` or `ironav telemetry disable`): command and tool names, durations, outcomes, and codec and container
+  names checked against IronAV's own lists. It never sends file names, paths, URLs, arguments or media; see
+  [docs/TELEMETRY.md](docs/TELEMETRY.md). The libraries send nothing. There is no update check and no crash upload.
 
 ## Cryptography
 
