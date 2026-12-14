@@ -160,9 +160,12 @@ fn a_recording_is_started_and_moved_to_a_new_file_while_a_session_runs() {
     let id = s["session"].as_str().unwrap().to_string();
     let (a, b) = (dir.join("a.ts"), dir.join("b.mp4"));
     wait_status(&id, "media to flow", |st| media(st) > 0.0);
+    // `configure` waits a second for the session to take a change, and on a loaded machine it can
+    // return before that with `applied: false`; the change is queued all the same
     let c = call_tool("stream_configure", &json!({ "session": id, "record": a.to_str().unwrap() })).unwrap();
-    assert_eq!(c["applied"], true, "{c}");
-    assert_eq!(c["record"]["path"], a.to_str().unwrap(), "{c}");
+    if c["applied"] != true {
+        wait_status(&id, "the first recording to start", |st| st["record"]["path"] == a.to_str().unwrap());
+    }
     // a second recording needs the first stopped
     let e = call_tool("stream_configure", &json!({ "session": id, "record": b.to_str().unwrap() })).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
@@ -171,8 +174,8 @@ fn a_recording_is_started_and_moved_to_a_new_file_while_a_session_runs() {
     // on the recording's own progress, not the session's: it starts at the first keyframe after the
     // change, and on a loaded machine the paced source can be well past where it was asked for
     wait_status(&id, "the first recording to hold a few packets", |st| st["record"]["packets"].as_u64().unwrap_or(0) > 5);
-    let c = call_tool("stream_configure", &json!({ "session": id, "stop_recording": true, "record": b.to_str().unwrap() })).unwrap();
-    assert_eq!(c["applied"], true, "{c}");
+    // applied now or queued (as above): the status at the end says it went on in the new file
+    call_tool("stream_configure", &json!({ "session": id, "stop_recording": true, "record": b.to_str().unwrap() })).unwrap();
     wait_end(&id);
     let st = call_tool("stream_status", &json!({ "session": id })).unwrap();
     assert_eq!(st["record"]["path"], b.to_str().unwrap(), "{st}");
