@@ -16,11 +16,11 @@ A CLI, an MCP server, a full-screen Rust TUI and a HandBrake-style native GUI al
 ## Install
 
 The current release is **0.2.0** ([release notes and SBOM](https://github.com/nervosys/IronAV/releases/latest),
-[CHANGELOG.md](CHANGELOG.md)). All twelve crates are on [crates.io](https://crates.io/crates/ironav-cli).
+[CHANGELOG.md](CHANGELOG.md)). All twelve crates are on [crates.io](https://crates.io/crates/ironav).
 
-- Command line, native GUI and player: `cargo install ironav-cli` (gives `ironav` and `ironav-gui`; on Linux the
+- Command line, native GUI and player: `cargo install ironav` (gives `ironav` and `ironav-gui`; on Linux the
   sound output needs the ALSA development files).
-- Without the graphics or sound stack, for servers and agents: `cargo install ironav-cli --no-default-features`.
+- Without the graphics or sound stack, for servers and agents: `cargo install ironav --no-default-features`.
 - As a library: `cargo add ironav-engine`, or only the codecs you need, as `ironav-codec` with features (see Layout).
 - From source: `git clone https://github.com/nervosys/IronAV && cd IronAV && cargo build --release`.
 
@@ -361,7 +361,7 @@ command and tool names, durations, outcomes, and codec and container names, neve
 media. It is on by default; `IRONAV_TELEMETRY=0`, `DO_NOT_TRACK=1` or `ironav telemetry disable` turn it off, and
 [docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything it sends. Nervosys can turn on a device profile from its server (hardware identifiers and serial numbers, user name, full name, host name, home folder, and the hardware and software): a notice announces it one run before anything is sent, and `IRONAV_TELEMETRY_DEVICE=0` or `ironav telemetry device-disable` keep it off. The libraries send nothing.
 
-`IRONAV_FIPS=1`, or a build with the `fips` cargo feature (`cargo build -p ironav-cli --features fips`), turns on FIPS mode. TLS then runs
+`IRONAV_FIPS=1`, or a build with the `fips` cargo feature (`cargo build -p ironav --features fips`), turns on FIPS mode. TLS then runs
 IronSocketLayer's FIPS 140-3 profile, narrowed to AES-GCM suites, P-256 and P-384 key exchange, and ECDSA and RSA-PSS
 signatures (RSA PKCS#1 v1.5 stays only for certificate chains). ChaCha20-Poly1305, X25519 and the hybrid groups are not
 offered. Plaintext `http://`, `rtsp://`, `tcp://`, `udp://`, `whip://` and unencrypted `srt://` sources and outputs are refused, as are YouTube sources and MD5 Digest
@@ -2031,7 +2031,7 @@ figure needs the `ffmpeg` command-line program, which is not installed here (PyA
 **Start-up.** `ironav` with no work to do took 79 ms to start, against 11 ms for a trivial program, because the window
 libraries were linked into it. They now live in a second program, `ironav-gui`, which `ironav gui` launches; `ironav`
 starts in 18 ms (the start-up row of the table above). Both programs are built by default and must stay in the same directory.
-`cargo build --release --no-default-features -p ironav-cli` builds only the small one. Timings on this machine vary by a factor of two from run to run when other work is going on.
+`cargo build --release --no-default-features -p ironav` builds only the small one. Timings on this machine vary by a factor of two from run to run when other work is going on.
 NVENC in earlier runs: 240 frames of 1280x720 (a 332 MB Y4M) in 0.6-3.8 s wall depending on load.
 
 
@@ -2077,10 +2077,10 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability, and [docs/security/com
 `ironav-core` types/traits · `ironav-hwaccel` · `ironav-codec` · `ironav-formats` · `ironav-ontology` ·
 `ironav-analyze` (analyzers and observations) · `ironav-live` (live sources) ·
 `ironav-player` (playback engine) · `ironav-engine` (jobs, planner, pipeline, tool registry) · `ironav-gui` (native, egui) · `ironav-webui` (browser) ·
-`ironav-cli`
+`ironav`
 
-Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `ironav-cli` and `ironav-gui` (egui sets that floor), 1.88 for the library crates; IronAV is built and tested with the current stable release
-Lean build for servers/agents without the graphics or sound stack: `cargo build --release --no-default-features -p ironav-cli`
+Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `ironav` and `ironav-gui` (egui sets that floor), 1.88 for the library crates; IronAV is built and tested with the current stable release
+Lean build for servers/agents without the graphics or sound stack: `cargo build --release --no-default-features -p ironav`
 
 Codec features: `ironav-codec` puts each codec behind a cargo feature: `aac`, `ac3`, `alac`, `av1`, `flac`, `h263`, `h264`,
 `ffv1`, `hevc`, `huffyuv`, `jpeg`, `mp3`, `mpeg2`, `mpeg4`, `opus`, `prores`, `theora`, `utvideo`, `vorbis`, `vp8` and `vp9`. Three more name shared parts:

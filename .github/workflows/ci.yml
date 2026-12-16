@@ -63,8 +63,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --no-default-features -p ironav-cli --locked
-      - run: cargo test --no-default-features -p ironav-cli -p ironav-engine --locked
+      - run: cargo build --no-default-features -p ironav --locked
+      - run: cargo test --no-default-features -p ironav -p ironav-engine --locked
       - name: FIPS mode (approved algorithms only)
         run: cargo test -p ironav-live --features fips --locked
       - name: Opus and voice alone (ironav-codec without default features, no serde)

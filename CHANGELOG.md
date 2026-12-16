@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- Packaging: renamed the binary crate from `ironav-cli` (`crates/ironav-cli`) to `ironav` (`crates/ironav`) so `cargo install ironav` installs both the CLI (`ironav`) and native GUI (`ironav-gui`) binaries by default, and `cargo install ironav --no-default-features` installs the lean CLI-only build.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
