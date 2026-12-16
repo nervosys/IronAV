@@ -87,11 +87,26 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
     }
 
+    /// Stores the first `out.len()` (at most 16) lanes of `v` in `out`. The usual block widths
+    /// are single stores: a copy of a variable length would be a call to `memcpy` per row.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn st(buf: &mut [u16; 16], v: __m256i) {
-        // SAFETY: `buf` is 16 writable samples, and an unaligned store needs nothing more
-        unsafe { _mm256_storeu_si256(buf.as_mut_ptr().cast(), v) }
+    fn put(out: &mut [u16], v: __m256i) {
+        let low = _mm256_castsi256_si128(v);
+        // SAFETY: each store writes `out.len()` samples of `out`, and unaligned stores need nothing more
+        unsafe {
+            match out.len() {
+                16 => _mm256_storeu_si256(out.as_mut_ptr().cast(), v),
+                8 => _mm_storeu_si128(out.as_mut_ptr().cast(), low),
+                4 => _mm_storel_epi64(out.as_mut_ptr().cast(), low),
+                2 => out.as_mut_ptr().cast::<i32>().write_unaligned(_mm_cvtsi128_si32(low)),
+                w => {
+                    let mut buf = [0u16; 16];
+                    _mm256_storeu_si256(buf.as_mut_ptr().cast(), v);
+                    out.copy_from_slice(&buf[..w]);
+                }
+            }
+        }
     }
 
     /// a - 5 b + 20 c + 20 d - 5 e + f, in 16 bits.
@@ -183,14 +198,12 @@ mod avx2 {
                 Src::Jj => centre(&b1[r..r + 6]),
             }
         };
-        let mut buf = [0u16; 16];
         for r in 0..h {
             let mut v = fetch(a, r);
             if let Some(b) = b {
                 v = _mm256_avg_epu16(v, fetch(b, r));
             }
-            st(&mut buf, v);
-            out[r * os..r * os + w].copy_from_slice(&buf[..w]);
+            put(&mut out[r * os..r * os + w], v);
         }
     }
 
@@ -205,7 +218,6 @@ mod avx2 {
         let k = |v: i32| _mm256_set1_epi16(v as i16);
         let (wa, wb, wc, wd) = (k((8 - fx) * (8 - fy)), k(fx * (8 - fy)), k((8 - fx) * fy), k(fx * fy));
         let round = k(32);
-        let mut buf = [0u16; 16];
         for r in 0..h {
             let (o0, o1) = (base + r * stride, base + (r + 1) * stride);
             // the weights sum to 64, so with 10-bit samples the sum is below 2^16: no overflow
@@ -214,9 +226,26 @@ mod avx2 {
             v = _mm256_add_epi16(v, _mm256_mullo_epi16(ld(src, o1), wc));
             v = _mm256_add_epi16(v, _mm256_mullo_epi16(ld(src, o1 + 1), wd));
             v = _mm256_srli_epi16(_mm256_add_epi16(v, round), 6);
-            st(&mut buf, v);
-            out[r * os..r * os + w].copy_from_slice(&buf[..w]);
+            put(&mut out[r * os..r * os + w], v);
         }
+    }
+}
+
+/// `dst.copy_from_slice(src)` for a row of a block: the usual widths are copied inline, where a
+/// copy of a variable length would be a call to `memcpy`.
+#[inline(always)]
+pub(super) fn copy_row(dst: &mut [u16], src: &[u16]) {
+    #[inline(always)]
+    fn fixed<const N: usize>(dst: &mut [u16], src: &[u16]) {
+        let d: &mut [u16; N] = dst.try_into().expect("rows of equal length");
+        *d = *<&[u16; N]>::try_from(src).expect("rows of equal length");
+    }
+    match dst.len() {
+        16 => fixed::<16>(dst, src),
+        8 => fixed::<8>(dst, src),
+        4 => fixed::<4>(dst, src),
+        2 => fixed::<2>(dst, src),
+        _ => dst.copy_from_slice(src),
     }
 }
 
@@ -239,7 +268,7 @@ fn luma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i3
         if x0 >= 0 && y0 >= 0 && x0 as usize + w <= pw && y0 as usize + h <= ph {
             for r in 0..h {
                 let o = (y0 as usize + r) * stride + x0 as usize;
-                out[r * os..r * os + w].copy_from_slice(&refp[o..o + w]);
+                copy_row(&mut out[r * os..r * os + w], &refp[o..o + w]);
             }
         } else {
             for r in 0..h {
@@ -470,7 +499,7 @@ pub fn luma_mc_ref(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y:
         if x0 >= 0 && y0 >= 0 && x0 as usize + w <= pw && y0 as usize + h <= ph {
             for r in 0..h {
                 let o = (y0 as usize + r) * stride + x0 as usize;
-                out[r * w..r * w + w].copy_from_slice(&refp[o..o + w]);
+                copy_row(&mut out[r * w..r * w + w], &refp[o..o + w]);
             }
         } else {
             for r in 0..h {

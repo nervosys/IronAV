@@ -30,6 +30,9 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryS
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod codecmem;
+pub use codecmem::shutdown_codecmem_workers;
+
 /// The environment variable naming the sidecar list.
 pub const CONFIG_VAR: &str = "IRONAV_SIDECARS";
 const PROTOCOL: u64 = 1;
@@ -55,7 +58,7 @@ const HEALTHY: Duration = Duration::from_secs(300);
 const MAX_SLIP: f64 = 0.05;
 
 /// One entry of the sidecar list.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidecarConfig {
     /// The program and its arguments.
@@ -69,6 +72,9 @@ pub struct SidecarConfig {
     /// A child that takes nothing for this long while inputs wait is restarted.
     #[serde(default = "default_hang")]
     pub hang_seconds: f64,
+    /// Idle lifetime for a CodecMem model that accepts multiple requests.
+    #[serde(default)]
+    pub keep_warm_seconds: Option<f64>,
     /// The kind of stream it will ask for, if known: then it is not started for media without one.
     #[serde(default)]
     pub media: Option<SidecarMedia>,
@@ -157,6 +163,9 @@ pub fn load(path: &str) -> Result<BTreeMap<String, SidecarConfig>> {
                 return Err(Error::invalid_arg(format!("{CONFIG_VAR}: sidecar '{name}': {field} must be above 0 and at most a day")));
             }
         }
+        if c.keep_warm_seconds.is_some_and(|seconds| !(seconds > 0.0 && seconds <= 86400.0)) {
+            return Err(Error::invalid_arg(format!("{CONFIG_VAR}: sidecar '{name}': keep_warm_seconds must be above 0 and at most a day")));
+        }
         if c.max_memory_mb.is_some_and(|mb| !limits::valid_memory_mb(mb)) {
             return Err(Error::invalid_arg(format!("{CONFIG_VAR}: sidecar '{name}': max_memory_mb must be a whole number of MB, from 1 to {}", limits::MAX_MEMORY_MB as u64))
                 .hint("for example \"max_memory_mb\": 4096"));
@@ -214,13 +223,14 @@ enum PictureFormat {
 enum Wants {
     Audio { rate: u32, format: SampleFormat, chunk: f64, gate_speech: bool },
     Video { every: f64, width: u32, format: PictureFormat },
+    CodecMem { persistent: bool },
 }
 
 impl Wants {
     fn media(&self) -> MediaType {
         match self {
             Wants::Audio { .. } => MediaType::Audio,
-            Wants::Video { .. } => MediaType::Video,
+            Wants::Video { .. } | Wants::CodecMem { .. } => MediaType::Video,
         }
     }
 
@@ -240,8 +250,8 @@ impl Wants {
             }
         };
         let w = &hello["wants"];
-        match (w.get("audio"), w.get("video")) {
-            (Some(a), None) => {
+        match (w.get("audio"), w.get("video"), w.get("codecmem")) {
+            (Some(a), None, None) => {
                 let format = match a.get("format").and_then(Value::as_str).unwrap_or("s16") {
                     "s16" => SampleFormat::S16,
                     "f32" => SampleFormat::F32,
@@ -257,7 +267,7 @@ impl Wants {
                 };
                 Ok(Wants::Audio { rate: num(a, "rate", 16000.0, 8000.0, 192000.0)? as u32, format, chunk: num(a, "chunk_seconds", 2.0, 0.1, 60.0)?, gate_speech })
             }
-            (None, Some(v)) => {
+            (None, Some(v), None) => {
                 let format = match v.get("format").and_then(Value::as_str).unwrap_or("png") {
                     "png" => PictureFormat::Png,
                     "rgb24" => PictureFormat::Rgb24,
@@ -265,7 +275,11 @@ impl Wants {
                 };
                 Ok(Wants::Video { every: num(v, "every_seconds", 1.0, 0.01, 3600.0)?, width: num(v, "width", 320.0, 16.0, 4096.0)? as u32, format })
             }
-            _ => Err("its hello must want either audio or video".into()),
+            (None, None, Some(c)) if c.as_object().is_some_and(Map::is_empty) => {
+                let persistent = hello.pointer("/capabilities/codecmem_persistent").and_then(Value::as_bool).unwrap_or(false);
+                Ok(Wants::CodecMem { persistent })
+            }
+            _ => Err("its hello must want exactly one of audio, video, or codecmem".into()),
         }
     }
 }
@@ -274,13 +288,14 @@ impl Wants {
 enum In {
     Line(String),
     /// The child of this generation closed its output.
-    Gone(u32),
+    Gone { gen: u32, oversized: bool },
     End,
 }
 
 /// What comes back from the child and the supervisor.
 enum Event {
     Observe(Value),
+    CodecMemDone(Option<u64>),
     Failed { message: String, restarting: bool },
     /// The child finished after the end of the input (or was stopped).
     Finished,
@@ -302,6 +317,13 @@ impl Shared {
     /// Takes the child out, so waiting for it holds no lock.
     fn take(&self) -> Option<Child> {
         self.child.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn stop(&self) {
+        if let Some(mut c) = self.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
@@ -355,7 +377,8 @@ struct Pipes {
 }
 
 /// Starts the child and waits for its hello; then sends it `start`, when given.
-fn spawn(name: &str, cfg: &SidecarConfig, start: Option<&Value>, gen: u32, shared: &Shared, sup: &SyncSender<In>, events: &SyncSender<Event>) -> Result<(Running, Wants)> {
+#[allow(clippy::too_many_arguments)]
+fn spawn(name: &str, cfg: &SidecarConfig, start: Option<&Value>, gen: u32, shared: &Shared, sup: &SyncSender<In>, events: &SyncSender<Event>, cancel: Option<&AtomicBool>) -> Result<(Running, Wants)> {
     let mut cmd = Command::new(&cfg.command[0]);
     cmd.args(&cfg.command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // a minimal environment, not everything IronAV was started with
@@ -417,17 +440,27 @@ fn spawn(name: &str, cfg: &SidecarConfig, start: Option<&Value>, gen: u32, share
     *shared.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
     let mut running = Running { stdin, stderr, eof, gen, _limits: guard };
     let fail = |running: &Running, msg: String| {
-        shared.kill();
+        shared.stop();
         // its last words are waited for, not timed: they are all in once its error output ends
         running.await_stderr(Duration::from_secs(2));
         let tail = running.tail();
         let e = Error::new(ErrorCode::Io, format!("sidecar '{name}' {msg}"));
         if tail.is_empty() { e } else { e.hint(crate::untrusted::quoted("its error output ended with", &tail)) }
     };
-    let hello = match hello_rx.recv_timeout(Duration::from_secs_f64(cfg.start_seconds)) {
-        Ok(Ok(v)) => v,
-        Ok(Err(m)) => return Err(fail(&running, m)),
-        Err(_) => return Err(fail(&running, format!("did not say hello within {} s", cfg.start_seconds))),
+    let hello_deadline = Instant::now() + Duration::from_secs_f64(cfg.start_seconds);
+    let hello = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            shared.stop();
+            return Err(Error::new(ErrorCode::Cancelled, "CodecMem sidecar cancelled while starting"));
+        }
+        let remaining = hello_deadline.saturating_duration_since(Instant::now());
+        let wait = if cancel.is_some() { remaining.min(Duration::from_millis(25)) } else { remaining };
+        match hello_rx.recv_timeout(wait) {
+            Ok(Ok(v)) => break v,
+            Ok(Err(m)) => return Err(fail(&running, m)),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < hello_deadline => {}
+            Err(_) => return Err(fail(&running, format!("did not say hello within {} s", cfg.start_seconds))),
+        }
     };
     let wants = Wants::parse(&hello).map_err(|m| fail(&running, format!("sent a hello IronAV cannot use: {m}")))?;
     if let Some(start) = start {
@@ -442,6 +475,7 @@ fn spawn(name: &str, cfg: &SidecarConfig, start: Option<&Value>, gen: u32, share
 fn read_child(out: impl Read, hello: SyncSender<std::result::Result<Value, String>>, events: SyncSender<Event>, sup: SyncSender<In>, gen: u32) {
     let mut r = BufReader::new(out);
     let mut first = true;
+    let mut oversized = false;
     loop {
         let mut line = Vec::new();
         match (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut line) {
@@ -450,6 +484,7 @@ fn read_child(out: impl Read, hello: SyncSender<std::result::Result<Value, Strin
         }
         if line.len() > MAX_LINE {
             // there is no finding the next line again: treat it as a crash
+            oversized = true;
             break;
         }
         let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -458,14 +493,19 @@ fn read_child(out: impl Read, hello: SyncSender<std::result::Result<Value, Strin
             let _ = hello.send(Ok(v));
             continue;
         }
-        if v["op"] == "observe" && events.send(Event::Observe(v)).is_err() {
+        let event = match v["op"].as_str() {
+            Some("observe") => Event::Observe(v),
+            Some("codecmem_done") => Event::CodecMemDone(v["request_id"].as_u64()),
+            _ => continue,
+        };
+        if events.send(event).is_err() {
             break;
         }
     }
     if first {
         let _ = hello.send(Err("exited before saying hello".into()));
     }
-    let _ = sup.send(In::Gone(gen));
+    let _ = sup.send(In::Gone { gen, oversized });
 }
 
 /// Owns the child: writes the analyzer's lines to it, and restarts it with back-off when it dies.
@@ -489,7 +529,7 @@ fn supervise(name: &'static str, cfg: SidecarConfig, wants: Wants, start: Value,
         };
         let failed = match msg {
             In::Line(line) => ending.is_none() && cur.as_mut().is_some_and(|r| !r.send(&line)),
-            In::Gone(g) => cur.as_ref().is_some_and(|r| r.gen == g),
+            In::Gone { gen, .. } => cur.as_ref().is_some_and(|r| r.gen == gen),
             In::End => {
                 ending = Some(Instant::now());
                 match cur.as_mut() {
@@ -546,7 +586,7 @@ fn supervise(name: &'static str, cfg: SidecarConfig, wants: Wants, start: Value,
                 break;
             }
             gen += 1;
-            match spawn(name, &cfg, Some(&start), gen, &shared, &sup, &events) {
+            match spawn(name, &cfg, Some(&start), gen, &shared, &sup, &events, None) {
                 Ok((r, w)) if w == wants => {
                     cur = Some(r);
                     started = Instant::now();
@@ -581,10 +621,14 @@ pub struct Pending {
 impl Pending {
     /// Starts `name` and waits for its hello. `live` sources drop inputs a slow child cannot take.
     pub fn start(name: &'static str, cfg: &SidecarConfig, live: bool) -> Result<Pending> {
+        Self::start_with_cancel(name, cfg, live, None)
+    }
+
+    fn start_with_cancel(name: &'static str, cfg: &SidecarConfig, live: bool, cancel: Option<&AtomicBool>) -> Result<Pending> {
         let shared = Arc::new(Shared { child: Mutex::new(None), closed: AtomicBool::new(false) });
         let (tx, rx) = sync_channel(QUEUE);
         let (etx, erx) = sync_channel(EVENTS);
-        let (running, wants) = spawn(name, cfg, None, 0, &shared, &tx, &etx)?;
+        let (running, wants) = spawn(name, cfg, None, 0, &shared, &tx, &etx, cancel)?;
         let p = Pending { name, cfg: cfg.clone(), live, wants, shared, running: Some((running, Pipes { tx, rx, etx, erx })) };
         if let Some(m) = cfg.media.filter(|m| m.media_type() != p.media()) {
             // dropping it stops the child
@@ -614,25 +658,12 @@ impl Pending {
 
     /// Gives it stream `s`: it is told which, and the media starts to flow.
     pub fn attach(mut self, s: &StreamInfo) -> Result<Sidecar> {
-        let (mut running, p) = self.running.take().unwrap();
-        let mut stream = json!({ "index": s.index, "codec": s.codec.name() });
-        match &s.params {
-            StreamParams::Audio { sample_rate, channels } => {
-                stream["media"] = json!("audio");
-                stream["sample_rate"] = json!(sample_rate);
-                stream["channels"] = json!(channels);
-            }
-            StreamParams::Video { width, height, frame_rate, .. } => {
-                stream["media"] = json!("video");
-                stream["width"] = json!(width);
-                stream["height"] = json!(height);
-                stream["frame_rate"] = json!(frame_rate.as_f64());
-            }
-            StreamParams::Subtitle => {
-                stream["media"] = json!("subtitle");
-            }
+        if matches!(self.wants, Wants::CodecMem { .. }) {
+            return Err(Error::invalid_arg(format!("sidecar '{}' wants CodecMem", self.name))
+                .hint("use chunk_media with codecmem.sidecar"));
         }
-        let start = json!({ "op": "start", "protocol": PROTOCOL, "name": self.name, "live": self.live, "stream": stream });
+        let (mut running, p) = self.running.take().unwrap();
+        let start = start_message(self.name, self.live, s);
         if !running.send(&start.to_string()) {
             self.shared.kill();
             return Err(Error::new(ErrorCode::Io, format!("sidecar '{}' exited after its hello", self.name)));
@@ -663,6 +694,28 @@ impl Pending {
             latest: 0.0,
         })
     }
+
+}
+
+fn start_message(name: &str, live: bool, s: &StreamInfo) -> Value {
+    let mut stream = json!({ "index": s.index, "codec": s.codec.name() });
+    match &s.params {
+        StreamParams::Audio { sample_rate, channels } => {
+            stream["media"] = json!("audio");
+            stream["sample_rate"] = json!(sample_rate);
+            stream["channels"] = json!(channels);
+        }
+        StreamParams::Video { width, height, frame_rate, .. } => {
+            stream["media"] = json!("video");
+            stream["width"] = json!(width);
+            stream["height"] = json!(height);
+            stream["frame_rate"] = json!(frame_rate.as_f64());
+        }
+        StreamParams::Subtitle => {
+            stream["media"] = json!("subtitle");
+        }
+    }
+    json!({ "op": "start", "protocol": PROTOCOL, "name": name, "live": live, "stream": stream })
 }
 
 impl Drop for Pending {
@@ -670,10 +723,7 @@ impl Drop for Pending {
         // a sidecar never attached (removed while starting, or with no stream to take): stopped,
         // and waited for so it leaves no zombie behind
         if self.running.is_some() {
-            if let Some(mut c) = self.shared.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+            self.shared.stop();
         }
     }
 }
@@ -747,6 +797,22 @@ pub fn is_kind_name(k: &str) -> bool {
 /// A kind a child may report: a sidecar kind name that is not one of IronAV's own.
 fn valid_kind(k: &str) -> bool {
     is_kind_name(k) && kind_info(k).is_none()
+}
+
+fn parse_observation(mut v: Value, name: &'static str, stream: usize) -> Option<Observation> {
+    let kind = v["kind"].as_str().filter(|k| valid_kind(k)).and_then(intern)?;
+    let t = v["t"].as_f64().filter(|t| t.is_finite() && *t >= 0.0)?;
+    let t_end = match v.get("t_end") {
+        None | Some(Value::Null) => None,
+        Some(e) => Some(e.as_f64().filter(|e| e.is_finite() && *e >= t)?),
+    };
+    let data = v.as_object_mut()?.remove("data").unwrap_or_else(|| json!({}));
+    let mut o = Observation::new(kind, name, t, data);
+    if let Some(e) = t_end {
+        o = o.until(e);
+    }
+    o.stream = Some(stream);
+    Some(o)
 }
 
 /// A sidecar attached to one stream, as an analyzer.
@@ -825,6 +891,7 @@ impl Sidecar {
     fn handle(&mut self, e: Event, out: &mut Vec<Observation>) -> bool {
         match e {
             Event::Observe(v) => self.observation(v, out),
+            Event::CodecMemDone(_) => {}
             Event::Failed { message, restarting } => {
                 if restarting {
                     self.restarts += 1;
@@ -841,31 +908,19 @@ impl Sidecar {
     }
 
     fn observation(&mut self, v: Value, out: &mut Vec<Observation>) {
-        let kind = v["kind"].as_str().filter(|k| valid_kind(k)).and_then(intern);
-        let t = v["t"].as_f64().filter(|t| t.is_finite() && *t >= 0.0);
-        let t_end = match v.get("t_end") {
-            None | Some(Value::Null) => Some(None),
-            Some(e) => e.as_f64().filter(|e| e.is_finite() && t.is_some_and(|t| *e >= t)).map(Some),
-        };
-        let (Some(kind), Some(t), Some(t_end)) = (kind, t, t_end) else {
+        let Some(o) = parse_observation(v, self.name, self.stream) else {
             self.window.rejected += 1;
             self.total.rejected += 1;
             return;
         };
-        let data = v.get("data").cloned().unwrap_or_else(|| json!({}));
-        if let Some(text) = data.get("text").and_then(Value::as_str) {
+        if let Some(text) = o.data.get("text").and_then(Value::as_str) {
             self.window.add_text(text);
             self.total.add_text(text);
         }
         for s in [&mut self.window, &mut self.total] {
             s.observations += 1;
-            *s.kinds.entry(kind).or_default() += 1;
+            *s.kinds.entry(o.kind).or_default() += 1;
         }
-        let mut o = Observation::new(kind, self.name, t, data);
-        if let Some(e) = t_end {
-            o = o.until(e);
-        }
-        o.stream = Some(self.stream);
         out.push(o);
     }
 

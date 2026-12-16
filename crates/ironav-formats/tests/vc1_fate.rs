@@ -10,7 +10,7 @@
 //! subdirectory the ism); without the variable, or without a file, a test prints why it is skipped
 //! and passes.
 
-use ironav_core::Frame;
+use ironav_core::{FieldOrder, Frame};
 use std::path::{Path, PathBuf};
 
 /// The samples directory, when the environment names one that holds the file `name`.
@@ -76,9 +76,14 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Decodes every picture of the first video stream of `file`: (presentation time, the frame's
-/// bytes). A packet or frame error ends the decode with the error text.
-fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
+struct DecodedPicture {
+    pts: i64,
+    data: Vec<u8>,
+    field_order: FieldOrder,
+}
+
+/// Decodes the first video stream of `file`. A packet or frame error ends the decode with the error text.
+fn decode_all(file: &Path) -> (Vec<DecodedPicture>, Option<String>) {
     let mut demux = match ironav_formats::open_demuxer(file) {
         Ok(d) => d,
         Err(e) => return (Vec::new(), Some(format!("open: {e}"))),
@@ -92,10 +97,14 @@ fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
         Err(e) => return (Vec::new(), Some(format!("decoder: {e}"))),
     };
     let mut out = Vec::new();
-    let take = |frames: Vec<Frame>, out: &mut Vec<(i64, Vec<u8>)>| {
-        for f in frames {
+    let take = |frames: Vec<Frame>, orders: Vec<FieldOrder>, out: &mut Vec<DecodedPicture>| {
+        for (i, f) in frames.into_iter().enumerate() {
             if let Frame::Video(v) = f {
-                out.push((v.pts, v.planes.concat()));
+                out.push(DecodedPicture {
+                    pts: v.pts,
+                    data: v.planes.concat(),
+                    field_order: orders.get(i).copied().unwrap_or_default(),
+                });
             }
         }
     };
@@ -103,7 +112,7 @@ fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
         match demux.read_packet() {
             Ok(Some(p)) if p.stream != index => {}
             Ok(Some(p)) => match dec.decode(&p) {
-                Ok(frames) => take(frames, &mut out),
+                Ok(frames) => take(frames, dec.field_orders(), &mut out),
                 Err(e) => return (out, Some(format!("decode: {e}"))),
             },
             Ok(None) => break,
@@ -111,7 +120,7 @@ fn decode_all(file: &Path) -> (Vec<(i64, Vec<u8>)>, Option<String>) {
         }
     }
     match dec.flush() {
-        Ok(frames) => take(frames, &mut out),
+        Ok(frames) => take(frames, dec.field_orders(), &mut out),
         Err(e) => return (out, Some(format!("flush: {e}"))),
     }
     (out, None)
@@ -127,6 +136,7 @@ struct Comparison {
     increasing: bool,
     /// every decoded frame's presentation time equals the reference's
     same_times: bool,
+    field_orders: Vec<FieldOrder>,
     report: String,
 }
 
@@ -134,12 +144,12 @@ struct Comparison {
 fn compare_file(file: &Path, label: &str, reference_name: &str) -> Comparison {
     let refs = references(reference_name);
     let (frames, error) = decode_all(file);
-    let got: Vec<Reference> = frames.iter().map(|(pts, data)| Reference { pts: *pts, size: data.len(), adler: adler32(data) }).collect();
+    let got: Vec<Reference> = frames.iter().map(|f| Reference { pts: f.pts, size: f.data.len(), adler: adler32(&f.data) }).collect();
     // a frame matches when its size and Adler-32 do: the reference's presentation times are FFmpeg's
     // guesses for a stream with B pictures, and only their order is required here
     let same = |g: &Reference, r: &Reference| g.size == r.size && g.adler == r.adler;
     let matching = got.iter().zip(&refs).take_while(|(g, r)| same(g, r)).count();
-    let increasing = frames.windows(2).all(|w| w[0].0 < w[1].0);
+    let increasing = frames.windows(2).all(|w| w[0].pts < w[1].pts);
     let same_times = got.len() == refs.len() && got.iter().zip(&refs).all(|(g, r)| g.pts == r.pts);
     let mut report = format!("{label}: {matching} of {} reference frames match bit-exactly; decoded {} frames", refs.len(), got.len());
     if let Some(i) = got.iter().zip(&refs).position(|(g, r)| !same(g, r)) {
@@ -156,7 +166,8 @@ fn compare_file(file: &Path, label: &str, reference_name: &str) -> Comparison {
     if !same_times {
         report.push_str("; presentation times differ from the reference's");
     }
-    Comparison { matching, total: refs.len(), decoded: got.len(), increasing, same_times, report }
+    let field_orders = frames.into_iter().map(|f| f.field_order).collect();
+    Comparison { matching, total: refs.len(), decoded: got.len(), increasing, same_times, field_orders, report }
 }
 
 /// Compares the decode of the `vc1` sample `sample_name` with its reference, if the sample is there.
@@ -174,11 +185,16 @@ fn check_leading(sample_name: &str, reference_name: &str, leading: usize) {
     assert!(c.total > 0, "the reference has no frames");
 }
 
-/// Every frame of the sample matches its reference, and the decode has no more or fewer frames, with
-/// the reference's presentation times.
+impl Comparison {
+    /// Checks every frame and presentation time against the reference.
+    fn assert_full(&self) {
+        assert!(self.matching == self.total && self.decoded == self.total && self.increasing && self.same_times, "{}", self.report);
+    }
+}
+
 fn check_full(sample_name: &str, reference_name: &str) {
     let Some(c) = compare_sample(sample_name, reference_name) else { return };
-    assert!(c.matching == c.total && c.decoded == c.total && c.increasing && c.same_times, "{}", c.report);
+    c.assert_full();
 }
 
 /// `check_full` for a sample at `relative` under the samples directory, with presentation times
@@ -233,6 +249,15 @@ fn sa10091_frames_match_fate() {
     check_full("SA10091.vc1", "vc1_sa10091");
 }
 
+/// Field pictures with B fields: every frame is two field pictures (I/P, P/P, B/B, ...), and all 30
+/// frames match FATE's reference bit-exactly, with its presentation times.
+#[test]
+fn sa10143_frames_match_fate() {
+    let Some(c) = compare_sample("SA10143.vc1", "vc1_sa10143") else { return };
+    c.assert_full();
+    assert_eq!(c.field_orders, vec![FieldOrder::TopFirst; 30]);
+}
+
 #[test]
 fn sa20021_frames_match_fate() {
     check_full("SA20021.vc1", "vc1_sa20021");
@@ -283,17 +308,114 @@ fn header_only_and_end_of_sequence_packets_decode_the_same() {
         }
     }
     assert_eq!(got.len(), want.len(), "the frame count");
-    assert!(got == want, "the frames differ");
+    assert!(got.iter().zip(want).all(|((pts, data), expected)| *pts == expected.pts && *data == expected.data), "the frames differ");
 }
 
-#[test]
-fn interlaced_samples_are_refused() {
-    for name in ["SA10143.vc1", "ilaced_twomv.vc1"] {
-        let Some(file) = sample(name) else { continue };
-        let (frames, error) = decode_all(&file);
-        let error = error.unwrap_or_else(|| panic!("{name}: decoded {} frames without an error", frames.len()));
-        assert!(error.contains("interlaced"), "{name}: {error}");
+/// Whether a packet's frame is a B or BI picture, from the bits after its FRAME start code: for a
+/// field-coded frame the FPTYPE (bit 2 of the three set for B fields); for a progressive or frame
+/// picture the PTYPE, unary (a run of one bits: 1 B, 3 BI). `None` when the packet has no frame.
+fn is_b_packet(data: &[u8]) -> Option<bool> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0x0D])? + 4;
+    let mut pos = 0usize;
+    let mut bit = || {
+        let byte = *data.get(at + pos / 8)?;
+        let b = (byte >> (7 - pos % 8)) & 1;
+        pos += 1;
+        Some(b as u32)
+    };
+    // FCM: 0 progressive, 1 frame, 2 field (the bits 0, 10 and 11)
+    let fcm = if bit()? == 0 { 0 } else { bit()? + 1 };
+    if fcm == 2 {
+        let fptype = (bit()? << 2) | (bit()? << 1) | bit()?;
+        return Some(fptype & 4 != 0);
     }
+    let mut ones = 0;
+    while ones < 4 && bit()? == 1 {
+        ones += 1;
+    }
+    Some(ones == 1 || ones == 3)
+}
+
+/// The anchor frames (I and P) of an interlaced sample: B packets are skipped, as FFmpeg's
+/// `-skip_frame noref` skips them, and every decoded anchor frame must match FFmpeg's Adler-32s.
+fn check_anchors(sample_name: &str, reference_name: &str, expected_count: usize) {
+    let Some(file) = sample(sample_name) else { return };
+    let refs = references(reference_name);
+    let mut demux = ironav_formats::open_demuxer(&file).expect("open");
+    let stream = demux.streams().iter().find(|s| s.codec.media_type() == ironav_core::MediaType::Video).cloned().expect("a video stream");
+    let index = stream.index;
+    let mut dec = ironav_codec::new_decoder_for(&stream).expect("decoder");
+    let mut got: Vec<Reference> = Vec::new();
+    let mut skipped = 0usize;
+    let mut error: Option<String> = None;
+    let take = |frames: Vec<Frame>, got: &mut Vec<Reference>| {
+        for f in frames {
+            if let Frame::Video(v) = f {
+                let data = v.planes.concat();
+                got.push(Reference { pts: v.pts, size: data.len(), adler: adler32(&data) });
+            }
+        }
+    };
+    while let Some(p) = demux.read_packet().expect("packet") {
+        if p.stream != index {
+            continue;
+        }
+        if is_b_packet(&p.data) == Some(true) {
+            skipped += 1;
+            continue;
+        }
+        match dec.decode(&p) {
+            Ok(frames) => take(frames, &mut got),
+            Err(e) => {
+                error = Some(format!("decode: {e}"));
+                break;
+            }
+        }
+    }
+    if error.is_none() {
+        match dec.flush() {
+            Ok(frames) => take(frames, &mut got),
+            Err(e) => error = Some(format!("flush: {e}")),
+        }
+    }
+    let matching = got.iter().zip(&refs).take_while(|(g, r)| g.size == r.size && g.adler == r.adler).count();
+    let mut report = format!("{sample_name}: {matching} of {} anchor frames match bit-exactly; decoded {} anchor frames; {skipped} B packets skipped", refs.len(), got.len());
+    if let Some(i) = got.iter().zip(&refs).position(|(g, r)| !(g.size == r.size && g.adler == r.adler)) {
+        report.push_str(&format!("; first mismatch at frame {i}: got {:?}, want {:?}", got[i], refs[i]));
+    } else if got.len() < refs.len() {
+        report.push_str(&format!("; missing frame {}: want {:?}", got.len(), refs[got.len()]));
+    }
+    if let Some(e) = &error {
+        report.push_str(&format!("; stopped with {e}"));
+    }
+    eprintln!("{report}");
+    assert_eq!(refs.len(), expected_count, "the reference has {expected_count} anchor frames");
+    assert!(matching == refs.len() && got.len() == refs.len(), "{report}");
+}
+
+/// The anchor frames (I and P) of SA10143, the sample of frames coded as two field pictures: every
+/// frame's B fields are left out, as FFmpeg's `-skip_frame noref` leaves them, and the 16 anchor
+/// frames must match FFmpeg's Adler-32s, in order. The presentation times are not compared.
+#[test]
+fn sa10143_anchor_frames_match_ffmpeg() {
+    check_anchors("SA10143.vc1", "vc1_sa10143_anchors", 16);
+}
+
+/// Interlaced frame pictures mixed with field pictures: I, P and B interlaced frames (FCM FRAME)
+/// and P/P, B/B field pairs (FCM FIELD) at 1920x1080. All 13 frames match FATE's reference
+/// bit-exactly, with its presentation times and top-field-first metadata.
+#[test]
+fn ilaced_twomv_frames_match_fate() {
+    let Some(c) = compare_sample("ilaced_twomv.vc1", "vc1_ilaced_twomv") else { return };
+    c.assert_full();
+    assert_eq!(c.field_orders, vec![FieldOrder::TopFirst; 13]);
+}
+
+/// The anchor frames (I and P, mixing FCM FRAME and FCM FIELD) of `ilaced_twomv.vc1` match
+/// FFmpeg's `-skip_frame noref` reference bit-exactly.
+#[test]
+fn ilaced_twomv_anchor_frames_match_ffmpeg() {
+    check_anchors("ilaced_twomv.vc1", "vc1_ilaced_twomv_anchors", 5);
 }
 
 /// A truncated or damaged file is read and decoded without a panic: the decode stops or continues
@@ -302,7 +424,7 @@ fn interlaced_samples_are_refused() {
 fn truncated_and_damaged_samples_do_not_panic() {
     let dir = std::env::temp_dir().join(format!("ironav-vc1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["SMM0005.rcv", "SA00040.vc1", "SA20021.vc1"] {
+    for name in ["SMM0005.rcv", "SA00040.vc1", "SA20021.vc1", "SA10143.vc1", "ilaced_twomv.vc1"] {
         let Some(file) = sample(name) else { continue };
         let bytes = std::fs::read(&file).expect("reading the sample");
         let ext = name.rsplit('.').next().unwrap_or("bin");

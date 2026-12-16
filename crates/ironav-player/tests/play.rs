@@ -535,6 +535,89 @@ fn accurate_seeks_land_on_the_frame_at_the_target_and_keyframe_seeks_on_the_keyf
 }
 
 #[test]
+fn nvdec_rgb_downloads_keep_frame_order_through_flush_and_reset() {
+    use ironav_core::{Decoder, FieldOrder, Frame, PixelFormat, StreamParams};
+    use ironav_player::{into_rgb_frame_with, open_video_decoder, request_rgb_output};
+
+    if std::env::var_os("IRONAV_TEST_NVDEC").is_none() {
+        return;
+    }
+    let path = dir("nvdec-rgb-downloads").join("video.mp4");
+    write_h264(&path, "mp4", 50, 10);
+    let mut demux = ironav_formats::open_demuxer_lazy(&path).unwrap();
+    let video = demux.streams().iter()
+        .find(|stream| matches!(stream.params, StreamParams::Video { .. }))
+        .unwrap().clone();
+    let color = demux.color_info(video.index);
+    let mut packets = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if packet.stream == video.index {
+            packets.push(packet);
+        }
+    }
+
+    let decode = |decoder: &mut dyn Decoder, expect_rgb| {
+        let mut result = Vec::new();
+        for packet in packets.iter().map(Some).chain(std::iter::once(None)) {
+            let frames = match packet {
+                Some(packet) => decoder.decode(packet),
+                None => decoder.flush(),
+            }.unwrap();
+            let orders = decoder.field_orders();
+            assert_eq!(frames.len(), orders.len());
+            for (frame, order) in frames.into_iter().zip(orders) {
+                let Frame::Video(frame) = frame else { panic!("expected a video frame") };
+                assert_eq!(frame.pix_fmt == PixelFormat::Rgb24, expect_rgb);
+                let pts = frame.pts;
+                let (_, _, rgb) = into_rgb_frame_with(
+                    frame, decoder.color_info().or(color), decoder.hdr_metadata(), None, None,
+                );
+                result.push((pts, order, rgb));
+            }
+        }
+        assert!(decoder.flush().unwrap().is_empty());
+        result
+    };
+
+    let (mut planar, _) = open_video_decoder(&video, "cuda").unwrap();
+    let expected = decode(planar.as_mut(), false);
+    assert_eq!(expected.len(), 50);
+
+    type Picture = (i64, FieldOrder, Vec<u8>);
+    let check = |actual: &[Picture], expected: &[Picture], label| {
+        assert_eq!(actual.len(), expected.len(), "{label} frame count");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(actual.0, expected.0, "{label} frame {index} timestamp");
+            assert_eq!(actual.1, expected.1, "{label} frame {index} field order");
+            assert!(actual.2 == expected.2, "{label} frame {index} RGB pixels");
+        }
+    };
+    let (mut rgb, _) = open_video_decoder(&video, "cuda").unwrap();
+    request_rgb_output(rgb.as_mut(), u32::MAX, color);
+    check(&decode(rgb.as_mut(), true), &expected, "initial RGB");
+    let prefix = &packets[..packets.len() / 2];
+    for _ in 0..3 {
+        assert!(planar.reset());
+        for packet in prefix {
+            planar.decode(packet).unwrap();
+        }
+        assert!(planar.reset());
+        check(&decode(planar.as_mut(), false), &expected, "planar replay");
+
+        assert!(rgb.reset());
+        request_rgb_output(rgb.as_mut(), u32::MAX, color);
+        let mut frames = 0;
+        for packet in prefix {
+            frames += rgb.decode(packet).unwrap().len();
+        }
+        assert!(frames > 1, "start RGB downloads before resetting");
+        assert!(rgb.reset());
+        request_rgb_output(rgb.as_mut(), u32::MAX, color);
+        check(&decode(rgb.as_mut(), true), &expected, "RGB replay");
+    }
+}
+
+#[test]
 fn a_decoder_that_was_reset_for_a_seek_shows_the_same_pictures_as_a_new_one() {
     use ironav_player::SeekMode::Accurate;
     let p = dir("reset").join("v.mp4");

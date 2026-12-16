@@ -241,6 +241,51 @@ pub(crate) fn post(url: &str, content_type: &str, body: &[u8], allow: &Allow, ma
     Ok((status, r.bytes(max)?))
 }
 
+/// POSTs `body` of type `content_type` to an `https://` URL once, with `bearer` as its
+/// `Authorization: Bearer` token: no redirect is followed and no challenge answered. The connection
+/// goes only to a public address, whatever `IRONAV_NET_ALLOW` says, since this is for one fixed
+/// host (IronAV's telemetry) and not for a source a request names. The status and at most `max`
+/// bytes of the answer come back whatever the status.
+pub fn post_https(url: &str, content_type: &str, body: &[u8], bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
+    https_once(url, "POST", Some((content_type, body)), bearer, max)
+}
+
+/// GETs an `https://` URL once, as [`post_https`] posts.
+pub fn get_https(url: &str, bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
+    https_once(url, "GET", None, bearer, max)
+}
+
+fn https_once(url: &str, method: &str, payload: Option<(&str, &[u8])>, bearer: Option<&str>, max: usize) -> Result<(u16, Vec<u8>)> {
+    let u = HttpUrl::parse(url)?;
+    if !u.tls || u.user.is_some() {
+        return Err(Error::invalid_arg(format!("{} is not an https:// URL without credentials", redact(url))));
+    }
+    // a token with a line break in it would add headers of its own
+    if bearer.is_some_and(|t| t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(Error::invalid_arg("a bearer token is printable ASCII without spaces"));
+    }
+    let allow = Allow::parse("public")?;
+    let shown = redact(&u.plain());
+    let authz = bearer.map(|t| format!("Bearer {t}"));
+    let (status, headers, conn) = exchange(&u, &shown, method, payload, None, authz.as_deref(), &allow)?;
+    let body = body_of(status, &headers, &shown)?;
+    Ok((status, Response { url: u.full(), conn, body }.bytes(max)?))
+}
+
+/// How the body of an answer with this status and these headers ends.
+fn body_of(status: u16, headers: &[(String, String)], shown: &str) -> Result<Body> {
+    let header = |n: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+    Ok(if header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+        Body::Chunked { left: 0, done: false }
+    } else if let Some(len) = header("content-length") {
+        Body::Length(len.parse().map_err(|_| Error::invalid_input(format!("{shown} sent a Content-Length of '{len}'")))?)
+    } else if status == 204 || status == 304 {
+        Body::Length(0)
+    } else {
+        Body::Close
+    })
+}
+
 /// A host, the scheme it was reached by, and the credentials: the answer to its last challenge.
 type Key = (bool, String, u16, String, String);
 
@@ -361,15 +406,7 @@ fn request(url: &str, method: &str, payload: Option<(&str, &[u8])>, range: Optio
                 return Err(Error::new(ErrorCode::Io, format!("{shown} did not answer a byte-range request with the range asked for (status {status})")));
             }
         }
-        let body = if header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
-            Body::Chunked { left: 0, done: false }
-        } else if let Some(len) = header("content-length") {
-            Body::Length(len.parse().map_err(|_| Error::invalid_input(format!("{shown} sent a Content-Length of '{len}'")))?)
-        } else if status == 204 || status == 304 {
-            Body::Length(0)
-        } else {
-            Body::Close
-        };
+        let body = body_of(status, &headers, &shown)?;
         return Ok((status, Response { url: u.full(), conn, body }));
     }
     Err(Error::new(ErrorCode::Io, format!("{} redirects more than {MAX_REDIRECTS} times", redact(url))))

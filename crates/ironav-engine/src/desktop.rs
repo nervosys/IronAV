@@ -4,22 +4,58 @@ use ironav_core::{Error, ErrorCode, Result};
 use ironav_player::{Player, Waker};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const SESSION: &str = "desktop";
 pub const CONNECTION_ENV: &str = "IRONAV_GUI_ATTACH";
-pub const COMMANDS: &[&str] = &["status", "play", "pause", "toggle", "seek", "volume", "mute", "loop", "snapshot"];
+pub const COMMANDS: &[&str] = &["status", "play", "pause", "toggle", "seek", "volume", "rate", "mute", "loop", "snapshot"];
 pub const SNAPSHOT_SIDE: u32 = 640;
 const KEY_LEN: usize = 32;
 const REQUEST_LIMIT: usize = 16 << 10;
 const REPLY_LIMIT: usize = 2 << 20;
 const REQUEST_TIME: Duration = Duration::from_secs(2);
 const REPLY_TIME: Duration = Duration::from_secs(8);
+const MAX_EVENTS: usize = 64;
+
+/// One MCP call observed on a [`Link`], for display in the GUI or TUI Agent panel.
+#[derive(Clone, Debug)]
+pub struct LinkEvent {
+    pub ts: String,
+    pub tool: String,
+    pub detail: String,
+    pub ok: bool,
+    pub ms: u64,
+    pub error: Option<String>,
+}
+
+/// Ready-to-paste MCP client configuration pointing at the sibling `ironav` binary.
+/// With `attach: Some(value)`, configures `ironav mcp --attach` with `IRONAV_GUI_ATTACH`.
+pub fn mcp_server_config(server_name: &str, attach: Option<&str>) -> Value {
+    let name = if cfg!(windows) { "ironav.exe" } else { "ironav" };
+    let command = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name(name))
+        .filter(|p| p.is_file())
+        .map_or_else(|| name.to_owned(), |p| p.to_string_lossy().into_owned());
+    let entry = match attach {
+        Some(value) => json!({
+            "command": command,
+            "args": ["mcp", "--attach"],
+            "env": { (CONNECTION_ENV): value }
+        }),
+        None => json!({
+            "command": command,
+            "args": ["mcp"]
+        }),
+    };
+    json!({ "mcpServers": { server_name: entry } })
+}
 
 pub fn attached_tool(name: &str) -> bool {
     matches!(name, "play_status" | "play_control")
@@ -71,6 +107,8 @@ struct Shared {
     player: Mutex<Option<Weak<Player>>>,
     available: AtomicBool,
     stopped: AtomicBool,
+    calls: AtomicU64,
+    events: Mutex<VecDeque<LinkEvent>>,
     policy: Policy,
     wake: Waker,
 }
@@ -96,7 +134,15 @@ impl Link {
         let client = Client { port: listener.local_addr()?.port(), key };
         // The operator shares media selected in the window. Explicit file roots set in the
         // desktop process still apply.
-        let shared = Arc::new(Shared { player: Mutex::new(None), available: AtomicBool::new(false), stopped: AtomicBool::new(false), policy: Policy::from_env(false), wake });
+        let shared = Arc::new(Shared {
+            player: Mutex::new(None),
+            available: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
+            policy: Policy::from_env(false),
+            wake,
+        });
         let state = shared.clone();
         let worker = thread::Builder::new().name("ironav-desktop-link".into()).spawn(move || {
             while !state.stopped.load(Ordering::Acquire) {
@@ -125,9 +171,45 @@ impl Link {
         move || drop(shared.player.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    pub fn port(&self) -> u16 {
+        self.client.port
+    }
+
     pub fn connection_value(&self) -> String {
         format!("{}:{}", self.client.port, String::from_utf8_lossy(&self.client.key))
     }
+
+    pub fn mcp_config(&self, server_name: &str) -> Value {
+        mcp_server_config(server_name, Some(&self.connection_value()))
+    }
+
+    pub fn call_count(&self) -> u64 {
+        self.shared.calls.load(Ordering::Relaxed)
+    }
+
+    pub fn recent_events(&self) -> Vec<LinkEvent> {
+        self.shared.events.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+}
+
+/// Write a player's MCP connection config (it holds the attach key) where only this user can read it:
+/// mode 0600 on Unix, applied to an existing file too, since `mode` on open only covers a new one.
+pub fn write_mcp_file(path: &std::path::Path, config: &Value) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())
 }
 
 impl Drop for Link {
@@ -164,7 +246,53 @@ fn unknown_tool() -> Error {
     Error::invalid_arg("the desktop connection offers playback status and control").alternatives(["play_status", "play_control"])
 }
 
+fn record_event(state: &Shared, tool: &str, detail: String, result: &Result<Value>, elapsed: Duration) {
+    state.calls.fetch_add(1, Ordering::Relaxed);
+    let ms = elapsed.as_millis() as u64;
+    let event = LinkEvent {
+        ts: crate::live::now_iso(),
+        tool: tool.to_string(),
+        detail,
+        ok: result.is_ok(),
+        ms,
+        error: result.as_ref().err().map(|e| e.message.clone()),
+    };
+    let mut log = state.events.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() >= MAX_EVENTS {
+        log.pop_front();
+    }
+    log.push_back(event);
+}
+
 fn dispatch(state: &Shared, mut request: Request) -> Result<Value> {
+    let started = Instant::now();
+    let tool_name = request.name.clone();
+    let detail = request
+        .args
+        .get("cmd")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "status".to_owned());
+    crate::audit::event("tool_start", json!({ "tool": tool_name, "session": SESSION, "cmd": detail }));
+    let result = dispatch_inner(state, &mut request);
+    let elapsed = started.elapsed();
+    crate::audit::event(
+        "tool_end",
+        json!({
+            "tool": tool_name,
+            "session": SESSION,
+            "cmd": detail,
+            "ok": result.is_ok(),
+            "ms": elapsed.as_millis() as u64,
+            "error": result.as_ref().err().map(|e| e.code),
+        }),
+    );
+    record_event(state, &tool_name, detail, &result, elapsed);
+    (state.wake)();
+    result
+}
+
+fn dispatch_inner(state: &Shared, request: &mut Request) -> Result<Value> {
     if !attached_tool(&request.name) {
         return Err(unknown_tool());
     }
@@ -200,9 +328,7 @@ fn dispatch(state: &Shared, mut request: Request) -> Result<Value> {
                 args.insert(dim.into(), json!(size.min(u64::from(SNAPSHOT_SIDE))));
             }
         }
-        let status = p.command(&request.args)?;
-        (state.wake)();
-        status
+        p.command(&request.args)?
     };
     status["session"] = json!(SESSION);
     Ok(status)

@@ -6,12 +6,15 @@ use crate::gpu;
 use crate::picker::Picker;
 use crate::player_style::{self, transport, Icon, Theme, CONTROL_SIZE, MENU_WIDTH, PANE_PADDING, PLAY_WIDTH, THEMES};
 use crate::subtitles::Subtitles;
+use crate::PlayerOptions;
 use eframe::egui::{self, Color32, RichText};
 use ironav_core::Error;
-use ironav_engine::desktop::{Link, CONNECTION_ENV};
+use ironav_engine::desktop::{Link, LinkEvent, CONNECTION_ENV};
 use ironav_formats::FORMATS;
 use ironav_player::{png_frame_with, rgb_frame_with, to_png, AudioMode, OpenOptions, Player, SeekMode, State, TimedFrame};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -28,9 +31,28 @@ struct Opening {
     rx: Receiver<ironav_core::Result<Player>>,
 }
 
+enum ConsoleMsg {
+    Progress(String),
+    Done { tool: String, result: ironav_core::Result<serde_json::Value>, ms: u64 },
+}
+
+struct ConsoleJob {
+    tool: String,
+    cancel: Arc<AtomicBool>,
+    status: String,
+    rx: Receiver<ConsoleMsg>,
+}
+
 enum FilePurpose {
     Media,
     Subtitle(Weak<Player>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentTab {
+    Status,
+    Activity,
+    Console,
 }
 
 pub struct PlayerApp {
@@ -39,12 +61,20 @@ pub struct PlayerApp {
     /// the picture's format allows; otherwise they are converted on the CPU into `tex`.
     gpu: bool,
     link: Option<Link>,
+    mcp_file: Option<PathBuf>,
+    mcp_file_written: bool,
     player: Option<Arc<Player>>,
     subtitles: Subtitles,
     /// The file being opened; the result arrives here and replaces `player`.
     opening: Option<Opening>,
     /// A newer selection superseding the open in flight. Options overwrite rather than queue.
     pending: Option<String>,
+    open_hwaccel: Option<String>,
+    open_volume: Option<f32>,
+    open_looping: bool,
+    initial_start: Option<f64>,
+    initial_paused: bool,
+    pending_subtitle: Option<PathBuf>,
     picker: Picker<FilePurpose>,
     snapshot: Option<Receiver<ironav_core::Result<String>>>,
     /// The picture last shown, kept so a seek does not flash black while the next one decodes.
@@ -59,6 +89,15 @@ pub struct PlayerApp {
     /// When and where the last keyframe seek of a drag was sent.
     scrub_sent: Option<(Instant, f32)>,
     show_agent: bool,
+    agent_tab: AgentTab,
+    console_input: String,
+    console_output: String,
+    console_raw_output: String,
+    console_history: Vec<String>,
+    console_hist_idx: Option<usize>,
+    console_job: Option<ConsoleJob>,
+    ab_loop: (Option<f64>, Option<f64>),
+    local_events: Vec<LinkEvent>,
     show_audio_tools: bool,
     audio_tools: AudioTools,
     note: Option<(String, std::time::Instant)>,
@@ -67,6 +106,14 @@ pub struct PlayerApp {
     theme: &'static Theme,
     theme_file: Option<PathBuf>,
     theme_changed: bool,
+}
+
+impl PlayerApp {
+    /// Show `v` in the Console with inline media compacted, keeping the full JSON for Copy.
+    fn set_console_output(&mut self, v: &serde_json::Value) {
+        self.console_raw_output = serde_json::to_string_pretty(v).unwrap_or_default();
+        self.console_output = serde_json::to_string_pretty(&ironav_engine::compact_inline_media(v, "Copy copies full JSON")).unwrap_or_default();
+    }
 }
 
 fn fmt_time(s: f64) -> String {
@@ -80,18 +127,70 @@ impl PlayerApp {
         self
     }
 
+    #[cfg(test)]
     pub fn new(initial: Option<String>, gpu: bool, ctx: egui::Context, theme_file: Option<PathBuf>) -> Self {
+        Self::with_options(PlayerOptions { initial_file: initial, ..Default::default() }, gpu, ctx, theme_file)
+    }
+
+    pub fn with_options(opts: PlayerOptions, gpu: bool, ctx: egui::Context, theme_file: Option<PathBuf>) -> Self {
         let theme = player_style::load_theme(theme_file.as_deref());
         let audio_tools = AudioTools::new(theme_file.as_ref().map(|file| file.with_file_name("audio-visualizer")));
         player_style::install(&ctx, theme);
         let mut a = Self {
-            ctx, gpu, last: None, link: None, player: None, subtitles: Subtitles::default(),
-            opening: None, pending: None, picker: Picker::default(), snapshot: None, path: String::new(),
-            error: None, tex: None, shown: None, scrub: None, scrub_sent: None, show_agent: false,
+            ctx, gpu, last: None, link: None, mcp_file: opts.mcp_file.clone(), mcp_file_written: false, player: None, subtitles: Subtitles::default(),
+            opening: None, pending: None,
+            open_hwaccel: opts.hwaccel.clone(),
+            open_volume: opts.volume,
+            open_looping: opts.looping,
+            initial_start: (opts.start > 0.0).then_some(opts.start),
+            initial_paused: opts.paused,
+            pending_subtitle: opts.subtitle.clone().map(PathBuf::from),
+            picker: Picker::default(), snapshot: None, path: String::new(),
+            error: None, tex: None, shown: None, scrub: None, scrub_sent: None,
+            show_agent: opts.agent_view || opts.enable_mcp || opts.mcp_file.is_some(),
+            agent_tab: AgentTab::Status,
+            console_input: String::new(),
+            console_output: String::new(),
+            console_raw_output: String::new(),
+            console_history: Vec::new(),
+            console_hist_idx: None,
+            console_job: None,
+            ab_loop: (None, None),
+            local_events: Vec::new(),
             show_audio_tools: false, audio_tools, note: None, fullscreen: false, plot_fullscreen: false,
             theme, theme_file, theme_changed: false,
         };
-        if let Some(p) = initial {
+        if opts.enable_mcp || opts.mcp_file.is_some() {
+            let wake_ctx = a.ctx.clone();
+            match Link::start(Arc::new(move || wake_ctx.request_repaint())) {
+                Ok(link) => {
+                    let config = link.mcp_config("ironav-player");
+                    if let Some(path) = a.mcp_file.clone() {
+                        match ironav_engine::desktop::write_mcp_file(&path, &config) {
+                            Ok(()) => a.mcp_file_written = true,
+                            Err(e) => a.say(format!("Could not write MCP file ({e})")),
+                        }
+                    }
+                    if opts.print_mcp {
+                        let handshake = serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "mode": "player",
+                                "mcp_attach": link.connection_value(),
+                                "port": link.port(),
+                                "env": CONNECTION_ENV,
+                                "mcp_config": config,
+                            }
+                        });
+                        println!("{handshake}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    a.link = Some(link);
+                }
+                Err(e) => a.say(format!("Could not enable MCP ({})", e.message)),
+            }
+        }
+        if let Some(p) = opts.initial_file {
             a.open(&p);
         }
         a
@@ -111,6 +210,7 @@ impl PlayerApp {
         self.last = None;
         self.scrub = None;
         self.scrub_sent = None;
+        self.ab_loop = (None, None);
         self.error = None;
         self.start_open(path, old);
     }
@@ -118,6 +218,17 @@ impl PlayerApp {
     fn start_open(&mut self, path: String, old: Option<Arc<Player>>) {
         let (tx, rx) = channel();
         let (p, ctx) = (path.clone(), self.ctx.clone());
+        let mut open_opts = OpenOptions { audio: AudioMode::Auto, autoplay: false, ..Default::default() };
+        if let Some(start) = self.initial_start.take() {
+            open_opts.start = start;
+        }
+        if let Some(vol) = self.open_volume {
+            open_opts.volume = vol;
+        }
+        open_opts.looping = self.open_looping;
+        if let Some(hw) = &self.open_hwaccel {
+            open_opts.hwaccel = hw.clone();
+        }
         let detach = self.link.as_ref().map(Link::detach_player);
         let spawned = std::thread::Builder::new().name("ironav-open".into()).spawn(move || {
             if let Some(finish) = detach {
@@ -126,7 +237,7 @@ impl PlayerApp {
             // Joining the old decoder can wait on a disk or hardware. Finish it here before
             // opening the next one so they never compete for the same device.
             drop(old);
-            let r = Player::open(&p, &OpenOptions { audio: AudioMode::Auto, autoplay: false, ..Default::default() });
+            let r = Player::open(&p, &open_opts);
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -137,6 +248,19 @@ impl PlayerApp {
     }
 
     /// Take the player the open thread has finished, if it has.
+    /// Back to A at B, or when the clip ends first because B is at or past its end (`ab 5 9999`).
+    /// Reverse playback ends at 0 as usual.
+    fn keep_ab_loop(&self) {
+        if let (Some(p), (Some(a), Some(b))) = (&self.player, self.ab_loop) {
+            if b > a && p.state() == State::Playing && p.position() >= b {
+                p.seek(a);
+            } else if b > a && p.state() == State::Ended && p.playback_rate() > 0.0 {
+                p.play();
+                p.seek(a);
+            }
+        }
+    }
+
     fn finish_open(&mut self) {
         let Some(o) = &self.opening else { return };
         let r = match o.rx.try_recv() {
@@ -146,6 +270,10 @@ impl PlayerApp {
         };
         let path = std::mem::take(&mut self.opening.as_mut().unwrap().path);
         self.opening = None;
+        // Startup --paused and --sub belong to the startup file: spent by its open however it ends, so a file
+        // dropped while it opened, or opened after it failed, does not start paused with its subtitles.
+        let start_paused = std::mem::take(&mut self.initial_paused);
+        let startup_subtitle = self.pending_subtitle.take();
         if let Some(next) = self.pending.take() {
             // A superseded result is never displayed. Dispose of its decoder on the worker.
             self.start_open(next, r.ok().map(Arc::new));
@@ -160,7 +288,17 @@ impl PlayerApp {
                 self.error = None;
                 let p = Arc::new(p);
                 self.audio_tools.attach(&p, self.show_audio_tools || !p.has_video());
-                p.play();
+                if !start_paused {
+                    p.play();
+                }
+                if let Some(sub) = startup_subtitle {
+                    if p.has_video() {
+                        match ironav_engine::policy::check_read(&sub.display().to_string()) {
+                            Ok(()) => self.subtitles.open_file(sub),
+                            Err(e) => self.say(format!("Could not load subtitles ({})", e.message)),
+                        }
+                    }
+                }
                 if let Some(link) = &self.link {
                     link.set_player(Some(&p));
                 }
@@ -183,33 +321,198 @@ impl PlayerApp {
         self.note = Some((m.into(), std::time::Instant::now()));
     }
 
+    fn run_console_command(&mut self) {
+        let line = self.console_input.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        if self.console_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.console_history.push(line.clone());
+            if self.console_history.len() > 64 {
+                self.console_history.remove(0);
+            }
+        }
+        self.console_hist_idx = None;
+        // `ab <start> <end>` / `ab off` configures A-B segment looping directly from the console.
+        if let Some(rest) = line.strip_prefix("ab").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            let rest = rest.trim();
+            if rest.is_empty() || matches!(rest, "off" | "clear" | "none") {
+                self.ab_loop = (None, None);
+                self.set_console_output(&serde_json::json!({ "ok": true, "ab_loop": null }));
+                self.say("A–B loop cleared");
+                return;
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 2 {
+                if let (Ok(a), Ok(b)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                    if a.is_finite() && b.is_finite() && a >= 0.0 && b > a {
+                        self.ab_loop = (Some(a), Some(b));
+                        self.set_console_output(&serde_json::json!({ "ok": true, "a": a, "b": b }));
+                        self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(b)));
+                        return;
+                    }
+                }
+            }
+            self.set_console_output(&serde_json::json!({
+                "ok": false,
+                "error": { "code": "invalid-argument", "message": "usage: ab <start_s> <end_s> | ab off" }
+            }));
+            return;
+        }
+        // `!tool [JSON|key=value]` invokes any engine tool asynchronously so video playback never stalls.
+        if let Some(rest) = line.strip_prefix('!') {
+            if self.console_job.is_some() {
+                self.say("A console tool is already running (click Cancel first)");
+                return;
+            }
+            let rest = rest.trim();
+            let (name, args_str) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, a)| (n, a.trim()));
+            let args = if args_str.is_empty() {
+                let (t_start, t_end) = match self.ab_loop {
+                    (Some(a), Some(b)) if b > a => (a, b),
+                    _ => {
+                        let pos = self.player.as_deref().map(Player::position).unwrap_or(0.0);
+                        let dur = self.player.as_deref().and_then(|p| p.info().duration);
+                        let end = dur.map_or(pos + 2.0, |d| (pos + 2.0).min(d).max(pos + 0.1));
+                        (pos, end)
+                    }
+                };
+                Ok(match name {
+                    "probe" => serde_json::json!({ "path": self.path }),
+                    "analyze" => serde_json::json!({ "input": self.path, "level": "digest" }),
+                    "chunk" => serde_json::json!({ "input": self.path, "mode": "scene" }),
+                    "chunk_media" => serde_json::json!({ "input": self.path, "t": t_start, "t_end": t_end, "frames": 4 }),
+                    _ => serde_json::json!({}),
+                })
+            } else {
+                ironav_engine::tool_args_from_text(name, args_str)
+            };
+            match args {
+                Err(e) => {
+                    self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
+                    if self.local_events.len() >= 64 {
+                        self.local_events.remove(0);
+                    }
+                    self.local_events.push(LinkEvent {
+                        ts: ironav_engine::live::now_iso(),
+                        tool: name.to_string(),
+                        detail: "tool".into(),
+                        ok: false,
+                        ms: 0,
+                        error: Some(e.message),
+                    });
+                }
+                Ok(v) => {
+                    let (tx, rx) = channel();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let tool_name = name.to_string();
+                    let (bg_tool, bg_cancel, ctx) = (tool_name.clone(), Arc::clone(&cancel), self.ctx.clone());
+                    let spawned = std::thread::Builder::new().name("ironav-console-tool".into()).spawn(move || {
+                        let t0 = Instant::now();
+                        let report = |done: f64, total: Option<f64>, msg: &str| {
+                            let text = match total {
+                                Some(t) if t > 0.0 => format!("{:.0}% · {msg}", (done / t * 100.0).clamp(0.0, 100.0)),
+                                _ => msg.to_string(),
+                            };
+                            let _ = tx.send(ConsoleMsg::Progress(text));
+                            ctx.request_repaint();
+                        };
+                        let engine_ctx = ironav_engine::Ctx { progress: Some(&report), cancel: Some(&bg_cancel) };
+                        let result = ironav_engine::call_tool_with(&bg_tool, &v, &engine_ctx);
+                        let _ = tx.send(ConsoleMsg::Done { tool: bg_tool, result, ms: t0.elapsed().as_millis() as u64 });
+                        ctx.request_repaint();
+                    });
+                    match spawned {
+                        Ok(_) => {
+                            self.console_job = Some(ConsoleJob { tool: tool_name, cancel, status: "running…".into(), rx });
+                        }
+                        Err(e) => {
+                            self.set_console_output(&serde_json::json!({
+                                "ok": false,
+                                "error": { "code": "internal", "message": format!("cannot start tool: {e}") }
+                            }));
+                        }
+                    }
+                }
+            }
+            self.ctx.request_repaint();
+            return;
+        }
+        let Some(player) = &self.player else {
+            self.set_console_output(&serde_json::json!({
+                "ok": false,
+                "error": { "code": "not-found", "message": "No media is open in the player." }
+            }));
+            return;
+        };
+        let t0 = Instant::now();
+        let req = ironav_player::parse_command_line(&line);
+        let detail = req
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("cmd").and_then(|c| c.as_str()))
+            .unwrap_or(&line)
+            .to_string();
+        let res = req.and_then(|v| player.command(&v));
+        let ms = t0.elapsed().as_millis() as u64;
+        let (ok, error) = match &res {
+            Ok(v) => {
+                self.set_console_output(v);
+                (true, None)
+            }
+            Err(e) => {
+                self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
+                (false, Some(e.message.clone()))
+            }
+        };
+        if self.local_events.len() >= 64 {
+            self.local_events.remove(0);
+        }
+        self.local_events.push(LinkEvent {
+            ts: ironav_engine::live::now_iso(),
+            tool: "console".into(),
+            detail,
+            ok,
+            ms,
+            error,
+        });
+        self.ctx.request_repaint();
+    }
+
     fn agent_connection(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             player_style::raised_controls(ui, self.theme);
-            if let Some(link) = &self.link {
-                if ui.button("Copy MCP configuration").clicked() {
-                    let name = if cfg!(windows) { "ironav.exe" } else { "ironav" };
-                    let command = std::env::current_exe().ok().map(|p| p.with_file_name(name))
-                        .filter(|p| p.is_file()).map_or_else(|| name.to_owned(), |p| p.to_string_lossy().into_owned());
-                    let config = serde_json::json!({ "mcpServers": { "ironav-player": {
-                        "command": command, "args": ["mcp", "--attach"], "env": { (CONNECTION_ENV): link.connection_value() }
-                    }}});
+            let mcp_info = self.link.as_ref().map(|l| (l.call_count(), l.mcp_config("ironav-player")));
+            if let Some((calls, config)) = mcp_info {
+                if ui.button("Copy MCP config").on_hover_text("Copy ready-to-paste MCP server configuration for this player").clicked() {
                     ui.ctx().copy_text(serde_json::to_string_pretty(&config).unwrap_or_default());
                     self.say("Copied MCP configuration");
                 }
                 if ui.button("Disable MCP").clicked() {
                     self.link = None;
+                    self.cleanup_mcp_file();
+                } else {
+                    ui.weak(format!("{calls} call{}", if calls == 1 { "" } else { "s" }));
                 }
             } else if ui.button("Enable MCP").on_hover_text("Let a local MCP client inspect and control this player").clicked() {
                 let ctx = self.ctx.clone();
                 match Link::start(Arc::new(move || ctx.request_repaint())) {
                     Ok(link) => {
                         link.set_player(self.player.as_ref());
+                        if let Some(path) = self.mcp_file.clone() {
+                            if ironav_engine::desktop::write_mcp_file(&path, &link.mcp_config("ironav-player")).is_ok() {
+                                self.mcp_file_written = true;
+                            }
+                        }
                         self.link = Some(link);
                     }
                     Err(e) => self.say(format!("Could not enable MCP ({})", e.message)),
                 }
             }
+            ui.separator();
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Status, "Status");
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Activity, "Activity");
+            ui.selectable_value(&mut self.agent_tab, AgentTab::Console, "Console");
         });
     }
 
@@ -234,6 +537,7 @@ impl PlayerApp {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
                 let name = format!("{stem}-{}s.png", frame.time as u64);
                 let target = path.with_file_name(name);
+                ironav_engine::policy::check_write(&target.display().to_string())?;
                 std::fs::write(&target, png_frame_with(&frame.frame, frame.color, frame.hdr, None, None)?.2)?;
                 Ok(format!("Saved {}", target.display()))
             })();
@@ -256,6 +560,55 @@ impl PlayerApp {
         };
         self.snapshot = None;
         self.say(note);
+    }
+
+    fn finish_console_tool(&mut self) {
+        let mut finished = None;
+        if let Some(job) = &mut self.console_job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ConsoleMsg::Progress(msg)) => job.status = msg,
+                    Ok(ConsoleMsg::Done { tool, result, ms }) => {
+                        finished = Some((tool, result, ms));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some((
+                            job.tool.clone(),
+                            Err(Error::new(ironav_core::ErrorCode::Internal, "console tool stopped unexpectedly")),
+                            0,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((tool, result, ms)) = finished {
+            self.console_job = None;
+            let (ok, error) = match &result {
+                Ok(v) => {
+                    self.set_console_output(v);
+                    (true, None)
+                }
+                Err(e) => {
+                    self.set_console_output(&serde_json::json!({ "ok": false, "error": e }));
+                    (false, Some(e.message.clone()))
+                }
+            };
+            if self.local_events.len() >= 64 {
+                self.local_events.remove(0);
+            }
+            self.local_events.push(LinkEvent {
+                ts: ironav_engine::live::now_iso(),
+                tool,
+                detail: "tool".into(),
+                ok,
+                ms,
+                error,
+            });
+            self.ctx.request_repaint();
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -309,7 +662,7 @@ impl PlayerApp {
             }
         }
         let Some(p) = &self.player else { return };
-        let (toggle, left, right, up, down, mute, snap, home) = ctx.input(|i| {
+        let (toggle, left, right, up, down, mute, snap, home, repeat, step_back, step_fwd, ab_a, ab_b, ab_c) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -319,9 +672,16 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::M),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::Comma),
+                i.key_pressed(egui::Key::Period),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::C),
             )
         });
         let vol = p.volume();
+        let pos = p.position();
         if toggle {
             p.toggle();
         }
@@ -330,6 +690,11 @@ impl PlayerApp {
         }
         if right {
             p.seek_by(5.0);
+        }
+        if step_back || step_fwd {
+            let step = p.info().video.as_ref().map(|v| v.fps).filter(|f| *f > 0.0).map_or(1.0 / 30.0, |f| 1.0 / f);
+            p.pause();
+            p.seek_by(if step_fwd { step } else { -step });
         }
         if home {
             p.seek(0.0);
@@ -343,8 +708,32 @@ impl PlayerApp {
         if mute {
             p.set_muted(!p.muted());
         }
+        if repeat {
+            p.set_looping(!p.looping());
+        }
         if snap {
             self.snapshot();
+        }
+        if ab_a {
+            self.ab_loop.0 = Some(pos);
+            if self.ab_loop.1.is_some_and(|b| b <= pos) {
+                self.ab_loop.1 = None;
+            }
+            self.say(format!("A–B loop start: {}", fmt_time(pos)));
+        }
+        if ab_b {
+            match self.ab_loop.0 {
+                Some(a) if pos > a + 0.05 => {
+                    self.ab_loop.1 = Some(pos);
+                    self.say(format!("A–B loop: {}–{}", fmt_time(a), fmt_time(pos)));
+                }
+                Some(_) => self.say("B point must be after A"),
+                None => self.say("Set A point first (press A)"),
+            }
+        }
+        if ab_c && (self.ab_loop.0.is_some() || self.ab_loop.1.is_some()) {
+            self.ab_loop = (None, None);
+            self.say("A–B loop cleared");
         }
     }
 
@@ -518,18 +907,150 @@ impl PlayerApp {
         let status = self.player.as_deref().map(Player::status);
         // Keep the status to a compact scrollable row when space is needed by the plot and transport.
         let status_height = (ui.available_height() - 256.0).clamp(24.0, 160.0);
+        let show_body = status.is_some() || self.agent_tab != AgentTab::Status;
         let mut height = frame.total_margin().sum().y + ui.spacing().interact_size.y;
-        if status.is_some() {
+        if show_body {
             height += ui.spacing().item_spacing.y + status_height;
         }
         egui::Panel::bottom("agent").exact_size(height).resizable(false).frame(frame).show(ui, |ui| {
             self.agent_connection(ui);
-            if let Some(status) = &status {
-                let mut json = serde_json::to_string_pretty(status).unwrap_or_default();
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_width(f32::INFINITY).interactive(false));
-                });
+            if !show_body {
+                return;
+            }
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            match self.agent_tab {
+                AgentTab::Status => {
+                    if let Some(status) = &status {
+                        let mut json = serde_json::to_string_pretty(status).unwrap_or_default();
+                        let mut copied = false;
+                        egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                            if status_height >= 48.0 && ui.small_button("Copy Status JSON").clicked() {
+                                ui.ctx().copy_text(json.clone());
+                                copied = true;
+                            }
+                            ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_width(f32::INFINITY).interactive(false));
+                        });
+                        if copied {
+                            self.say("Copied player status JSON");
+                        }
+                    }
+                }
+                AgentTab::Activity => {
+                    let mut events = self.link.as_ref().map(Link::recent_events).unwrap_or_default();
+                    events.extend(self.local_events.iter().cloned());
+                    events.sort_by(|a, b| b.ts.cmp(&a.ts));
+                    let mut copied = false;
+                    let mut cleared = false;
+                    egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                        if events.is_empty() {
+                            ui.weak("No MCP or console commands yet. Enable MCP or run a command in the Console tab.");
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Copy JSON").clicked() {
+                                    let log: Vec<serde_json::Value> = events
+                                        .iter()
+                                        .map(|e| serde_json::json!({ "ts": e.ts, "tool": e.tool, "detail": e.detail, "ok": e.ok, "ms": e.ms, "error": e.error }))
+                                        .collect();
+                                    ui.ctx().copy_text(serde_json::to_string_pretty(&log).unwrap_or_default());
+                                    copied = true;
+                                }
+                                if !self.local_events.is_empty() && ui.small_button("Clear Local").clicked() {
+                                    cleared = true;
+                                }
+                            });
+                            for ev in &events {
+                                let status_txt = if ev.ok { "ok" } else { "err" };
+                                let detail = if ev.detail.is_empty() { String::new() } else { format!(" ({})", ev.detail) };
+                                let err = ev.error.as_deref().map(|e| format!(" — {e}")).unwrap_or_default();
+                                let line = format!("{}  {}{detail}  [{status_txt} · {} ms]{err}", ev.ts, ev.tool, ev.ms);
+                                ui.add(egui::Label::new(RichText::new(line).monospace().small()).truncate());
+                            }
+                        }
+                    });
+                    if copied {
+                        self.say("Copied activity log JSON");
+                    }
+                    if cleared {
+                        self.local_events.clear();
+                    }
+                }
+                AgentTab::Console => {
+                    let mut submit = false;
+                    let mut quick: Option<&str> = None;
+                    let mut cancel_job = false;
+                    let busy = self.console_job.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        for label in ["status", "snapshot", "!probe", "!analyze", "!chunk", "!chunk_media"] {
+                            if ui.add_enabled(!busy || !label.starts_with('!'), egui::Button::new(label).small()).clicked() {
+                                quick = Some(label);
+                            }
+                        }
+                        if let Some(job) = &self.console_job {
+                            if ui.small_button("Cancel").clicked() {
+                                cancel_job = true;
+                            }
+                            ui.weak(format!("!{}: {}", job.tool, job.status));
+                        }
+                    });
+                    if cancel_job {
+                        if let Some(job) = &self.console_job {
+                            job.cancel.store(true, Ordering::Relaxed);
+                            self.say(format!("Cancelling !{}…", job.tool));
+                        }
+                    }
+                    if let Some(cmd) = quick {
+                        self.console_input = cmd.into();
+                        submit = true;
+                    }
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.console_input)
+                                .code_editor()
+                                .hint_text("seek to=5 | rate 2 | ab 1 4 | !probe | !chunk_media (↑/↓ history)")
+                                .desired_width((ui.available_width() - 96.0).max(80.0)),
+                        );
+                        if resp.has_focus() && !self.console_history.is_empty() {
+                            let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+                            if up {
+                                let next = match self.console_hist_idx {
+                                    None => self.console_history.len() - 1,
+                                    Some(i) => i.saturating_sub(1),
+                                };
+                                self.console_hist_idx = Some(next);
+                                self.console_input = self.console_history[next].clone();
+                            } else if down {
+                                if let Some(i) = self.console_hist_idx {
+                                    if i + 1 < self.console_history.len() {
+                                        self.console_hist_idx = Some(i + 1);
+                                        self.console_input = self.console_history[i + 1].clone();
+                                    } else {
+                                        self.console_hist_idx = None;
+                                        self.console_input.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if ui.button("Run").clicked() {
+                            submit = true;
+                        }
+                        if !self.console_output.is_empty() && ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(self.console_raw_output.clone());
+                            self.say("Copied console output");
+                        }
+                    });
+                    if submit {
+                        self.run_console_command();
+                    }
+                    if !self.console_output.is_empty() {
+                        let mut out = self.console_output.clone();
+                        egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut out).code_editor().desired_width(f32::INFINITY).interactive(false));
+                        });
+                    }
+                }
             }
         });
     }
@@ -602,6 +1123,17 @@ impl PlayerApp {
             let shown_frac = self.scrub.map(f64::from).or_else(|| dur.filter(|d| *d > 0.0).map(|d| (pos / d).clamp(0.0, 1.0))).unwrap_or(0.0) as f32;
             let painter = ui.painter();
             painter.rect_filled(track, 2.0, ui.visuals().widgets.inactive.bg_fill);
+            if let Some(d) = dur.filter(|d| *d > 0.0) {
+                let ab_col = Color32::from_rgb(63, 185, 80);
+                if let (Some(a), Some(b)) = self.ab_loop {
+                    let xa = track.left() + track.width() * (a / d).clamp(0.0, 1.0) as f32;
+                    let xb = track.left() + track.width() * (b / d).clamp(0.0, 1.0) as f32;
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(xa, track.top() - 1.0), egui::pos2(xb.max(xa + 2.0), track.bottom() + 1.0)), 2.0, ab_col);
+                } else if let Some(a) = self.ab_loop.0 {
+                    let xa = track.left() + track.width() * (a / d).clamp(0.0, 1.0) as f32;
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(xa - 1.0, track.top() - 2.0), egui::pos2(xa + 1.0, track.bottom() + 2.0)), 1.0, ab_col);
+                }
+            }
             let playhead = track.left() + track.width() * shown_frac;
             if shown_frac > 0.0 {
                 painter.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(playhead, track.bottom())), 2.0, theme.accent);
@@ -701,6 +1233,7 @@ fn picture(f: &TimedFrame, max_w: u32, max_h: u32) -> egui::ColorImage {
 
 impl Drop for PlayerApp {
     fn drop(&mut self) {
+        self.cleanup_mcp_file();
         if self.theme_changed {
             if let Some(file) = &self.theme_file {
                 // Save once at shutdown, outside the playback and paint paths.
@@ -717,7 +1250,15 @@ impl eframe::App for PlayerApp {
             self.pick();
         }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            self.open(&p.display().to_string());
+            let is_sub = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "vtt" | "ass" | "ssa" | "sup"));
+            if is_sub && self.player.as_deref().is_some_and(Player::has_video) {
+                self.subtitles.open_file(p);
+            } else {
+                self.open(&p.display().to_string());
+            }
         }
         if let Some((purpose, path)) = self.picker.poll() {
             match purpose {
@@ -728,6 +1269,8 @@ impl eframe::App for PlayerApp {
         }
         self.finish_open();
         self.finish_snapshot();
+        self.finish_console_tool();
+        self.keep_ab_loop();
         self.keys(&ctx);
         if let Some(player) = self.player.as_deref().filter(|_| self.plot_fullscreen) {
             // Advance the same playback clock and release stale video frames while the plot fills the window.
@@ -865,7 +1408,7 @@ impl PlayerApp {
                 _ => {}
             }
         }
-        if self.opening.is_some() || self.snapshot.is_some() {
+        if self.opening.is_some() || self.snapshot.is_some() || self.console_job.is_some() {
             soonest(Duration::from_millis(50));
         }
         if let Some((_, t)) = &self.note {
@@ -875,6 +1418,14 @@ impl PlayerApp {
         }
         if let Some(w) = wait {
             ctx.request_repaint_after(w);
+        }
+    }
+    fn cleanup_mcp_file(&mut self) {
+        if self.mcp_file_written {
+            if let Some(path) = &self.mcp_file {
+                let _ = std::fs::remove_file(path);
+            }
+            self.mcp_file_written = false;
         }
     }
 }

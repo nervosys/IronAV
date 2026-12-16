@@ -49,7 +49,7 @@ fn codec_meta(c: CodecId) -> (&'static str, &'static str) {
         MsMpeg4V2 => ("MS-MPEG4 version 2", "Microsoft MPEG-4 version 2 (FourCC MP42, DIV2) of early ASF and AVI files; decoded (I and P pictures, bit-exact to FFmpeg), not encoded."),
         MsMpeg4V3 => ("MS-MPEG4 version 3 (DivX ;-) 3)", "Microsoft MPEG-4 version 3 (FourCC MP43, DIV3, DIV4, DIV5, DIV6, AP41, COL1, 3IVD, MPG3) of AVI and ASF files, the \"DivX ;-) 3\" of 1999; decoded (I and P pictures, bit-exact to FFmpeg), not encoded."),
         Wmv1 => ("Windows Media Video 7", "Windows Media Video 7 (FourCC WMV1) of ASF and AVI files; decoded (I and P pictures, bit-exact to FFmpeg), not encoded."),
-        Vc1 => ("VC-1 Advanced profile", "VC-1 (SMPTE 421M) Advanced profile: progressive I, P and B pictures, decoded bit-exactly as FFmpeg does, read from raw .vc1 elementary streams, ASF and WMV (WVC1, WMVA), AVI, Matroska and MP4 (vc-1 with dvc1); interlaced pictures are refused; not encoded."),
+        Vc1 => ("VC-1 Advanced profile", "VC-1 (SMPTE 421M) Advanced profile: progressive, interlaced frame (FCM FRAME) and field-coded (FCM FIELD) I, P and B pictures, decoded bit-exactly as FFmpeg does, read from raw .vc1 elementary streams, ASF and WMV (WVC1, WMVA), AVI, Matroska and MP4 (vc-1 with dvc1); not encoded."),
         Wmv3 => ("Windows Media Video 9", "Windows Media Video 9 (FourCC WMV3, VC-1 Simple and Main profiles) in RCV, ASF/WMV, AVI and Matroska files: progressive I, P and B pictures, decoded bit-exactly as FFmpeg does; not encoded."),
         Wmv2 => ("Windows Media Video 8", "Windows Media Video 8 (FourCC WMV2) of ASF and AVI files; decoded (I and P pictures with mspel motion and adaptive block transforms, bit-exact to FFmpeg), not encoded. The intra-only J picture type (IntraX8) is refused."),
         Flv1 => ("Sorenson Spark (FLV1)", "Lossy video codec of Flash Video (Sorenson H.263 variant, FLV codec id 2 and AVI FLV1); decoded (I, P and disposable P pictures, bit-exact to FFmpeg), not encoded."),
@@ -70,6 +70,8 @@ fn codec_meta(c: CodecId) -> (&'static str, &'static str) {
         MovText => ("MP4 timed text (mov_text)", "3GPP timed text subtitles (the tx3g sample entry of MP4 and MOV, and QuickTime text): a 16-bit length, UTF-8 text and optional style boxes (bold, italic, underline, colour); read as a subtitle stream of cues, and written to MP4 and MOV from SubRip, WebVTT or ASS text."),
         DvbSub => ("DVB subtitles", "Bitmap subtitles of digital television (MPEG-TS private stream with the subtitling descriptor, Matroska S_DVBSUB): page, region, CLUT and object segments with 2, 4 and 8-bit run-length pixels, decoded to bitmaps for display; no text is recovered (no OCR)."),
         DvdSub => ("DVD VobSub subtitles", "DVD subpicture bitmap subtitles (VobSub; Matroska S_VOBSUB and DVD program streams); read as a subtitle stream of subpicture packets and decoded to bitmaps for display; no text is recovered (no OCR)."),
+        // CodecId is non_exhaustive; the test below keeps every codec described
+        _ => ("", ""),
     }
 }
 
@@ -193,4 +195,17 @@ pub fn build() -> Ontology {
         }
     }
     o
+}
+
+#[cfg(test)]
+mod codec_meta_tests {
+    use super::*;
+
+    #[test]
+    fn every_codec_has_a_label_and_a_description() {
+        for &c in CodecId::ALL {
+            let (label, desc) = codec_meta(c);
+            assert!(!label.is_empty() && !desc.is_empty(), "{} has no label or description in codec_meta", c.name());
+        }
+    }
 }

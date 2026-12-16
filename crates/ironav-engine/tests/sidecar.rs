@@ -26,6 +26,9 @@ fn configure() -> &'static Path {
             "dtmf": { "command": [exe, "dtmf"] },
             "echo": { "command": [exe, "echo"] },
             "pictures": { "command": [exe, "pictures"] },
+            "memory": { "command": [exe, "codecmem"], "media": "video" },
+            "memory-warm": { "command": [exe, "codecmem"], "media": "video", "keep_warm_seconds": 2 },
+            "memory-hang": { "command": [exe, "codecmem-hang"], "media": "video", "finish_seconds": 0.2 },
             "crash": { "command": [exe, "crash", "2", marker.to_str().unwrap()] },
             "mute": { "command": [exe, "mute"], "start_seconds": 5 },
             "absent": { "command": ["ironav-no-such-sidecar-program"], "media": "video" },
@@ -379,6 +382,78 @@ fn a_video_sidecar_gets_pictures_at_its_interval() {
     assert_eq!(pics[0]["data"]["width"], 32);
     assert_eq!(pics[0]["data"]["height"], 24);
     assert!(pics[0]["data"]["mean"].as_f64().unwrap() > 100.0 && pics[2]["data"]["mean"].as_f64().unwrap() < 5.0, "{r}");
+}
+
+#[test]
+fn a_codecmem_sidecar_gets_pngs_with_their_causal_positions() {
+    configure();
+    let dir = scratch("codecmem");
+    let mut video = b"YUV4MPEG2 W64 H48 F8:1 Ip A1:1 C420jpeg\n".to_vec();
+    for i in 0..12 {
+        video.extend_from_slice(b"FRAME\n");
+        video.extend(std::iter::repeat_n(if (6..=7).contains(&i) { 210 } else { 64 }, 64 * 48));
+        video.extend(std::iter::repeat_n(128, 64 * 48 / 2));
+    }
+    let source = dir.join("memory.y4m");
+    std::fs::write(&source, video).unwrap();
+    let mut args = json!({
+        "input": source, "t": 0, "t_end": 1.5, "hwaccel": "off",
+        "codecmem": { "sidecar": "memory", "include_images": false },
+    });
+    let result = call_tool("chunk_media", &args).unwrap();
+    assert!(!result.to_string().contains("png_base64"));
+    let memory = &result["codecmem"];
+    assert_eq!(memory["sample_count"], 12);
+    let report = &memory["sidecar"];
+    assert_eq!(report["name"], "memory");
+    assert_eq!(report["rejected"], 0);
+    let observations = report["observations"].as_array().unwrap();
+    assert_eq!(observations[0]["kind"], "memory_anchor");
+    assert_eq!(observations[0]["data"]["width"], 64);
+    assert_eq!(observations[0]["data"]["untrusted"], true);
+    let region = &observations[1];
+    assert_eq!(region["kind"], "memory_region");
+    assert_eq!(region["analyzer"], "memory");
+    assert_eq!(region["data"]["window_index"], 1);
+    assert_eq!(region["data"]["scale"], 64);
+    assert_eq!(region["data"]["timestamps"], json!([0.625, 0.75, 0.875, 1.0]));
+
+    args["codecmem"]["sidecar"] = json!("pictures");
+    let e = call_tool("chunk_media", &args).unwrap_err();
+    assert!(e.message.contains("did not request CodecMem"), "{e:?}");
+    args["codecmem"]["sidecar"] = json!("memory-hang");
+    let e = call_tool("chunk_media", &args).unwrap_err();
+    assert!(e.message.contains("did not finish its CodecMem request"), "{e:?}");
+    args["codecmem"]["sidecar"] = json!("unconfigured");
+    let e = call_tool("chunk_media", &args).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(e.message.contains("no sidecar named 'unconfigured'"), "{e:?}");
+
+    args["codecmem"]["sidecar"] = json!("memory-warm");
+    let cold = call_tool("chunk_media", &args).unwrap();
+    let report = &cold["codecmem"]["sidecar"];
+    assert_eq!(report["reused"], false);
+    let pid = report["observations"][0]["data"]["pid"].clone();
+    std::thread::scope(|scope| {
+        let requests: Vec<_> = [0.25_f64, 0.5].into_iter().map(|t| {
+            let mut args = args.clone();
+            args["t"] = json!(t);
+            let pid = pid.clone();
+            scope.spawn(move || {
+                let reply = call_tool("chunk_media", &args).unwrap();
+                let report = &reply["codecmem"]["sidecar"];
+                assert_eq!(report["reused"], true);
+                assert_eq!(report["observations"][0]["data"]["pid"], pid);
+                assert_eq!(report["observations"][0]["t"], t);
+            })
+        }).collect();
+        for request in requests {
+            request.join().unwrap();
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let expired = call_tool("chunk_media", &args).unwrap();
+    assert_eq!(expired["codecmem"]["sidecar"]["reused"], false);
 }
 
 #[test]

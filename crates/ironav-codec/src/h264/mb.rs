@@ -236,9 +236,6 @@ impl Res {
     }
 }
 
-/// The residual of a macroblock without coded coefficients.
-static NO_RES: Res = Res::new();
-
 /// Intra residual DPCM of lossless coding (8.5.15): residuals accumulate along the prediction direction.
 fn dpcm(r: &mut [i32], w: usize, h: usize, hor: bool) {
     if hor {
@@ -287,6 +284,7 @@ pub struct SliceDec<'a> {
     cur: MbInfo,
     rd: Reader<'a>,
     refs: &'a [RefList; 2],
+    weighted_refs: [u64; 2],
     /// Bit per 4x4 block (raster) of the current macroblock whose motion is already known.
     done: [u16; 2],
     cur_poc: i32,
@@ -390,6 +388,17 @@ impl<'a> SliceDec<'a> {
             r.skip(hdr.data_pos);
             Reader::Cavlc(r)
         };
+        let weighted_refs = hdr.weights.as_ref().map_or([0; 2], |wt| {
+            let lw = 1 << wt.luma_log2_denom;
+            let cw = 1 << wt.chroma_log2_denom;
+            wt.entries.each_ref().map(|entries| {
+                entries.iter().take(64).enumerate().fold(0, |mask, (i, e)| {
+                    let changes_luma = e[..2] != [lw, 0];
+                    let changes_chroma = sps.chroma_format_idc != 0 && e[2..] != [cw, 0, cw, 0];
+                    mask | (u64::from(changes_luma || changes_chroma) << i)
+                })
+            })
+        });
         let mut d = SliceDec {
             sps,
             pps,
@@ -404,6 +413,7 @@ impl<'a> SliceDec<'a> {
             cur: MbInfo::default(),
             rd,
             refs,
+            weighted_refs,
             done: [0; 2],
             cur_poc,
             cur_field_poc: field_poc,
@@ -1145,25 +1155,19 @@ impl<'a> SliceDec<'a> {
 
     /// Motion of the co-located block in RefPicList1[0] for the 4x4 block (bx, by):
     /// (reference index in the co-located picture's own list, vector, id of the picture it names).
-    fn col_block(&self, bx: usize, by: usize) -> Result<Option<(i8, [i16; 2], i32)>> {
-        let Some(Some(e)) = self.refs[1].first() else {
-            return Err(Error::invalid_input("H.264 direct prediction needs a picture in reference list 1"));
-        };
-        let m = match e.pic.data.mb(self.idx()) {
-            Some(m) => m,
-            None => return Ok(None),
-        };
+    fn col_block(&self, m: Option<&MbInfo>, bx: usize, by: usize) -> Option<(i8, [i16; 2], i32)> {
+        let m = m?;
         let (cx, cy) = if self.sps.direct_8x8_inference { ((bx >> 1) * 3, (by >> 1) * 3) } else { (bx, by) };
         if m.kind != Kind::Inter {
-            return Ok(None);
+            return None;
         }
         let b8 = (cy >> 1) * 2 + (cx >> 1);
         for l in 0..2 {
             if m.ref_idx[l][b8] >= 0 {
-                return Ok(Some((m.ref_idx[l][b8], m.mv[l][cy * 4 + cx], m.ref_id[l][b8])));
+                return Some((m.ref_idx[l][b8], m.mv[l][cy * 4 + cx], m.ref_id[l][b8]));
             }
         }
-        Ok(None)
+        None
     }
 
     /// In an MBAFF frame (where direct_8x8_inference_flag is 1): the motion of the co-located
@@ -1234,8 +1238,9 @@ impl<'a> SliceDec<'a> {
                 d.mv[l] = [mv; 16];
             }
         }
-        let l1_short = matches!(self.refs[1].first(), Some(Some(e)) if !e.long);
-        if l1_short && self.mbaff {
+        let col_ref = self.refs[1].first().and_then(Option::as_ref).filter(|e| !e.long);
+        let Some(col_ref) = col_ref.filter(|_| refs.contains(&0)) else { return Ok(d) };
+        if self.mbaff {
             for i8 in 0..4usize {
                 let (x8, y8) = (i8 & 1, i8 >> 1);
                 if let Some((r, mv, _, _)) = self.col_mbaff(x8, y8)? {
@@ -1250,14 +1255,20 @@ impl<'a> SliceDec<'a> {
                     }
                 }
             }
-        } else if l1_short {
-            for by in 0..4 {
-                for bx in 0..4 {
-                    if let Some((r, mv, _)) = self.col_block(bx, by)? {
+        } else {
+            // All subblocks read the same published macroblock. With direct 8x8
+            // inference its motion applies to the whole 8x8 block.
+            let col = col_ref.pic.data.mb(self.idx());
+            let step = if self.sps.direct_8x8_inference { 2 } else { 1 };
+            for by in (0..4).step_by(step) {
+                for bx in (0..4).step_by(step) {
+                    if let Some((r, mv, _)) = self.col_block(col, bx, by) {
                         if r == 0 && mv[0].abs() <= 1 && mv[1].abs() <= 1 {
                             for l in 0..2 {
                                 if refs[l] == 0 {
-                                    d.mv[l][by * 4 + bx] = [0, 0];
+                                    for y in by..by + step {
+                                        d.mv[l][y * 4 + bx..][..step].fill([0, 0]);
+                                    }
                                 }
                             }
                         }
@@ -1272,10 +1283,11 @@ impl<'a> SliceDec<'a> {
         let Some(Some(e1)) = self.refs[1].first() else {
             return Err(Error::invalid_input("H.264 direct prediction needs a picture in reference list 1"));
         };
+        let macroblock = e1.pic.data.mb(self.idx());
         let mut d = Direct { ref_idx: [[0; 4]; 2], mv: [[[0; 2]; 16]; 2] };
         for i8 in 0..4usize {
             let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
-            let col = self.col_block(bx0, by0)?;
+            let col = self.col_block(macroblock, bx0, by0);
             let ref0 = match col {
                 Some((_, _, id)) => match self.refs[0].iter().position(|r| matches!(r, Some(e) if e.pic.id == id >> 2)) {
                     Some(p) => p,
@@ -1290,20 +1302,22 @@ impl<'a> SliceDec<'a> {
             d.ref_idx[1][i8] = 0;
             let tb = (self.cur_poc - e0.pic.poc).clamp(-128, 127);
             let td = (e1.pic.poc - e0.pic.poc).clamp(-128, 127);
+            let scale = if e0.long || td == 0 {
+                None
+            } else {
+                let tx = (16384 + (td / 2).abs()) / td;
+                Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
+            };
             for j in 0..4usize {
                 let (bx, by) = (bx0 + (j & 1), by0 + (j >> 1));
-                let mvcol = match self.col_block(bx, by)? {
-                    Some((_, mv, _)) => mv,
-                    None => [0, 0],
-                };
-                let (m0, m1) = if e0.long || td == 0 {
-                    (mvcol, [0, 0])
-                } else {
-                    let tx = (16384 + (td / 2).abs()) / td;
-                    let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+                let block = if self.sps.direct_8x8_inference { col } else { self.col_block(macroblock, bx, by) };
+                let mvcol = block.map_or([0, 0], |(_, mv, _)| mv);
+                let (m0, m1) = if let Some(dsf) = scale {
                     let s = |v: i16| ((dsf * v as i32 + 128) >> 8) as i16;
                     let m0 = [s(mvcol[0]), s(mvcol[1])];
                     (m0, [m0[0].wrapping_sub(mvcol[0]), m0[1].wrapping_sub(mvcol[1])])
+                } else {
+                    (mvcol, [0, 0])
                 };
                 d.mv[0][by * 4 + bx] = m0;
                 d.mv[1][by * 4 + bx] = m1;
@@ -1494,10 +1508,7 @@ impl<'a> SliceDec<'a> {
                     return Err(Error::invalid_input("H.264 CABAC mvd is too long"));
                 }
             }
-            while k > 0 {
-                k -= 1;
-                v += (c.bypass() as i32) << k;
-            }
+            v += c.bypass_bits(k) as i32;
         }
         Ok(if c.bypass() == 1 { -v } else { v })
     }
@@ -1581,6 +1592,8 @@ impl<'a> SliceDec<'a> {
             let mv = if a.is_none() || b.is_none() || still(a) || still(b) { [0, 0] } else { self.pred_mv(0, 0, 0, 4, 0, 0) };
             self.set_ref(0, 0, 0, 4, 4, 0);
             self.set_motion(0, 0, 0, 4, 4, mv);
+            self.resolve_refs()?;
+            return self.mc_block(0, 0, 4, 4);
         }
         self.resolve_refs()?;
         self.mc_mb()
@@ -1797,8 +1810,7 @@ impl<'a> SliceDec<'a> {
             return self.add_inter_residual(&res);
         }
         self.last_dqp = false;
-        self.mc_mb()?;
-        self.add_inter_residual(&NO_RES)
+        self.mc_mb()
     }
 
     /// Motion-compensated prediction of the whole macroblock, written into the picture.
@@ -1844,8 +1856,16 @@ impl<'a> SliceDec<'a> {
         let mut pics: [Option<(i32, bool)>; 2] = [None, None];
         let refs = self.refs;
         let explicit = self.hdr.weights.as_ref();
-        // a block predicted from one list without weights is interpolated straight into the picture
-        let direct = (self.cur.ref_idx[0][b8] >= 0) != (self.cur.ref_idx[1][b8] >= 0) && explicit.is_none();
+        // An identity weight has the same result as the unweighted single-list path.
+        let single = match (self.cur.ref_idx[0][b8] >= 0, self.cur.ref_idx[1][b8] >= 0) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            _ => None,
+        };
+        let direct = single.is_some_and(|l| {
+            let r = self.cur.ref_idx[l][b8] as usize >> fm as u32;
+            r < 64 && self.weighted_refs[l] & (1 << r) == 0
+        });
         let (cbx, cby) = (if c444 { bx * 4 } else { bx * 2 }, if c422 || c444 { by * 4 } else { by * 2 });
         let dl = self.org[0] + by * 4 * self.rs[0] + bx * 4;
         let dc = self.org[1] + cby * self.rs[1] + cbx;
@@ -1869,13 +1889,15 @@ impl<'a> SliceDec<'a> {
             let rows = if fm { (2 * last + par) / 16 + 2 } else { last / 16 + 1 };
             // a field is every other row of its frame, from the first or the second
             let (st, cst, lo, co) = (pw << fm as u32, cpw << fm as u32, par * pw, par * cpw);
-            let pl0 = &entry.pic.data.plane(0, rows)[lo..];
+            let [y_plane, u_plane, v_plane] = entry.pic.data.planes(rows);
+            let pl0 = &y_plane[lo..];
+            let chroma_planes = [u_plane, v_plane];
             // a whole macroblock: fetch what the next one is likely to read, else this block's samples
             let ahead = if bw == 16 && bh == 16 { 16 } else { 0 };
             inter::prefetch(pl0, st, pw, ph, x + (mv[0] as i32 >> 2) - 2 + ahead, y + (mv[1] as i32 >> 2) - 2, bw + 5, bh + 5);
             if !c444 && self.pic.cf != 0 {
-                for c in 0..2usize {
-                    inter::prefetch(&entry.pic.data.plane(1 + c, rows)[co..], cst, cpw, cph, x / 2 + (mv[0] as i32 >> 3) + ahead / 2, cy + (mv[1] as i32 >> 3), cw + 1, ch + 1);
+                for plane in chroma_planes {
+                    inter::prefetch(&plane[co..], cst, cpw, cph, x / 2 + (mv[0] as i32 >> 3) + ahead / 2, cy + (mv[1] as i32 >> 3), cw + 1, ch + 1);
                 }
             }
             if direct {
@@ -1885,11 +1907,11 @@ impl<'a> SliceDec<'a> {
             }
             if c444 {
                 // 4:4:4 chroma is interpolated exactly like luma
-                for c in 0..2usize {
+                for (c, plane) in chroma_planes.into_iter().enumerate() {
                     if direct {
-                        inter::luma_mc_st(&entry.pic.data.plane(1 + c, rows)[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc, self.maxv);
+                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc, self.maxv);
                     } else {
-                        inter::luma_mc_st(&entry.pic.data.plane(1 + c, rows)[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.mcc[l][c], cw, self.maxv);
+                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.mcc[l][c], cw, self.maxv);
                     }
                 }
             } else if self.pic.cf != 0 {
@@ -1902,11 +1924,11 @@ impl<'a> SliceDec<'a> {
                 } else {
                     mv[1] as i32
                 };
-                for c in 0..2usize {
+                for (c, plane) in chroma_planes.into_iter().enumerate() {
                     if direct {
-                        inter::chroma_mc_st(&entry.pic.data.plane(1 + c, rows)[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc);
+                        inter::chroma_mc_st(&plane[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc);
                     } else {
-                        inter::chroma_mc_st(&entry.pic.data.plane(1 + c, rows)[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.mcc[l][c], cw);
+                        inter::chroma_mc_st(&plane[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.mcc[l][c], cw);
                     }
                 }
             }
@@ -1914,6 +1936,9 @@ impl<'a> SliceDec<'a> {
         }
         if pics[0].is_none() && pics[1].is_none() {
             return Err(Error::invalid_input("H.264 inter macroblock uses no reference picture"));
+        }
+        if direct {
+            return Ok(());
         }
         // a field macroblock's weights are those of the frame its field belongs to
         let (r0, r1) = ((self.cur.ref_idx[0][b8].max(0) as usize) >> fm as u32, (self.cur.ref_idx[1][b8].max(0) as usize) >> fm as u32);
@@ -1972,19 +1997,16 @@ impl<'a> SliceDec<'a> {
                 }
             }
         }
-        if direct {
-            return Ok(());
-        }
         // the prediction is in list 0's scratch, or in list 1's when only list 1 is used
         let o = usize::from(pics[0].is_none());
         for row in 0..bh {
             let d = self.org[0] + (by * 4 + row) * self.rs[0] + bx * 4;
-            self.pic.planes[0][d..d + bw].copy_from_slice(&self.mcl[o][row * bw..row * bw + bw]);
+            inter::copy_row(&mut self.pic.planes[0][d..d + bw], &self.mcl[o][row * bw..row * bw + bw]);
         }
         for c in 0..if self.pic.cf != 0 { 2usize } else { 0 } {
             for row in 0..ch {
                 let d = self.org[1] + (cby + row) * self.rs[1] + cbx;
-                self.pic.planes[1 + c][d..d + cw].copy_from_slice(&self.mcc[o][c][row * cw..row * cw + cw]);
+                inter::copy_row(&mut self.pic.planes[1 + c][d..d + cw], &self.mcc[o][c][row * cw..row * cw + cw]);
             }
         }
         Ok(())
@@ -2297,18 +2319,13 @@ impl<'a> SliceDec<'a> {
                 let Reader::Cavlc(r) = &mut self.rd else { unreachable!() };
                 cavlc::residual_block(r, nc, max, out)
             }
-            Reader::Cabac(_) => {
-                let mut big = [0i32; 64];
-                let n = self.cabac_block(comp, bx, by, max, kind, &mut big)?;
-                out.copy_from_slice(&big[..16]);
-                Ok(n)
-            }
+            Reader::Cabac(_) => self.cabac_block(comp, bx, by, max, kind, out),
         }
     }
 
     // ---- CABAC residual ----------------------------------------------------------------------------
 
-    fn cabac_block(&mut self, comp: usize, bx: usize, by: usize, max: usize, kind: BlockKind, out: &mut [i32; 64]) -> Result<usize> {
+    fn cabac_block(&mut self, comp: usize, bx: usize, by: usize, max: usize, kind: BlockKind, out: &mut [i32]) -> Result<usize> {
         out.fill(0);
         let cc = comp.min(2);
         let cat = match kind {
@@ -2372,20 +2389,20 @@ impl<'a> SliceDec<'a> {
             }
         }
         let Reader::Cabac(c) = &mut self.rd else { unreachable!() };
-        let mut sig = [0usize; 64];
-        let mut n = 0;
+        let mut sig = 0u64;
+        let sig_base = SIG_OFF[fo][cat] as usize;
+        let last_base = LAST_OFF[fo][cat] as usize;
         let last_idx = max - 1;
         let mut i = 0;
         while i < last_idx {
             let (sctx, lctx) = if is8 {
-                (SIG_OFF[fo][cat] as usize + SIG_OFF_8X8[fo][i] as usize, LAST_OFF[fo][cat] as usize + LAST_OFF_8X8[i] as usize)
+                (sig_base + SIG_OFF_8X8[fo][i] as usize, last_base + LAST_OFF_8X8[i] as usize)
             } else {
                 let inc = if cat == 3 { (i / (self.pic.ch / 8)).min(2) } else { i };
-                (SIG_OFF[fo][cat] as usize + inc, LAST_OFF[fo][cat] as usize + inc)
+                (sig_base + inc, last_base + inc)
             };
             if c.decision(sctx) == 1 {
-                sig[n] = i;
-                n += 1;
+                sig |= 1 << i;
                 if c.decision(lctx) == 1 {
                     break;
                 }
@@ -2394,12 +2411,15 @@ impl<'a> SliceDec<'a> {
         }
         if i == last_idx {
             // reaching the last position means that coefficient is significant
-            sig[n] = last_idx;
-            n += 1;
+            sig |= 1 << last_idx;
         }
+        let n = sig.count_ones() as usize;
         let (mut eq1, mut gt1) = (0usize, 0usize);
-        for k in (0..n).rev() {
-            let base = ABS_OFF[cat] as usize;
+        let base = ABS_OFF[cat] as usize;
+        // Levels arrive in reverse scan order. Remove the highest remaining position each time.
+        while sig != 0 {
+            let pos = (u64::BITS - 1 - sig.leading_zeros()) as usize;
+            sig ^= 1 << pos;
             let inc0 = if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
             let mut abs;
             if c.decision(base + inc0) == 0 {
@@ -2422,16 +2442,12 @@ impl<'a> SliceDec<'a> {
                             return Err(Error::invalid_input("H.264 CABAC level suffix is too long"));
                         }
                     }
-                    while kk > 0 {
-                        kk -= 1;
-                        v += (c.bypass() as i32) << kk;
-                    }
-                    abs += v;
+                    abs += v + c.bypass_bits(kk) as i32;
                 }
                 gt1 += 1;
             }
             let neg = c.bypass() == 1;
-            out[sig[k]] = if neg { -abs } else { abs };
+            out[pos] = if neg { -abs } else { abs };
         }
         Ok(n)
     }

@@ -218,21 +218,7 @@ impl<'a> SliceCoder<'a> {
 
     /// Z-scan availability of the block at (`xn`, `yn`) for the block at (`xc`, `yc`) (6.4.1).
     fn avail(&self, xc: usize, yc: usize, xn: i32, yn: i32) -> bool {
-        if xn < 0 || yn < 0 || xn as usize >= self.w || yn as usize >= self.h {
-            return false;
-        }
-        let (xn, yn) = (xn as usize, yn as usize);
-        let g = self.geo;
-        if g.zs[(yn >> 2) * g.w4 + (xn >> 2)] > g.zs[(yc >> 2) * g.w4 + (xc >> 2)] {
-            return false;
-        }
-        let l = self.sps.log2_ctb;
-        let nrs = (yn >> l) * self.sps.ctb_w + (xn >> l);
-        let crs = (yc >> l) * self.sps.ctb_w + (xc >> l);
-        if self.pic.ctb_slice_addr[nrs] != self.slice_addr {
-            return false;
-        }
-        g.tile_id[g.rs_to_ts[nrs]] == g.tile_id[g.rs_to_ts[crs]]
+        self.geo.avail(self.sps, &self.pic.ctb_slice_addr, self.slice_addr, (xc, yc), (xn, yn))
     }
 
     fn stride(&self, c: usize) -> usize {

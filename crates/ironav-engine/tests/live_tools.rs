@@ -34,14 +34,17 @@ fn wav(path: &Path, secs: f64) {
     std::fs::write(path, f).unwrap();
 }
 
+/// Waits for the session to end. The bound is generous: a debug build transcoding on a loaded CI machine
+/// can take well over the clip's length.
 fn wait_end(id: &str) {
-    for _ in 0..100 {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(180) {
         let ev = call_tool("stream_events", &json!({ "session": id, "after": u64::MAX, "wait_ms": 200 })).unwrap();
         if !matches!(ev["state"].as_str(), Some("running" | "waiting")) {
             return;
         }
     }
-    panic!("session {id} did not end");
+    panic!("session {id} did not end in {:?}", t0.elapsed());
 }
 
 fn analyzers(status: &Value) -> Vec<String> {
@@ -157,17 +160,22 @@ fn a_recording_is_started_and_moved_to_a_new_file_while_a_session_runs() {
     let id = s["session"].as_str().unwrap().to_string();
     let (a, b) = (dir.join("a.ts"), dir.join("b.mp4"));
     wait_status(&id, "media to flow", |st| media(st) > 0.0);
+    // `configure` waits a second for the session to take a change, and on a loaded machine it can
+    // return before that with `applied: false`; the change is queued all the same
     let c = call_tool("stream_configure", &json!({ "session": id, "record": a.to_str().unwrap() })).unwrap();
-    assert_eq!(c["applied"], true, "{c}");
-    assert_eq!(c["record"]["path"], a.to_str().unwrap(), "{c}");
+    if c["applied"] != true {
+        wait_status(&id, "the first recording to start", |st| st["record"]["path"] == a.to_str().unwrap());
+    }
     // a second recording needs the first stopped
     let e = call_tool("stream_configure", &json!({ "session": id, "record": b.to_str().unwrap() })).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
     let e = call_tool("stream_configure", &json!({ "session": id, "keep_segments": 2 })).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
-    wait_status(&id, "the first recording to run a while", |st| media(st) >= 0.8);
-    let c = call_tool("stream_configure", &json!({ "session": id, "stop_recording": true, "record": b.to_str().unwrap() })).unwrap();
-    assert_eq!(c["applied"], true, "{c}");
+    // on the recording's own progress, not the session's: it starts at the first keyframe after the
+    // change, and on a loaded machine the paced source can be well past where it was asked for
+    wait_status(&id, "the first recording to hold a few packets", |st| st["record"]["packets"].as_u64().unwrap_or(0) > 5);
+    // applied now or queued (as above): the status at the end says it went on in the new file
+    call_tool("stream_configure", &json!({ "session": id, "stop_recording": true, "record": b.to_str().unwrap() })).unwrap();
     wait_end(&id);
     let st = call_tool("stream_status", &json!({ "session": id })).unwrap();
     assert_eq!(st["record"]["path"], b.to_str().unwrap(), "{st}");

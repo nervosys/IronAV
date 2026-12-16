@@ -298,7 +298,7 @@ fn norm6_vlc() -> crate::mpeg4::bits::Vlc {
 }
 
 /// The DQUANT fields of a picture (`vop_dquant_decoding`).
-fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
+pub(super) fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
     if v.dquant != 2 {
         v.dquantfrm = br.bit();
         if !v.dquantfrm {
@@ -323,7 +323,7 @@ fn vop_dquant_decoding(v: &mut Vc1, br: &mut Bits) {
 
 /// Builds the intensity compensation look-up tables for a scale and shift (`INIT_LUT`): the luma
 /// table `luty` and the chroma table `lutuv`, each chained on its current contents when `chain`.
-fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8; 256], chain: bool) {
+pub(super) fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8; 256], chain: bool) {
     let (scale, shift): (i64, i64);
     if lumscale == 0 {
         scale = -64;
@@ -345,7 +345,7 @@ fn init_lut(lumscale: u32, lumshift: u32, luty: &mut [u8; 256], lutuv: &mut [u8;
 }
 
 /// Rotates the intensity compensation tables for the picture about to be decoded (`rotate_luts`).
-fn rotate_luts(v: &mut Vc1) {
+pub(super) fn rotate_luts(v: &mut Vc1) {
     if v.pict == Pict::B || v.pict == Pict::BI {
         v.curr_slot = 2;
     } else {
@@ -642,15 +642,19 @@ pub(super) fn decode_entry_point(v: &mut Vc1, br: &mut Bits) -> Option<(u32, u32
     size
 }
 
-/// The frame header of an Advanced profile picture (`ff_vc1_parse_frame_header_adv`), for the
-/// progressive frames. A picture of an interlaced sequence whose frame is coded as a frame or a
-/// field of interlaced pictures is refused.
-pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
+/// The frame header of an Advanced profile picture (`ff_vc1_parse_frame_header_adv`), for
+/// progressive frames, interlaced frames (FCM FRAME) and interlaced field pairs (FCM FIELD).
+/// `first_pic_header` is true for the picture header at the start of the frame and false for a
+/// repeated header inside a slice (so intensity compensation tables are only rotated once).
+pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits, first_pic_header: bool) -> Result<()> {
+    v.numref = 0;
     v.field_mode = false;
     v.p_frame_skipped = false;
     v.rangeredfrm = false;
-    if v.interlace && decode012(br) != 0 {
-        return Err(unsupported("interlaced frames and fields are not supported by this decoder"));
+    v.second_field = false;
+    v.fcm = if v.interlace { decode012(br) as u8 } else { 0 };
+    if v.fcm == super::field::FCM_FIELD {
+        return super::field::parse_field_header(v, br, false);
     }
     // the picture type: P 0, B 10, I 110, BI 1110, a skipped P picture 1111
     v.pict = match get_unary(br, false, 4) {
@@ -667,7 +671,15 @@ pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
         br.skip(8);
     }
     if v.broadcast {
-        br.skip(2); // RPTFRM, or TFF and RFF with interlaced sequences
+        if !v.interlace {
+            br.skip(2); // RPTFRM
+            v.tff = true;
+        } else {
+            v.tff = br.bit();
+            br.skip(1); // RFF
+        }
+    } else {
+        v.tff = true;
     }
     if v.panscanflag {
         return Err(unsupported("pan-scan information is not supported by this decoder"));
@@ -680,24 +692,26 @@ pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     if v.interlace {
         br.skip(1); // UVSAMP
     }
-    if v.finterpflag {
-        v.interpfrm = br.bit();
-    }
-    if v.pict == Pict::B {
-        let index = {
-            let i = br.read(3);
-            if i == 7 {
-                7 + br.read(4)
-            } else {
-                i
-            }
-        };
-        if index == 21 {
-            return Err(bad("invalid BFRACTION"));
+    if v.fcm == 0 {
+        if v.finterpflag {
+            v.interpfrm = br.bit();
         }
-        v.bfraction = VC1_BFRACTION_LUT[index as usize] as i32;
-        if v.bfraction == 0 {
-            v.pict = Pict::BI;
+        if v.pict == Pict::B {
+            let index = {
+                let i = br.read(3);
+                if i == 7 {
+                    7 + br.read(4)
+                } else {
+                    i
+                }
+            };
+            if index == 21 {
+                return Err(bad("invalid BFRACTION"));
+            }
+            v.bfraction = VC1_BFRACTION_LUT[index as usize] as i32;
+            if v.bfraction == 0 {
+                v.pict = Pict::BI;
+            }
         }
     }
     // the quantiser
@@ -719,10 +733,20 @@ pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
     if v.postprocflag {
         br.skip(2); // POSTPROC
     }
-    rotate_luts(v);
+    if first_pic_header {
+        rotate_luts(v);
+    }
     let (mbw, mbh) = (v.mb_width, v.mb_height);
+    let is_ilace_frame = v.fcm == super::field::FCM_FRAME;
     match v.pict {
         Pict::I | Pict::BI => {
+            if is_ilace_frame {
+                let mut raw = false;
+                bitplane_decoding(br, &mut v.fieldtx_plane, mbw, mbh, &mut raw)?;
+                v.fieldtx_is_raw = raw;
+            } else {
+                v.fieldtx_is_raw = false;
+            }
             let mut raw = false;
             bitplane_decoding(br, &mut v.acpred_plane, mbw, mbh, &mut raw)?;
             v.acpred_is_raw = raw;
@@ -736,19 +760,117 @@ pub(super) fn parse_frame_header_adv(v: &mut Vc1, br: &mut Bits) -> Result<()> {
                 }
             }
         }
-        Pict::P | Pict::B => {
+        Pict::P => {
+            v.mvrange = if v.extended_mv { get_unary(br, false, 3) as u8 } else { 0 };
+            v.dmvrange = if v.interlace && v.extended_dmv { get_unary(br, false, 3) as u8 } else { 0 };
+            v.k_x = v.mvrange as u32 + 9 + (v.mvrange as u32 >> 1);
+            v.k_y = v.mvrange as u32 + 8;
+            v.range_x = 1 << (v.k_x - 1);
+            v.range_y = 1 << (v.k_y - 1);
+            v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
+            if is_ilace_frame {
+                v.fourmvswitch = br.bit();
+                v.intcomp = br.bit();
+                if v.intcomp {
+                    v.lumscale = br.read(6) as u8;
+                    v.lumshift = br.read(6) as u8;
+                    v.lut.use_ic[0] = true;
+                    let (ls, lh) = (v.lumscale as u32, v.lumshift as u32);
+                    for c in 0..2 {
+                        let (luty, lutuv) = (&mut v.lut.luty[0][c], &mut v.lut.lutuv[0][c]);
+                        init_lut(ls, lh, luty, lutuv, true);
+                    }
+                }
+                let mut raw = false;
+                bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
+                v.skip_is_raw = raw;
+                v.mbmodetab = br.read(2) as usize;
+                v.imvtab = br.read(2) as usize;
+                v.icbptab = br.read(3) as usize;
+                v.twomvbptab = br.read(2) as usize;
+                if v.fourmvswitch {
+                    v.fourmvbptab = br.read(2) as usize;
+                }
+                v.quarter_sample = true;
+                v.mspel = true;
+                if v.dquant != 0 {
+                    vop_dquant_decoding(v, br);
+                }
+                if v.vstransform {
+                    v.ttmbf = br.bit();
+                    v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
+                } else {
+                    v.ttmbf = true;
+                    v.ttfrm = 0;
+                }
+            } else {
+                parse_motion_body(v, br)?;
+            }
+        }
+        Pict::B => {
+            if is_ilace_frame {
+                let index = {
+                    let i = br.read(3);
+                    if i == 7 {
+                        7 + br.read(4)
+                    } else {
+                        i
+                    }
+                };
+                if index == 21 {
+                    return Err(bad("invalid BFRACTION"));
+                }
+                v.bfraction = VC1_BFRACTION_LUT[index as usize] as i32;
+                if v.bfraction == 0 {
+                    return Err(bad("invalid BFRACTION in interlaced frame B picture"));
+                }
+            }
             v.mvrange = if v.extended_mv { get_unary(br, false, 3) as u8 } else { 0 };
             v.k_x = v.mvrange as u32 + 9 + (v.mvrange as u32 >> 1);
             v.k_y = v.mvrange as u32 + 8;
             v.range_x = 1 << (v.k_x - 1);
             v.range_y = 1 << (v.k_y - 1);
             v.tt_index = (v.pq > 4) as usize + (v.pq > 12) as usize;
-            parse_motion_body(v, br)?;
+            if is_ilace_frame {
+                v.dmvrange = if v.extended_dmv { get_unary(br, false, 3) as u8 } else { 0 };
+                let _intcomp = br.bit();
+                v.intcomp = false;
+                v.mv_mode = MV_PMODE_1MV;
+                v.fourmvswitch = false;
+                v.quarter_sample = true;
+                v.mspel = true;
+                let mut raw = false;
+                bitplane_decoding(br, &mut v.direct_plane, mbw, mbh, &mut raw)?;
+                v.dmb_is_raw = raw;
+                let mut raw = false;
+                bitplane_decoding(br, &mut v.skip_plane, mbw, mbh, &mut raw)?;
+                v.skip_is_raw = raw;
+                v.mbmodetab = br.read(2) as usize;
+                v.imvtab = br.read(2) as usize;
+                v.icbptab = br.read(3) as usize;
+                v.twomvbptab = br.read(2) as usize;
+                v.fourmvbptab = br.read(2) as usize;
+                if v.dquant != 0 {
+                    vop_dquant_decoding(v, br);
+                }
+                if v.vstransform {
+                    v.ttmbf = br.bit();
+                    v.ttfrm = if v.ttmbf { VC1_TTFRM_TO_TT[br.read(2) as usize] } else { 0 };
+                } else {
+                    v.ttmbf = true;
+                    v.ttfrm = 0;
+                }
+            } else {
+                parse_motion_body(v, br)?;
+            }
         }
     }
     v.c_ac_table_index = decode012(br);
     if v.pict == Pict::I || v.pict == Pict::BI {
         v.y_ac_table_index = decode012(br);
+    } else if v.fcm != 0 && !v.quarter_sample {
+        v.range_x <<= 1;
+        v.range_y <<= 1;
     }
     v.dc_table_index = br.bit() as usize;
     if (v.pict == Pict::I || v.pict == Pict::BI) && v.dquant != 0 {

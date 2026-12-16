@@ -80,25 +80,40 @@ fn to_yuv444(v: &VideoFrame, m: Matrix) -> [Vec<u8>; 3] {
             }
             [y, u, vv]
         }
+        f => unreachable!("{f:?} has no conversion to planar YUV here"),
     }
 }
 
 /// The same layout at `depth` bits (8, 10 or 12): fewer bits by rounding, more by replicating the
 /// top bits, so that the largest value stays the largest (255 becomes 1023 or 4095).
-fn redepth(v: VideoFrame, depth: u8) -> VideoFrame {
+fn redepth(v: &VideoFrame, depth: u8) -> VideoFrame {
     let from = v.pix_fmt.bit_depth() as u32;
     let to = depth as u32;
     let pix_fmt = v.pix_fmt.with_depth(depth).expect("a planar YUV layout at 8, 10 or 12 bits");
-    let get: fn(&[u8]) -> Vec<u32> = if from == 8 { |p| p.iter().map(|&b| b as u32).collect() } else { |p| p.as_chunks::<2>().0.iter().map(|w| u16::from_le_bytes([w[0], w[1]]) as u32).collect() };
     let planes = v
         .planes
         .iter()
         .map(|p| {
-            let samples = get(p).into_iter().map(|x| rescale(x, from, to));
-            if to == 8 { samples.map(|x| x as u8).collect() } else { samples.flat_map(|x| (x as u16).to_le_bytes()).collect() }
+            if from == 8 {
+                return p.iter().flat_map(|&b| (rescale(u32::from(b), from, to) as u16).to_le_bytes()).collect();
+            }
+            let samples = p.as_chunks::<2>().0.iter().map(|&w| rescale(u32::from(u16::from_le_bytes(w)), from, to));
+            if to == 8 {
+                samples.map(|x| x as u8).collect()
+            } else {
+                samples.flat_map(|x| (x as u16).to_le_bytes()).collect()
+            }
         })
         .collect();
-    VideoFrame { pix_fmt, planes, ..v }
+    VideoFrame { pix_fmt, planes, width: v.width, height: v.height, pts: v.pts }
+}
+
+/// Convert a borrowed frame. A change in planar YUV depth reads the original planes directly.
+pub fn convert_ref(v: &VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
+    if v.pix_fmt != to && !v.pix_fmt.has_alpha() && !to.has_alpha() && v.pix_fmt.with_depth(to.bit_depth()) == Some(to) {
+        return redepth(v, to.bit_depth());
+    }
+    convert(v.clone(), to, m)
 }
 
 /// Convert a frame to another pixel format. A change of depth alone keeps the layout and loses no
@@ -112,14 +127,14 @@ pub fn convert(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
         return convert_alpha(v, to, m);
     }
     if v.pix_fmt.with_depth(to.bit_depth()) == Some(to) {
-        return redepth(v, to.bit_depth());
+        return redepth(&v, to.bit_depth());
     }
     if v.pix_fmt.bit_depth() > 8 {
-        return convert(redepth(v, 8), to, m);
+        return convert(redepth(&v, 8), to, m);
     }
     if to.bit_depth() > 8 {
         let eight = to.with_depth(8).expect("deep formats are planar YUV");
-        return redepth(convert8(v, eight, m), to.bit_depth());
+        return redepth(&convert8(v, eight, m), to.bit_depth());
     }
     convert8(v, to, m)
 }
@@ -211,6 +226,7 @@ fn convert8(v: VideoFrame, to: PixelFormat, m: Matrix) -> VideoFrame {
             }
             vec![rgb]
         }
+        f => unreachable!("{f:?} has no conversion from planar YUV here"),
     };
     VideoFrame { width: v.width, height: v.height, pix_fmt: to, pts: v.pts, planes }
 }

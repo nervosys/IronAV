@@ -253,3 +253,39 @@ impl FilterCall {
         Ok(FilterCall { name: name.to_string(), args })
     }
 }
+
+/// Job JSON as written by hand, or as `ironav convert --emit-job` prints it: inside the CLI's
+/// `{"ok": true, "result": {...}}` envelope. A job never has an `ok` field, so the two cannot be confused.
+pub fn unwrap_envelope(v: Value) -> Value {
+    match v {
+        Value::Object(mut m) if m.len() == 2 && m.get("ok") == Some(&Value::Bool(true)) && m.get("result").is_some_and(Value::is_object) => {
+            m.remove("result").unwrap_or_default()
+        }
+        other => other,
+    }
+}
+
+impl Job {
+    /// Parse a job file's text; see [`unwrap_envelope`] for the forms accepted.
+    pub fn from_json_text(text: &str) -> serde_json::Result<Job> {
+        serde_json::from_value(unwrap_envelope(serde_json::from_str(text)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_reads_bare_or_inside_the_cli_envelope() {
+        let bare = r#"{"input":"a.mov","output":"b.mp4"}"#;
+        let wrapped = format!(r#"{{"ok":true,"result":{bare}}}"#);
+        for text in [bare, wrapped.as_str()] {
+            let job = Job::from_json_text(text).unwrap();
+            assert_eq!((job.input.as_str(), job.output.as_str()), ("a.mov", "b.mp4"));
+        }
+        // An error envelope, or anything else beside the result, is not silently unwrapped.
+        assert!(Job::from_json_text(r#"{"ok":false,"error":{"message":"x"}}"#).is_err());
+        assert!(Job::from_json_text(&format!(r#"{{"ok":true,"result":{bare},"extra":1}}"#)).is_err());
+    }
+}

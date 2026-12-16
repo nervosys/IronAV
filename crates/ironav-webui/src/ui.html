@@ -13,16 +13,21 @@ header{display:flex;align-items:center;gap:8px;padding:10px 16px;background:var(
 header h1{font-size:16px;margin:0 12px 0 0;letter-spacing:.02em}header h1 b{color:var(--accent)}
 button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
 button:hover{border-color:var(--mute)}button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button.small{padding:3px 8px;font-size:12px}
 button:disabled{opacity:.45;cursor:not-allowed}
-main{flex:1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:12px 16px;max-width:1100px;width:100%;margin:0 auto}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:12px 16px;max-width:1160px;width:100%;margin:0 auto}
 section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
 h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 8px}
 .row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:8px 12px;align-items:center;margin:8px 0}
 label{color:var(--mute)}
-input[type=text],input[type=number],select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%;min-width:0}
+input[type=text],input[type=number],select,textarea{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%;min-width:0}
+textarea.code{font:12px/1.5 ui-monospace,Consolas,monospace;background:var(--code);min-height:130px;resize:vertical}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:-4px 0 10px;flex-wrap:wrap}
 .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--mute)}
 .tabs button.on{color:var(--ink);border-bottom-color:var(--accent)}
+.subtabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.subtabs button.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+.split{display:grid;grid-template-columns:280px minmax(0,1fr);gap:12px;align-items:start}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mute);font-weight:500}
 code,pre{font:12px/1.5 ui-monospace,Consolas,monospace;background:var(--code);border-radius:6px}code{padding:1px 5px}
 pre{padding:10px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wrap;word-break:break-word}
@@ -34,10 +39,15 @@ pre{padding:10px;overflow:auto;max-height:340px;margin:6px 0;white-space:pre-wra
 .bar{height:8px;background:var(--bg);border-radius:4px;overflow:hidden;border:1px solid var(--line)}.bar i{display:block;height:100%;background:var(--accent)}
 .modal{position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px;z-index:9}
 .modal>div{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:min(640px,100%);max-height:85vh;display:flex;flex-direction:column;padding:14px}
-.list{overflow:auto;border:1px solid var(--line);border-radius:6px;margin:8px 0;flex:1;min-height:200px}
-.list div{padding:5px 10px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.list div:hover{background:var(--bg)}
+.list{overflow:auto;border:1px solid var(--line);border-radius:6px;margin:8px 0;flex:1;min-height:200px;max-height:360px}
+.list div{padding:5px 10px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.list div:hover,.list div.sel{background:var(--bg)}
+.list div.sel{border-left:3px solid var(--accent);font-weight:600}
+.flex{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.gallery{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.thumb{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:4px;max-width:220px}
+.thumb img{display:block;max-width:208px;max-height:140px;border-radius:4px;object-fit:contain;background:#000}
 footer{padding:8px 16px;color:var(--mute);font-size:12px;text-align:center}
-@media (max-width:560px){.row{grid-template-columns:1fr}}
+@media (max-width:720px){.row,.split{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -47,38 +57,51 @@ footer{padding:8px 16px;color:var(--mute);font-size:12px;text-align:center}
   <button id="plan" disabled>Preview Plan</button>
   <button id="addq" disabled>Add to Queue</button>
   <button id="start" class="primary" disabled>Start Queue</button>
+  <button id="agentBtn">Agent</button>
   <span id="hdr" class="note" style="margin-left:auto"></span>
 </header>
 <main>
-  <section id="source"><h2>Source</h2><div class="note">No source selected. Choose a media file to begin.</div></section>
+  <section id="source"><h2>Source</h2><div class="note">No source selected. Choose a media file or jump straight to the Agent tab.</div></section>
   <section>
     <div class="tabs" id="tabs"></div>
     <div id="pane"></div>
   </section>
   <section id="queue"><h2>Queue</h2><div class="note">Empty.</div></section>
 </main>
-<footer>IronAV runs locally; this page talks only to the process that served it.</footer>
+<footer>IronAV runs locally; this page talks only to the process that served it through the shared tool registry.</footer>
 <script nonce="__IRONAV_NONCE__">
 const TOKEN='__IRONAV_TOKEN__';
 const api=async(p,b)=>(await fetch(p,{method:b===undefined?'GET':'POST',headers:{'X-IronAV-Token':TOKEN,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)})).json();
-const tool=(n,a)=>api('/api/tool/'+n,a||{});
 const h=(t,p,...k)=>{const e=document.createElement(t);for(const[x,v]of Object.entries(p||{})){if(x==='class')e.className=v;else if(x.startsWith('on'))e.addEventListener(x.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(x,v===true?'':v)}for(const c of k.flat())e.append(c instanceof Node?c:String(c??''));return e};
 const $=id=>document.getElementById(id);
 const fmtBytes=n=>n==null?'?':n>1048576?(n/1048576).toFixed(1)+' MiB':n>1024?(n/1024).toFixed(1)+' KiB':n+' B';
 const fmtTime=s=>s==null?'unknown':s>=60?Math.floor(s/60)+'m '+(s%60).toFixed(1)+'s':s.toFixed(2)+'s';
-const sep=()=>window.__sep||(window.__sep=(caps&&caps.platform==='windows')?'\\':'/');
+const copyText=t=>navigator.clipboard&&navigator.clipboard.writeText(t).catch(()=>{});
 
-let caps=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
-const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false};
+let caps=null,toolList=[],mcpInfo=null,src=null,tab='summary',planOut=null,queue=[],running=false,onto=null;
+const S={format:'',vcodec:'copy',acodec:'copy',filters:{},hwaccel:'auto',output:'',overwrite:false,fragment_seconds:'',vbitrate_kbps:'',qp:'',latency:'',keyint:'',prores_profile:'',abitrate_kbps:'',extra_inputs:[],extra_video:{},extra_audio:{}};
+const A={sub:'job',jobText:'{\n  "input": "",\n  "output": ""\n}',jobDirty:false,jobMsg:null,filter:'',readOnly:false,toolName:'capabilities',argsText:'{}',showSchema:false,toolBusy:false,toolOut:'',toolRaw:'',toolImages:[],activity:[]};
 
-const errBox=e=>h('div',{class:'err'},h('b',{},e.code+': '),e.message,
+async function tool(n,a){
+  const t0=performance.now();
+  const r=await api('/api/tool/'+n,a||{});
+  const ms=Math.round(performance.now()-t0);
+  A.activity.unshift({ts:new Date().toISOString().slice(11,19)+'Z',tool:n,ok:!!r.ok,ms,detail:r.ok?'ok':(r.error?.message||'error')});
+  if(A.activity.length>80)A.activity.pop();
+  return r;
+}
+
+const errBox=e=>h('div',{class:'err'},h('b',{},(e.code||'error')+': '),e.message,
   e.hint?h('div',{class:'note'},'Hint: '+e.hint):'',
   e.alternatives&&e.alternatives.length?h('div',{class:'note'},'Try: '+e.alternatives.join(', ')):'');
 
 const srcMedia=()=>src?[...new Set(src.streams.map(s=>s.type))]:[];
 const fmts=()=>caps.formats.filter(f=>f.mux&&(!src||srcMedia().includes(f.media)));
 const curFmt=()=>caps.formats.find(f=>f.name===S.format);
-const encodable=(f,media)=>f.codecs.filter(c=>caps.codecs.some(i=>i.codec===c&&i.encode));
+const hwEncodeCodecs=()=>new Set((caps?.hardware?.providers||[]).filter(p=>p.direction==='encode').flatMap(p=>p.codecs));
+const codecMedia=name=>{const c=caps.codecs.find(i=>i.codec===name);if(c)return c.media;return ['h264','hevc','av1','vp8','vp9','mpeg2video','mpeg4','mjpeg','prores','rawvideo'].includes(name)?'video':'audio'};
+const fmtSupports=(f,m)=>f&&(f.media===m||f.codecs.some(c=>codecMedia(c)===m));
+const encodableFor=(f,m)=>{const hw=hwEncodeCodecs();return f.codecs.filter(c=>codecMedia(c)===m&&(caps.codecs.some(i=>i.codec===c&&i.encode)||hw.has(c)))};
 const dirOf=p=>{const i=Math.max(p.lastIndexOf('/'),p.lastIndexOf('\\'));return i<0?'':p.slice(0,i+1)};
 const stemOf=p=>{const b=p.slice(dirOf(p).length);const i=b.lastIndexOf('.');return i<0?b:b.slice(0,i)};
 
@@ -89,19 +112,101 @@ function defaultOutput(){
   S.output=out;
 }
 
+const numOrNull=(v,intOnly)=>{if(v===''||v==null)return null;const n=intOnly?parseInt(v,10):parseFloat(v);return Number.isFinite(n)?n:null};
+
+// Which video encoders take each encoder-specific option (the planner refuses it for any other).
+// Codec names as the engine reads them: any case, with its aliases.
+const canonCodec=c=>{const k=String(c||'').toLowerCase();return {h265:'hevc',avc:'h264'}[k]||k};
+const VOPTS={keyint:['h264','hevc','vp8','vp9','av1','mpeg4','mpeg2video'],refs:['h264'],bframes:['hevc','mpeg4','mpeg2video'],tiles:['av1'],quarter_mv:['av1'],altref:['av1']};
 function buildJob(){
   const f=curFmt();const j={input:src.path,output:S.output,format:S.format,hwaccel:S.hwaccel,overwrite:S.overwrite};
-  if(f.media==='video')j.video={codec:S.vcodec};else j.audio={codec:S.acodec};
-  const fl=caps.filters.filter(x=>x.media===f.media&&S.filters[x.name]&&S.filters[x.name].on).map(x=>({name:x.name,args:S.filters[x.name].args||{}}));
-  if(fl.length)j.filters=fl;return j;
+  if(S.extra_inputs.length)j.extra_inputs=[...S.extra_inputs];
+  const fs=numOrNull(S.fragment_seconds,false);
+  if(fs!=null&&fs>0)j.fragment_seconds=fs;
+  const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');
+  const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
+  if(hasV){
+    // Only for the encoders that take them (`copy` included: any of them turns the copy into a re-encode).
+    const vGated=list=>list.includes(canonCodec(S.vcodec));
+    const v={...S.extra_video,codec:S.vcodec};
+    const vb=numOrNull(S.vbitrate_kbps,true);if(vb!=null&&vb>0)v.bitrate_kbps=vb;else delete v.bitrate_kbps;
+    const qp=numOrNull(S.qp,true);if(qp!=null&&qp>=0)v.qp=qp;else delete v.qp;
+    if(S.latency)v.latency=S.latency;else delete v.latency;
+    const ki=numOrNull(S.keyint,true);if(ki!=null&&ki>0&&vGated(VOPTS.keyint))v.keyint=ki;else delete v.keyint;
+    if(S.prores_profile&&vGated(['prores']))v.prores_profile=S.prores_profile;else delete v.prores_profile;
+    // Encoder-specific options go only to the encoder that takes them: leftovers from another codec, preset or job stay unsent.
+    for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(!vGated(VOPTS[k]))delete v[k];
+    j.video=v;
+  }
+  if(hasA){
+    const a={...S.extra_audio,codec:S.acodec};
+    if(canonCodec(S.acodec)!=='opus')delete a.opus;
+    const ab=numOrNull(S.abitrate_kbps,true);if(ab!=null&&ab>0)a.bitrate_kbps=ab;else delete a.bitrate_kbps;
+    j.audio=a;
+  }
+  const fl=caps.filters.filter(x=>((x.media==='video'&&hasV)||(x.media==='audio'&&hasA))&&S.filters[x.name]&&S.filters[x.name].on)
+    .map(x=>({name:x.name,args:S.filters[x.name].args||{}}));
+  if(fl.length)j.filters=fl;
+  return j;
 }
+
+function syncJobText(force){
+  if(src&&(force||!A.jobDirty)){A.jobText=JSON.stringify(buildJob(),null,2);A.jobDirty=false;}
+}
+
 const cliOf=j=>{
-  const q=s=>/[\s"]/.test(s)?'"'+s.replace(/"/g,'\\"')+'"':s;
-  let c='ironav convert -i '+q(j.input)+' -o '+q(j.output)+' -f '+j.format;
-  if(j.audio)c+=' --acodec '+j.audio.codec;if(j.video)c+=' --vcodec '+j.video.codec;
-  for(const f of j.filters||[]){const a=Object.entries(f.args).map(([k,v])=>k+'='+v).join(',');c+=' --filter '+f.name+(a?':'+a:'')}
-  if(j.hwaccel!=='auto')c+=' --hwaccel '+j.hwaccel;if(j.overwrite)c+=' -y';return c;
+  const q=s=>/[\s"]/.test(String(s))?'"'+String(s).replace(/"/g,'\\"')+'"':String(s);
+  let c='ironav convert -i '+q(j.input||'');
+  for(const ex of j.extra_inputs||[])c+=' -i '+q(ex);
+  c+=' -o '+q(j.output||'');
+  if(j.format)c+=' -f '+j.format;
+  if(j.audio?.codec)c+=' --acodec '+j.audio.codec;
+  if(j.audio?.bitrate_kbps)c+=' --abitrate '+j.audio.bitrate_kbps;
+  if(j.audio?.opus){
+    const o=j.audio.opus;
+    if(o.mode)c+=' --opus-mode '+o.mode;
+    if(o.signal)c+=' --opus-signal '+o.signal;
+    if(o.frame_ms!=null)c+=' --opus-frame-ms '+o.frame_ms;
+    if(o.fec_loss_percent!=null)c+=' --opus-fec '+o.fec_loss_percent;
+    if(o.dtx)c+=' --opus-dtx';
+  }
+  if(j.video?.codec)c+=' --vcodec '+j.video.codec;
+  if(j.video?.bitrate_kbps)c+=' --vbitrate '+j.video.bitrate_kbps;
+  if(j.video?.qp!=null)c+=' --qp '+j.video.qp;
+  if(j.video?.latency)c+=' --latency '+j.video.latency;
+  if(j.video?.keyint)c+=' --keyint '+j.video.keyint;
+  if(j.video?.refs)c+=' --refs '+j.video.refs;
+  if(j.video?.bframes!=null)c+=' --bframes '+j.video.bframes;
+  if(j.video?.tiles)c+=' --tiles '+j.video.tiles;
+  if(j.video?.quarter_mv)c+=' --quarter-mv';
+  if(j.video?.altref)c+=' --altref '+j.video.altref;
+  if(j.video?.prores_profile)c+=' --prores-profile '+j.video.prores_profile;
+  if(j.fragment_seconds)c+=' --fragment-seconds '+j.fragment_seconds;
+  for(const f of j.filters||[]){const a=Object.entries(f.args||{}).map(([k,v])=>k+'='+v).join(',');c+=' --filter '+f.name+(a?':'+a:'')}
+  if(j.hwaccel&&j.hwaccel!=='auto')c+=' --hwaccel '+j.hwaccel;
+  if(j.overwrite)c+=' -y';
+  return c;
 };
+
+function seedToolArgs(name){
+  const p=src?src.path:'';
+  const m={
+    probe:{path:p},
+    plan:src?buildJob():{input:'',output:''},
+    run:src?buildJob():{input:'',output:''},
+    analyze:{input:p,level:'digest'},
+    analyze_thumbnails:{input:p,thumbnail_dir:'thumbs'},
+    chunk:{input:p,mode:'scene'},
+    chunk_media:{input:p,t:0,t_end:5,frames:4},
+    ontology_search:{query:'h264',limit:20},
+    ontology_describe:{id:'codec/h264'},
+    ontology_explain_conversion:{from:'h264',to:'hevc'},
+    hardware_select:{codec:'h264',direction:'decode',policy:'auto'},
+    play_open:{path:p,audio:'silent',autoplay:false},
+    stream_open:{source:p,level:'events'}
+  };
+  return JSON.stringify(m[name]||{},null,2);
+}
 
 /* ---------- file picker ---------- */
 function pick({mode,start,title}){
@@ -131,28 +236,52 @@ function pick({mode,start,title}){
 /* ---------- panes ---------- */
 function renderSource(){
   const el=$('source');el.replaceChildren(h('h2',{},'Source'));
-  if(!src){el.append(h('div',{class:'note'},'No source selected. Choose a media file to begin.'));return}
+  if(!src){el.append(h('div',{class:'note'},'No source selected. Open a file or use the Agent tab to call any tool directly.'));return}
   el.append(h('div',{},h('b',{},src.path),' ',h('span',{class:'pill'},src.format),' ',h('span',{class:'note'},fmtBytes(src.size_bytes)+' · '+fmtTime(src.duration_seconds))));
   el.append(h('table',{},h('tr',{},['#','Type','Codec','Details'].map(x=>h('th',{},x))),
     src.streams.map(s=>h('tr',{},h('td',{},s.index),h('td',{},s.type),h('td',{},s.codec),
-      h('td',{},s.type==='audio'?s.sample_rate+' Hz · '+s.channels+' ch':s.width+'×'+s.height+' · '+s.pix_fmt+' · '+(s.frame_rate.num/s.frame_rate.den).toFixed(3)+' fps')))));
+      h('td',{},s.type==='audio'?s.sample_rate+' Hz · '+s.channels+' ch':s.type==='video'?s.width+'×'+s.height+' · '+s.pix_fmt+' · '+(s.frame_rate.num/s.frame_rate.den).toFixed(3)+' fps':'text cues')))));
 }
 
 const row=(l,c)=>h('div',{class:'row'},h('label',{},l),c);
 const sel=(opts,val,on)=>{const s=h('select',{},opts.map(o=>h('option',{value:o,selected:o===val},o)));s.addEventListener('change',()=>on(s.value));return s};
 
+const PRESETS=[
+  {name:'H.264 MP4',format:'mp4',suffix:'-h264.mp4',vcodec:'h264',qp:'23',acodec:'aac'},
+  {name:'HEVC MP4',format:'mp4',suffix:'-hevc.mp4',vcodec:'hevc',qp:'26',acodec:'aac'},
+  {name:'VP9 WebM',format:'webm',suffix:'-vp9.webm',vcodec:'vp9',qp:'30',acodec:'opus'},
+  {name:'AV1 WebM',format:'webm',suffix:'-av1.webm',vcodec:'av1',qp:'32',acodec:'opus'},
+  {name:'ProRes HQ MOV',format:'mov',suffix:'-prores.mov',vcodec:'prores',prores_profile:'hq',acodec:'pcm_s16le'},
+  {name:'Opus Ogg',format:'ogg',suffix:'-audio.ogg',acodec:'opus',abitrate_kbps:'128'},
+  {name:'FLAC Lossless',format:'flac',suffix:'-audio.flac',acodec:'flac'}
+];
+function applyPreset(p){
+  if(!src)return;
+  S.format=p.format;S.vbitrate_kbps='';S.qp=p.qp||'';S.latency='';S.keyint='';S.prores_profile=p.prores_profile||'';S.abitrate_kbps=p.abitrate_kbps||'';
+  if(p.vcodec)S.vcodec=p.vcodec;if(p.acodec)S.acodec=p.acodec;
+  S.output=dirOf(src.path)+stemOf(src.path)+p.suffix;
+  planOut=null;syncJobText(true);render();
+}
+
 function pSummary(){
   const f=curFmt();
-  const fmtSel=sel(fmts().map(x=>x.name),S.format,v=>{S.format=v;const f2=curFmt();S.vcodec=S.acodec='copy';
-    const keep=f2.codecs.filter(c=>encodable(f2).includes(c));
-    if(src){const sc=src.streams.find(s=>s.type===f2.media);S[f2.media==='video'?'vcodec':'acodec']=sc&&keep.includes(sc.codec)?'copy':keep[0]||'copy'}
-    defaultOutput();render()});
-  const out=h('input',{type:'text',value:S.output});out.addEventListener('change',()=>{S.output=out.value;renderHdr()});
-  const browse=h('button',{onclick:async()=>{const d=await pick({mode:'dir',start:dirOf(S.output),title:'Save into folder'});if(d){S.output=d.replace(/[\\/]$/,'')+(d.includes('\\')?'\\':'/')+S.output.slice(dirOf(S.output).length);render()}}},'Browse…');
-  const ow=h('input',{type:'checkbox',checked:S.overwrite});ow.addEventListener('change',()=>S.overwrite=ow.checked);
+  const hasV=srcMedia().includes('video'),hasA=srcMedia().includes('audio');
+  const fitPresets=PRESETS.filter(p=>p.vcodec?hasV:hasA);
+  const presetRow=fitPresets.length?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Presets:'),
+    ...fitPresets.map(p=>h('button',{class:'small',onclick:()=>applyPreset(p)},p.name))):'';
+  const fmtSel=sel(fmts().map(x=>x.name),S.format,v=>{S.format=v;const f2=curFmt();
+    const pickFor=m=>{if(!fmtSupports(f2,m))return;const ok=encodableFor(f2,m);const sc=src&&src.streams.find(s=>s.type===m);S[m==='video'?'vcodec':'acodec']=sc&&f2.codecs.includes(sc.codec)?'copy':(ok[0]||'copy')};
+    pickFor('video');pickFor('audio');defaultOutput();syncJobText();render()});
+  const out=h('input',{type:'text',value:S.output});out.addEventListener('change',()=>{S.output=out.value;syncJobText();renderHdr()});
+  const browse=h('button',{onclick:async()=>{const d=await pick({mode:'dir',start:dirOf(S.output),title:'Save into folder'});if(d){S.output=d.replace(/[\\/]$/,'')+(d.includes('\\')?'\\':'/')+S.output.slice(dirOf(S.output).length);syncJobText();render()}}},'Browse…');
+  const ow=h('input',{type:'checkbox',checked:S.overwrite});ow.addEventListener('change',()=>{S.overwrite=ow.checked;syncJobText()});
+  const fragEl=(S.format==='mp4'||S.format==='mov')?(()=>{const i=h('input',{type:'number',step:'any',min:'0',placeholder:'off (whole file)',value:S.fragment_seconds,style:'max-width:180px'});i.addEventListener('change',()=>{S.fragment_seconds=i.value;syncJobText()});return row('Fragment (s)',h('div',{},i,' ',h('span',{class:'note'},'fragmented MP4/MOV segment duration')))})():'';
+  const holds=f?(fmtSupports(f,'video')&&fmtSupports(f,'audio')?'video & audio':f.media):'';
   return h('div',{},
-    row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+f.media+' only'):'',
+    presetRow,
+    row('Container',fmtSel),f?h('div',{class:'note'},f.description+' · holds '+holds):'',
     row('Save as',h('div',{style:'display:flex;gap:6px'},out,browse)),
+    fragEl,
     row('Overwrite existing',ow),
     h('div',{id:'planOut'},planOut?renderPlan(planOut):''));
 }
@@ -165,69 +294,278 @@ function renderPlan(p){
     pl.warnings.map(w=>h('div',{class:'note'},'⚠ '+w)));
 }
 function codecPane(media,key,label){
-  const f=curFmt();if(f.media!==media)return h('div',{class:'note'},'The '+f.name+' container holds '+f.media+' only. Pick a '+media+' container on the Summary tab to configure this.');
-  const opts=['copy',...encodable(f).filter(c=>true)];
-  return h('div',{},row(label+' codec',sel(opts,S[key],v=>{S[key]=v;render()})),
-    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':'Re-encoded in software.'),
-    h('div',{class:'note'},'Compressed codecs (H.264, HEVC, AV1, AAC, Opus…) are listed in the ontology as planned and appear here once implemented.'));
+  const f=curFmt();if(!fmtSupports(f,media))return h('div',{class:'note'},'The '+f.name+' container does not hold '+media+' streams. Pick another container on the Summary tab.');
+  const opts=['copy','none',...encodableFor(f,media)];
+  const extra=[];
+  if(S[key]!=='copy'&&S[key]!=='none'){
+    if(media==='video'){
+      const qp=h('input',{type:'number',min:'0',max:'51',placeholder:'default',value:S.qp,style:'max-width:160px'});qp.addEventListener('change',()=>{S.qp=qp.value;syncJobText()});
+      const vb=h('input',{type:'number',min:'1',placeholder:'default',value:S.vbitrate_kbps,style:'max-width:160px'});vb.addEventListener('change',()=>{S.vbitrate_kbps=vb.value;syncJobText()});
+      const ki=h('input',{type:'number',min:'1',placeholder:'default',value:S.keyint,style:'max-width:160px'});ki.addEventListener('change',()=>{S.keyint=ki.value;syncJobText()});
+      extra.push(row('Quality (QP 0–51)',qp),row('Bitrate (kbps)',vb),
+        row('Latency',sel(['','normal','low'],S.latency,v=>{S.latency=v;syncJobText()})),
+        row('Keyint (frames)',ki));
+      if(S[key]==='prores'){
+        extra.push(row('ProRes profile',sel(['','proxy','lt','standard','hq','4444','4444xq'],S.prores_profile,v=>{S.prores_profile=v;syncJobText()})));
+      }
+    }else if(media==='audio'){
+      const ab=h('input',{type:'number',min:'1',placeholder:'default',value:S.abitrate_kbps,style:'max-width:160px'});ab.addEventListener('change',()=>{S.abitrate_kbps=ab.value;syncJobText()});
+      extra.push(row('Bitrate (kbps)',ab));
+    }
+  }
+  return h('div',{},row(label+' codec',sel(opts,S[key],v=>{S[key]=v;syncJobText();render()})),
+    h('div',{class:'note'},S[key]==='copy'?'Packets pass through untouched: fastest, no quality loss.':S[key]==='none'?'Drop streams of this media type from the output.':'Re-encoded using the selected hardware policy (auto uses hardware when usable, else software).'),
+    ...extra);
 }
 function pFilters(){
-  const f=curFmt();const list=caps.filters.filter(x=>x.media===f.media);
-  if(!list.length)return h('div',{class:'note'},'No filters for '+f.media+'.');
+  const f=curFmt();const hasV=srcMedia().includes('video')&&fmtSupports(f,'video');const hasA=srcMedia().includes('audio')&&fmtSupports(f,'audio');
+  const list=caps.filters.filter(x=>(x.media==='video'&&hasV)||(x.media==='audio'&&hasA));
+  if(!list.length)return h('div',{class:'note'},'No filters match the active streams.');
   return h('div',{},list.map(fl=>{
     const st=S.filters[fl.name]||(S.filters[fl.name]={on:false,args:{}});
-    const cb=h('input',{type:'checkbox',checked:st.on});cb.addEventListener('change',()=>{st.on=cb.checked});
-    return h('div',{style:'margin:10px 0'},h('label',{style:'color:var(--ink)'},cb,' ',h('b',{},fl.name)),h('div',{class:'note'},fl.description),
+    const cb=h('input',{type:'checkbox',checked:st.on});cb.addEventListener('change',()=>{st.on=cb.checked;syncJobText()});
+    return h('div',{style:'margin:10px 0'},h('label',{style:'color:var(--ink)'},cb,' ',h('b',{},fl.name+' ('+fl.media+')')),h('div',{class:'note'},fl.description),
       fl.params.map(p=>{const i=h('input',{type:'number',step:'any',value:st.args[p.name]??p.default??'',style:'max-width:160px'});
-        i.addEventListener('change',()=>{st.args[p.name]=parseFloat(i.value)});return row(p.name,h('div',{},i,' ',h('span',{class:'note'},p.description)))}));
+        i.addEventListener('change',()=>{st.args[p.name]=parseFloat(i.value);syncJobText()});return row(p.name,h('div',{},i,' ',h('span',{class:'note'},p.description)))}));
   }));
 }
 function pHardware(){
   const hw=caps.hardware;const names=['auto','off','require',...hw.probes.filter(p=>p.state!=='not-applicable').map(p=>p.backend)];
-  return h('div',{},row('Policy',sel(names,S.hwaccel,v=>{S.hwaccel=v})),
+  const prov=(hw.providers||[]).map(p=>p.backend+' '+p.direction+' ('+p.codecs.join(', ')+')').join(' · ');
+  return h('div',{},row('Policy',sel(names,S.hwaccel,v=>{S.hwaccel=v;syncJobText()})),
     h('div',{class:'note'},'auto = use hardware when usable, else software. require = fail if no hardware is usable.'),
-    hw.linked_backends.length?'':h('div',{class:'err'},'This build links no native hardware providers yet, so every job runs in software even where drivers are detected below.'),
+    hw.linked_backends.length?h('div',{class:'note'},'Linked providers: '+prov):h('div',{class:'err'},'This build links no native hardware providers, so every job runs in software.'),
     h('table',{},h('tr',{},['Backend','Driver','Provider linked','Evidence'].map(x=>h('th',{},x))),
       hw.probes.map(p=>h('tr',{},h('td',{},p.backend),
         h('td',{},h('span',{class:'pill '+(p.state==='detected'?'ok':p.state==='not-applicable'?'':'warn')},p.state)),
         h('td',{},p.linked?'yes':'no'),h('td',{class:'note'},p.evidence)))));
 }
-function pAgent(){
-  let j;try{j=buildJob()}catch{return h('div',{class:'note'},'Open a source first.')}
-  return h('div',{},h('div',{class:'note'},'Exactly what this form will run. Agents can use the same job through the CLI or the MCP server.'),
-    h('h2',{},'Command line'),h('pre',{},cliOf(j)),h('h2',{},'Job (JSON) — ironav run job.json / MCP tool "run"'),h('pre',{},JSON.stringify(j,null,2)),
-    h('h2',{},'MCP server'),h('pre',{},'ironav mcp   # stdio; tools: '+caps.tools.map(t=>t.name).join(', ')));
+
+async function openSourcePath(p,keepTab){
+  const r=await tool('probe',{path:p});
+  if(!r.ok){src=null;planOut={ok:false,error:r.error};if(!keepTab)tab='summary';render();return false}
+  src=r.result;planOut=null;
+  const f=fmts().find(x=>x.name===src.format)||fmts()[0];
+  if(!f){src=null;return false}
+  S.format=f.name;S.vcodec=S.acodec='copy';S.fragment_seconds=S.vbitrate_kbps=S.qp=S.latency=S.keyint=S.prores_profile=S.abitrate_kbps='';S.extra_inputs=[];S.extra_video={};S.extra_audio={};defaultOutput();syncJobText(true);A.argsText=seedToolArgs(A.toolName);if(!keepTab)tab='summary';render();return true;
 }
+// Apply a job to the form. Takes it bare or as `ironav convert --emit-job` prints it, in the CLI's {ok,result} envelope.
+// Throws, leaving the form alone, when the job's input does not open: its settings would describe the wrong file.
+async function applyJobObj(j){
+  if(j&&j.ok===true&&j.result&&typeof j.result==='object'&&Object.keys(j).length===2)j=j.result;
+  if(!j||typeof j!=='object'||Array.isArray(j))throw new Error('a job must be a JSON object');
+  if(j.input&&(!src||src.path!==j.input)){const r=await tool('probe',{path:j.input});if(!r.ok)throw new Error("could not open the job's input '"+j.input+"'"+(r.error?.message?': '+r.error.message:''));src=r.result}
+  if(j.format)S.format=j.format;if(j.output)S.output=j.output;
+  S.extra_inputs=Array.isArray(j.extra_inputs)?[...j.extra_inputs]:[];
+  S.fragment_seconds=j.fragment_seconds!=null?String(j.fragment_seconds):'';
+  const v=j.video||{};
+  if(v.codec)S.vcodec=v.codec;
+  S.vbitrate_kbps=v.bitrate_kbps!=null?String(v.bitrate_kbps):'';
+  S.qp=v.qp!=null?String(v.qp):'';
+  S.latency=v.latency||'';
+  S.keyint=v.keyint!=null?String(v.keyint):'';
+  S.prores_profile=v.prores_profile||'';
+  S.extra_video={};for(const k of ['refs','bframes','tiles','quarter_mv','altref'])if(v[k]!=null)S.extra_video[k]=v[k];
+  const au=j.audio||{};
+  if(au.codec)S.acodec=au.codec;
+  S.abitrate_kbps=au.bitrate_kbps!=null?String(au.bitrate_kbps):'';
+  S.extra_audio=au.opus?{opus:au.opus}:{};
+  if(Array.isArray(j.filters)){
+    for(const fl of Object.values(S.filters))fl.on=false;
+    for(const fl of j.filters)S.filters[fl.name]={on:true,args:{...(fl.args||{})}};
+  }
+  if(j.hwaccel)S.hwaccel=j.hwaccel;S.overwrite=!!j.overwrite;
+  A.jobDirty=false;
+}
+async function runQuickTool(name){
+  A.toolName=name;A.argsText=seedToolArgs(name);A.sub='tools';tab='agent';render();
+  await execWorkbenchTool();
+}
+function splitMedia(val){
+  const imgs=[];
+  const walk=(node,label)=>{
+    if(Array.isArray(node))return node.map((x,i)=>walk(x,(label?label+' ':'')+'#'+(i+1)));
+    if(!node||typeof node!=='object')return node;
+    const out={};
+    const tLabel=typeof node.t==='number'?node.t.toFixed(2)+'s':label;
+    for(const[k,v]of Object.entries(node)){
+      if((k==='png_base64'||k==='jpeg_base64')&&typeof v==='string'&&v.length>16){
+        const mime=k==='png_base64'?'image/png':'image/jpeg';
+        const ext=k==='png_base64'?'png':'jpg';
+        const idx=imgs.length;
+        imgs.push({mime,ext,data:v,label:tLabel||('image #'+(idx+1))});
+        out[k]='[inline '+ext+' #'+idx+', ~'+Math.round(v.length*3/4/1024)+' KiB]';
+      }else if((k==='wav_base64'||k==='mp4_base64')&&typeof v==='string'&&v.length>16){
+        out[k]='[inline '+k.slice(0,3)+', ~'+Math.round(v.length*3/4/1024)+' KiB]';
+      }else{
+        out[k]=walk(v,tLabel);
+      }
+    }
+    return out;
+  };
+  return {clean:walk(val,''),images:imgs};
+}
+async function execWorkbenchTool(){
+  let parsed;try{parsed=JSON.parse(A.argsText||'{}')}catch(e){A.toolOut=A.toolRaw=JSON.stringify({ok:false,error:{code:'invalid-argument',message:'Invalid JSON: '+e.message}},null,2);A.toolImages=[];render();return}
+  A.toolBusy=true;render();
+  const r=await tool(A.toolName,parsed);
+  const {clean,images}=splitMedia(r);
+  A.toolBusy=false;A.toolRaw=JSON.stringify(r,null,2);A.toolOut=JSON.stringify(clean,null,2);A.toolImages=images;render();
+}
+
+function pAgent(){
+  const bar=h('div',{class:'subtabs'},
+    h('button',{class:A.sub==='job'?'on':'',onclick:()=>{A.sub='job';render()}},'Job & CLI'),
+    h('button',{class:A.sub==='tools'?'on':'',onclick:()=>{A.sub='tools';render()}},'Tools ('+toolList.length+')'),
+    h('button',{class:A.sub==='mcp'?'on':'',onclick:()=>{A.sub='mcp';render()}},'MCP & Log ('+A.activity.length+')'));
+
+  if(A.sub==='job'){
+    if(!A.jobDirty)syncJobText(false);
+    let parsed=null;try{parsed=JSON.parse(A.jobText)}catch{}
+    const cli=parsed&&parsed.input?cliOf(parsed):(src?cliOf(buildJob()):'ironav convert -i <input> -o <output>');
+    const cliPre=h('pre',{},cli);
+    const ta=h('textarea',{class:'code'},A.jobText);
+    ta.addEventListener('input',()=>{
+      A.jobText=ta.value;A.jobDirty=true;
+      try{const j=JSON.parse(ta.value);if(j&&j.input)cliPre.textContent=cliOf(j)}catch{}
+    });
+    const fileIn=h('input',{type:'file',accept:'.json,application/json',style:'display:none'});
+    fileIn.addEventListener('change',()=>{
+      const file=fileIn.files&&fileIn.files[0];if(!file)return;
+      const rd=new FileReader();
+      rd.addEventListener('load',()=>{A.jobText=String(rd.result||'');A.jobDirty=true;A.jobMsg={ok:true,text:'Loaded '+file.name};render()});
+      rd.readAsText(file);
+    });
+    const quick=src?h('div',{class:'flex',style:'margin-bottom:8px'},h('span',{class:'note'},'Quick inspect:'),
+      h('button',{class:'small',onclick:()=>runQuickTool('probe')},'Probe'),
+      h('button',{class:'small',onclick:()=>runQuickTool('analyze')},'Analyze (digest)'),
+      h('button',{class:'small',onclick:()=>runQuickTool('chunk')},'Chunk (scenes)'),
+      h('button',{class:'small',onclick:()=>runQuickTool('chunk_media')},'Frames (chunk_media)')):'';
+    return h('div',{},bar,quick,fileIn,
+      h('div',{class:'flex'},h('h2',{style:'margin:0'},'Equivalent CLI'),h('button',{class:'small',onclick:()=>copyText(cliPre.textContent)},'Copy')),
+      cliPre,
+      h('div',{class:'flex',style:'margin-top:8px'},
+        h('h2',{style:'margin:0'},'Declarative Job (JSON)'),
+        A.jobDirty?h('span',{class:'pill warn'},'edited'):(src?h('span',{class:'note'},'(synced with form)'):''),
+        h('button',{class:'small',disabled:!src,onclick:()=>{syncJobText(true);A.jobMsg={ok:true,text:'Synced from form.'};render()}},'Sync from Form'),
+        h('button',{class:'small',onclick:async()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          try{await applyJobObj(j)}catch(e){A.jobDirty=true;A.jobMsg={ok:false,text:e.message};render();return}
+          A.jobMsg={ok:true,text:'Applied Job JSON to form.'};render();
+        }},'Apply to Form'),
+        h('button',{class:'small',onclick:async()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          const r=await tool('plan',j);planOut=r;
+          A.jobMsg=r.ok?{ok:true,text:'Plan valid: '+r.result.steps.length+' step(s).'}:{ok:false,text:'Plan failed: '+r.error.message};render();
+        }},'Validate (plan)'),
+        h('button',{class:'small',onclick:()=>{
+          let j;try{j=JSON.parse(A.jobText)}catch(e){A.jobMsg={ok:false,text:'Invalid JSON: '+e.message};render();return}
+          queue.push({job:j,label:(j.input||'?').slice(dirOf(j.input||'').length)+' → '+(j.output||'?').slice(dirOf(j.output||'').length),size:src?.size_bytes||0,state:'queued'});
+          A.jobMsg={ok:true,text:'Enqueued Job JSON.'};render();
+        }},'Enqueue JSON'),
+        h('button',{class:'small',onclick:()=>copyText(A.jobText)},'Copy JSON'),
+        h('button',{class:'small',onclick:()=>fileIn.click()},'Load Job…'),
+        h('button',{class:'small',onclick:()=>{
+          const u=URL.createObjectURL(new Blob([A.jobText],{type:'application/json'}));
+          const a=h('a',{href:u,download:'job.json'});document.body.append(a);a.click();a.remove();URL.revokeObjectURL(u);
+        }},'Download JSON')),
+      A.jobMsg?h('div',{class:'note',style:'color:var(--'+(A.jobMsg.ok?'ok':'bad')+')'},A.jobMsg.text):'',
+      ta);
+  }
+
+  if(A.sub==='tools'){
+    const fInput=h('input',{type:'text',placeholder:'filter tools…',value:A.filter});
+    fInput.addEventListener('input',()=>{A.filter=fInput.value;render()});
+    const roCb=h('input',{type:'checkbox',checked:A.readOnly});
+    roCb.addEventListener('change',()=>{A.readOnly=roCb.checked;render()});
+    const needle=A.filter.toLowerCase();
+    const visible=toolList.filter(t=>(!A.readOnly||t.read_only)&&(!needle||t.name.toLowerCase().includes(needle)||t.description.toLowerCase().includes(needle)));
+    const cur=toolList.find(t=>t.name===A.toolName)||visible[0]||toolList[0];
+    if(cur)A.toolName=cur.name;
+    const listEl=h('div',{class:'list'},visible.map(t=>h('div',{class:t.name===A.toolName?'sel':'',onclick:()=>{A.toolName=t.name;A.argsText=seedToolArgs(t.name);render()}},
+      h('span',{},t.name),
+      h('span',{class:'flex'},
+        t.open_world?h('span',{class:'pill warn'},'NET'):'',
+        h('span',{class:'pill '+(t.read_only?'ok':t.destructive?'bad':'warn')},t.read_only?'R':t.destructive?'W':'E')))));
+    const argsEl=h('textarea',{class:'code'},A.argsText);
+    argsEl.addEventListener('input',()=>{A.argsText=argsEl.value});
+    const right=cur?h('div',{},
+      h('div',{class:'flex'},h('b',{},cur.name),
+        h('span',{class:'pill '+(cur.read_only?'ok':cur.destructive?'bad':'warn')},cur.read_only?'read-only':cur.destructive?'writes/destructive':'stateful'),
+        cur.open_world?h('span',{class:'pill warn'},'open-world'):''),
+      h('div',{class:'note'},cur.description),
+      cur.cli?h('div',{class:'note'},'CLI: ',h('code',{},cur.cli)):'',
+      h('div',{class:'flex',style:'margin:6px 0'},
+        h('button',{class:'small',onclick:()=>{A.showSchema=!A.showSchema;render()}},A.showSchema?'Hide Schema':'Show Schema'),
+        h('button',{class:'small',onclick:()=>{A.argsText=seedToolArgs(cur.name);render()}},'Reset Args')),
+      A.showSchema?h('pre',{},JSON.stringify(cur.input_schema,null,2)):'',
+      h('h2',{},'Arguments (JSON)'),argsEl,
+      h('div',{class:'flex',style:'margin:6px 0'},
+        h('button',{class:'primary',disabled:A.toolBusy,onclick:execWorkbenchTool},A.toolBusy?'Running…':'Run Tool'),
+        h('button',{class:'small',onclick:()=>{let c=A.argsText.trim();try{c=JSON.stringify(JSON.parse(c||'{}'))}catch{}copyText(!c||c==='{}'?'ironav call '+cur.name:"ironav call "+cur.name+" '"+c.replaceAll("'","'\\''")+"'")}},'Copy CLI'),
+        A.toolOut?h('button',{class:'small',onclick:()=>copyText(A.toolRaw||A.toolOut)},'Copy Result'):''),
+      A.toolImages.length?h('div',{class:'gallery'},A.toolImages.map((im,idx)=>{
+        const srcUrl='data:'+im.mime+';base64,'+im.data;
+        return h('div',{class:'thumb'},
+          h('img',{src:srcUrl,alt:im.label}),
+          h('div',{class:'flex',style:'justify-content:space-between;font-size:12px'},
+            h('span',{class:'note',style:'margin:0'},im.label),
+            h('a',{href:srcUrl,download:'ironav-frame-'+idx+'.'+im.ext,class:'note',style:'margin:0'},'Save')));
+      })):'',
+      A.toolOut?h('pre',{},A.toolOut):''):h('div',{class:'note'},'No matching tools.');
+    return h('div',{},bar,h('div',{class:'split'},h('div',{},fInput,h('label',{class:'flex',style:'margin-top:6px;font-size:12px'},roCb,'Read-only only ('+visible.length+'/'+toolList.length+')'),listEl),right));
+  }
+
+  const cfgStr=mcpInfo?JSON.stringify(mcpInfo.mcp_config,null,2):'Loading…';
+  const pol=mcpInfo?.policy;
+  const polLine=pol?'Policy: caller='+pol.caller+' · read_only='+pol.read_only+' · devices='+pol.devices+' · roots='+(pol.roots?pol.roots.join(', '):'unrestricted')+' · audit_log='+(pol.audit_log||'off'):'';
+  return h('div',{},bar,
+    h('div',{class:'flex'},h('h2',{style:'margin:0'},'MCP Server Configuration'),h('button',{class:'small',onclick:()=>copyText(cfgStr)},'Copy MCP Config')),
+    h('pre',{},cfgStr),
+    h('div',{class:'note'},polLine),
+    h('div',{class:'flex',style:'margin-top:10px'},
+      h('h2',{style:'margin:0'},'Session Activity Log'),
+      A.activity.length?h('button',{class:'small',onclick:()=>copyText(JSON.stringify(A.activity,null,2))},'Copy JSON'):'',
+      A.activity.length?h('button',{class:'small',onclick:()=>{A.activity.length=0;render()}},'Clear'):''),
+    A.activity.length?h('table',{},h('tr',{},['Time','Tool','Status','Duration','Detail'].map(x=>h('th',{},x))),
+      A.activity.map(e=>h('tr',{},h('td',{},e.ts),h('td',{},h('b',{},e.tool)),
+        h('td',{},h('span',{class:'pill '+(e.ok?'ok':'bad')},e.ok?'ok':'err')),
+        h('td',{},e.ms+' ms'),h('td',{class:'note'},e.detail)))):h('div',{class:'note'},'No tool calls yet.'));
+}
+
 function pOntology(){
   const q=h('input',{type:'text',placeholder:'search codecs, containers, filters, hardware…',value:onto?.q||''});
   const kind=sel(['(all)','codec','container','filter','hw','pixfmt','samplefmt','platform','op'],onto?.kind||'(all)',()=>go());
   const out=h('div',{});
+  let detJson='';
+  const copyBtn=h('button',{class:'small',disabled:true,onclick:()=>detJson&&copyText(detJson)},'Copy JSON');
   async function go(){const r=await tool('ontology_search',{query:q.value,kind:kind.value==='(all)'?undefined:kind.value,limit:40});onto={q:q.value,kind:kind.value};out.replaceChildren();
     if(!r.ok){out.append(errBox(r.error));return}
-    out.append(h('table',{},r.result.results.map(e=>h('tr',{style:'cursor:pointer',onclick:async()=>{const d=await tool('ontology_describe',{id:e.id});det.textContent=JSON.stringify(d.ok?d.result:d.error,null,2)}},
+    out.append(h('table',{},r.result.results.map(e=>h('tr',{style:'cursor:pointer',onclick:async()=>{const d=await tool('ontology_describe',{id:e.id});detJson=JSON.stringify(d.ok?d.result:d.error,null,2);det.textContent=detJson;copyBtn.disabled=false}},
       h('td',{},e.id),h('td',{},e.label),h('td',{},h('span',{class:'pill '+(e.status==='implemented'?'ok':'warn')},e.status))))))}
   q.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
   const det=h('pre',{},'Click a row for its full description and relations.');
   setTimeout(go,0);
-  return h('div',{},h('div',{style:'display:flex;gap:6px'},q,kind,h('button',{onclick:go},'Search')),out,det);
+  return h('div',{},h('div',{style:'display:flex;gap:6px'},q,kind,h('button',{onclick:go},'Search'),copyBtn),out,det);
 }
 
 const TABS=[['summary','Summary'],['video','Video'],['audio','Audio'],['filters','Filters'],['hardware','Hardware'],['agent','Agent'],['ontology','Ontology']];
 function renderTabs(){
   const t=$('tabs');t.replaceChildren(...TABS.map(([k,l])=>h('button',{class:tab===k?'on':'',onclick:()=>{tab=k;render()}},l)));
   const pane=$('pane');pane.replaceChildren();
-  if(!src&&!['hardware','ontology'].includes(tab)){pane.append(h('div',{class:'note'},'Open a source to configure the conversion. Hardware and Ontology are available any time.'));return}
+  if(!src&&!['hardware','agent','ontology'].includes(tab)){pane.append(h('div',{class:'note'},'Open a source to configure a conversion. Hardware, Agent, and Ontology are available any time.'));return}
   pane.append({summary:pSummary,video:()=>codecPane('video','vcodec','Video'),audio:()=>codecPane('audio','acodec','Audio'),filters:pFilters,hardware:pHardware,agent:pAgent,ontology:pOntology}[tab]());
 }
 
 /* ---------- queue ---------- */
 function renderQueue(){
   const el=$('queue');el.replaceChildren(h('h2',{},'Queue'));
-  if(!queue.length){el.append(h('div',{class:'note'},'Empty. Configure a conversion and choose “Add to Queue”.'));return}
+  if(!queue.length){el.append(h('div',{class:'note'},'Empty. Configure a conversion or enqueue Job JSON in the Agent tab.'));return}
   for(const q of queue){
     const pct=q.state==='done'?100:q.progress&&q.size?Math.min(99,100*q.progress.bytes_in/q.size):0;
-    el.append(h('div',{style:'margin:8px 0'},h('div',{style:'display:flex;justify-content:space-between;gap:8px'},h('span',{},q.label),
-      h('span',{class:'pill '+({done:'ok',failed:'bad',running:'warn'}[q.state]||'')},q.state)),
+    const cancelBtn=q.state==='running'&&q.jobId?h('button',{class:'small',onclick:()=>api('/api/jobs/'+q.jobId+'/cancel',{})},'Cancel'):'';
+    el.append(h('div',{style:'margin:8px 0'},h('div',{style:'display:flex;justify-content:space-between;gap:8px;align-items:center'},h('span',{},q.label),
+      h('span',{class:'flex'},h('span',{class:'pill '+({done:'ok',failed:'bad',running:'warn'}[q.state]||'')},q.state),cancelBtn)),
       h('div',{class:'bar'},h('i',{style:'width:'+pct+'%'})),
       q.state==='done'?h('div',{class:'note'},fmtTime(q.report.wall_ms/1000)+' · '+(q.report.realtime_factor?q.report.realtime_factor.toFixed(0)+'× real time · ':'')+q.report.throughput_mib_s.toFixed(0)+' MiB/s · '+fmtBytes(q.report.bytes_out)+' written'):'',
       q.state==='failed'?errBox(q.error):''));
@@ -239,7 +577,8 @@ async function runQueue(){
     q.state='running';renderQueue();
     const r=await api('/api/jobs',q.job);
     if(!r.ok){q.state='failed';q.error=r.error;renderQueue();continue}
-    for(;;){await new Promise(z=>setTimeout(z,150));const s=(await api('/api/jobs/'+r.result.id)).result;
+    q.jobId=r.result.id;renderQueue();
+    for(;;){await new Promise(z=>setTimeout(z,150));const s=(await api('/api/jobs/'+q.jobId)).result;
       q.progress=s.progress;if(s.state==='done'){q.state='done';q.report=s.report}else if(s.state==='failed'){q.state='failed';q.error=s.error}
       renderQueue();if(s.state!=='running')break}
   }
@@ -249,25 +588,55 @@ async function runQueue(){
 function renderHdr(){
   $('plan').disabled=$('addq').disabled=!src||!S.output;
   $('start').disabled=running||!queue.some(q=>q.state==='queued');
+  $('agentBtn').textContent='Agent ('+toolList.length+' tools)';
   $('hdr').textContent=caps?'IronAV '+caps.version+' · '+caps.platform:'';
 }
 function render(){renderSource();renderTabs();renderQueue();renderHdr()}
 
 $('open').onclick=async()=>{
   const p=await pick({mode:'file',start:src?dirOf(src.path):'',title:'Open source'});if(!p)return;
-  const r=await tool('probe',{path:p});
-  if(!r.ok){src=null;planOut={ok:false,error:r.error};tab='summary';render();return}
-  src=r.result;planOut=null;
-  const f=fmts().find(x=>x.name===src.format)||fmts()[0];
-  if(!f){src=null;alert('No writable format matches this source.');return}
-  S.format=f.name;S.vcodec=S.acodec='copy';defaultOutput();tab='summary';render();
+  await openSourcePath(p,false);
 };
 $('plan').onclick=async()=>{planOut=await tool('plan',buildJob());tab='summary';render()};
 $('addq').onclick=()=>{queue.push({job:buildJob(),label:src.path.slice(dirOf(src.path).length)+' → '+S.output.slice(dirOf(S.output).length),size:src.size_bytes,state:'queued'});render()};
 $('start').onclick=runQueue;
+$('agentBtn').onclick=()=>{tab='agent';render()};
+document.body.addEventListener('dragover',e=>{e.preventDefault()});
+document.body.addEventListener('drop',e=>{
+  e.preventDefault();
+  const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0];
+  if(!f||!f.name.toLowerCase().endsWith('.json'))return;
+  const rd=new FileReader();
+  rd.addEventListener('load',async()=>{
+    const txt=String(rd.result||'');
+    A.jobText=txt;A.sub='job';tab='agent';
+    let j;try{j=JSON.parse(txt)}catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:'Invalid JSON in '+f.name+': '+err.message};render();return}
+    try{await applyJobObj(j);A.jobMsg={ok:true,text:'Loaded dropped job '+f.name}}
+    catch(err){A.jobDirty=true;A.jobMsg={ok:false,text:f.name+': '+err.message}}
+    render();
+  });
+  rd.readAsText(f);
+});
 
-(async()=>{const r=await tool('capabilities');if(!r.ok){document.body.prepend(errBox(r.error));return}caps=r.result;
-  S.format=(caps.formats.find(f=>f.mux)||{}).name||'';render()})();
+(async()=>{
+  const [rc,rt,rm]=await Promise.all([tool('capabilities'),api('/api/tools'),api('/api/mcp-config')]);
+  if(!rc.ok){document.body.prepend(errBox(rc.error));return}
+  caps=rc.result;
+  if(rt.ok)toolList=rt.result;
+  if(rm.ok)mcpInfo=rm.result;
+  S.format=(caps.formats.find(f=>f.mux)||{}).name||'';
+  if(mcpInfo?.initial_job){
+    A.jobText=JSON.stringify(mcpInfo.initial_job,null,2);
+    try{await applyJobObj(mcpInfo.initial_job)}catch(e){A.jobDirty=true;A.jobMsg={ok:false,text:e.message}}
+    tab='agent';
+  }else if(mcpInfo?.initial_file){
+    await openSourcePath(mcpInfo.initial_file,!!mcpInfo.agent_view);
+    if(mcpInfo.agent_view)tab='agent';
+  }else if(mcpInfo?.agent_view){
+    tab='agent';
+  }
+  render();
+})();
 </script>
 </body>
 </html>

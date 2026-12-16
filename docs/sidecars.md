@@ -12,7 +12,8 @@ Sidecars are defined by whoever runs IronAV, not by requests. `IRONAV_SIDECARS` 
 ```json
 {
   "asr":    { "command": ["python", "/opt/sidecars/whisper_asr.py"], "start_seconds": 120 },
-  "detect": { "command": ["python", "/opt/sidecars/yolo_detect.py"] }
+  "detect": { "command": ["python", "/opt/sidecars/yolo_detect.py"] },
+  "memory": { "command": ["ironav-sidecar-example", "codecmem"], "media": "video" }
 }
 ```
 
@@ -22,6 +23,7 @@ Sidecars are defined by whoever runs IronAV, not by requests. `IRONAV_SIDECARS` 
 | `start_seconds` | 30 | how long it may take to say hello (loading a model can be slow) |
 | `finish_seconds` | 120 | how long it may take to finish once the input has ended |
 | `hang_seconds` | 60 | a child that takes no input for this long while inputs are waiting is killed and restarted |
+| `keep_warm_seconds` | (unset) | idle lifetime for a CodecMem child that supports multiple requests, up to a day |
 | `media` | (none) | `"audio"` or `"video"`: what its hello will ask for. When given, the sidecar is not started at all for media with no stream of that kind, and a hello asking for the other kind is a failure. Without it, IronAV must start the program to learn what it wants |
 | `max_memory_mb` | (no limit) | the most memory the child may use, in whole MB (at most 1048576). See "Resource limits" below |
 | `max_cpu_seconds` | (no limit) | the most CPU time the child may use over its life, in seconds (at most a year). See "Resource limits" below |
@@ -81,6 +83,7 @@ ironav: {"op":"end"}
   - `every_seconds` (default 1). A picture is sent at the first frame at or after each due time.
   - `width` (16 to 4096, default 320). Pictures are scaled down to fit it, never up.
   - `format`: `png` (the default) or `rgb24` (raw packed RGB, row by row).
+- `codecmem: {}` requests a segment of CodecMem tubelets from `chunk_media`.
 
 **`audio`** carries `t` (media seconds of the first sample), `dur`, and `data` in base64. Within an utterance, chunks
 follow each other without gaps. `final: true` marks the last chunk of an utterance (or of the stream, without a gate),
@@ -99,6 +102,87 @@ IronAV adds the sidecar's name as `analyzer`, the stream, and in live sessions `
 break these rules are not logged, and are counted as `rejected` in the digest. Lines that are not JSON, and other `op`s,
 are ignored. A line over 256 KiB counts as a crash. Diagnostics belong on standard error: its last lines are quoted when the
 child fails.
+
+### CodecMem input
+
+Pass the configured name in `codecmem.sidecar` on `chunk_media`. The CLI equivalent is:
+
+```sh
+ironav chunk-media video.mp4 --t 0 --t-end 30 --codecmem --codecmem-sidecar memory --codecmem-metadata-only
+```
+
+After `{"op":"hello","protocol":1,"wants":{"codecmem":{}}}`, the child receives the usual video `start`, followed by one
+`codecmem` message and then `end`.
+
+```text
+ironav: {"op":"codecmem","version":1,"t":0,"t_end":2.5,"memory":{...}}
+child:  {"op":"observe","kind":"memory_region","t":0.625,"data":{"label":"person appears"}}
+```
+
+The `memory` object is the same segment that the tool returns, with PNG payloads in `anchor.png_base64` and in each
+`tubelets[].frames[].png_base64`. A model can use the anchor dimensions, each region's `x`, `y`, `width`, `height`
+and `scale`, and each frame's `t`. `window_index` counts every window after the anchor starting at zero, including
+windows that produced no tubelets. Each window contains up to four samples. If a budget or format boundary ends the
+segment, `next_t` gives the next range's start and becomes the message's `t_end`. By default each request starts a fresh sidecar.
+
+Model observations appear in `codecmem.sidecar.observations`. Their timestamps must fall within the delivered range,
+and their data is cleaned and marked `untrusted`. `include_images: false` keeps image metadata and observations in
+the response. The child still receives the PNGs. A failed or timed-out child fails that request. The configured
+`start_seconds`, `hang_seconds` and `finish_seconds` bound startup, input delivery and model completion.
+
+To reuse the loaded checkpoint in a long-lived IronAV process such as MCP, set `keep_warm_seconds` on the sidecar
+configuration. A child advertises support with `"capabilities":{"codecmem_persistent":true}` in its usual hello.
+For each segment IronAV sends `start` and a `codecmem` message containing a numeric `request_id`. The child echoes
+that ID in every observation, then sends `{"op":"codecmem_done","request_id":1}` with the matching ID once the
+segment is complete. It waits for the next segment on stdin. The model handles one request at a time and the
+response's `codecmem.sidecar.reused` records whether the child was already loaded.
+
+Idle expiry and normal MCP shutdown release the child. A request with changed configuration replaces the cached
+child, and cancellation or a protocol error during an exchange stops that child. Each segment carries its own
+reference and tubelets. A standalone CLI invocation closes its child when the command finishes.
+
+With `keep_warm_seconds` and NVDEC, IronAV also keeps one reset CUDA decoder per configured sidecar. The next request
+with matching stream information and hardware policy can reuse its driver and context. `codecmem.decoder_reused`
+reports this separately from model reuse. The decoder follows the same idle timeout and is released when MCP closes.
+
+The reference program in the example configuration validates the PNGs and reports their geometry. A trained
+model sidecar can use the same input to encode the anchor and tubelets and apply its own positional and scale embeddings.
+
+#### Wan 2.1 VAE sidecar
+
+[`codecmem_wan_vae.py`](../examples/sidecars/codecmem_wan_vae.py) runs the pretrained Wan 2.1 video VAE on CPU or CUDA.
+Use a Python environment with [PyTorch](https://pytorch.org/get-started/locally/) and `diffusers==0.36.0`. Place
+`config.json` and `diffusion_pytorch_model.fp16.safetensors` from the
+[official VAE directory](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers/tree/dd9313515fdad8a9fcef162db68309090805ed30/vae)
+in a local folder. Point an entry in `IRONAV_SIDECARS` at the script and that folder.
+
+```json
+{
+  "wan_vae": {
+    "command": ["/opt/models/venv/bin/python", "/opt/IronAV/examples/sidecars/codecmem_wan_vae.py",
+                "--checkpoint", "/opt/models/wan21/vae", "--variant", "fp16", "--device", "cuda"],
+    "media": "video",
+    "start_seconds": 120,
+    "keep_warm_seconds": 300
+  }
+}
+```
+
+```sh
+ironav chunk-media video.mp4 --t 0 --t-end 30 --codecmem --codecmem-sidecar wan_vae --codecmem-metadata-only
+```
+
+The sidecar loads local safetensors and encodes normalized posterior modes. It pads the anchor on the right and bottom
+to a multiple of eight pixels. It extends clipped thumbnails to 32×32, prefixes each tubelet with a gray frame, and
+repeats the last observation to fill a partial window. It keeps the temporal latent for the four thumbnails, following
+the tubelet encoding in [CodecMem Appendix A](https://arxiv.org/html/2612.04174v1#A1).
+
+Each `codecmem_latent` observation has a `role` of `anchor` or `tubelet`, source geometry in `position`, and
+the observed `timestamps`. `position.tubelet_index` identifies the tubelet in the returned segment. The tensor uses
+channel, height, width order and little-endian float16 values. Base64-decode each string in `f16le_base64` and append
+the bytes in array order. For multiple observations of the same tensor, place each part at `element_offset * 2` bytes.
+Then reshape the values to `shape`. The output carries normalized VAE latents for a downstream model's trained
+attention and scale embeddings.
 
 ## Behaviour
 
@@ -123,5 +207,7 @@ child fails.
   speech-gated, one `transcript` observation per segment.
 - [`examples/sidecars/yolo_detect.py`](../examples/sidecars/yolo_detect.py): object detection with a YOLOv8 model
   exported to ONNX and run by ONNX Runtime, one `objects` observation per picture with anything in it.
+- [`examples/sidecars/codecmem_wan_vae.py`](../examples/sidecars/codecmem_wan_vae.py): Wan 2.1 video VAE latents for
+  the CodecMem reference image and tubelets.
 
-The two Python sidecars need their packages and model files installed, and IronAV's tests do not run them.
+The Python sidecars use separate packages and model files.

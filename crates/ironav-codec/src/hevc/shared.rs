@@ -2,8 +2,9 @@
 //! of a picture in order as they become final, and readers (motion compensation and temporal motion
 //! vector prediction in the pictures that refer to it) wait for the rows they need.
 
-use super::frame::{Frame, MvField};
+use super::frame::{CurPic, MvField, PRED_INTER};
 use super::ps::Sps;
+use crate::plane_copy::PlanePool;
 use ironav_core::VideoFrame;
 use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
@@ -41,12 +42,6 @@ impl<T: Copy> Cells<T> {
         let t = &self.0[from..];
         unsafe { std::slice::from_raw_parts_mut(t.as_ptr().cast_mut().cast(), t.len()) }
     }
-
-    /// SAFETY: no reference to the elements written may exist, and no other thread may write them.
-    unsafe fn write(&self, at: usize, src: &[T]) {
-        let dst = &self.0[at..at + src.len()];
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), UnsafeCell::raw_get(dst.as_ptr()), src.len()) }
-    }
 }
 
 /// The buffers of a published picture, for a new one to reuse.
@@ -60,27 +55,23 @@ struct Spare {
 #[derive(Default)]
 pub(super) struct BufPool {
     shared: Mutex<Vec<Spare>>,
-    work: Mutex<Vec<Frame>>,
+    work: Mutex<Vec<CurPic>>,
+    /// Output frame planes handed back by the caller.
+    pub(super) planes: PlanePool,
 }
 
 const MAX_SPARE: usize = 40;
 
 impl BufPool {
-    /// A buffer of a picture being decoded, if one of the same size and format is kept.
-    pub(super) fn take_work(&self, fits: impl Fn(&Frame) -> bool) -> Option<Frame> {
-        let mut w = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(f) = w.pop() {
-            if fits(&f) {
-                return Some(f);
-            }
-        }
-        None
+    /// Scratch buffers from a finished picture, including its decoding metadata.
+    pub(super) fn take_work(&self) -> Option<CurPic> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner).pop()
     }
 
-    pub(super) fn give_work(&self, f: Frame) {
+    pub(super) fn give_work(&self, pic: CurPic) {
         let mut w = self.work.lock().unwrap_or_else(PoisonError::into_inner);
         if w.len() < MAX_SPARE {
-            w.push(f);
+            w.push(pic);
         }
     }
 
@@ -104,8 +95,9 @@ pub struct SharedFrame {
     pub height: usize,
     pub cwidth: usize,
     pub cheight: usize,
-    pub w4: usize,
-    h4: usize,
+    /// Dimensions of the 16x16 collocated motion grid (ITU-T H.265 8.5.3.2.8).
+    w16: usize,
+    h16: usize,
     /// Vertical chroma subsampling shift.
     sy: usize,
     pub poc: i32,
@@ -135,10 +127,10 @@ impl SharedFrame {
             2 => (w / 2, h),
             _ => (w, h),
         };
-        let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
+        let (w16, h16) = (w.div_ceil(16), h.div_ceil(16));
         let mid = |bd: u32| 1u16 << (bd - 1);
         let lens = [w * h, cw * ch, cw * ch];
-        let Spare { planes, mv } = match pool.take_shared(lens, w4 * h4) {
+        let Spare { planes, mv } = match pool.take_shared(lens, w16 * h16) {
             Some(mut s) => {
                 if grey {
                     s.planes[0].fill(mid(sps.bit_depth_luma));
@@ -148,7 +140,7 @@ impl SharedFrame {
                 }
                 s
             }
-            None => Spare { planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]], mv: vec![MvField::default(); w4 * h4] },
+            None => Spare { planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]], mv: vec![MvField::default(); w16 * h16] },
         };
         let [a, b, c] = planes;
         SharedFrame {
@@ -158,8 +150,8 @@ impl SharedFrame {
             height: h,
             cwidth: cw,
             cheight: ch,
-            w4,
-            h4,
+            w16,
+            h16,
             sy: sps.chroma_shift().1,
             poc,
             pts,
@@ -205,11 +197,13 @@ impl SharedFrame {
         }
     }
 
+    /// Number of 16x16 collocated motion rows ready once `d` luma rows are final.
+    /// Row `y16` samples the 4x4 block at luma rows `16 * y16..16 * y16 + 4`.
     fn mv_rows(&self, d: usize) -> usize {
         if d >= self.height {
-            self.h4
+            self.h16
         } else {
-            d / 4
+            ((d + 12) / 16).min(self.h16)
         }
     }
 
@@ -222,19 +216,29 @@ impl SharedFrame {
         unsafe { self.planes[c].prefix(self.plane_rows(c, d) * stride) }
     }
 
+    /// The final rows of both chroma planes, waiting once for `rows` luma rows.
+    #[inline]
+    pub fn chroma_planes(&self, rows: usize) -> (&[u16], &[u16]) {
+        let d = self.wait(rows);
+        let len = self.plane_rows(1, d) * self.cwidth;
+        // SAFETY: as in `plane`, rows below `done` are final and never written again.
+        unsafe { (self.planes[1].prefix(len), self.planes[2].prefix(len)) }
+    }
+
     /// The whole plane, once the picture is final.
     pub fn full_plane(&self, c: usize) -> &[u16] {
         self.plane(c, self.height)
     }
 
-    /// The motion of the 4x4 block `i` of the 4x4 grid, once its rows are final.
-    pub fn mv(&self, i: usize) -> Option<MvField> {
-        if i >= self.mv.0.len() {
+    /// The collocated motion of the 16x16 block containing luma position (`x`, `y`), once its rows are final.
+    pub fn mv(&self, x: usize, y: usize) -> Option<MvField> {
+        let (x16, y16) = (x >> 4, y >> 4);
+        if x16 >= self.w16 || y16 >= self.h16 {
             return None;
         }
-        let d = self.wait(((i / self.w4) + 1) * 4);
+        let d = self.wait(y16 * 16 + 4);
         // SAFETY: as in `plane`
-        unsafe { self.mv.prefix(self.mv_rows(d) * self.w4) }.get(i).copied()
+        unsafe { self.mv.prefix(self.mv_rows(d) * self.w16) }.get(y16 * self.w16 + x16).copied()
     }
 
     /// The output frame built when the picture was decoded, if it was.
@@ -244,6 +248,11 @@ impl SharedFrame {
 
     pub fn set_output(&self, v: VideoFrame) {
         *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Some(v);
+    }
+
+    /// Where the output frame's planes come from.
+    pub(super) fn plane_pool(&self) -> &PlanePool {
+        &self.pool.planes
     }
 }
 
@@ -292,19 +301,56 @@ impl Publisher {
         std::array::from_fn(|c| unsafe { p.planes[c].tail(p.plane_rows(c, self.n) * stride[c]) })
     }
 
-    /// Makes the first `rows` luma rows final, with the motion of those rows from `mv`, the picture's
-    /// whole motion field. The samples must have been written into `tails` already.
-    pub fn advance(&mut self, rows: usize, mv: &[MvField]) {
+    /// One plane from its first unpublished row on, with its row stride and starting sample row.
+    #[inline(always)]
+    pub fn plane_tail(&mut self, c: usize) -> (&mut [u16], usize, usize) {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        let row0 = p.plane_rows(c, self.n);
+        // SAFETY: as in `tails`, readers see only rows below `done`, and `&mut self` is unique.
+        (unsafe { p.planes[c].tail(row0 * stride) }, stride, row0)
+    }
+
+    /// Published rows of component `c` (`0..plane_rows(c, self.n)`).
+    #[inline(always)]
+    pub fn published_plane(&self, c: usize) -> &[u16] {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        // SAFETY: only this publisher writes `planes`, and rows below `self.n` are final and never written again.
+        unsafe { p.planes[c].prefix(p.plane_rows(c, self.n) * stride) }
+    }
+
+    /// Rows of component `c` that `d` final luma rows make final.
+    #[inline(always)]
+    pub fn plane_rows(&self, c: usize, d: usize) -> usize {
+        self.pic.plane_rows(c, d)
+    }
+
+    /// Makes the first `rows` luma rows final, publishing the 16x16 collocated motion grid from
+    /// `mv` (4x4 rows masked by `mv_row_mask`) and `pred_mode` (both of width `w4`). The samples
+    /// must have been written into `tails` already.
+    pub fn advance(&mut self, rows: usize, mv: &[MvField], mv_row_mask: usize, pred_mode: &[u8], w4: usize) {
         let p = &*self.pic;
         let rows = rows.min(p.height);
         if rows <= self.n {
             return;
         }
-        assert_eq!(p.mv.0.len(), mv.len(), "a picture is published into buffers of its size");
-        let (from, to) = (p.mv_rows(self.n) * p.w4, p.mv_rows(rows) * p.w4);
-        // SAFETY: only this publisher writes, and only rows at or past `done`, to which no reader has a
-        // reference
-        unsafe { p.mv.write(from, &mv[from..to]) }
+        let (from_row, to_row) = (p.mv_rows(self.n), p.mv_rows(rows));
+        if to_row > from_row {
+            // SAFETY: only this publisher writes, and only 16x16 rows at or past `done`, to which
+            // no reader has a reference.
+            let dst = unsafe { p.mv.tail(from_row * p.w16) };
+            for (dy, y16) in (from_row..to_row).enumerate() {
+                let y4 = y16 * 4;
+                let row4 = y4 * w4;
+                let mv_row4 = (y4 & mv_row_mask) * w4;
+                let out = &mut dst[dy * p.w16..(dy + 1) * p.w16];
+                for (x16, slot) in out.iter_mut().enumerate() {
+                    let x4 = x16 * 4;
+                    *slot = if pred_mode[row4 + x4] == PRED_INTER { mv[mv_row4 + x4] } else { MvField::default() };
+                }
+            }
+        }
         self.n = rows;
         self.mark(rows);
     }
@@ -329,5 +375,42 @@ impl Drop for Publisher {
             // nothing writes the picture any more, so all of it can be read as it is
             self.mark(self.pic.height);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::frame::{PRED_INTRA, PRED_NONE};
+    use super::super::{enc::syntax, ps::parse_sps};
+
+    #[test]
+    fn collocated_mv_publishes_on_16x16_grid_and_masks_non_inter() {
+        // Height 40 is not a multiple of 16 (3 rows of 16x16 blocks: y=0, 16, 32).
+        let sps = parse_sps(&syntax::sps(48, 40, [0; 4], 93, 0)).unwrap();
+        let pool = Arc::new(BufPool::default());
+        let (frame, mut publ) = Publisher::new(SharedFrame::new(&pool, &sps, 0, 0, false));
+        let (w4, h4) = (sps.width / 4, sps.height / 4);
+        let stale = MvField { mv: [[9, -7], [0, 0]], ref_idx: [0, -1], ref_poc: [1, 0], pred: 1 };
+        let valid = MvField { mv: [[-3, 5], [0, 0]], ref_idx: [0, -1], ref_poc: [2, 0], pred: 1 };
+        let mut mv = vec![stale; w4 * h4];
+        let mut pred_mode = vec![PRED_NONE; w4 * h4];
+        // Mark (16, 0) as inter with `valid`, (0, 16) as intra (stale `mv` must be masked),
+        // and (32, 32) as inter in the partial bottom 16x16 row.
+        pred_mode[4] = PRED_INTER;
+        mv[4] = valid;
+        pred_mode[4 * w4] = PRED_INTRA;
+        pred_mode[8 * w4 + 8] = PRED_INTER;
+        mv[8 * w4 + 8] = valid;
+
+        // Advance incrementally (like row-following loop filters without SAO).
+        publ.advance(20, &mv, usize::MAX, &pred_mode, w4);
+        assert_eq!(frame.mv(0, 0), Some(MvField::default()));
+        assert_eq!(frame.mv(16, 0), Some(valid));
+        assert_eq!(frame.mv(0, 16), Some(MvField::default()));
+        publ.advance(40, &mv, usize::MAX, &pred_mode, w4);
+        assert_eq!(frame.mv(32, 32), Some(valid));
+        assert_eq!(frame.mv(48, 0), None);
+        assert_eq!(frame.mv(0, 48), None);
     }
 }

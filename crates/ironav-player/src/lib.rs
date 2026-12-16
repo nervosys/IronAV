@@ -20,12 +20,13 @@ mod spectrum;
 mod subtitle;
 
 pub use audio_fx::{AudioEffects, EQ_FREQUENCIES};
+pub use command::parse_command_line;
 pub use output::{AudioOutput, NullOutput};
 #[cfg(feature = "audio")]
 pub use output::{device_description, CpalOutput};
 pub use pipeline::{open_video_decoder, open_video_decoder_with};
 pub use color::{tone_map_peak, Colorimetry, Matrix, Primaries, ToneMap, Transfer, YuvToRgb};
-pub use snapshot::{base64, rgb_frame, rgb_frame_reference, rgb_frame_with, png_frame, png_frame_with, to_png, to_png_rgba};
+pub use snapshot::{base64, into_rgb_frame_recycling, into_rgb_frame_with, png_frame, png_frame_with, request_rgb_output, rgb_frame, rgb_frame_reference, rgb_frame_with, to_png, to_png_rgba};
 pub use spectrum::{
     AudioAnalysis, AudioPcm, SpectralDecay, SpectrumFrame, Waveform, DECAY_FFT_SIZE, DECAY_REFRESH_HZ, DECAY_SLICES,
     DECAY_STEP, SPECTRUM_BANDS, SPECTRUM_BATCH, SPECTRUM_FFT_SIZE, SPECTRUM_HISTORY,

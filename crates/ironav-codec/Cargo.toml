@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Software codecs and filters for IronAV, with the registries that describe what is implemented."
-homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
@@ -91,7 +90,7 @@ filters = ["serde", "resample"]
 serde = ["dep:serde", "dep:serde_json", "ironav-core/serde"]
 
 [dependencies]
-ironav-core = { path = "../ironav-core", version = "0.1.10", default-features = false }
+ironav-core = { path = "../ironav-core", version = "0.2.0", default-features = false }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

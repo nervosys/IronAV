@@ -1,0 +1,239 @@
+// Convert a mapped NV12 or P016 surface to packed RGB24, one thread per pixel.
+// The input addresses already include the aligned NVDEC display window offsets.
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry ironav_rgb24(
+    .param .u64 rgb,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height,
+    .param .u32 sample_bytes,
+    .param .s32 ky,
+    .param .s32 krv,
+    .param .s32 kgu,
+    .param .s32 kgv,
+    .param .s32 kbu
+)
+{
+    .reg .pred %outside, %main10;
+    .reg .b32 %x, %y, %width, %height, %pitch, %bytes, %column, %row, %index;
+    .reg .b32 %yv, %cb, %cr, %r, %g, %b, %term, %coefficient;
+    .reg .b64 %base, %y_addr, %uv_addr, %rgb_addr;
+
+    mov.u32 %column, %ctaid.x;
+    mov.u32 %row, %ntid.x;
+    mov.u32 %x, %tid.x;
+    mad.lo.u32 %x, %column, %row, %x;
+    mov.u32 %column, %ctaid.y;
+    mov.u32 %row, %ntid.y;
+    mov.u32 %y, %tid.y;
+    mad.lo.u32 %y, %column, %row, %y;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra done;
+
+    ld.param.u32 %pitch, [pitch];
+    ld.param.u32 %bytes, [sample_bytes];
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %y_addr, %y, %pitch, %base;
+    mad.wide.u32 %y_addr, %x, %bytes, %y_addr;
+    ld.param.u64 %base, [chroma];
+    shr.u32 %row, %y, 1;
+    and.b32 %column, %x, 0xfffffffe;
+    mad.wide.u32 %uv_addr, %row, %pitch, %base;
+    mad.wide.u32 %uv_addr, %column, %bytes, %uv_addr;
+
+    setp.eq.u32 %main10, %bytes, 2;
+    @%main10 bra p016;
+    ld.global.u8 %yv, [%y_addr];
+    ld.global.u8 %cb, [%uv_addr];
+    ld.global.u8 %cr, [%uv_addr+1];
+    bra matrix;
+
+p016:
+    // P016 stores the 10-bit samples in the high bits. Adding 128 before the
+    // shift gives exactly min(255, ((word >> 6) + 2) >> 2).
+    ld.global.u16 %yv, [%y_addr];
+    ld.global.u16 %cb, [%uv_addr];
+    ld.global.u16 %cr, [%uv_addr+2];
+    add.u32 %yv, %yv, 128;
+    add.u32 %cb, %cb, 128;
+    add.u32 %cr, %cr, 128;
+    shr.u32 %yv, %yv, 8;
+    shr.u32 %cb, %cb, 8;
+    shr.u32 %cr, %cr, 8;
+    min.u32 %yv, %yv, 255;
+    min.u32 %cb, %cb, 255;
+    min.u32 %cr, %cr, 255;
+
+matrix:
+    // Studio-range offsets and Q16 rounding match the player CPU converter.
+    sub.s32 %yv, %yv, 16;
+    sub.s32 %cb, %cb, 128;
+    sub.s32 %cr, %cr, 128;
+    ld.param.s32 %coefficient, [ky];
+    mad.lo.s32 %yv, %yv, %coefficient, 32768;
+    ld.param.s32 %coefficient, [krv];
+    mad.lo.s32 %r, %cr, %coefficient, %yv;
+    ld.param.s32 %coefficient, [kgu];
+    mad.lo.s32 %term, %cb, %coefficient, %yv;
+    ld.param.s32 %coefficient, [kgv];
+    mad.lo.s32 %g, %cr, %coefficient, %term;
+    ld.param.s32 %coefficient, [kbu];
+    mad.lo.s32 %b, %cb, %coefficient, %yv;
+
+    shr.s32 %r, %r, 16;
+    shr.s32 %g, %g, 16;
+    shr.s32 %b, %b, 16;
+    max.s32 %r, %r, 0;
+    max.s32 %g, %g, 0;
+    max.s32 %b, %b, 0;
+    min.s32 %r, %r, 255;
+    min.s32 %g, %g, 255;
+    min.s32 %b, %b, 255;
+
+    ld.param.u64 %base, [rgb];
+    mad.lo.u32 %index, %y, %width, %x;
+    mad.wide.u32 %rgb_addr, %index, 3, %base;
+    st.global.u8 [%rgb_addr], %r;
+    st.global.u8 [%rgb_addr+1], %g;
+    st.global.u8 [%rgb_addr+2], %b;
+done:
+    ret;
+}
+
+// Return one RGB pixel with R in the least significant byte.
+.func (.reg .b32 pixel) pack_rgb (
+    .reg .s32 luma_value, .reg .s32 red, .reg .s32 green, .reg .s32 blue
+)
+{
+    .reg .s32 %r, %g, %b;
+    add.s32 %r, luma_value, red;
+    add.s32 %g, luma_value, green;
+    add.s32 %b, luma_value, blue;
+    shr.s32 %r, %r, 16;
+    shr.s32 %g, %g, 16;
+    shr.s32 %b, %b, 16;
+    max.s32 %r, %r, 0;
+    max.s32 %g, %g, 0;
+    max.s32 %b, %b, 0;
+    min.s32 %r, %r, 255;
+    min.s32 %g, %g, 255;
+    min.s32 %b, %b, 255;
+    shl.b32 %g, %g, 8;
+    shl.b32 %b, %b, 16;
+    or.b32 pixel, %r, %g;
+    or.b32 pixel, pixel, %b;
+    ret;
+}
+
+// Adjacent NV12 pixels share the chroma contributions to the Q16 matrix.
+.func (.reg .b64 pixels) nv12_pair (
+    .reg .b32 y_pair, .reg .b32 uv_pair, .reg .s32 ky_value,
+    .reg .s32 rv, .reg .s32 gu, .reg .s32 gv, .reg .s32 bu
+)
+{
+    .reg .s32 %cb, %cr, %r, %g, %b, %y0, %y1;
+    .reg .b32 %left, %right;
+    and.b32 %cb, uv_pair, 255;
+    bfe.u32 %cr, uv_pair, 8, 8;
+    sub.s32 %cb, %cb, 128;
+    sub.s32 %cr, %cr, 128;
+    mul.lo.s32 %r, %cr, rv;
+    mul.lo.s32 %g, %cb, gu;
+    mad.lo.s32 %g, %cr, gv, %g;
+    mul.lo.s32 %b, %cb, bu;
+
+    and.b32 %y0, y_pair, 255;
+    bfe.u32 %y1, y_pair, 8, 8;
+    sub.s32 %y0, %y0, 16;
+    sub.s32 %y1, %y1, 16;
+    mad.lo.s32 %y0, %y0, ky_value, 32768;
+    mad.lo.s32 %y1, %y1, ky_value, 32768;
+    call.uni (%left), pack_rgb, (%y0, %r, %g, %b);
+    call.uni (%right), pack_rgb, (%y1, %r, %g, %b);
+    mov.b64 pixels, {%left, %right};
+    ret;
+}
+
+// Convert four aligned NV12 pixels to three consecutive 32-bit RGB stores.
+.visible .entry ironav_nv12_rgb24(
+    .param .u64 rgb,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height,
+    .param .u32 sample_bytes,
+    .param .s32 ky,
+    .param .s32 krv,
+    .param .s32 kgu,
+    .param .s32 kgv,
+    .param .s32 kbu
+)
+{
+    .reg .pred %outside;
+    .reg .b32 %x, %y, %width, %height, %pitch, %block, %size, %uv_row, %index;
+    .reg .b32 %lumas, %chromas, %y_pair, %uv_pair, %ky, %rv, %gu, %gv, %bu;
+    .reg .b32 %pixel0, %pixel1, %pixel2, %pixel3, %word0, %word1, %word2;
+    .reg .b64 %base, %y_addr, %uv_addr, %rgb_addr, %pair;
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %x, %tid.x;
+    mad.lo.u32 %x, %block, %size, %x;
+    shl.b32 %x, %x, 2;
+    mov.u32 %block, %ctaid.y;
+    mov.u32 %size, %ntid.y;
+    mov.u32 %y, %tid.y;
+    mad.lo.u32 %y, %block, %size, %y;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra packed_done;
+
+    ld.param.u32 %pitch, [pitch];
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %y_addr, %y, %pitch, %base;
+    mad.wide.u32 %y_addr, %x, 1, %y_addr;
+    ld.param.u64 %base, [chroma];
+    shr.u32 %uv_row, %y, 1;
+    mad.wide.u32 %uv_addr, %uv_row, %pitch, %base;
+    mad.wide.u32 %uv_addr, %x, 1, %uv_addr;
+    ld.global.u32 %lumas, [%y_addr];
+    ld.global.u32 %chromas, [%uv_addr];
+
+    ld.param.s32 %ky, [ky];
+    ld.param.s32 %rv, [krv];
+    ld.param.s32 %gu, [kgu];
+    ld.param.s32 %gv, [kgv];
+    ld.param.s32 %bu, [kbu];
+    call.uni (%pair), nv12_pair, (%lumas, %chromas, %ky, %rv, %gu, %gv, %bu);
+    mov.b64 {%pixel0, %pixel1}, %pair;
+    shr.u32 %y_pair, %lumas, 16;
+    shr.u32 %uv_pair, %chromas, 16;
+    call.uni (%pair), nv12_pair, (%y_pair, %uv_pair, %ky, %rv, %gu, %gv, %bu);
+    mov.b64 {%pixel2, %pixel3}, %pair;
+
+    // Interleave bytes as RGBR, GBRG, BRGB.
+    prmt.b32 %word0, %pixel0, %pixel1, 0x4210;
+    prmt.b32 %word1, %pixel1, %pixel2, 0x5421;
+    prmt.b32 %word2, %pixel2, %pixel3, 0x6542;
+    ld.param.u64 %base, [rgb];
+    mad.lo.u32 %index, %y, %width, %x;
+    mad.wide.u32 %rgb_addr, %index, 3, %base;
+    st.global.u32 [%rgb_addr], %word0;
+    st.global.u32 [%rgb_addr+4], %word1;
+    st.global.u32 [%rgb_addr+8], %word2;
+packed_done:
+    ret;
+}

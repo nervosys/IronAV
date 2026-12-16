@@ -97,8 +97,11 @@ impl Colorimetry {
 
     /// [`Colorimetry::with_info`] with the stream's HDR metadata, which sets the tone mapping's source peak.
     pub fn with_hdr(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>) -> Self {
-        let guess = if v.height >= 720 { Matrix::Bt709 } else { Matrix::Bt601 };
-        let bits = v.pix_fmt.bit_depth();
+        Self::for_video(v.height, v.pix_fmt.bit_depth(), info, hdr)
+    }
+
+    pub(crate) fn for_video(height: u32, bits: u8, info: Option<ColorInfo>, hdr: Option<HdrMetadata>) -> Self {
+        let guess = if height >= 720 { Matrix::Bt709 } else { Matrix::Bt601 };
         let Some(i) = info else {
             return Self { matrix: guess, full_range: false, bits, transfer: Transfer::Sdr, primaries: Primaries::Bt709, peak: SOURCE_PEAK as u32 };
         };

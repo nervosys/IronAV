@@ -1,7 +1,7 @@
 //! The HEVC CABAC engine (ITU-T H.265 9.3.4.3). It is the H.264 arithmetic coder with different
 //! context initialisation, so the probability tables are shared.
 
-use crate::h264::cabac::NEXT;
+use crate::h264::cabac::{bypass_group, NEXT};
 use crate::h264::tables::LPS_RANGE;
 
 /// Room for every context of every syntax element.
@@ -80,21 +80,21 @@ impl<'a> Cabac<'a> {
         if self.k < 8 {
             self.refill();
         }
-        let s = self.state[ctx] as usize;
+        debug_assert!(ctx < MAX_CONTEXTS);
+        let slot = &mut self.state[ctx & (MAX_CONTEXTS - 1)];
+        let s = (*slot & 127) as usize;
         let lps = LPS_RANGE[s >> 1][((self.range >> 6) & 3) as usize] as u32;
         let rmps = self.range - lps;
         let scaled = (rmps as u64) << self.k;
         if self.value < scaled {
-            self.state[ctx] = NEXT[s][0];
-            self.range = rmps;
-            if rmps < 256 {
-                self.range = rmps << 1;
-                self.k -= 1;
-            }
+            *slot = NEXT[s][0];
+            let shift = u32::from(rmps < 256);
+            self.range = rmps << shift;
+            self.k -= shift;
             (s & 1) as u32
         } else {
             self.value -= scaled;
-            self.state[ctx] = NEXT[s][1];
+            *slot = NEXT[s][1];
             let n = lps.leading_zeros() - 23;
             self.range = lps << n;
             self.k -= n;
@@ -109,16 +109,19 @@ impl<'a> Cabac<'a> {
         }
         self.k -= 1;
         let scaled = (self.range as u64) << self.k;
-        if self.value >= scaled {
-            self.value -= scaled;
-            1
-        } else {
-            0
-        }
+        let bit = u32::from(self.value >= scaled);
+        self.value -= scaled & 0u64.wrapping_sub(u64::from(bit));
+        bit
     }
 
     /// `n` bypass bins as an unsigned number, most significant first.
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
+        if (2..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
+            if self.k < n {
+                self.refill();
+            }
+            return bypass_group(&mut self.value, self.range, &mut self.k, n);
+        }
         let mut v = 0;
         for _ in 0..n {
             v = (v << 1) | self.bypass();
@@ -134,10 +137,9 @@ impl<'a> Cabac<'a> {
         if self.value >= (self.range as u64) << self.k {
             1
         } else {
-            if self.range < 256 {
-                self.range <<= 1;
-                self.k -= 1;
-            }
+            let shift = u32::from(self.range < 256);
+            self.range <<= shift;
+            self.k -= shift;
             0
         }
     }
@@ -155,5 +157,25 @@ impl<'a> Cabac<'a> {
     pub fn restart_at(&mut self, byte: usize) {
         self.next = byte;
         self.init_engine();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cabac;
+
+    #[test]
+    fn grouped_bypass_matches_one_bin_at_a_time_across_refills() {
+        let bytes = [0x52, 0xb9, 0xb5, 0x76, 0xff, 0xff, 0xb6, 0xe1, 0x81, 0x24, 0x0b];
+        for start in 0..bytes.len() {
+            let mut scalar = Cabac::new(&bytes, start, &[154; 2], 26);
+            let mut grouped = Cabac::new(&bytes, start, &[154; 2], 26);
+            for n in [0, 2, 1, 7, 23, 5, 24, 32, 16, 14] {
+                let bits = (0..n).fold(0u32, |v, _| (v << 1) | scalar.bypass());
+                assert_eq!(grouped.bypass_bits(n), bits, "offset {start}, group of {n}");
+                assert_eq!(grouped.pcm_byte_pos(), scalar.pcm_byte_pos());
+                assert_eq!(grouped.decision(0), scalar.decision(0));
+            }
+        }
     }
 }

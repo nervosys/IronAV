@@ -10,7 +10,7 @@
 
 use crate::analyze::{analyze, AnalyzeJob};
 use crate::tools::Ctx;
-use ironav_core::{Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
+use ironav_core::{Decoder, Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
 use ironav_formats::open_demuxer;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -216,9 +216,11 @@ impl Spec {
         }
     }
 
-    /// What decides the table's content: the cache key.
-    fn key(&self, fp: &str) -> String {
-        format!("{fp}|{}|{}|{}|{}", self.id_params(), self.thumb_width, self.sidecars.join(","), self.hwaccel)
+    /// What decides the table's content, and the path it is for: the cache key. Two files with the same
+    /// fingerprint (a copy that kept its time) give the same ids, but each has its own table, so a table's
+    /// `input` is always the path it was asked for.
+    fn key(&self, input: &str, fp: &str) -> String {
+        format!("{input}|{fp}|{}|{}|{}|{}", self.id_params(), self.thumb_width, self.sidecars.join(","), self.hwaccel)
     }
 }
 
@@ -341,9 +343,14 @@ pub fn forget(input: &str) {
     cache().retain(|t| t.input != input);
 }
 
-/// The cached chunk with this id.
+/// The cached chunk with this id, of any file with that content.
 fn find(id: &str) -> Option<(Arc<Table>, usize)> {
     cache().iter().find_map(|t| t.index.get(id).map(|&i| (t.clone(), i)))
+}
+
+/// The cached chunk with this id in a table of `input`.
+fn find_of(id: &str, input: &str) -> Option<(Arc<Table>, usize)> {
+    cache().iter().filter(|t| t.input == input).find_map(|t| t.index.get(id).map(|&i| (t.clone(), i)))
 }
 
 /// `FINGERPRINT-PARAMS-INDEX-T-TEND`: the file, a hash of the mode and its parameters, the chunk's index,
@@ -729,7 +736,7 @@ pub fn chunk(args: &Value, ctx: &Ctx) -> Result<Value> {
     let spec = Spec::parse(&a)?;
     let flags = Flags::parse(&a.include)?;
     let fp = fingerprint(&a.input)?;
-    let key = spec.key(&fp);
+    let key = spec.key(&a.input, &fp);
     let want = flags.have();
     let (table, was_cached) = match cached(&key).filter(|t| t.have.covers(want)) {
         Some(t) => (t, true),
@@ -850,6 +857,7 @@ struct MediaArgs {
     t_end: Option<f64>,
     #[serde(default)]
     frames: Option<usize>,
+    codecmem: Option<crate::codecmem::Options>,
     #[serde(default)]
     audio: bool,
     #[serde(default)]
@@ -898,14 +906,9 @@ pub fn chunk_media(args: &Value, ctx: &Ctx) -> Result<Value> {
     crate::policy::check_read(&input)?;
     let (t, t_end) = match (&a.id, a.t, a.t_end) {
         (Some(id), None, None) => {
-            match find(id) {
-                Some((table, i)) => {
-                    if table.input != input {
-                        return Err(Error::invalid_arg(format!("chunk '{id}' belongs to '{}', not '{input}'", table.input)));
-                    }
-                    (table.chunks[i].t, table.chunks[i].t_end)
-                }
-                // not cached: the id carries its range, and says which file content it is for
+            match find_of(id, &input) {
+                Some((table, i)) => (table.chunks[i].t, table.chunks[i].t_end),
+                // not cached for this file: the id carries its range, and says which file content it is for
                 None => match parse_id(id) {
                     Some((fp, t, t_end)) if fp == fingerprint(&input)? => (t, t_end),
                     Some(_) => {
@@ -941,7 +944,7 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     let side_cap = crate::policy::current().max_side.min(1024);
     let max_side = a.max_side.unwrap_or(320).clamp(16, side_cap.max(16));
     let max_bytes = a.max_bytes.unwrap_or(1 << 20).clamp(4096, MAX_INLINE_BYTES);
-    let frames = a.frames.unwrap_or(if a.audio || a.clip { 0 } else { 4 });
+    let frames = a.frames.unwrap_or(if a.audio || a.clip || a.codecmem.is_some() { 0 } else { 4 });
     if frames > MAX_FRAMES {
         return Err(Error::invalid_arg(format!("frames is at most {MAX_FRAMES}")));
     }
@@ -949,6 +952,9 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     let mut warnings = Vec::new();
     if frames > 0 {
         r["frames"] = Value::Array(grab_frames(open, t, t_end, frames, max_side, png, &hwaccel, ctx)?);
+    }
+    if let Some(options) = &a.codecmem {
+        r["codecmem"] = crate::codecmem::capture(open, t..t_end, max_side, max_bytes, &hwaccel, options, ctx)?;
     }
     if a.audio {
         let secs = a.audio_seconds.unwrap_or(10.0).clamp(0.1, MAX_AUDIO_SECONDS);
@@ -970,11 +976,11 @@ fn fetch(open: Opener, a: &MediaArgs, t: f64, t_end: f64, ctx: &Ctx, r: &mut Val
     Ok(())
 }
 
-fn video_stream(d: &dyn Demuxer) -> Result<StreamInfo> {
+pub(crate) fn video_stream(d: &dyn Demuxer) -> Result<StreamInfo> {
     d.streams().iter().find(|s| s.params.media_type() == MediaType::Video).cloned().ok_or_else(|| Error::invalid_arg("the file has no video stream").hint("ask for audio instead, or use another file"))
 }
 
-fn cancelled(ctx: &Ctx) -> Result<()> {
+pub(crate) fn cancelled(ctx: &Ctx) -> Result<()> {
     if ctx.cancelled() {
         return Err(Error::new(ErrorCode::Cancelled, "chunk_media cancelled"));
     }
@@ -1034,7 +1040,8 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
     let tb = info.time_base.as_f64();
     let mut before: Option<(f64, VideoFrame)> = None;
     let mut packets = 0;
-    let pick = |frames: Vec<Frame>, before: &mut Option<(f64, VideoFrame)>| -> Option<(f64, VideoFrame)> {
+    // the frames passed over go back to the decoder, whose later frames can reuse their buffers
+    let pick = |frames: Vec<Frame>, before: &mut Option<(f64, VideoFrame)>, dec: &mut dyn Decoder| -> Option<(f64, VideoFrame)> {
         for f in frames {
             let Frame::Video(v) = f else { continue };
             let ft = v.pts as f64 * tb;
@@ -1044,7 +1051,9 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
                     _ => (ft, v),
                 });
             }
-            *before = Some((ft, v));
+            if let Some((_, passed)) = before.replace((ft, v)) {
+                dec.recycle(Frame::Video(passed));
+            }
         }
         None
     };
@@ -1061,12 +1070,12 @@ fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: 
         }
         // a decoder started mid-stream may miss references for a few pictures: keep going
         let frames = dec.decode(&p).unwrap_or_default();
-        if let Some(found) = pick(frames, &mut before) {
+        if let Some(found) = pick(frames, &mut before, dec.as_mut()) {
             return Ok(Some(found));
         }
     }
     let rest = dec.flush().unwrap_or_default();
-    Ok(pick(rest, &mut before).or(before))
+    Ok(pick(rest, &mut before, dec.as_mut()).or(before))
 }
 
 /// A WAV of `t..t_end` (at most `seconds` and `max_bytes` of it), mixed down to mono 16-bit.

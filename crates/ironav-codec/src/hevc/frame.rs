@@ -80,6 +80,9 @@ pub struct CurPic {
     pub frame: Frame,
     pub w4: usize,
     pub h4: usize,
+    /// Bitmask applied to 4x4 row indices into `frame.mv` (`usize::MAX` for whole-picture storage,
+    /// or `2 * ctb_rows - 1` when `RowFilter` follows decoding row by row).
+    pub mv_row_mask: usize,
     pub pred_mode: Vec<u8>,
     pub skip: Vec<u8>,
     pub ct_depth: Vec<u8>,
@@ -103,7 +106,15 @@ impl CurPic {
     }
 
     /// A new picture, reusing the buffers of `spare`, a finished picture of the same size and format.
-    pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Frame>) -> Self {
+    /// Its samples are overwritten by decoded CTBs, or greyed by `grey_ctb` (on a failed CTB) and
+    /// `grey_missing` (for CTBs no slice starts).
+    pub fn reusing(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>) -> Self {
+        Self::reusing_with_planes(sps, pts, poc, spare, true)
+    }
+
+    /// Like [`reusing`](Self::reusing), skipping allocation of `frame.planes` when `need_planes` is
+    /// false (when decoding writes directly into `SharedFrame::planes`).
+    pub fn reusing_with_planes(sps: &Sps, pts: i64, poc: i32, spare: Option<Self>, need_planes: bool) -> Self {
         let (w, h) = (sps.width, sps.height);
         let (cw, ch) = match sps.chroma_format_idc {
             0 => (0, 0),
@@ -113,38 +124,72 @@ impl CurPic {
         };
         let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
         let n4 = w4 * h4;
+        let mv_rows = if need_planes { h4 } else { 2usize << (sps.log2_ctb - 2) };
+        let mv_row_mask = if need_planes { usize::MAX } else { mv_rows - 1 };
         let nctb = sps.ctb_w * sps.ctb_h;
         let mid = |bd: u32| 1u16 << (bd - 1);
-        let fits = |f: &Frame| f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc;
-        let frame = match spare.filter(fits) {
-            // a buffer in use before is faster than a fresh allocation, which costs page faults
-            Some(mut f) => {
-                f.planes[0].fill(mid(sps.bit_depth_luma));
-                f.planes[1].fill(mid(sps.bit_depth_chroma));
-                f.planes[2].fill(mid(sps.bit_depth_chroma));
-                f.mv.fill(MvField::default());
-                Frame { poc, pts, crop: sps.crop, ..f }
+        let fits = |pic: &Self| {
+            let f = &pic.frame;
+            f.width == w && f.height == h && f.cwidth == cw && f.cheight == ch && f.bit_depth == sps.bit_depth_luma && f.chroma_format == sps.chroma_format_idc
+        };
+        if let Some(mut pic) = spare.filter(fits) {
+            // The samples and `frame.mv` keep the last picture's values: every intact CTB
+            // overwrites its samples, every inter PU writes `frame.mv`, and all readers guard
+            // `frame.mv` with `pred_mode == PRED_INTER` (reset here and on failed CTBs).
+            let f = &mut pic.frame;
+            if need_planes && f.planes[0].len() != w * h {
+                f.planes = [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]];
             }
-            None => Frame {
-                planes: [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]],
+            if f.mv.len() != mv_rows * w4 {
+                f.mv.resize(mv_rows * w4, MvField::default());
+            }
+            pic.mv_row_mask = mv_row_mask;
+            f.poc = poc;
+            f.pts = pts;
+            f.crop = sps.crop;
+            pic.pred_mode.fill(PRED_NONE);
+            pic.skip.fill(0);
+            pic.ct_depth.fill(0);
+            pic.ipm.fill(1);
+            pic.qp.fill(0);
+            pic.nz.fill(0);
+            pic.edges.fill(0);
+            pic.nofilter.fill(0);
+            // CTB size can change without changing the picture dimensions.
+            pic.ctb_slice_addr.clear();
+            pic.ctb_slice_addr.resize(nctb, -1);
+            pic.ctb_slice_idx.clear();
+            pic.ctb_slice_idx.resize(nctb, 0);
+            pic.sao.clear();
+            pic.sao.resize(nctb, Sao::default());
+            pic.slices.clear();
+            pic.ctbs_done = 0;
+            return pic;
+        }
+        let planes = if need_planes {
+            [vec![mid(sps.bit_depth_luma); w * h], vec![mid(sps.bit_depth_chroma); cw * ch], vec![mid(sps.bit_depth_chroma); cw * ch]]
+        } else {
+            [Vec::new(), Vec::new(), Vec::new()]
+        };
+        CurPic {
+            frame: Frame {
+                planes,
                 snap: [Vec::new(), Vec::new(), Vec::new()],
                 width: w,
                 height: h,
                 cwidth: cw,
                 cheight: ch,
                 poc,
-                mv: vec![MvField::default(); n4],
+                mv: vec![MvField::default(); mv_rows * w4],
                 w4,
                 pts,
                 crop: sps.crop,
                 bit_depth: sps.bit_depth_luma,
                 chroma_format: sps.chroma_format_idc,
             },
-        };
-        CurPic {
-            frame,
             w4,
             h4,
+            mv_row_mask,
             pred_mode: vec![PRED_NONE; n4],
             skip: vec![0; n4],
             ct_depth: vec![0; n4],
@@ -160,6 +205,51 @@ impl CurPic {
             ctbs_done: 0,
         }
     }
+
+    /// Clears `pred_mode` for CTB `rs` so unwritten motion entries of a failed CTB are never read.
+    pub fn clear_ctb_pred_mode(&mut self, sps: &Sps, rs: usize) {
+        let size = 1usize << sps.log2_ctb;
+        let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+        let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+        for y4 in (y0 >> 2)..y1.div_ceil(4) {
+            self.pred_mode[y4 * self.w4 + (x0 >> 2)..y4 * self.w4 + x1.div_ceil(4)].fill(PRED_NONE);
+        }
+    }
+
+    /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
+    /// reused picture buffer do not remain where reconstruction did not complete, and clears its
+    /// `pred_mode` so unwritten motion entries are never read.
+    pub fn grey_ctb(&mut self, sps: &Sps, rs: usize) {
+        let [y, cb, cr] = &mut self.frame.planes;
+        grey_ctb(sps, rs, [y, cb, cr], [0; 3]);
+        self.clear_ctb_pred_mode(sps, rs);
+    }
+
+    /// Greys the CTBs that no slice started to decode.
+    pub fn grey_missing(&mut self, sps: &Sps) {
+        for rs in 0..self.ctb_slice_addr.len() {
+            if self.ctb_slice_addr[rs] < 0 {
+                self.grey_ctb(sps, rs);
+            }
+        }
+    }
+}
+
+/// Fills the samples of CTB `rs` (raster scan) with mid-grey in `planes`, picture-wide planes that
+/// begin at sample row `top[c]` of component `c`.
+pub fn grey_ctb(sps: &Sps, rs: usize, planes: [&mut [u16]; 3], top: [usize; 3]) {
+    let size = 1usize << sps.log2_ctb;
+    let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+    let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+    let components = if sps.chroma_format_idc == 0 { 1 } else { 3 };
+    for (c, plane) in planes.into_iter().enumerate().take(components) {
+        let ((sx, sy), depth) = if c == 0 { ((0, 0), sps.bit_depth_luma) } else { (sps.chroma_shift(), sps.bit_depth_chroma) };
+        let width = sps.width >> sx;
+        for y in y0 >> sy..y1 >> sy {
+            let row = (y - top[c]) * width;
+            plane[row + (x0 >> sx)..row + (x1 >> sx)].fill(1 << (depth - 1));
+        }
+    }
 }
 
 /// Tile and scan layout of a picture, derived from the active parameter sets (6.5.1, 6.5.2).
@@ -168,10 +258,6 @@ pub struct Geometry {
     pub ts_to_rs: Vec<usize>,
     /// Tile index per CTB in tile scan.
     pub tile_id: Vec<usize>,
-    /// Z-scan order address on the 4x4 grid.
-    pub zs: Vec<u32>,
-    pub w4: usize,
-    pub h4: usize,
 }
 
 impl Geometry {
@@ -233,21 +319,207 @@ impl Geometry {
             ts_to_rs[rs_to_ts[rs]] = rs;
             tile_id[rs_to_ts[rs]] = tile_of_rs[rs];
         }
-        let per = 1usize << (sps.log2_ctb - 2);
-        let (w4, h4) = (sps.width.div_ceil(4), sps.height.div_ceil(4));
-        let mut zs = vec![0u32; w4 * h4];
-        for y in 0..h4 {
-            for x in 0..w4 {
-                let rs = (y / per) * wc + x / per;
-                let mut z = 0u32;
-                let (lx, ly) = (x % per, y % per);
-                for b in 0..sps.log2_ctb - 2 {
-                    z |= (((lx >> b) & 1) as u32) << (2 * b);
-                    z |= (((ly >> b) & 1) as u32) << (2 * b + 1);
+        Geometry { rs_to_ts, ts_to_rs, tile_id }
+    }
+
+    /// Z-scan order availability of the block at (`xn`, `yn`) for the block at (`xc`, `yc`) (6.4.1).
+    #[inline(always)]
+    pub(super) fn avail(&self, sps: &Sps, ctb_slice_addr: &[i32], slice_addr: i32, (xc, yc): (usize, usize), (xn, yn): (i32, i32)) -> bool {
+        if xn < 0 || yn < 0 {
+            return false;
+        }
+        let (xn, yn) = (xn as usize, yn as usize);
+        if xn >= sps.width || yn >= sps.height {
+            return false;
+        }
+        let l = sps.log2_ctb;
+        let (nx, ny) = (xn >> l, yn >> l);
+        let (cx, cy) = (xc >> l, yc >> l);
+        if nx == cx && ny == cy {
+            // Same CTB: same slice and tile by construction; compare Morton Z-scan order within
+            // the CTB instead of indexing a picture-wide table. Any bits at or above `l - 2` are
+            // already equal because `nx == cx` and `ny == cy`, so masking to 4 bits works for every
+            // valid CTB size (16, 32, 64) with no bounds check on `SPREAD`.
+            const SPREAD: [u8; 16] = [0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55];
+            let zn = SPREAD[(xn >> 2) & 15] | (SPREAD[(yn >> 2) & 15] << 1);
+            let zc = SPREAD[(xc >> 2) & 15] | (SPREAD[(yc >> 2) & 15] << 1);
+            return zn <= zc;
+        }
+        let nrs = ny * sps.ctb_w + nx;
+        if ctb_slice_addr[nrs] != slice_addr {
+            return false;
+        }
+        let nts = self.rs_to_ts[nrs];
+        let cts = self.rs_to_ts[cy * sps.ctb_w + cx];
+        nts < cts && self.tile_id[nts] == self.tile_id[cts]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{enc::syntax, ps::parse_sps};
+
+    #[test]
+    fn recycled_picture_resets_metadata_for_a_new_ctb_grid() {
+        let mut sps = parse_sps(&syntax::sps(128, 96, [0; 4], 93, 0)).unwrap();
+        let mut pic = CurPic::new(&sps, 0, 0);
+        let pred_buffer = pic.pred_mode.as_ptr();
+        pic.pred_mode.fill(PRED_INTER);
+        pic.skip.fill(1);
+        pic.ct_depth.fill(1);
+        pic.ipm.fill(12);
+        pic.qp.fill(20);
+        pic.nz.fill(1);
+        pic.edges.fill(EDGE_TU_V);
+        pic.nofilter.fill(1);
+        pic.ctb_slice_addr.fill(3);
+        pic.ctb_slice_idx.fill(2);
+        pic.sao.fill(Sao { kind: [1; 3], ..Sao::default() });
+        pic.slices.push(SliceInfo {
+            deblocking_disabled: true,
+            beta_offset_div2: 1,
+            tc_offset_div2: 1,
+            loop_filter_across_slices: false,
+            cb_qp_offset: 1,
+            cr_qp_offset: 1,
+        });
+        pic.ctbs_done = 3;
+        pic.frame.mv.fill(MvField { pred: 1, ..MvField::default() });
+        for plane in &mut pic.frame.planes {
+            plane.fill(32);
+        }
+
+        sps.log2_ctb -= 1;
+        let ctb = 1 << sps.log2_ctb;
+        sps.ctb_w = sps.width.div_ceil(ctb);
+        sps.ctb_h = sps.height.div_ceil(ctb);
+        sps.crop = [0, 2, 0, 0];
+        let fresh = CurPic::new(&sps, 19, 8);
+        let recycled = CurPic::reusing(&sps, 19, 8, Some(pic));
+
+        assert_eq!(recycled.pred_mode.as_ptr(), pred_buffer);
+        assert_eq!(recycled.pred_mode, fresh.pred_mode);
+        assert_eq!(recycled.skip, fresh.skip);
+        assert_eq!(recycled.ct_depth, fresh.ct_depth);
+        assert_eq!(recycled.ipm, fresh.ipm);
+        assert_eq!(recycled.qp, fresh.qp);
+        assert_eq!(recycled.nz, fresh.nz);
+        assert_eq!(recycled.edges, fresh.edges);
+        assert_eq!(recycled.nofilter, fresh.nofilter);
+        assert_eq!(recycled.ctb_slice_addr, fresh.ctb_slice_addr);
+        assert_eq!(recycled.ctb_slice_idx, fresh.ctb_slice_idx);
+        assert_eq!(recycled.sao, fresh.sao);
+        assert!(recycled.slices.is_empty());
+        assert_eq!(recycled.ctbs_done, fresh.ctbs_done);
+        // `frame.mv` retains the previous picture's entries until inter PUs overwrite them;
+        // `pred_mode` is reset to `PRED_NONE` so stale entries are never read.
+        assert!(recycled.frame.mv.iter().all(|m| m.pred == 1));
+        assert_eq!((recycled.frame.pts, recycled.frame.poc, recycled.frame.crop), (19, 8, sps.crop));
+
+        // the samples are greyed CTB by CTB: decoded ones as they start, the rest before filtering
+        let mut recycled = recycled;
+        assert!(recycled.frame.planes[0].contains(&32));
+        recycled.grey_ctb(&sps, 0);
+        recycled.ctb_slice_addr[0] = 0;
+        recycled.grey_missing(&sps);
+        assert_eq!(recycled.frame.planes, fresh.frame.planes);
+    }
+
+    #[test]
+    fn ring_mv_resizes_across_ctb_and_filter_mode_changes() {
+        let mut sps = parse_sps(&syntax::sps(192, 192, [0; 4], 93, 0)).unwrap();
+        let follow = CurPic::reusing_with_planes(&sps, 0, 0, None, false);
+        let ring = 2usize << (sps.log2_ctb - 2);
+        assert_eq!(follow.mv_row_mask, ring - 1);
+        assert_eq!(follow.frame.mv.len(), ring * follow.w4);
+        assert!(follow.frame.planes[0].is_empty());
+
+        // Switching to a smaller CTB size shrinks the ring and updates the mask.
+        sps.log2_ctb -= 1;
+        let small = CurPic::reusing_with_planes(&sps, 1, 1, Some(follow), false);
+        let small_ring = 2usize << (sps.log2_ctb - 2);
+        assert_eq!(small.mv_row_mask, small_ring - 1);
+        assert_eq!(small.frame.mv.len(), small_ring * small.w4);
+
+        // Switching to whole-picture filtering expands `frame.mv` back to the full grid.
+        let whole = CurPic::reusing_with_planes(&sps, 2, 2, Some(small), true);
+        assert_eq!(whole.mv_row_mask, usize::MAX);
+        assert_eq!(whole.frame.mv.len(), whole.w4 * whole.h4);
+        assert_eq!(whole.frame.planes[0].len(), sps.width * sps.height);
+    }
+
+    #[test]
+    fn grey_ctb_covers_its_clipped_area_in_every_chroma_format() {
+        for (chroma, width, height) in [(0, 72, 40), (1, 72, 40), (2, 72, 40), (3, 72, 40)] {
+            let mut sps = parse_sps(&syntax::sps(width, height, [0; 4], 93, 0)).unwrap();
+            sps.chroma_format_idc = chroma;
+            let (cw, ch) = match chroma {
+                0 => (0, 0),
+                1 => (width / 2, height / 2),
+                2 => (width / 2, height),
+                _ => (width, height),
+            };
+            let mut planes = [vec![7u16; width * height], vec![7u16; cw * ch], vec![7u16; cw * ch]];
+            let [y, cb, cr] = &mut planes;
+            for rs in 0..sps.ctb_w * sps.ctb_h {
+                grey_ctb(&sps, rs, [y, cb, cr], [0; 3]);
+            }
+            let mid = |bd: u32| 1u16 << (bd - 1);
+            assert!(planes[0].iter().all(|&s| s == mid(sps.bit_depth_luma)), "luma, chroma format {chroma}");
+            assert!(planes[1..].iter().flatten().all(|&s| s == mid(sps.bit_depth_chroma)), "chroma, format {chroma}");
+        }
+    }
+
+    #[test]
+    fn morton_avail_matches_z_scan_table_across_ctb_sizes_and_tiles() {
+        for log2_ctb in 4..=6u32 {
+            let mut sps = parse_sps(&syntax::sps(128, 128, [0; 4], 93, 0)).unwrap();
+            sps.log2_ctb = log2_ctb;
+            let ctb = 1usize << log2_ctb;
+            sps.ctb_w = sps.width.div_ceil(ctb);
+            sps.ctb_h = sps.height.div_ceil(ctb);
+            let mut pps = super::super::ps::parse_pps(&syntax::pps()).unwrap();
+            if sps.ctb_w >= 2 && sps.ctb_h >= 2 {
+                pps.tiles = true;
+                pps.num_tile_cols = 2;
+                pps.num_tile_rows = 2;
+                pps.uniform_spacing = true;
+            }
+            let geo = Geometry::new(&sps, &pps);
+            let per = 1usize << (log2_ctb - 2);
+            let (w4, h4) = (sps.width / 4, sps.height / 4);
+            let mut zs = vec![0u32; w4 * h4];
+            for y in 0..h4 {
+                for x in 0..w4 {
+                    let rs = (y / per) * sps.ctb_w + x / per;
+                    let mut z = 0u32;
+                    let (lx, ly) = (x % per, y % per);
+                    for b in 0..log2_ctb - 2 {
+                        z |= (((lx >> b) & 1) as u32) << (2 * b);
+                        z |= (((ly >> b) & 1) as u32) << (2 * b + 1);
+                    }
+                    zs[y * w4 + x] = ((geo.rs_to_ts[rs] as u32) << (2 * (log2_ctb - 2))) + z;
                 }
-                zs[y * w4 + x] = ((rs_to_ts[rs] as u32) << (2 * (sps.log2_ctb - 2))) + z;
+            }
+            let slice_addr = vec![0i32; sps.ctb_w * sps.ctb_h];
+            for yc in (0..sps.height).step_by(4) {
+                for xc in (0..sps.width).step_by(4) {
+                    for &(dx, dy) in &[(-4i32, 0), (0, -4), (4, -4), (-4, 4), (4, 0), (0, 4), (-4, -4), (ctb as i32, -(ctb as i32))] {
+                        let (xn, yn) = (xc as i32 + dx, yc as i32 + dy);
+                        let want = if xn < 0 || yn < 0 || xn as usize >= sps.width || yn as usize >= sps.height {
+                            false
+                        } else {
+                            let (xnu, ynu) = (xn as usize, yn as usize);
+                            let nrs = (ynu >> log2_ctb) * sps.ctb_w + (xnu >> log2_ctb);
+                            let crs = (yc >> log2_ctb) * sps.ctb_w + (xc >> log2_ctb);
+                            zs[(ynu >> 2) * w4 + (xnu >> 2)] <= zs[(yc >> 2) * w4 + (xc >> 2)]
+                                && geo.tile_id[geo.rs_to_ts[nrs]] == geo.tile_id[geo.rs_to_ts[crs]]
+                        };
+                        assert_eq!(geo.avail(&sps, &slice_addr, 0, (xc, yc), (xn, yn)), want, "log2_ctb={log2_ctb} cur=({xc},{yc}) nbr=({xn},{yn})");
+                    }
+                }
             }
         }
-        Geometry { rs_to_ts, ts_to_rs, tile_id, zs, w4, h4 }
     }
 }

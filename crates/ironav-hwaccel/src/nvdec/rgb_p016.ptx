@@ -1,0 +1,90 @@
+// Appended to rgb.ptx for P016 surfaces. The scalar converter and color matrix are shared.
+
+// Add the rounding bias to both words. Saturating each word before taking
+// the high bytes also clamps the final 8-bit values to 255.
+.func (.reg .b32 bytes) round_p016_pair (.reg .b32 words)
+{
+    .reg .b32 %rounded, %bias, %zero;
+    mov.u32 %bias, 0x00800080;
+    mov.u32 %zero, 0;
+    vadd2.u32.u32.u32.sat %rounded, words, %bias, %zero;
+    prmt.b32 bytes, %rounded, 0, 0x4431;
+    ret;
+}
+
+// Each thread reads four aligned 16-bit luma words and two chroma pairs.
+.visible .entry ironav_p016_rgb24(
+    .param .u64 rgb,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height,
+    .param .u32 sample_bytes,
+    .param .s32 ky,
+    .param .s32 krv,
+    .param .s32 kgu,
+    .param .s32 kgv,
+    .param .s32 kbu
+)
+{
+    .reg .pred %outside;
+    .reg .b32 %x, %y, %width, %height, %pitch, %block, %size, %uv_row, %index;
+    .reg .b32 %y01, %y23, %uv01, %uv23, %ky, %rv, %gu, %gv, %bu;
+    .reg .b32 %pixel0, %pixel1, %pixel2, %pixel3, %word0, %word1, %word2;
+    .reg .b64 %base, %y_addr, %uv_addr, %rgb_addr, %pair;
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %x, %tid.x;
+    mad.lo.u32 %x, %block, %size, %x;
+    shl.b32 %x, %x, 2;
+    mov.u32 %block, %ctaid.y;
+    mov.u32 %size, %ntid.y;
+    mov.u32 %y, %tid.y;
+    mad.lo.u32 %y, %block, %size, %y;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra p016_packed_done;
+
+    ld.param.u32 %pitch, [pitch];
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %y_addr, %y, %pitch, %base;
+    mad.wide.u32 %y_addr, %x, 2, %y_addr;
+    ld.param.u64 %base, [chroma];
+    shr.u32 %uv_row, %y, 1;
+    mad.wide.u32 %uv_addr, %uv_row, %pitch, %base;
+    mad.wide.u32 %uv_addr, %x, 2, %uv_addr;
+    ld.global.v2.u32 {%y01, %y23}, [%y_addr];
+    ld.global.v2.u32 {%uv01, %uv23}, [%uv_addr];
+    call.uni (%y01), round_p016_pair, (%y01);
+    call.uni (%y23), round_p016_pair, (%y23);
+    call.uni (%uv01), round_p016_pair, (%uv01);
+    call.uni (%uv23), round_p016_pair, (%uv23);
+
+    ld.param.s32 %ky, [ky];
+    ld.param.s32 %rv, [krv];
+    ld.param.s32 %gu, [kgu];
+    ld.param.s32 %gv, [kgv];
+    ld.param.s32 %bu, [kbu];
+    call.uni (%pair), nv12_pair, (%y01, %uv01, %ky, %rv, %gu, %gv, %bu);
+    mov.b64 {%pixel0, %pixel1}, %pair;
+    call.uni (%pair), nv12_pair, (%y23, %uv23, %ky, %rv, %gu, %gv, %bu);
+    mov.b64 {%pixel2, %pixel3}, %pair;
+
+    // Interleave bytes as RGBR, GBRG, BRGB.
+    prmt.b32 %word0, %pixel0, %pixel1, 0x4210;
+    prmt.b32 %word1, %pixel1, %pixel2, 0x5421;
+    prmt.b32 %word2, %pixel2, %pixel3, 0x6542;
+    ld.param.u64 %base, [rgb];
+    mad.lo.u32 %index, %y, %width, %x;
+    mad.wide.u32 %rgb_addr, %index, 3, %base;
+    st.global.u32 [%rgb_addr], %word0;
+    st.global.u32 [%rgb_addr+4], %word1;
+    st.global.u32 [%rgb_addr+8], %word2;
+p016_packed_done:
+    ret;
+}

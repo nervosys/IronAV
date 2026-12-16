@@ -566,6 +566,17 @@ fn mp4_decodes_on_the_gpu_or_fails_precisely() {
     assert_eq!(report.steps[0].hardware_decoder, Some("cuda"));
     assert_eq!(report.steps[0].frames, 30);
 
+    // Requiring CUDA sends both the compressed input and output through the requested backend.
+    let mut required = job(&mp4, &d.join("cuda-to-cuda.mp4"));
+    required.video.codec = Some("h264".into());
+    required.hwaccel = "cuda".into();
+    required.filters.push(FilterCall::parse_shorthand("scale:width=320").unwrap());
+    required.filters.push(FilterCall::parse_shorthand("scale:width=320").unwrap());
+    let report = run(&required, &mut |_| {}).unwrap();
+    assert_eq!(report.steps[0].hardware_decoder, Some("cuda"));
+    assert_eq!(report.steps[0].hardware_encoder, Some("cuda"));
+    assert_eq!(report.steps[0].frames, 30);
+
     let (a, b) = (y4m_frames(&src), y4m_frames(&back));
     assert_eq!(b.len(), 30, "every frame comes back, in order");
     // QP 10 is close to lossless: the decoded frames must resemble the source closely.

@@ -4,17 +4,19 @@
 //! The driver's own bitstream parser does the NAL/OBU parsing, reference management and output
 //! reordering: packets (Annex B access units, as the MP4 reader produces them, or AV1 temporal
 //! units with the av1C configuration OBUs handed over at the start) go in, and
-//! decoded pictures come out in display order through callbacks. Each picture is copied from
-//! the GPU into a planar `yuv420p` [`VideoFrame`] with its original timestamp.
+//! decoded pictures come out in display order through callbacks. Host frames retain their
+//! original timestamps and use planar YUV or the requested RGB24 conversion.
 //!
 //! Struct layouts below were read from NVIDIA's `cuviddec.h` / `nvcuvid.h` (nv-codec-headers
-//! n13.x) with `clang -fdump-record-layouts`; the tests pin their sizes. Only 8-bit 4:2:0 is
+//! n13.x) with `clang -fdump-record-layouts`; the tests pin their sizes. Only 8- and 10-bit 4:2:0 is
 //! accepted, and the GPU is asked first whether it can decode the stream.
 
 // `c_ulong` is 32 bits on Windows and 64 on Linux: conversions into it are needed on one only
 #![allow(clippy::useless_conversion)]
 
-use ironav_core::{CodecId, ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, Packet, PixelFormat, Result, StreamParams, VideoFrame};
+mod rgb;
+
+use ironav_core::{CodecId, ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, Packet, PixelFormat, Result, StreamParams, VideoFrame, VideoRgbOutput, VideoSampling};
 use crate::driver::load;
 use libloading::Library;
 use std::collections::VecDeque;
@@ -206,6 +208,7 @@ type FnMap = unsafe extern "system" fn(*mut c_void, i32, *mut u64, *mut u32, *mu
 type FnUnmap = unsafe extern "system" fn(*mut c_void, u64) -> CuResult;
 type FnCaps = unsafe extern "system" fn(*mut Caps) -> CuResult;
 type FnMemcpy2D = unsafe extern "system" fn(*const Memcpy2D) -> CuResult;
+type FnAllocHost = unsafe extern "system" fn(*mut *mut c_void, usize) -> CuResult;
 type FnSetCtx = unsafe extern "system" fn(*mut c_void) -> CuResult;
 
 /// Entry points copied out of the libraries, which [`NvdecDecoder`] keeps loaded.
@@ -221,6 +224,46 @@ struct Api {
     destroy_decoder: FnDestroy,
     caps: FnCaps,
     memcpy2d: FnMemcpy2D,
+}
+
+/// Page-locked staging for a CUDA download. The owning decoder keeps the driver loaded and
+/// binds its CUDA context before using, replacing, or dropping this allocation.
+struct ReadbackBuffer {
+    alloc: FnAllocHost,
+    free: FnDestroy,
+    ptr: *mut c_void,
+    capacity: usize,
+}
+
+impl ReadbackBuffer {
+    fn reserve(&mut self, bytes: usize) -> Option<*mut c_void> {
+        if bytes > self.capacity {
+            let mut ptr = ptr::null_mut();
+            // SAFETY: CUDA writes a host allocation pointer on success.
+            if unsafe { (self.alloc)(&mut ptr, bytes) } != 0 || ptr.is_null() {
+                return None;
+            }
+            self.clear();
+            self.ptr = ptr;
+            self.capacity = bytes;
+        }
+        Some(self.ptr)
+    }
+
+    fn clear(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: The copy is over, and this pointer came from CUDA.
+            unsafe { (self.free)(self.ptr) };
+            self.ptr = ptr::null_mut();
+            self.capacity = 0;
+        }
+    }
+}
+
+impl Drop for ReadbackBuffer {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 fn unavailable(msg: impl Into<String>) -> Error {
@@ -252,6 +295,30 @@ fn display_rect_size(area: [i32; 4], coded_width: u32, coded_height: u32) -> Opt
     inside.then_some((w as u32, h as u32))
 }
 
+/// Prefix of CUVIDPICPARAMS, whose remaining fields are passed through to the driver.
+#[repr(C)]
+struct PictureParams {
+    width_in_macroblocks: i32,
+    height_in_macroblocks: i32,
+    picture_index: i32,
+}
+
+struct PendingRgb {
+    picture_index: i32,
+    mapping: u64,
+    bytes: usize,
+    pts: i64,
+    order: FieldOrder,
+    slot: usize,
+}
+
+struct CopyingRgb {
+    lane: usize,
+    slot: usize,
+    pts: i64,
+    order: FieldOrder,
+}
+
 /// Everything the parser callbacks touch. It lives on the heap so its address, handed to the
 /// parser as the user pointer, never changes.
 struct State {
@@ -270,9 +337,18 @@ struct State {
     display: [i32; 4],
     /// The colour description of the current sequence, as the parser reports it.
     color: Option<ColorInfo>,
+    sampling: Option<VideoSampling>,
     out: VecDeque<(Frame, FieldOrder)>,
     /// Host copy of the interleaved chroma plane, kept between pictures.
     uv_scratch: Vec<u8>,
+    /// Declared before `readback` so its worker threads join before pinned buffers are freed.
+    rgb_copier: std::cell::OnceCell<Option<rgb::ReadbackCopier>>,
+    readback: Option<[ReadbackBuffer; rgb::DOWNLOAD_SLOTS]>,
+    rgb_output: Option<VideoRgbOutput>,
+    rgb_kernel: Option<rgb::RgbKernel>,
+    pending_rgb: Option<PendingRgb>,
+    copying_rgb: VecDeque<CopyingRgb>,
+    delivered_frame: bool,
     error: Option<Error>,
 }
 
@@ -362,12 +438,25 @@ impl State {
         }
 
         // A new sequence replaces the decoder (the old one may differ in size or DPB depth).
+        if let Err(e) = self.finish_rgb(true, true) {
+            return self.fail(e);
+        }
         if !self.decoder.is_null() {
             // SAFETY: the decoder was created by us and is not in use during a sequence change.
             unsafe { (self.api.destroy_decoder)(self.decoder) };
             self.decoder = ptr::null_mut();
         }
-        let surfaces = (f.min_num_decode_surfaces as u32).max(1);
+        // A queued RGB download keeps the last displayed picture mapped while the parser decodes
+        // on. The parser's minimum often hands that surface straight back, and decoding into it has
+        // to wait for the download first: 287 of 600 pictures of a 720p High profile H.264 clip,
+        // 274 of 600 of a 1080p AV1 clip (two spares still left 127). These spares stop that;
+        // HEVC's minimum already leaves room.
+        let spare = match self.codec {
+            CodecId::H264 => 2,
+            CodecId::Av1 => 3,
+            _ => 0,
+        };
+        let surfaces = (f.min_num_decode_surfaces as u32).max(1) + spare;
         let mut info = CreateInfo {
             width: f.coded_width.into(),
             height: f.coded_height.into(),
@@ -409,6 +498,15 @@ impl State {
         if self.decoder.is_null() {
             return self.fail(Error::new(ErrorCode::Internal, "NVDEC: picture arrived before the sequence header"));
         }
+        if self.pending_rgb.as_ref().is_some_and(|pending| {
+            // SAFETY: The parser supplies a live CUVIDPICPARAMS to this callback.
+            pending.picture_index == unsafe { (*pic.cast::<PictureParams>()).picture_index }
+        }) {
+            // NVDEC can reuse the decode surface after its output processing has finished.
+            if let Err(e) = self.finish_rgb(true, true) {
+                return self.fail(e);
+            }
+        }
         // SAFETY: `pic` is the parser's CUVIDPICPARAMS, passed straight through.
         let r = unsafe { (self.api.decode_picture)(self.decoder, pic) };
         if r != 0 {
@@ -418,27 +516,41 @@ impl State {
     }
 
     fn on_display(&mut self, d: &DispInfo) -> i32 {
-        match self.fetch(d) {
-            Ok(f) => {
-                // Weave leaves both fields in the output. Keep their order with the picture.
-                let order = if d.progressive_frame != 0 {
-                    FieldOrder::Progressive
-                } else if d.repeat_first_field < 0 {
-                    FieldOrder::Unknown
-                } else if d.top_field_first != 0 {
-                    FieldOrder::TopFirst
-                } else {
-                    FieldOrder::BottomFirst
-                };
+        if self.sampling.as_mut().is_some_and(|sample| !sample.keep(d.timestamp)) {
+            return 1;
+        }
+        // Weave leaves both fields in the output. Keep their order with the picture.
+        let order = if d.progressive_frame != 0 {
+            FieldOrder::Progressive
+        } else if d.repeat_first_field < 0 {
+            FieldOrder::Unknown
+        } else if d.top_field_first != 0 {
+            FieldOrder::TopFirst
+        } else {
+            FieldOrder::BottomFirst
+        };
+        match self.fetch(d, order) {
+            Ok(Some(f)) => {
                 self.out.push_back((f, order));
                 1
             }
+            Ok(None) => 1,
             Err(e) => self.fail(e),
         }
     }
 
-    /// Copy one decoded picture out of GPU memory as planar yuv420p, cropped to the display area.
-    fn fetch(&mut self, d: &DispInfo) -> Result<Frame> {
+    /// Read a displayed frame, optionally leaving its RGB download pending.
+    fn fetch(&mut self, d: &DispInfo, order: FieldOrder) -> Result<Option<Frame>> {
+        let matrix = self.rgb_output.and_then(|request| {
+            (request.coefficients)(self.height, self.color.or(request.container_color))
+        });
+        let stream = if matrix.is_some() && self.delivered_frame
+            && self.sampling.is_none() && self.readback.is_some()
+        {
+            self.rgb_kernel.as_mut().and_then(rgb::RgbKernel::download_stream)
+        } else {
+            None
+        };
         let mut proc: ProcParams = ProcParams {
             progressive_frame: d.progressive_frame,
             second_field: 0,
@@ -452,20 +564,82 @@ impl State {
             raw_output_dptr: 0,
             raw_output_pitch: 0,
             reserved1: 0,
-            output_stream: ptr::null_mut(),
+            // NVDEC post-processing, the RGB kernel, and the copy must be ordered together.
+            output_stream: stream.unwrap_or(ptr::null_mut()),
             reserved: [0; 46],
             histogram_dptr: ptr::null_mut(),
             proc_ext: ptr::null_mut(),
         };
         let (mut dptr, mut pitch) = (0u64, 0u32);
-        // SAFETY: maps a picture index the parser just reported; unmapped below on every path.
+        // SAFETY: This is a picture index the parser just reported.
         cu(unsafe { (self.api.map)(self.decoder, d.picture_index, &mut dptr, &mut pitch, &mut proc) }, "cuvidMapVideoFrame")?;
+        if let Some(matrix) = matrix {
+            let surface = self.rgb_surface(dptr, pitch);
+            if stream.is_some() && self.rgb_kernel.is_some() {
+                if self.copying_rgb.len() >= 2 {
+                    self.finish_one_copy(true, true);
+                }
+                let next_slot = (0..rgb::DOWNLOAD_SLOTS)
+                    .find(|&slot| {
+                        self.pending_rgb.as_ref().is_none_or(|pending| pending.slot != slot)
+                            && self.copying_rgb.iter().all(|copying| copying.slot != slot)
+                    })
+                    .expect("free staging slot");
+                let queued = {
+                    let kernel = self.rgb_kernel.as_mut().expect("RGB kernel");
+                    let staging = &mut self.readback.as_mut().expect("staging for RGB stream")[next_slot];
+                    // SAFETY: The mapping and staging allocation stay live until `next_slot` completes.
+                    // The FIFO stream orders this kernel after any prior download finishes reading
+                    // `kernel.output`, and writes into the disjoint staging slot.
+                    unsafe { kernel.queue(surface, matrix, staging, next_slot) }
+                };
+                if let Some(bytes) = queued {
+                    let prev = self.pending_rgb.replace(PendingRgb {
+                        picture_index: d.picture_index,
+                        mapping: dptr,
+                        bytes,
+                        pts: d.timestamp,
+                        order,
+                        slot: next_slot,
+                    });
+                    if let Some(prev) = prev {
+                        let finished = self.rgb_kernel.as_ref().expect("pending RGB kernel").finish_download(prev.slot, true);
+                        self.retire_rgb(prev, finished, true, true)?;
+                    }
+                    return Ok(None);
+                }
+                // Mapping may have queued work even if the download could not be queued.
+                if let Err(e) = self.rgb_kernel.as_ref().expect("RGB kernel").drain_downloads() {
+                    // SAFETY: This is the current mapping, which cannot yield a usable frame.
+                    unsafe { (self.api.unmap)(self.decoder, dptr) };
+                    return Err(e);
+                }
+            }
+            if let Err(e) = self.finish_rgb(true, true) {
+                // SAFETY: The current mapping has not been submitted to the RGB kernel.
+                unsafe { (self.api.unmap)(self.decoder, dptr) };
+                return Err(e);
+            }
+            if let Some(kernel) = self.rgb_kernel.as_mut() {
+                // SAFETY: The current mapping stays live until the synchronous copy returns.
+                if let Some(rgb) = unsafe { kernel.render(surface, matrix, self.readback.as_mut().map(|buffers| &mut buffers[0])) } {
+                    // SAFETY: The kernel and copy are complete.
+                    unsafe { (self.api.unmap)(self.decoder, dptr) };
+                    return Ok(Some(self.rgb_frame(d.timestamp, rgb)));
+                }
+                self.rgb_kernel = None;
+            }
+        } else if let Err(e) = self.finish_rgb(true, true) {
+            // SAFETY: The current mapping has not been copied yet.
+            unsafe { (self.api.unmap)(self.decoder, dptr) };
+            return Err(e);
+        }
         let mut uv = std::mem::take(&mut self.uv_scratch);
         let copied = self.copy_planes(dptr, pitch, &mut uv);
         // SAFETY: `dptr` came from the successful map above.
         unsafe { (self.api.unmap)(self.decoder, dptr) };
         let (w, h) = (self.width as usize, self.height as usize);
-        let y = match copied {
+        let mut y = match copied {
             Ok(y) => y,
             Err(e) => {
                 self.uv_scratch = uv;
@@ -476,11 +650,13 @@ impl State {
         let (planes, pix_fmt) = if self.bits == 10 {
             // P016 keeps the 10 bits in the top of each 16-bit word; yuv420p10le wants them at the bottom.
             let low = |p: &[u8]| (u16::from_le_bytes([p[0], p[1]]) >> 6).to_le_bytes();
-            let y: Vec<u8> = y.as_chunks::<2>().0.iter().flat_map(|c| low(c)).collect();
-            let (mut u, mut v) = (Vec::with_capacity(cw * ch * 2), Vec::with_capacity(cw * ch * 2));
-            for p in uv.as_chunks::<4>().0 {
-                u.extend_from_slice(&low(&p[0..2]));
-                v.extend_from_slice(&low(&p[2..4]));
+            for sample in y.as_chunks_mut::<2>().0 {
+                *sample = low(sample);
+            }
+            let (mut u, mut v) = (vec![0u8; cw * ch * 2], vec![0u8; cw * ch * 2]);
+            for ((u, v), p) in u.as_chunks_mut::<2>().0.iter_mut().zip(v.as_chunks_mut::<2>().0).zip(uv.as_chunks::<4>().0) {
+                *u = low(&p[0..2]);
+                *v = low(&p[2..4]);
             }
             (vec![y, u, v], PixelFormat::Yuv420p10)
         } else {
@@ -492,13 +668,116 @@ impl State {
             (vec![y, u, v], PixelFormat::Yuv420p)
         };
         self.uv_scratch = uv;
-        Ok(Frame::Video(VideoFrame { width: self.width, height: self.height, pix_fmt, pts: d.timestamp, planes }))
+        Ok(Some(Frame::Video(VideoFrame { width: self.width, height: self.height, pix_fmt, pts: d.timestamp, planes })))
+    }
+
+    fn rgb_surface(&self, dptr: u64, pitch: u32) -> rgb::Surface {
+        let sample_bytes = if self.bits == 10 { 2 } else { 1 };
+        let left = (self.display[0].max(0) as u64 & !1) * u64::from(sample_bytes);
+        let top = self.display[1].max(0) as u64 & !1;
+        let coded_rows = (u64::from(self.coded_height) + 1) & !1;
+        let row_bytes = u64::from(pitch);
+        rgb::Surface {
+            luma: dptr + row_bytes * top + left,
+            chroma: dptr + row_bytes * (coded_rows + top / 2) + left,
+            pitch,
+            width: self.width,
+            height: self.height,
+            sample_bytes,
+        }
+    }
+
+    fn finish_one_copy(&mut self, wait: bool, emit: bool) -> bool {
+        let Some(lane) = self.copying_rgb.front().map(|copying| copying.lane) else {
+            return true;
+        };
+        let copier = self
+            .rgb_copier
+            .get()
+            .and_then(|copier| copier.as_ref())
+            .expect("active RGB copier");
+        let rgb = if wait { copier.finish(lane) } else { copier.try_finish(lane) };
+        if !wait && rgb.is_none() {
+            return false;
+        }
+        let copying = self.copying_rgb.pop_front().expect("copying RGB frame");
+        if emit {
+            if let Some(rgb) = rgb {
+                self.out.push_back((self.rgb_frame(copying.pts, rgb), copying.order));
+            }
+        }
+        true
+    }
+
+    fn finish_copies(&mut self, wait: bool, emit: bool) -> bool {
+        while !self.copying_rgb.is_empty() {
+            if !self.finish_one_copy(wait, emit) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_rgb(&mut self, wait: bool, emit: bool) -> Result<()> {
+        if !self.finish_copies(wait, emit) {
+            return Ok(());
+        }
+        let Some(slot) = self.pending_rgb.as_ref().map(|pending| pending.slot) else {
+            return Ok(());
+        };
+        let finished = self.rgb_kernel.as_ref().expect("pending RGB kernel").finish_download(slot, wait);
+        if matches!(finished, Ok(false)) {
+            return Ok(());
+        }
+        let pending = self.pending_rgb.take().expect("pending RGB frame");
+        self.retire_rgb(pending, finished, emit, false)
+    }
+
+    fn retire_rgb(&mut self, pending: PendingRgb, finished: Result<bool>, emit: bool, offload: bool) -> Result<()> {
+        // SAFETY: The event/stream has completed or reported an error. There is no further use
+        // of the output surface by the renderer.
+        let unmap = unsafe { (self.api.unmap)(self.decoder, pending.mapping) };
+        finished?;
+        cu(unmap, "cuvidUnmapVideoFrame")?;
+        if emit {
+            let ptr = self.readback.as_ref().expect("staging for queued RGB")[pending.slot].ptr.cast::<u8>();
+            if offload && pending.bytes >= rgb::PREPARED_RGB_BYTES {
+                self.rgb_copier.get_or_init(rgb::ReadbackCopier::new);
+                if let Some(Some(copier)) = self.rgb_copier.get_mut() {
+                    // SAFETY: At most one copy lane is busy here, `pending.slot` is disjoint from
+                    // the active GPU slot and any other in-flight copy, and `finish_one_copy` /
+                    // `finish_copies` always drains this lane before `readback[pending.slot]` is
+                    // reused, reallocated, or freed.
+                    if let Some(lane) = unsafe { copier.start(ptr, pending.bytes) } {
+                        self.copying_rgb.push_back(CopyingRgb {
+                            lane,
+                            slot: pending.slot,
+                            pts: pending.pts,
+                            order: pending.order,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            // SAFETY: The completed CUDA copy initialized this many bytes of the live buffer.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, pending.bytes) };
+            let rgb = rgb::copy_readback(bytes);
+            self.out.push_back((self.rgb_frame(pending.pts, rgb), pending.order));
+        }
+        Ok(())
+    }
+
+    fn rgb_frame(&self, pts: i64, rgb: Vec<u8>) -> Frame {
+        Frame::Video(VideoFrame {
+            width: self.width, height: self.height, pix_fmt: PixelFormat::Rgb24,
+            pts, planes: vec![rgb],
+        })
     }
 
     /// NV12 luma and interleaved chroma of the display area, as tightly packed host buffers.
     /// The chroma goes into `uv`, which is reused between pictures so it is not reallocated
     /// (and page-faulted in) for every one.
-    fn copy_planes(&self, dptr: u64, pitch: u32, uv: &mut Vec<u8>) -> Result<Vec<u8>> {
+    fn copy_planes(&mut self, dptr: u64, pitch: u32, uv: &mut Vec<u8>) -> Result<Vec<u8>> {
         // Refuse rather than copy from outside the mapped picture (the sequence callback checks this too).
         if display_rect_size(self.display, self.coded_width, self.coded_height).is_none() {
             return Err(Error::invalid_input(format!(
@@ -510,14 +789,15 @@ impl State {
         let bps = if self.bits == 10 { 2 } else { 1 };
         let (left, top) = ((self.display[0].max(0) as u64 & !1) * bps as u64, self.display[1].max(0) as u64 & !1);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let mut y = vec![0u8; w * h * bps];
         uv.resize(cw * 2 * ch * bps, 0);
         // Mapped frames keep the chroma plane right after the luma plane, whose height is the
         // coded height rounded up to even.
-        let chroma_base = dptr + pitch as u64 * ((self.coded_height as u64 + 1) & !1);
-        let copy = |src: u64, src_x: u64, src_y: u64, dst: &mut [u8], width: usize, rows: usize| -> Result<()> {
+        let coded_rows = (self.coded_height as u64 + 1) & !1;
+        let chroma_base = dptr + pitch as u64 * coded_rows;
+        let memcpy = self.api.memcpy2d;
+        let copy = |src: u64, src_y: u64, dst: *mut c_void, width: usize, rows: usize| -> Result<()> {
             let m = Memcpy2D {
-                src_x_bytes: src_x,
+                src_x_bytes: left,
                 src_y,
                 src_type: MEM_DEVICE,
                 src_host: ptr::null(),
@@ -527,7 +807,7 @@ impl State {
                 dst_x_bytes: 0,
                 dst_y: 0,
                 dst_type: MEM_HOST,
-                dst_host: dst.as_mut_ptr().cast(),
+                dst_host: dst,
                 dst_device: 0,
                 dst_array: ptr::null_mut(),
                 dst_pitch: width as u64,
@@ -535,10 +815,28 @@ impl State {
                 height: rows as u64,
             };
             // SAFETY: the destination holds `width * rows` bytes and the source is a mapped frame.
-            cu(unsafe { (self.api.memcpy2d)(&m) }, "cuMemcpy2D")
+            cu(unsafe { memcpy(&m) }, "cuMemcpy2D")
         };
-        copy(dptr, left, top, &mut y, w * bps, h)?;
-        copy(chroma_base, left, top / 2, uv, cw * 2 * bps, ch)?;
+        let width = w * bps;
+        let chroma_row = (coded_rows - top / 2) as usize;
+        // Equal row widths let one transfer cover both planes. Limit the extra work to
+        // one coding block of intervening padding. Other crops use the regular copies.
+        if w == cw * 2 && chroma_row.checked_sub(h).is_some_and(|padding| padding <= 64) {
+            let rows = chroma_row + ch;
+            if let Some(staging) = self.readback.as_mut().and_then(|buffers| buffers[0].reserve(width * rows)) {
+                if copy(dptr, top, staging, width, rows).is_ok() {
+                    // SAFETY: The synchronous CUDA copy filled the entire region.
+                    let buffer = unsafe { std::slice::from_raw_parts(staging.cast::<u8>(), width * rows) };
+                    uv.copy_from_slice(&buffer[width * chroma_row..]);
+                    return Ok(buffer[..width * h].to_vec());
+                }
+            }
+            // Allocation or combined transfer unavailable. Keep using ordinary host buffers.
+            self.readback = None;
+        }
+        let mut y = vec![0u8; width * h];
+        copy(dptr, top, y.as_mut_ptr().cast(), width, h)?;
+        copy(chroma_base, top / 2, uv.as_mut_ptr().cast(), cw * 2 * bps, ch)?;
         Ok(y)
     }
 }
@@ -632,6 +930,16 @@ impl NvdecDecoder {
             let cu_dev = sym!(cuda, "cuDeviceGet", unsafe extern "system" fn(*mut i32, i32) -> i32);
             let cu_retain = sym!(cuda, "cuDevicePrimaryCtxRetain", unsafe extern "system" fn(*mut *mut c_void, i32) -> i32);
             let set_ctx = sym!(cuda, "cuCtxSetCurrent", FnSetCtx);
+            let readback = cuda.get::<FnAllocHost>(b"cuMemAllocHost_v2\0").ok()
+                .zip(cuda.get::<FnDestroy>(b"cuMemFreeHost\0").ok())
+                .map(|(alloc, free)| {
+                    std::array::from_fn(|_| ReadbackBuffer {
+                        alloc: *alloc,
+                        free: *free,
+                        ptr: ptr::null_mut(),
+                        capacity: 0,
+                    })
+                });
             let (mut dev, mut ctx) = (0i32, ptr::null_mut());
             let r = cu_init(0);
             if r != 0 {
@@ -658,8 +966,16 @@ impl NvdecDecoder {
                 coded_height: 0,
                 display: [0; 4],
                 color: None,
+                sampling: None,
                 out: VecDeque::new(),
                 uv_scratch: Vec::new(),
+                rgb_copier: std::cell::OnceCell::new(),
+                readback,
+                rgb_output: None,
+                rgb_kernel: None,
+                pending_rgb: None,
+                copying_rgb: VecDeque::with_capacity(2),
+                delivered_frame: false,
                 error: None,
             }));
             // From here on the struct owns everything, so Drop cleans up on any error path.
@@ -710,11 +1026,24 @@ impl NvdecDecoder {
         let mut pkt = SourcePacket { flags: flags.into(), payload_size: data.len() as u32 as c_ulong, payload: if data.is_empty() { ptr::null() } else { data.as_ptr() }, timestamp: pts };
         // SAFETY: the parser calls back into `self.state` synchronously before returning.
         let r = unsafe { (self.state().api.parse)(self.parser, &mut pkt) };
-        if let Some(e) = self.state().error.take() {
+        let st = self.state();
+        let parsed = st.error.take().map_or_else(|| cu(r, "cuvidParseVideoData"), Err);
+        let end = flags & PKT_ENDOFSTREAM != 0;
+        let ready = parsed.and_then(|()| {
+            // Skip the event/stream query when a picture is already ready to return.
+            if end || st.out.is_empty() {
+                st.finish_rgb(end, true)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = ready {
+            let _ = st.finish_rgb(true, false);
+            st.out.clear();
             return Err(e);
         }
-        cu(r, "cuvidParseVideoData")?;
-        let (frames, orders) = self.state().out.drain(..).unzip();
+        let (frames, orders): (Vec<_>, _) = st.out.drain(..).unzip();
+        st.delivered_frame |= !frames.is_empty();
         self.last_orders = orders;
         Ok(frames)
     }
@@ -737,25 +1066,46 @@ impl Decoder for NvdecDecoder {
         self.feed(&[], 0, PKT_ENDOFSTREAM)
     }
 
-    /// Start over for a seek without reloading the driver libraries or the CUDA context: the
-    /// parser is ended, its pictures dropped, and a new one made. The decoder is rebuilt by the
-    /// next sequence header.
+    /// Start a fresh parser for a seek or reuse while the driver and CUDA context stay loaded.
+    /// Destroying the old parser discards its queued pictures. The next sequence header creates
+    /// a clean decoder.
     fn reset(&mut self) -> bool {
         self.last_orders.clear();
         // SAFETY: binds the context we retained to this thread; the parser is ours and idle.
         unsafe {
-            (self.set_ctx)(self.ctx);
-            let mut pkt = SourcePacket { flags: PKT_ENDOFSTREAM.into(), payload_size: 0, payload: ptr::null(), timestamp: 0 };
-            if !self.flushed {
-                let _ = (self.state().api.parse)(self.parser, &mut pkt);
+            if (self.set_ctx)(self.ctx) != 0 {
+                return false;
+            }
+            if self.state().finish_rgb(true, false).is_err() {
+                return false;
+            }
+            let api = self.state().api;
+            if !self.parser.is_null() {
+                if (api.destroy_parser)(self.parser) != 0 {
+                    return false;
+                }
+                self.parser = ptr::null_mut();
             }
             let st = self.state();
+            if !st.decoder.is_null() {
+                if (api.destroy_decoder)(st.decoder) != 0 {
+                    return false;
+                }
+                st.decoder = ptr::null_mut();
+            }
             st.out.clear();
             st.error = None;
-            let destroy = st.api.destroy_parser;
-            if !self.parser.is_null() {
-                destroy(self.parser);
-                self.parser = ptr::null_mut();
+            st.sampling = None;
+            st.color = None;
+            st.rgb_output = None;
+            st.delivered_frame = false;
+            if let Some(kernel) = &mut st.rgb_kernel {
+                kernel.clear_output();
+            }
+            if let Some(buffers) = &mut st.readback {
+                for buffer in buffers {
+                    buffer.clear();
+                }
             }
         }
         if self.create_parser().is_err() {
@@ -767,6 +1117,20 @@ impl Decoder for NvdecDecoder {
 
     fn field_orders(&self) -> Vec<FieldOrder> {
         self.last_orders.clone()
+    }
+
+    fn set_video_sampling(&mut self, sampling: Option<VideoSampling>) {
+        self.state().sampling = sampling;
+    }
+
+    fn set_video_rgb_output(&mut self, output: VideoRgbOutput) {
+        let state = self.state();
+        state.rgb_output = (state.width.max(state.height) <= output.max_side).then_some(output);
+        if state.rgb_output.is_some() && state.rgb_kernel.is_none() {
+            let completion_event = state.sampling.is_none();
+            let kernel = rgb::RgbKernel::new(&self.cuda, completion_event);
+            self.state().rgb_kernel = kernel;
+        }
     }
 
     fn color_info(&self) -> Option<ColorInfo> {
@@ -784,7 +1148,8 @@ impl Drop for NvdecDecoder {
             if !self.parser.is_null() {
                 (api.destroy_parser)(self.parser);
             }
-            let st = Box::from_raw(self.state);
+            let mut st = Box::from_raw(self.state);
+            let _ = st.finish_rgb(true, false);
             if !st.decoder.is_null() {
                 (api.destroy_decoder)(st.decoder);
             }

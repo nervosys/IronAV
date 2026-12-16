@@ -425,3 +425,209 @@ fn the_primary_transport_button_stays_centered_at_minimum_width() {
     assert!(volume.pos.x < repeat.pos.x);
     assert!(screen.contains_rect(visible_label(&output, "Repeat")));
 }
+
+#[test]
+fn player_options_enable_mcp_and_console_commands_drive_playback() {
+    let dir = std::env::temp_dir().join(format!("ironav-gui-agentic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = fixture(&dir, "agentic.y4m");
+    let player = Arc::new(Player::open(&path, &OpenOptions {
+        audio: AudioMode::Off, autoplay: false, ..Default::default()
+    }).unwrap());
+    let ctx = egui::Context::default();
+    let mut app = PlayerApp::with_options(
+        PlayerOptions { enable_mcp: true, agent_view: true, ..Default::default() },
+        false,
+        ctx.clone(),
+        None,
+    );
+    assert!(app.show_agent);
+    let link = app.link.as_ref().expect("enable_mcp starts the MCP link");
+    link.set_player(Some(&player));
+    app.player = Some(player.clone());
+
+    let client = ironav_engine::desktop::Client::parse(&link.connection_value()).unwrap();
+    let reply = client.call("play_control", &serde_json::json!({ "cmd": "rate", "value": 2.0 })).unwrap();
+    assert_eq!(reply["rate"], 2.0);
+    assert_eq!(link.call_count(), 1);
+    assert_eq!(link.recent_events().len(), 1);
+    assert_eq!(link.recent_events()[0].detail, "rate");
+
+    app.console_input = "seek to=1.5".into();
+    app.run_console_command();
+    assert!((player.position() - 1.5).abs() < 0.05, "pos={}", player.position());
+    assert_eq!(app.local_events.len(), 1);
+    assert!(app.local_events[0].ok);
+
+    app.console_input = r#"{"cmd":"rate","value":1.5}"#.into();
+    app.run_console_command();
+    assert_eq!(player.playback_rate(), 1.5);
+    assert_eq!(app.local_events.len(), 2);
+
+    // Async direct engine tool invocation (`!probe`, `!<tool> key=value`, `ab`, and bare `!chunk_media`) from the player Agent console
+    let wait_console = |app: &mut PlayerApp| {
+        let t0 = Instant::now();
+        while app.console_job.is_some() && t0.elapsed() < Duration::from_secs(5) {
+            app.finish_console_tool();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish_console_tool();
+        assert!(app.console_job.is_none(), "console tool did not finish in time");
+    };
+    app.path = path.clone();
+    app.console_input = "!probe".into();
+    app.run_console_command();
+    wait_console(&mut app);
+    assert!(app.console_output.contains("\"y4m\""), "{}", app.console_output);
+    assert_eq!(app.local_events.len(), 3);
+    assert!(app.local_events[2].ok);
+
+    app.console_input = "!ontology_describe id=codec/h264".into();
+    app.run_console_command();
+    wait_console(&mut app);
+    assert!(app.console_output.contains("codec/h264"), "{}", app.console_output);
+    assert_eq!(app.local_events.len(), 4);
+    assert!(app.local_events[3].ok);
+
+    // Console `ab` range + bare `!chunk_media` auto-seeding from A-B loop
+    app.console_input = "ab 0.5 1.5".into();
+    app.run_console_command();
+    assert_eq!(app.ab_loop, (Some(0.5), Some(1.5)));
+    app.console_input = "!chunk_media".into();
+    app.run_console_command();
+    wait_console(&mut app);
+    assert!(app.console_output.contains("\"frames\""), "{}", app.console_output);
+    assert!(app.console_output.contains("<inline "), "console display should compact inline base64 blobs: {}", app.console_output);
+    assert!(
+        app.console_raw_output.contains("\"frames\"") && !app.console_raw_output.contains("<inline "),
+        "console raw output should preserve full uncompacted JSON for Copy"
+    );
+    assert_eq!(app.local_events.len(), 5);
+    assert!(app.local_events[4].ok);
+    assert_eq!(
+        app.console_history,
+        vec!["seek to=1.5", r#"{"cmd":"rate","value":1.5}"#, "!probe", "!ontology_describe id=codec/h264", "ab 0.5 1.5", "!chunk_media"]
+    );
+    let clear_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: clear_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert_eq!(app.ab_loop, (None, None), "`C` clears A-B loop");
+    // A later local console command replaces what Copy copies too, not just the display.
+    app.console_input = "ab off".into();
+    app.run_console_command();
+    assert!(app.console_output.contains("\"ab_loop\""), "{}", app.console_output);
+    assert_eq!(app.console_raw_output, app.console_output, "Copy must not return the previous command's JSON");
+
+    // Desktop player `,`/`.` ±1 frame stepping and `R` repeat toggle shortcuts
+    player.pause();
+    let pos0 = player.position();
+    let step_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::Period,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: step_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert!(player.position() > pos0, "`.` steps forward by one frame");
+    let rep0 = player.looping();
+    let rep_ev = [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: egui::Key::R,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec();
+    let mut out = ctx.run_ui(egui::RawInput { events: rep_ev, ..Default::default() }, |ui| app.keys(ui.ctx()));
+    out.textures_delta.clear();
+    assert_ne!(player.looping(), rep0, "`R` toggles repeat");
+
+    // `--mcp-file` writes a live discovery file and cleans it up on Drop; startup playback options apply cleanly
+    let mcp_file = dir.join("player-mcp.json");
+    let srt_file = dir.join("start.srt");
+    std::fs::write(&srt_file, "1\n00:00:00,000 --> 00:00:05,000\nStart subtitle\n").unwrap();
+    let mut app_file = PlayerApp::with_options(
+        PlayerOptions {
+            initial_file: Some(path.clone()),
+            subtitle: Some(srt_file.display().to_string()),
+            start: 1.0,
+            volume: Some(0.5),
+            looping: true,
+            paused: true,
+            hwaccel: Some("off".into()),
+            mcp_file: Some(mcp_file.clone()),
+            ..Default::default()
+        },
+        false,
+        ctx,
+        None,
+    );
+    let t0 = Instant::now();
+    while app_file.player.is_none() && t0.elapsed() < Duration::from_secs(5) {
+        app_file.finish_open();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started_player = app_file.player.as_ref().expect("initial_file opened with startup options");
+    let t_buf = Instant::now();
+    while started_player.state() == State::Buffering && t_buf.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(started_player.state(), State::Paused, "--paused keeps initial playback paused");
+    assert!((started_player.position() - 1.0).abs() < 0.1, "pos={}", started_player.position());
+    assert!(started_player.looping(), "--loop enables looping");
+    assert!((started_player.volume() - 0.5).abs() < 0.02, "vol={}", started_player.volume());
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&mcp_file).unwrap()).unwrap();
+    let expected = app_file.link.as_ref().unwrap().connection_value();
+    assert_eq!(written["mcpServers"]["ironav-player"]["env"]["IRONAV_GUI_ATTACH"], expected);
+    drop(app_file);
+    assert!(!mcp_file.exists(), "player --mcp-file must be removed on Drop");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_ab_loop_ending_past_the_clip_loops_forward_and_reverse_play_still_ends() {
+    let dir = std::env::temp_dir().join(format!("ironav-gui-ab-end-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = fixture(&dir, "ab-end.y4m"); // 6 s
+    let player = Arc::new(Player::open(&path, &OpenOptions { audio: AudioMode::Off, autoplay: false, ..Default::default() }).unwrap());
+    let mut app = PlayerApp::new(None, false, egui::Context::default(), None);
+    app.player = Some(player.clone());
+    app.console_input = "ab 0.5 9999".into();
+    app.run_console_command();
+    assert_eq!(app.ab_loop, (Some(0.5), Some(9999.0)));
+    let run_until = |app: &PlayerApp, done: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !done() && t0.elapsed() < Duration::from_secs(5) {
+            app.keep_ab_loop();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    player.seek(5.7);
+    player.play();
+    run_until(&app, &|| player.state() != State::Ended && (0.5..1.5).contains(&player.position()));
+    assert!(player.state() != State::Ended && (0.5..1.5).contains(&player.position()), "should be back at A instead of ended (state {:?}, at {})", player.state(), player.position());
+
+    player.seek(0.3);
+    player.play_at_rate(-1.0).unwrap();
+    run_until(&app, &|| player.state() == State::Ended);
+    for _ in 0..20 {
+        app.keep_ab_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(player.state(), State::Ended, "reverse playback ends at 0 (at {})", player.position());
+    let _ = std::fs::remove_dir_all(&dir);
+}

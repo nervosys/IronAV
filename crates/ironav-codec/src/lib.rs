@@ -37,7 +37,7 @@
 //! | Opus | `opus::OpusDecoder` | `opus::OpusEncoder` | `encoders::OpusEncoder` |
 //! | DNxHD, DNxHR | `dnxhd::DnxhdDecoder` | none | none |
 //! | DV (DV25, DV50, DVCPRO HD) | `dv::DvDecoder` | none | none |
-//! | VC-1 progressive (WMV3: Simple and Main profiles; WVC1: Advanced profile), I, P and B pictures | `vc1::Vc1Decoder` | none | none |
+//! | VC-1 (WMV3: Simple and Main profiles, progressive; WVC1: Advanced profile, progressive, interlaced frame and field pictures), I, P and B pictures | `vc1::Vc1Decoder` | none | none |
 //! | ProRes | `prores::ProResDecoder` | `prores::ProResEncoder` | `encoders::ProResEncoder` |
 //! | Vorbis | `vorbis::VorbisDecoder` | `vorbis::VorbisEncoder` | `encoders::VorbisEncoder` |
 //! | Theora | `theora::TheoraDecoder` | none | none |
@@ -82,6 +82,8 @@ pub mod change;
 pub mod flac;
 #[cfg(feature = "h264")]
 pub mod h264;
+#[cfg(feature = "h264")]
+mod picture_workers;
 #[cfg(any(feature = "h264", feature = "filters"))]
 #[cfg_attr(not(feature = "h264"), allow(dead_code))]
 mod pool;
@@ -137,6 +139,8 @@ mod options;
 mod pcm;
 #[cfg(feature = "filters")]
 mod pixconv;
+#[cfg(any(feature = "h264", feature = "hevc", test))]
+mod plane_copy;
 mod rawvideo;
 #[cfg(feature = "resample")]
 pub mod resample;
@@ -197,7 +201,7 @@ pub use deinterlace::{deinterlace_frame, DeintMethod, DeintMode, DeintOptions, D
 #[cfg(feature = "filters")]
 pub use filters::{build_filter, FilterSpec, ParamSpec, FILTERS};
 #[cfg(feature = "filters")]
-pub use pixconv::{convert as convert_pixel_format, Matrix};
+pub use pixconv::{convert as convert_pixel_format, convert_ref as convert_pixel_format_ref, Matrix};
 #[cfg(feature = "filters")]
 pub use scale::resize_frame;
 

@@ -138,7 +138,7 @@ struct Shared {
     next_seq: u64,
     ring: VecDeque<Kept>,
     ring_bytes: usize,
-    picture: Option<(f64, VideoFrame)>,
+    picture: Option<Arc<ironav_player::TimedFrame>>,
     bytes_in: u64,
     packets: u64,
     media_seconds: f64,
@@ -531,7 +531,7 @@ pub fn close(id: &str) -> Result<Value> {
     Ok(v)
 }
 
-pub(crate) fn now_iso() -> String {
+pub fn now_iso() -> String {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (days, rem) = (secs / 86_400, secs % 86_400);
@@ -955,8 +955,8 @@ impl Session {
                     }
                 }
                 sh.media_seconds = sh.media_seconds.max(a.position());
-                if let Some(p) = a.last_picture.take() {
-                    sh.picture = Some(p);
+                if let Some((t, frame)) = a.last_picture.take() {
+                    sh.picture = Some(Arc::new(ironav_player::TimedFrame { time: t, frame, color: None, hdr: None }));
                 }
                 if !sh.taps.is_empty() {
                     let taps = std::mem::take(&mut sh.taps);
@@ -979,8 +979,8 @@ impl Session {
             })?;
             let mut sh = lock(&self.shared);
             sh.summary = summary;
-            if let Some(p) = a.last_picture.take() {
-                sh.picture = Some(p);
+            if let Some((t, frame)) = a.last_picture.take() {
+                sh.picture = Some(Arc::new(ironav_player::TimedFrame { time: t, frame, color: None, hdr: None }));
             }
         }
         Ok(())
@@ -1158,13 +1158,19 @@ impl Session {
         }
     }
 
+    /// The newest decoded video frame from this live session, if any.
+    pub fn latest_frame(&self) -> Option<Arc<ironav_player::TimedFrame>> {
+        lock(&self.shared).picture.clone()
+    }
+
     /// A picture: the newest when `at` is `None`, otherwise the one shown at `at`, decoded from
     /// the ring.
     pub fn snapshot(&self, at: Option<f64>, max_width: Option<u32>) -> Result<Value> {
         let (t, frame) = match at {
             None => {
                 let sh = lock(&self.shared);
-                sh.picture.clone().ok_or_else(|| Error::new(ErrorCode::NotFound, "no picture has been decoded yet").hint("wait for the state to be running, or for a video stream"))?
+                let p = sh.picture.as_ref().ok_or_else(|| Error::new(ErrorCode::NotFound, "no picture has been decoded yet").hint("wait for the state to be running, or for a video stream"))?;
+                (p.time, p.frame.clone())
             }
             Some(at) => self.picture_at(at)?,
         };

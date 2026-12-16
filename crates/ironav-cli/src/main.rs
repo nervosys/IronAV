@@ -4,8 +4,9 @@
 
 mod mcp;
 mod play;
+mod tui;
 
-use ironav_core::{Error, Result};
+use ironav_core::{Error, ErrorCode, Result};
 use ironav_engine::{call_tool, call_tool_with, ontology, tools, FilterCall, Job, Latency, OpusJob, OpusMode, OpusSignal, ProResProfile};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
@@ -51,28 +52,69 @@ fn help() -> Value {
     json!({
         "name": "ironav",
         "version": env!("CARGO_PKG_VERSION"),
-        "usage": "ironav <command> [args]   (all output is JSON; add --pretty for indentation)",
+        "usage": "ironav <command> [args]   (all output is JSON; --pretty for indentation, --compact for single-line JSON)",
+        "agent_workflow": [
+            "1. Start with `ironav capabilities` or `ironav tools [name]` to discover every tool, schema, and annotation.",
+            "2. Invoke any tool directly via `ironav call <tool> [JSON|-]` (or over MCP stdio via `ironav mcp`).",
+            "3. Inspect media with `ironav probe`, `ironav analyze --level digest`, or `ironav chunk` + `ironav chunk-media`.",
+            "4. Dry-run conversions with `ironav plan <job.json|->` before `ironav run <job.json|->`.",
+            "5. Attach an agent to live terminal or desktop video playback with `ironav tui --mcp [FILE]` or `ironav gui --play --mcp --print-mcp [FILE]`."
+        ],
         "commands": {
             "capabilities": "what this build can do (start here)",
+            "call [--attach] [--mcp-file PATH] <tool> [JSON|@file.json|-|k=v...] [--progress] | call --batch [--attach] [--mcp-file PATH]": "invoke any registered agent tool directly by name (inline JSON, '@path.json', '-' for stdin, 'key=value' pairs, or omitted for {}), stream NDJSON batches with --batch (`{\"tool\":\"probe\",\"arguments\":{...},\"id\":1}` per line), or pass --attach / --mcp-file PATH to drive a live ironav tui / ironav play / ironav gui --play player (`play_status`, `play_control`) directly from the shell",
             "devices": "the cameras, microphones and screens to watch (device://video/N, device://audio/NAME, device://screen/N)",
             "onvif [URL] [--user U] [--password P] [--timeout-ms N]": "ONVIF cameras: without a URL, those on the local network; with one, its profiles and their RTSP and snapshot URIs",
             "probe <path>": "inspect a media file",
-            "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--progress]": "convert, handbrake/ffmpeg style",
-            "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
+            "convert -i IN [-i MORE]... -o OUT [-f FMT] [--acodec C] [--vcodec C] [--abitrate KBPS] [--vbitrate KBPS | --qp N] [--latency low] [--keyint N] [--refs N] [--bframes N] [--tiles COLSxROWS] [--quarter-mv] [--altref LAG] [--fragment-seconds S] [--prores-profile proxy|lt|standard|hq|4444|4444xq] [--opus-mode M] [--opus-signal S] [--opus-frame-ms N] [--opus-fec PCT] [--opus-dtx] [--filter name[:k=v,..]]... [--hwaccel P] [-y] [--dry-run] [--emit-job] [--progress]": "convert, handbrake/ffmpeg style (--dry-run validates with plan; --emit-job prints the declarative Job JSON without reading or writing)",
+            "analyze FILE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--from S] [--to S] [--streams 0,1] [--max N] [--thumbnails DIR] [--inline-thumbnails N] [--thumbnail-seconds S] [--thumbnail-width N] [--hwaccel P] [--keyframes-only] [--jsonl]": "what is in a file: loudness, silence, scene cuts, black and frozen pictures, thumbnails, gaps; --jsonl prints each observation as a line as it is found",
             "chunk FILE [--mode time|scene] [--seconds N] [--min-seconds N] [--max-seconds N] [--from S] [--to S] [--cursor C] [--limit N] [--budget-tokens N] [--include thumbnail,audio,transcript,stats] [--sidecars a,b] [--thumbnail-width N] [--hwaccel P]": "cut a file into stable, addressable chunks (fixed windows or scenes), each with an id, a time range and optional thumbnail, audio figures, stats and transcript; page with --cursor",
-            "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, sound (WAV) or a small MP4 clip of one chunk or time range, inline as base64; nothing is written (an id carries its range, so it works in a later run, while the file is unchanged)",
-            "watch SOURCE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--format F] [--fps N] [--pace realtime] [--retain S] [--duration S] [--hwaccel P] [--keyframes-only] [--record OUT.ts|OUT.m3u8 [--segment-seconds S] [--keep-segments N] [-y]] [--transcode OUT.ts|OUT.m3u8 [--width N] [--qp N | --vbitrate KBPS]] [--publish srt://HOST:PORT | srt://:PORT?mode=listener [?latency=MS&streamid=S&passphrase=P&pbkeylen=16|24|32&reconnect=0] | whip://HOST:PORT/PATH | whips://HOST:PORT/PATH [?token=T&reconnect=0]] [--commands]": "follow a live source (path, path?follow, -, tcp://host:port, tcp://:port, udp://:port, srt://host:port, srt://:port?mode=listener, whip://:port[/path][?token=T], whips://:port[/path]?cert=CHAIN.pem&key=KEY.pem[&token=T], device://video[/N]?size=1280x720&fps=30, device://audio, device://screen[/N]?fps=30&size=1280x720&cursor=0): every observation as a JSON line as it happens, then a summary; with --commands, stdin takes one command per line (status, query kinds=speech_end newest_first=true, configure add=silence, configure stop_recording=true record=next.ts, snapshot, clip from=1 to=5 output=c.ts, close, or the same as JSON) and each reply is a line {\"reply\":...}. --publish also sends the media out live (what --transcode writes, else what --record would): as MPEG-TS over SRT, srt://host:port calls a receiver that listens and srt://:port?mode=listener waits for one; or to a WHIP endpoint (RFC 9725), whip://host:port/path (whips:// over TLS, with ?token=T for its bearer token), which takes H.264 video and Opus audio: the video must be H.264 (add --transcode for other video), and other audio is not sent (a publish_audio_skipped event). A caller that is lost is opened again unless ?reconnect=0, and a failure is a publish_lost or publish_failed event, not the end of the watch. A keyframe the WHIP server asks for (a PLI or FIR) is made into an IDR picture when --transcode encodes the output, at most one per 500 ms (keyframes_forced in the status counts them); without --transcode nothing can be forced, and the request is only counted (keyframe_requests, with keyframes_forced at 0)",
+            "chunk-media FILE (--id ID | --t S --t-end S) [--frames N] [--codecmem [--sample-fps N] [--quality-db N] [--tubelets-per-window N] [--max-tubelets N] [--codecmem-sidecar NAME] [--codecmem-metadata-only]] [--audio] [--clip] [--max-side N] [--format jpeg|png] [--audio-seconds N] [--max-bytes N] [--hwaccel P]": "pictures, CodecMem tubelets, model observations, WAV audio or a small MP4 clip of a chunk or time range",
+            "watch SOURCE [--analyzers a,b] [--sidecars a,b] [--level digest|events|raw] [--digest-seconds N] [--format F] [--fps N] [--pace realtime] [--retain S] [--duration S] [--hwaccel P] [--keyframes-only] [--record OUT.ts|OUT.m3u8 [--segment-seconds S] [--keep-segments N] [-y]] [--transcode OUT.ts|OUT.m3u8 [--width N] [--qp N | --vbitrate KBPS]] [--publish srt://HOST:PORT | srt://:PORT?mode=listener [?latency=MS&streamid=S&passphrase=P&pbkeylen=16|24|32&reconnect=0] | whip://HOST:PORT/PATH | whips://HOST:PORT/PATH [?token=T&reconnect=0]] [--commands]": "follow a live source (path, path?follow, -, tcp://host:port, tcp://:port, udp://:port, srt://host:port, srt://:port?mode=listener, whip://:port[/path][?token=T], whips://:port[/path]?cert=CHAIN.pem&key=KEY.pem[&token=T], device://video[/N]?size=1280x720&fps=30, device://audio, device://screen[/N]?fps=30&size=1280x720&cursor=0): every observation as a JSON line as it happens, then a summary; with --commands, stdin takes one command per line (status, query, configure, snapshot, keyframes, chunks, clip, close, help, or JSON) and each reply is a line {\"reply\":...}",
             "plan <job.json|->": "validate a JSON job without writing",
             "run <job.json|->": "execute a JSON job",
             "hw probe | hw select --codec C --direction decode|encode [--policy P]": "hardware acceleration",
             "ontology summary | search [text] [--kind K] [--limit N] | describe ID | convert FROM TO | jsonld": "knowledge graph",
-            "tools": "tool definitions with JSON Schemas (function-calling compatible)",
-            "mcp": "serve tools over the Model Context Protocol on stdio, or use --attach for the desktop player",
-            "play FILE [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a full-screen terminal player on a TTY, otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
-            "gui [FILE] | gui --play [FILE] | gui --web [--port N] [--no-open]": "native desktop window (default), the player window (--play), or the browser-based UI"
+            "tools [name] [--summary] [--read-only] [--search TEXT] [--format ironav|openai|anthropic|mcp]": "tool definitions with JSON Schemas, CLI equivalents, and MCP annotations (pass a tool name for a single schema, --summary to omit full schemas for low-token browsing, --read-only, --search TEXT, or --format openai|anthropic|mcp for ready-to-pass LLM function-calling payloads)",
+            "telemetry [status|enable|disable|device-enable|device-disable]": "usage telemetry: whether it is on (it is by default) and why not, and turning it off or on again for this user; IRONAV_TELEMETRY=0 or DO_NOT_TRACK=1 also turn it off. device-disable keeps the device profile off even if Nervosys turns it on (as IRONAV_TELEMETRY_DEVICE=0 does); status shows the profile that would be sent. What is sent: docs/TELEMETRY.md",
+            "mcp [--attach] [--mcp-file PATH] [--print-config]": "serve tools over the Model Context Protocol on stdio, use --attach (with IRONAV_GUI_ATTACH or --mcp-file PATH) to control a live desktop/TUI player, or pass --print-config to emit ready-to-paste client config JSON",
+            "tui [FILE|URL...] [--job JOB.json] [--sub FILE.srt] [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--tab player|analyze|live|tools|convert|ontology|agent] [--mcp] [--mcp-file PATH] [--no-agent-panel] [--audio auto|silent|off] [--hwaccel P] [--start S] [--volume V] [--loop] [--paused]": "agentic-first full-screen Rust TUI with direct in-terminal video playback for files, playlists, and live streams (half-block, 2x2 quadrant, 2x4 braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live stream watcher, live MCP attach, command bar with history & Tab completion, analysis-to-seek, 30-tool workbench, converter presets, ? help overlay, and ontology browser",
+            "play FILE [--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2] [--scale fit|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH] [--audio auto|silent|off] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] [--tui|--json] [--until-end]": "play audio/video: a focused terminal player on a TTY (all seven video renderers, subtitles across all renderers, frame stepping, speed control, live M/--mcp attach), otherwise JSON lines on stdin/stdout ({\"cmd\":\"seek\",\"to\":30}); send {\"cmd\":\"help\"} for the commands",
+            "gui [FILE] [--agent] [--job JOB.json] | gui --play [FILE] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] [--sub FILE.srt] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P] | gui --web [FILE] [--agent] [--job JOB.json] [--port N] [--no-open]": "native desktop workbench (default), player window (--play), or browser-based UI (--web)"
         },
         "tools": tools().iter().map(|t| t.name).collect::<Vec<_>>(),
     })
+}
+
+fn command_help(cmd: &str) -> Option<Value> {
+    let all = help();
+    let commands = all["commands"].as_object()?;
+    let prefix = format!("{cmd} ");
+    let (usage, desc) = commands
+        .iter()
+        .find(|(k, _)| k.as_str() == cmd || k.starts_with(&prefix))?;
+    let related: Vec<&str> = tools()
+        .iter()
+        .filter(|t| {
+            t.name == cmd
+                || t.cli.contains(&format!("ironav {cmd}"))
+                || (cmd == "watch" && t.name.starts_with("stream_"))
+                || (cmd == "hw" && t.name.starts_with("hardware_"))
+                || (cmd == "ontology" && t.name.starts_with("ontology_"))
+                || (cmd == "play" && t.name.starts_with("play_"))
+                || (cmd == "convert" && matches!(t.name, "plan" | "run"))
+        })
+        .map(|t| t.name)
+        .collect();
+    Some(json!({
+        "name": "ironav",
+        "version": env!("CARGO_PKG_VERSION"),
+        "command": cmd,
+        "usage": format!("ironav {usage}"),
+        "description": desc,
+        "related_tools": related,
+        "tip": "run `ironav tools <name>` for full JSON Schema, or `ironav call <tool> '{...}'` to invoke directly"
+    }))
 }
 
 fn read_job_arg(a: &mut Args) -> Result<Value> {
@@ -91,9 +133,31 @@ fn read_job_arg(a: &mut Args) -> Result<Value> {
 fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
     let cmd = if a.rest.is_empty() { "help".to_string() } else { a.rest.remove(0) };
     match cmd.as_str() {
-        "help" | "--help" | "-h" => Ok(help()),
+        "help" | "--help" | "-h" => match a.rest.first() {
+            Some(sub) => command_help(sub).ok_or_else(|| {
+                Error::invalid_arg(format!("unknown command '{sub}'")).hint("run `ironav help`")
+            }),
+            None => Ok(help()),
+        },
+        "telemetry" => {
+            let what = if a.rest.is_empty() { "status".to_string() } else { a.rest.remove(0) };
+            if let Some(extra) = a.rest.first() {
+                return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+            }
+            match what.as_str() {
+                "status" => Ok(ironav_engine::telemetry::status()),
+                "enable" => ironav_engine::telemetry::set_enabled(true),
+                "disable" => ironav_engine::telemetry::set_enabled(false),
+                "device-enable" => ironav_engine::telemetry::set_device_enabled(true),
+                "device-disable" => ironav_engine::telemetry::set_device_enabled(false),
+                // started by the telemetry itself, on its own, so that a short command does not cut the probe off
+                "probe-device" => ironav_engine::telemetry::probe_device(),
+                other => Err(Error::invalid_arg(format!("unknown telemetry command '{other}'")).alternatives(["status", "enable", "disable", "device-enable", "device-disable"])),
+            }
+        }
         "version" | "--version" | "-V" => Ok(json!({ "name": "ironav", "version": env!("CARGO_PKG_VERSION") })),
         "capabilities" => call_tool("capabilities", &json!({})),
+        "call" => invoke_tool_cli(a, progress),
         "devices" => call_tool("devices", &json!({})),
         "onvif" => {
             let (user, password, ms) = (a.flag(&["--user", "-u"])?, a.flag(&["--password", "-p"])?, a.flag(&["--timeout-ms"])?);
@@ -111,6 +175,7 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
         "watch" => watch(a),
         "convert" => {
             let dry = a.switch(&["--dry-run", "-n"]);
+            let emit_job = a.switch(&["--emit-job", "--print-job"]);
             let overwrite = a.switch(&["-y", "--overwrite"]);
             let mut inputs = a.flags(&["-i", "--input"])?;
             if inputs.is_empty() {
@@ -206,7 +271,13 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
                 return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
             }
             let v = serde_json::to_value(&job)?;
-            if dry { call_tool("plan", &v) } else { run_job(v, progress) }
+            if emit_job {
+                Ok(v)
+            } else if dry {
+                call_tool("plan", &v)
+            } else {
+                run_job(v, progress)
+            }
         }
         "hw" => match a.positional("hw subcommand (probe|select)")?.as_str() {
             "probe" => call_tool("hardware_probe", &json!({})),
@@ -236,14 +307,200 @@ fn dispatch(mut a: Args, progress: bool) -> Result<Value> {
             other => Err(Error::invalid_arg(format!("unknown ontology subcommand '{other}'"))
                 .alternatives(["summary", "search", "describe", "convert", "jsonld"])),
         },
-        "tools" => Ok(json!(tools()
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema }))
-            .collect::<Vec<_>>())),
+        "tools" => {
+            let summary = a.switch(&["--summary", "--compact-schema"]);
+            let read_only = a.switch(&["--read-only"]);
+            let search = a.flag(&["--search", "-q"])?.map(|s| s.to_ascii_lowercase());
+            let fmt = match a.flag(&["--format", "-f"])?.as_deref() {
+                None | Some("ironav") => "ironav",
+                Some("openai") => "openai",
+                Some("anthropic") => "anthropic",
+                Some("mcp") => "mcp",
+                Some(other) => {
+                    return Err(Error::invalid_arg(format!("unknown --format '{other}'"))
+                        .alternatives(["ironav", "openai", "anthropic", "mcp"]));
+                }
+            };
+            if summary && fmt != "ironav" {
+                // Anthropic and MCP require the schema, and an OpenAI function without `parameters` tells the
+                // model it takes no arguments: a schema-less payload would be quietly wrong.
+                return Err(Error::invalid_arg(format!("--summary leaves out the input schemas that --format {fmt} tool definitions need"))
+                    .hint("drop --summary, and narrow the list with a tool name, --read-only or --search instead"));
+            }
+            if let Some(name) = a.rest.first().cloned() {
+                a.rest.remove(0);
+                if let Some(extra) = a.rest.first() {
+                    return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                }
+                let t = tools().iter().find(|t| t.name == name).ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("unknown tool '{name}'")).alternatives(tools().iter().map(|t| t.name))
+                })?;
+                Ok(tool_json(t, !summary, fmt))
+            } else {
+                let list: Vec<Value> = tools()
+                    .iter()
+                    .filter(|t| !read_only || t.read_only)
+                    .filter(|t| {
+                        search.as_deref().is_none_or(|q| {
+                            t.name.to_ascii_lowercase().contains(q) || t.description.to_ascii_lowercase().contains(q)
+                        })
+                    })
+                    .map(|t| tool_json(t, !summary, fmt))
+                    .collect();
+                Ok(json!(list))
+            }
+        }
         other => Err(Error::invalid_arg(format!("unknown command '{other}'"))
             .hint("run `ironav help`")
-            .alternatives(["capabilities", "devices", "onvif", "probe", "analyze", "chunk", "chunk-media", "watch", "convert", "plan", "run", "hw", "ontology", "tools", "mcp", "play", "gui"])),
+            .alternatives(["capabilities", "call", "devices", "onvif", "probe", "analyze", "chunk", "chunk-media", "watch", "convert", "plan", "run", "hw", "ontology", "tools", "mcp", "tui", "play", "gui"])),
     }
+}
+
+fn tool_json(t: &ironav_engine::Tool, include_schema: bool, fmt: &str) -> Value {
+    let destructive = !t.read_only && t.destructive();
+    let open_world = t.open_world();
+    let annotations = json!({
+        "readOnlyHint": t.read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": t.read_only,
+        "openWorldHint": open_world,
+    });
+    match fmt {
+        "openai" => {
+            let mut f = json!({ "name": t.name, "description": t.description });
+            if include_schema {
+                f["parameters"] = t.input_schema.clone();
+            }
+            json!({ "type": "function", "function": f })
+        }
+        "anthropic" => {
+            let mut obj = json!({ "name": t.name, "description": t.description });
+            if include_schema {
+                obj["input_schema"] = t.input_schema.clone();
+            }
+            obj
+        }
+        "mcp" => {
+            let mut obj = json!({
+                "name": t.name,
+                "description": t.description,
+                "annotations": annotations,
+            });
+            if include_schema {
+                obj["inputSchema"] = t.input_schema.clone();
+            }
+            obj
+        }
+        _ => {
+            let mut obj = json!({
+                "name": t.name,
+                "description": t.description,
+                "cli": t.cli,
+                "read_only": t.read_only,
+                "destructive": destructive,
+                "open_world": open_world,
+                "annotations": annotations,
+            });
+            if include_schema {
+                obj["input_schema"] = t.input_schema.clone();
+            }
+            obj
+        }
+    }
+}
+
+fn invoke_tool_cli(mut a: Args, progress: bool) -> Result<Value> {
+    let attach = a.switch(&["--attach"]);
+    let mcp_file = a.flag(&["--mcp-file"])?;
+    let client = mcp::attach_client(attach, mcp_file.as_deref())?;
+    let tool = a.positional("tool name (see `ironav tools`)")?;
+    let args = if a.rest.is_empty() {
+        json!({})
+    } else if a.rest[0] != "-" && !a.rest[0].starts_with('@') && !a.rest[0].trim_start().starts_with('{') && a.rest[0].contains('=') {
+        let pairs = std::mem::take(&mut a.rest);
+        ironav_engine::tool_args_from_pairs(&tool, pairs.iter().map(String::as_str))
+            .map_err(|e| e.hint(format!("pass JSON or key=value pairs; run `ironav call {tool} --help` for its schema")))?
+    } else {
+        let raw = a.rest.remove(0);
+        if let Some(extra) = a.rest.first() {
+            return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+        }
+        let text = if raw == "-" {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        } else if let Some(path) = raw.strip_prefix('@') {
+            ironav_engine::policy::check_read(path)?;
+            std::fs::read_to_string(path)?
+        } else {
+            raw
+        };
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| Error::invalid_arg(format!("invalid JSON arguments for tool '{tool}': {e}")).hint(format!("run `ironav tools {tool}` to inspect its JSON Schema")))?;
+        if !v.is_object() {
+            return Err(Error::invalid_arg("tool arguments must be a JSON object"));
+        }
+        v
+    };
+    if let Some(client) = client {
+        return client.call(&tool, &args);
+    }
+    let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "done": done, "total": total, "message": message }));
+    call_tool_with(&tool, &args, &progress_ctx(progress, &report))
+}
+
+fn call_batch(progress: bool, client: Option<&ironav_engine::desktop::Client>) -> Result<()> {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    let mut stdin = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        // Raw bytes, so one line that is not UTF-8 gets an error reply instead of ending the batch.
+        buf.clear();
+        if stdin.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = std::str::from_utf8(&buf);
+        let trimmed = line.map(str::trim).unwrap_or("");
+        if line.is_ok() && trimmed.is_empty() {
+            continue;
+        }
+        let req: std::result::Result<Value, String> = match line {
+            Err(e) => Err(format!("line is not UTF-8: {e}")),
+            Ok(_) => serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON line: {e}")),
+        };
+        let reply = match req {
+            Err(e) => json!({ "ok": false, "error": Error::invalid_arg(e) }),
+            Ok(v) => {
+                let id = v.get("id").cloned();
+                let tool = v.get("tool").or_else(|| v.get("name")).and_then(Value::as_str);
+                let args = v.get("arguments").or_else(|| v.get("args")).cloned().unwrap_or_else(|| json!({}));
+                let mut env = match tool {
+                    None => json!({ "ok": false, "error": Error::invalid_arg("missing \"tool\" field").hint("send {\"tool\":\"capabilities\",\"arguments\":{}} per line") }),
+                    Some(name) if !args.is_object() => json!({ "tool": name, "ok": false, "error": Error::invalid_arg("tool arguments must be a JSON object") }),
+                    Some(name) => {
+                        let report = |done: f64, total: Option<f64>, message: &str| eprintln!("{}", json!({ "event": "progress", "tool": name, "done": done, "total": total, "message": message }));
+                        let res = match client {
+                            Some(c) => c.call(name, &args),
+                            None => call_tool_with(name, &args, &progress_ctx(progress, &report)),
+                        };
+                        match res {
+                            Ok(res) => json!({ "tool": name, "ok": true, "result": res }),
+                            Err(e) => json!({ "tool": name, "ok": false, "error": e }),
+                        }
+                    }
+                };
+                if let Some(id) = id {
+                    env["id"] = id;
+                }
+                env
+            }
+        };
+        writeln!(out, "{reply}")?;
+        out.flush()?;
+    }
+    Ok(())
 }
 
 fn analyze(mut a: Args, progress: bool) -> Result<Value> {
@@ -281,6 +538,15 @@ fn analyze(mut a: Args, progress: bool) -> Result<Value> {
     }
     if let Some(v) = a.flag(&["--thumbnails"])? {
         args["thumbnail_dir"] = json!(v);
+    }
+    if let Some(v) = whole_flag(&mut a, "--inline-thumbnails")? {
+        args["inline_thumbnails"] = json!(v);
+    }
+    if let Some(v) = num("--thumbnail-seconds", a.flag(&["--thumbnail-seconds"])?)? {
+        args["thumbnail_seconds"] = json!(v);
+    }
+    if let Some(v) = whole_flag(&mut a, "--thumbnail-width")? {
+        args["thumbnail_width"] = json!(v);
     }
     if let Some(v) = a.flag(&["--hwaccel"])? {
         args["hwaccel"] = json!(v);
@@ -380,6 +646,26 @@ fn chunk_media(mut a: Args, progress: bool) -> Result<Value> {
         if a.switch(&[flag]) {
             args[key] = json!(true);
         }
+    }
+    if a.switch(&["--codecmem"]) {
+        let mut options = json!({});
+        for (flag, key) in [("--sample-fps", "sample_fps"), ("--quality-db", "quality_db")] {
+            if let Some(v) = num_flag(&mut a, flag)? {
+                options[key] = json!(v);
+            }
+        }
+        for (flag, key) in [("--tubelets-per-window", "tubelets_per_window"), ("--max-tubelets", "max_tubelets")] {
+            if let Some(v) = whole_flag(&mut a, flag)? {
+                options[key] = json!(v);
+            }
+        }
+        if let Some(name) = a.flag(&["--codecmem-sidecar"])? {
+            options["sidecar"] = json!(name);
+        }
+        if a.switch(&["--codecmem-metadata-only"]) {
+            options["include_images"] = json!(false);
+        }
+        args["codecmem"] = options;
     }
     if let Some(extra) = a.rest.first() {
         return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
@@ -507,8 +793,8 @@ fn watch_commands(session: String) -> std::sync::mpsc::Receiver<(Value, bool)> {
     rx
 }
 
-const WATCH_COMMANDS: [&str; 7] = ["status", "query", "configure", "snapshot", "clip", "close", "help"];
-const WATCH_LISTS: [&str; 3] = ["kinds", "add", "remove"];
+const WATCH_COMMANDS: [&str; 9] = ["status", "query", "configure", "snapshot", "keyframes", "chunks", "clip", "close", "help"];
+const WATCH_LISTS: [&str; 4] = ["kinds", "add", "remove", "include"];
 
 /// One command line: a JSON object with `cmd`, or the player's style, `query kinds=a,b max=5`.
 /// A value is text for the text fields, a list (split at commas) for the list fields, and
@@ -526,7 +812,7 @@ fn watch_command(session: &str, line: &str) -> (Value, bool) {
             let Some((k, val)) = w.split_once('=').filter(|(k, _)| !matches!(*k, "cmd" | "id")) else {
                 return (json!({ "reply": v["cmd"], "ok": false, "error": Error::invalid_arg(format!("'{w}' is not key=value")) }), false);
             };
-            let text = matches!(k, "text" | "analyzer" | "output" | "format" | "level" | "record");
+            let text = matches!(k, "text" | "analyzer" | "output" | "format" | "level" | "record" | "mode");
             v[k] = match serde_json::from_str::<Value>(val) {
                 _ if text => json!(val),
                 Ok(j) if !WATCH_LISTS.contains(&k) || j.is_array() => j,
@@ -575,23 +861,31 @@ fn run_job(v: Value, progress: bool) -> Result<Value> {
 
 /// Run the sibling `ironav-gui` program and wait for its window to close. It is a separate
 /// executable so that this one does not load the graphics stack on every call.
-fn native_gui(file: Option<String>, player: bool) -> Result<()> {
+fn native_gui(args: Vec<String>) -> Result<()> {
     let name = if cfg!(windows) { "ironav-gui.exe" } else { "ironav-gui" };
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name))).filter(|p| p.exists());
     let Some(exe) = exe else {
         return Err(Error::new(ironav_core::ErrorCode::UnsupportedFormat, "the native GUI program (ironav-gui) is not installed next to ironav")
-            .hint("build with default features (cargo build --release), or use `ironav gui --web`"));
+            .hint("build with default features (cargo build --release), or use `ironav tui` / `ironav gui --web`"));
     };
     let mut cmd = std::process::Command::new(exe);
-    if player {
-        cmd.arg("--play");
-    }
-    cmd.args(file);
+    cmd.args(args);
     let status = cmd.status().map_err(|e| Error::new(ironav_core::ErrorCode::Io, format!("could not start ironav-gui: {e}")))?;
-    if status.success() { Ok(()) } else { std::process::exit(status.code().unwrap_or(1)) }
+    if status.success() { Ok(()) } else { exit(status.code().unwrap_or(1)) }
 }
 
 fn main() {
+    cli();
+    exit(0);
+}
+
+/// Ends this run's telemetry, then exits with `code`.
+fn exit(code: i32) -> ! {
+    ironav_engine::telemetry::finish(code);
+    std::process::exit(code)
+}
+
+fn cli() {
     let mut rest: Vec<String> = std::env::args().skip(1).collect();
     let mut take = |name: &str| match rest.iter().position(|a| a == name) {
         Some(i) => {
@@ -600,20 +894,118 @@ fn main() {
         }
         None => false,
     };
-    let pretty = take("--pretty") || std::io::stdout().is_terminal();
+    let compact = take("--compact");
+    let pretty = take("--pretty") || (!compact && std::io::stdout().is_terminal());
     let progress = take("--progress");
     // FIPS mode must be up before any TLS connection; if IronCrypto's self-tests fail, stop here
     if let Err(e) = ironav_live::fips::activate() {
         println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-        std::process::exit(e.code.exit_code());
+        exit(e.code.exit_code());
+    }
+    // usage telemetry (docs/TELEMETRY.md), named by the subcommand when it is one of ours; not for
+    // `telemetry` itself, which reports and changes it
+    let command = rest.first().map(String::as_str).unwrap_or("help");
+    if command != "telemetry" {
+        let ours = matches!(command, "help" | "version") || help()["commands"].as_object().is_some_and(|c| c.keys().any(|k| k.split_whitespace().next() == Some(command)));
+        ironav_engine::telemetry::start(if ours { command } else { "other" });
+    }
+
+    // Support `ironav call <tool> --help|-h` (tool-specific schema) and `ironav <subcommand> --help|-h` everywhere without side effects.
+    if rest.len() >= 2 && rest[1..].iter().any(|a| a == "--help" || a == "-h") {
+        if rest[0] == "call" && rest.len() >= 3 && !rest[1].starts_with('-') {
+            let name = &rest[1];
+            if let Some(t) = tools().iter().find(|t| t.name == name) {
+                let envelope = json!({
+                    "ok": true,
+                    "result": {
+                        "command": format!("call {}", t.name),
+                        "usage": format!("ironav call {} '[JSON]'  (or '@args.json', '-' for stdin, or omit for {{}})", t.name),
+                        "name": t.name,
+                        "description": t.description,
+                        "cli": t.cli,
+                        "read_only": t.read_only,
+                        "destructive": !t.read_only && t.destructive(),
+                        "open_world": t.open_world(),
+                        "annotations": {
+                            "readOnlyHint": t.read_only,
+                            "destructiveHint": !t.read_only && t.destructive(),
+                            "idempotentHint": t.read_only,
+                            "openWorldHint": t.open_world()
+                        },
+                        "input_schema": t.input_schema
+                    }
+                });
+                let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
+                println!("{}", text.unwrap_or_default());
+                return;
+            }
+        }
+        if let Some(h) = command_help(&rest[0]) {
+            let envelope = json!({ "ok": true, "result": h });
+            let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
+            println!("{}", text.unwrap_or_default());
+            return;
+        }
     }
 
     match rest.first().map(String::as_str) {
+        Some("call") if rest[1..].iter().any(|s| s == "--batch" || s == "--jsonl") => {
+            let mut a = Args { rest: rest.split_off(1) };
+            let _ = a.switch(&["--batch", "--jsonl"]);
+            let result = (|| -> Result<()> {
+                let attach = a.switch(&["--attach"]);
+                let mcp_file = a.flag(&["--mcp-file"])?;
+                if let Some(extra) = a.rest.first() {
+                    return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                }
+                let client = mcp::attach_client(attach, mcp_file.as_deref())?;
+                call_batch(progress, client.as_ref())
+            })();
+            if let Err(e) = result {
+                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                exit(e.code.exit_code());
+            }
+            ironav_engine::sidecar::shutdown_codecmem_workers();
+            return;
+        }
         Some("mcp") => {
-            let attach = rest.iter().skip(1).any(|arg| arg == "--attach");
-            if let Err(e) = mcp::serve(attach) {
+            let mut a = Args { rest: rest.split_off(1) };
+            let attach = a.switch(&["--attach"]);
+            let print_cfg = a.switch(&["--print-config", "--config"]);
+            if print_cfg {
+                let res = (|| -> Result<Value> {
+                    let mcp_file = a.flag(&["--mcp-file"])?;
+                    if let Some(extra) = a.rest.first() {
+                        return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                    }
+                    mcp::print_config(attach, mcp_file.as_deref())
+                })();
+                let (envelope, code) = match res {
+                    Ok(v) => (json!({ "ok": true, "result": v }), 0),
+                    Err(e) => (json!({ "ok": false, "error": e }), e.code.exit_code()),
+                };
+                let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
+                println!("{}", text.unwrap_or_default());
+                exit(code);
+            }
+            let result = (|| -> Result<()> {
+                let mcp_file = a.flag(&["--mcp-file"])?;
+                if let Some(extra) = a.rest.first() {
+                    return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                }
+                mcp::serve(attach, mcp_file.as_deref())
+            })();
+            if let Err(e) = result {
                 eprintln!("{}", serde_json::to_string(&e).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
+            }
+            return;
+        }
+        Some("tui") => {
+            let mut a = Args { rest: rest.split_off(1) };
+            if let Err(e) = tui::parse(&mut a).and_then(tui::run) {
+                println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -621,7 +1013,7 @@ fn main() {
             let mut a = Args { rest: rest.split_off(1) };
             if let Err(e) = play::parse(&mut a).and_then(play::run) {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -630,15 +1022,30 @@ fn main() {
             let result = (|| -> Result<()> {
                 if a.switch(&["--web"]) {
                     let port = a.flag(&["--port"])?.map(|p| p.parse::<u16>()).transpose().map_err(|_| Error::invalid_arg("--port must be 0-65535"))?;
+                    let open_browser = !a.switch(&["--no-open"]);
+                    let agent_view = a.switch(&["--agent", "--agent-view"]);
+                    let initial_job = a.flag(&["--job"])?;
+                    if let Some(bad) = a.rest.iter().find(|s| s.starts_with('-')) {
+                        return Err(Error::invalid_arg(format!("unknown option '{bad}'")).hint("run `ironav gui --help` for usage"));
+                    }
+                    let initial_file = if a.rest.is_empty() { None } else { Some(a.rest.remove(0)) };
+                    if let Some(extra) = a.rest.first() {
+                        return Err(Error::invalid_arg(format!("unexpected argument '{extra}'")));
+                    }
                     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::WebUi);
-                    return ironav_webui::serve(ironav_webui::Options { port: port.unwrap_or(0), open_browser: !a.switch(&["--no-open"]) });
+                    return ironav_webui::serve(ironav_webui::Options {
+                        port: port.unwrap_or(0),
+                        open_browser,
+                        initial_file,
+                        initial_job,
+                        agent_view,
+                    });
                 }
-                let player = a.switch(&["--play", "--player"]);
-                native_gui(a.rest.first().cloned(), player)
+                native_gui(a.rest)
             })();
             if let Err(e) = result {
                 println!("{}", serde_json::to_string(&json!({ "ok": false, "error": e })).unwrap_or_default());
-                std::process::exit(e.code.exit_code());
+                exit(e.code.exit_code());
             }
             return;
         }
@@ -651,5 +1058,6 @@ fn main() {
     };
     let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
     println!("{}", text.unwrap_or_default());
-    std::process::exit(code);
+    ironav_engine::sidecar::shutdown_codecmem_workers();
+    exit(code);
 }

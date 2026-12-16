@@ -1,7 +1,8 @@
 //! The software HEVC decoder against FFmpeg: streams made by libx265 with different coding tools (slices,
 //! the loop filters on and off, weighted prediction, lossless coding, transform skip, scaling lists,
 //! CTB sizes, 4:2:2 and 4:4:4, 10 bits) are decoded by both, and the pictures must match byte for byte,
-//! whether the decoder works on one thread or on several.
+//! whether the decoder works on one thread or on several. The row and whole-picture filters must
+//! also match each other, including the cases with a known FFmpeg chroma discrepancy.
 //!
 //! The test needs `ffmpeg` (with libx265) on the PATH and does nothing without it; a stream the local
 //! build cannot encode is skipped. Files go to a temporary directory.
@@ -16,8 +17,7 @@ fn ffmpeg(args: &[&str]) -> bool {
 }
 
 /// Our decode of an Annex B file, all planes of all pictures in output order.
-fn decode(data: &[u8], threads: usize) -> Vec<u8> {
-    let mut d = HevcDecoder::with_threads(threads);
+fn decode(data: &[u8], mut d: HevcDecoder) -> Vec<u8> {
     let mut frames = d.decode(&Packet { stream: 0, pts: 0, duration: 0, data: data.to_vec() }).unwrap();
     frames.extend(d.flush().unwrap());
     let mut out = Vec::new();
@@ -70,10 +70,12 @@ fn run_case(dir: &Path, name: &str, source: &str, pix_fmt: &str, x265: &str, fra
     assert!(ffmpeg(&["-i", stream_s, "-pix_fmt", pix_fmt, "-f", "rawvideo", reference_s]), "{name}: FFmpeg cannot decode its own stream");
     let want = std::fs::read(&reference).unwrap();
     let data = std::fs::read(&stream).unwrap();
+    let whole = decode(&data, HevcDecoder::low_delay().with_whole_picture_filters());
     let mut lenient = false;
     for threads in [1, 2, 3, 4, 8] {
-        let got = decode(&data, threads);
+        let got = decode(&data, HevcDecoder::with_threads(threads));
         let threads = format!("{threads} threads");
+        assert!(got == whole, "{name}, {threads}: row and whole-picture filters differ");
         assert_eq!(got.len(), want.len(), "{name}, {threads}: the output is not the reference's size");
         if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
             let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();

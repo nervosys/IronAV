@@ -4,6 +4,7 @@
 use super::mb::Spare;
 use super::ps::{Marking, SliceHeader, SliceType, Sps};
 use super::shared::Published;
+use crate::plane_copy::PlanePool;
 use ironav_core::{Error, Result, VideoFrame};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,8 @@ pub struct DecodedPic {
     pub data: Published,
     /// The output frame, when the thread that decoded the picture made it.
     pub frame: Mutex<Option<VideoFrame>>,
+    /// Where the output frame's planes come from: those the caller handed back.
+    pub planes: Arc<PlanePool>,
     pub mb_w: usize,
     pub mb_h: usize,
     /// chroma_format_idc: 0 monochrome, 1 4:2:0, 2 4:2:2.

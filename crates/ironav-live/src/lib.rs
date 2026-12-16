@@ -32,6 +32,8 @@ pub mod webvtt;
 mod webrtc;
 mod youtube;
 
+pub use auth::random_bytes;
+pub use http::{get_https, post_https};
 pub use net::{Allow, ALLOW_VAR, METADATA_VAR};
 pub use reconnect::{Health, HealthState, Policy};
 pub use sink::{open_sink, plan_sink, whip_endpoint, Sink, SinkInfo, SinkPlan, SinkStats, WhipEndpoint};

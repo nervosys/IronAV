@@ -522,13 +522,12 @@ pub fn plan(job: &Job) -> Result<Plan> {
             // when the policy allows it and the software decoder is the fallback.
             let soft = ironav_codec::is_implemented(s.codec, false);
             let hw_capable = provider_codecs(Direction::Decode).contains(&s.codec);
-            let hw_first = soft && ironav_codec::prefers_hardware_decode(s.codec, &s.params) && !matches!(policy, HwPolicy::Off | HwPolicy::Require(_) | HwPolicy::RequireAny);
-            if (soft && !hw_first) || !hw_capable {
-                crate::policy::new_decoder_for(s)?;
-            } else if soft && !matches!(policy, HwPolicy::Require(_) | HwPolicy::RequireAny) && select(s.codec, Direction::Decode, policy, &probes).is_err() {
-                // the GPU rejects this stream outright (size, profile); the software decoder takes it
+            let software_first = matches!(policy, HwPolicy::Off)
+                || matches!(policy, HwPolicy::Auto) && !ironav_codec::prefers_hardware_decode(s.codec, &s.params);
+            if (soft && software_first) || !hw_capable {
                 crate::policy::new_decoder_for(s)?;
             } else {
+                crate::policy::current().check_decode(s)?;
                 let sel = select(s.codec, Direction::Decode, policy, &probes)?;
                 if sel.chosen.is_none() && soft {
                     crate::policy::new_decoder_for(s)?;

@@ -22,6 +22,18 @@ pub(crate) const NEXT: [[u8; 2]; 128] = {
     t
 };
 
+/// Bypass bins repeatedly double an offset and subtract the unchanged range when it fits.
+/// The `n` choices are the bits of the quotient of that extended offset by the range.
+/// The caller has a valid offset and at least `n` look-ahead bits, with `n` at most 23.
+#[inline]
+pub(crate) fn bypass_group(value: &mut u64, range: u32, lookahead: &mut u32, n: u32) -> u32 {
+    *lookahead -= n;
+    let prefix = (*value >> *lookahead) as u32;
+    let bins = prefix / range;
+    *value -= u64::from(bins * range) << *lookahead;
+    bins
+}
+
 /// The arithmetic decoder keeps the offset register scaled up by `k` bits: `value` holds the
 /// 9-bit offset of the standard followed by `k` look-ahead bits of the stream, so comparing with
 /// the range means comparing with `range << k`, and renormalising is just `k -= n`. Bytes are
@@ -118,6 +130,20 @@ impl<'a> Cabac<'a> {
         } else {
             0
         }
+    }
+
+    pub fn bypass_bits(&mut self, n: u32) -> u32 {
+        if (2..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
+            if self.k < n {
+                self.refill();
+            }
+            return bypass_group(&mut self.value, self.range, &mut self.k, n);
+        }
+        let mut value = 0;
+        for _ in 0..n {
+            value = (value << 1) | self.bypass();
+        }
+        value
     }
 
     pub fn terminate(&mut self) -> u32 {

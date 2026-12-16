@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Cross-platform hardware acceleration model for IronAV: backend matrix, driver detection and policy-based selection."
-homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"

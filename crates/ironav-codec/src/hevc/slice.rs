@@ -1,6 +1,7 @@
 //! Slice segment data: the coding tree syntax (ITU-T H.265 7.3.8) with intra reconstruction.
 
 use super::cabac::{Cabac, MAX_CONTEXTS};
+use super::filter::RowFilter;
 use super::frame::*;
 use super::intra;
 use super::ps::{Pps, ScalingList, SliceHeader, SliceType, Sps};
@@ -31,6 +32,10 @@ pub enum PartMode {
 /// Scan orders: `scan(log2_block, scan_idx)` lists (x, y) positions of a `1 << log2_block` square.
 pub struct Scans {
     t: [[Vec<(u8, u8)>; 3]; 4],
+    indices: [[[u8; 64]; 3]; 4],
+    /// Pre-scanned 4x4 significant_coeff_flag context increments indexed by
+    /// `[kind (0..4 = prev_csbf, 4 = 4x4)][scan_idx][pos]`.
+    sig_ctx: [[[u8; 16]; 3]; 5],
 }
 
 impl Scans {
@@ -49,7 +54,26 @@ impl Scans {
             let n = 1usize << l;
             [diag(n), horiz(n), vert(n)]
         });
-        Scans { t }
+        let indices = std::array::from_fn(|log2| {
+            std::array::from_fn(|scan| {
+                let mut indices = [0; 64];
+                for (i, &(x, y)) in t[log2][scan].iter().enumerate() {
+                    indices[(usize::from(y) << log2) + usize::from(x)] = i as u8;
+                }
+                indices
+            })
+        });
+        let sig_ctx = std::array::from_fn(|kind| {
+            let map = if kind == 4 { &CTX_IDX_MAP_4X4 } else { &SIG_NEIGHBOUR_CONTEXT[kind] };
+            std::array::from_fn(|scan| {
+                let mut out = [0u8; 16];
+                for (pos, &(xp, yp)) in t[2][scan].iter().enumerate() {
+                    out[pos] = map[usize::from(yp * 4 + xp)];
+                }
+                out
+            })
+        });
+        Scans { t, indices, sig_ctx }
     }
 
     pub fn get() -> &'static Scans {
@@ -59,6 +83,10 @@ impl Scans {
 
     pub fn scan(&self, log2_block: u32, idx: usize) -> &[(u8, u8)] {
         &self.t[log2_block as usize][idx]
+    }
+
+    fn index(&self, log2_block: u32, scan: usize, x: usize, y: usize) -> usize {
+        usize::from(self.indices[log2_block as usize][scan][(y << log2_block) + x])
     }
 }
 
@@ -102,8 +130,9 @@ pub struct Dec<'a> {
     pub(super) poc: i32,
     pub(super) cab: Cabac<'a>,
     pub(super) pic: &'a mut CurPic,
-    /// Called with the number of CTB rows decoded each time one is completed.
-    on_row: Option<&'a mut (dyn FnMut(&CurPic, usize) + 'a)>,
+    /// When row-following loop filters are active, slice decoding writes reconstructed samples
+    /// directly into the shared picture's unpublished rows through `follow` instead of `pic.frame.planes`.
+    pub(super) follow: Option<&'a mut RowFilter>,
     scans: &'static Scans,
     init: &'static [u8; HEVC_CONTEXTS],
     slice_qp: i32,
@@ -132,6 +161,14 @@ pub struct Dec<'a> {
 }
 
 const CTX_IDX_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 0];
+
+/// Significant coefficient context contributions within a group, in raster order.
+const SIG_NEIGHBOUR_CONTEXT: [[u8; 16]; 4] = [
+    [2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], // neither neighbour is coded
+    [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], // right
+    [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0], // below
+    [2; 16],
+];
 
 impl<'a> Dec<'a> {
     pub fn new(ctx: &SliceCtx<'a>, pic: &'a mut CurPic, rbsp: &'a [u8], carry: &Carry) -> Result<Self> {
@@ -179,7 +216,7 @@ impl<'a> Dec<'a> {
             poc: ctx.poc,
             cab,
             pic,
-            on_row: None,
+            follow: None,
             scans: Scans::get(),
             init,
             slice_qp,
@@ -204,10 +241,20 @@ impl<'a> Dec<'a> {
         })
     }
 
-    /// Has `on_row` called as each CTB row is decoded.
-    pub fn with_row_hook(mut self, on_row: &'a mut (dyn FnMut(&CurPic, usize) + 'a)) -> Self {
-        self.on_row = Some(on_row);
+    /// Has `follow` receive reconstructed samples directly and filter each CTB row as it completes.
+    pub(super) fn with_row_filter(mut self, rf: &'a mut RowFilter) -> Self {
+        self.follow = Some(rf);
         self
+    }
+
+    fn grey_ctb(&mut self, rs: usize) {
+        let sps = self.sps;
+        if let Some(rf) = self.follow.as_mut() {
+            rf.grey_ctb(sps, rs);
+            self.pic.clear_ctb_pred_mode(sps, rs);
+        } else {
+            self.pic.grey_ctb(sps, rs);
+        }
     }
 
     #[inline]
@@ -216,29 +263,32 @@ impl<'a> Dec<'a> {
     }
 
     /// Z-scan order availability of the block at (`xn`, `yn`) for the block at (`xc`, `yc`) (6.4.1).
+    #[inline]
     pub(super) fn avail(&self, xc: usize, yc: usize, xn: i32, yn: i32) -> bool {
-        if xn < 0 || yn < 0 || xn as usize >= self.sps.width || yn as usize >= self.sps.height {
-            return false;
-        }
-        let (xn, yn) = (xn as usize, yn as usize);
-        let g = self.geo;
-        if g.zs[(yn >> 2) * g.w4 + (xn >> 2)] > g.zs[(yc >> 2) * g.w4 + (xc >> 2)] {
-            return false;
-        }
-        let l = self.sps.log2_ctb;
-        let nrs = (yn >> l) * self.sps.ctb_w + (xn >> l);
-        let crs = (yc >> l) * self.sps.ctb_w + (xc >> l);
-        if self.pic.ctb_slice_addr[nrs] != self.slice_addr_rs {
-            return false;
-        }
-        g.tile_id[g.rs_to_ts[nrs]] == g.tile_id[g.rs_to_ts[crs]]
+        self.geo.avail(self.sps, &self.pic.ctb_slice_addr, self.slice_addr_rs, (xc, yc), (xn, yn))
     }
 
+    #[inline(always)]
     fn fill4<T: Copy>(v: &mut [T], w4: usize, x: usize, y: usize, w: usize, h: usize, val: T) {
-        for yy in (y >> 2)..((y + h) >> 2) {
-            let row = yy * w4;
-            for e in &mut v[row + (x >> 2)..row + ((x + w) >> 2)] {
-                *e = val;
+        #[inline(always)]
+        fn rows<T: Copy, const N: usize>(v: &mut [T], w4: usize, x4: usize, y0: usize, y1: usize, val: T) {
+            let fill = [val; N];
+            for yy in y0..y1 {
+                let d: &mut [T; N] = (&mut v[yy * w4 + x4..yy * w4 + x4 + N]).try_into().expect("in bounds");
+                *d = fill;
+            }
+        }
+        let (x4, y0, y1) = (x >> 2, y >> 2, (y + h) >> 2);
+        match w >> 2 {
+            1 => rows::<T, 1>(v, w4, x4, y0, y1, val),
+            2 => rows::<T, 2>(v, w4, x4, y0, y1, val),
+            4 => rows::<T, 4>(v, w4, x4, y0, y1, val),
+            8 => rows::<T, 8>(v, w4, x4, y0, y1, val),
+            16 => rows::<T, 16>(v, w4, x4, y0, y1, val),
+            n => {
+                for yy in y0..y1 {
+                    v[yy * w4 + x4..yy * w4 + x4 + n].fill(val);
+                }
             }
         }
     }
@@ -255,6 +305,14 @@ impl<'a> Dec<'a> {
             let rs = self.geo.ts_to_rs[ts];
             self.ctb_x = rs % sps.ctb_w;
             self.ctb_y = rs / sps.ctb_w;
+            if let Some(rf) = self.follow.as_mut() {
+                if self.ctb_y < rf.decoded_rows() {
+                    return Err(bad("slice segment address moved backwards past published rows"));
+                }
+                if self.ctb_y > rf.decoded_rows() {
+                    rf.rows_decoded(self.pic, sps, pps, self.geo, self.ctb_y);
+                }
+            }
             let tile = self.geo.tile_id[ts];
             let tile_start = ts == 0 || self.geo.tile_id[ts - 1] != tile;
             let row_start_in_tile = pps.entropy_sync && (self.ctb_x == 0 || self.geo.tile_id[self.geo.rs_to_ts[rs - 1]] != tile);
@@ -277,14 +335,23 @@ impl<'a> Dec<'a> {
                 self.last_qp_y = self.slice_qp;
             }
             if self.hdr.sao_luma || self.hdr.sao_chroma {
-                self.parse_sao(rs)?;
+                if let Err(e) = self.parse_sao(rs) {
+                    self.grey_ctb(rs);
+                    return Err(e);
+                }
             }
             let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
-            self.coding_quadtree(x0, y0, sps.log2_ctb, 0)?;
+            // Every completed CTB overwrites all of its luma and chroma samples (via inter, intra
+            // or PCM coding units). Grey the CTB only if decoding fails part-way through, so stale
+            // samples from a reused buffer cannot leak into damaged pictures.
+            if let Err(e) = self.coding_quadtree(x0, y0, sps.log2_ctb, 0) {
+                self.grey_ctb(rs);
+                return Err(e);
+            }
             self.pic.ctbs_done += 1;
             if self.ctb_x + 1 == sps.ctb_w {
-                if let Some(h) = self.on_row.as_mut() {
-                    h(self.pic, self.ctb_y + 1);
+                if let Some(rf) = self.follow.as_mut() {
+                    rf.rows_decoded(self.pic, sps, pps, self.geo, self.ctb_y + 1);
                 }
             }
             let end = self.cab.terminate() == 1;
@@ -517,22 +584,22 @@ impl<'a> Dec<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     pub(super) fn mark_edges(&mut self, x0: usize, y0: usize, w: usize, h: usize, flags: u8) {
         let w4 = self.pic.w4;
-        for yy in (y0 >> 2)..((y0 + h) >> 2) {
-            if flags & EDGE_TU_V != 0 {
-                self.pic.edges[yy * w4 + (x0 >> 2)] |= EDGE_TU_V;
-            }
-            if flags & EDGE_PU_V != 0 {
-                self.pic.edges[yy * w4 + (x0 >> 2)] |= EDGE_PU_V;
+        let (x4, y4, nw, nh) = (x0 >> 2, y0 >> 2, w >> 2, h >> 2);
+        let edges = &mut self.pic.edges;
+        // HEVC deblocking only filters edges on the 8-sample grid inside the picture.
+        let v = flags & (EDGE_TU_V | EDGE_PU_V);
+        if v != 0 && x4 >= 2 && (x4 & 1) == 0 {
+            for yy in y4..y4 + nh {
+                edges[yy * w4 + x4] |= v;
             }
         }
-        for xx in (x0 >> 2)..((x0 + w) >> 2) {
-            if flags & EDGE_TU_H != 0 {
-                self.pic.edges[(y0 >> 2) * w4 + xx] |= EDGE_TU_H;
-            }
-            if flags & EDGE_PU_H != 0 {
-                self.pic.edges[(y0 >> 2) * w4 + xx] |= EDGE_PU_H;
+        let h_flag = flags & (EDGE_TU_H | EDGE_PU_H);
+        if h_flag != 0 && y4 >= 2 && (y4 & 1) == 0 {
+            for e in &mut edges[y4 * w4 + x4..y4 * w4 + x4 + nw] {
+                *e |= h_flag;
             }
         }
     }
@@ -667,21 +734,24 @@ impl<'a> Dec<'a> {
         let mut r = BitReader::new(&data[start..]);
         let n = 1usize << log2;
         let (bl, bc) = (sps.pcm_bit_depth_luma, sps.pcm_bit_depth_chroma);
-        let fr = &mut self.pic.frame;
-        for y in 0..n {
-            for x in 0..n {
-                let v = r.bits(bl)? << (sps.bit_depth_luma - bl);
-                fr.planes[0][(y0 + y) * fr.width + x0 + x] = v as u16;
+        {
+            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
+            for y in 0..n {
+                for x in 0..n {
+                    let v = r.bits(bl)? << (sps.bit_depth_luma - bl);
+                    p[(y0 + y - row0) * stride + x0 + x] = v as u16;
+                }
             }
         }
         if sps.chroma_format_idc != 0 {
             let (sx, sy) = sps.chroma_shift();
             let (cw, ch) = (n >> sx, n >> sy);
             for c in 1..3 {
+                let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
                 for y in 0..ch {
                     for x in 0..cw {
                         let v = r.bits(bc)? << (sps.bit_depth_chroma - bc);
-                        fr.planes[c][((y0 >> sy) + y) * fr.cwidth + (x0 >> sx) + x] = v as u16;
+                        p[((y0 >> sy) + y - row0) * stride + (x0 >> sx) + x] = v as u16;
                     }
                 }
             }
@@ -826,34 +896,49 @@ impl<'a> Dec<'a> {
         let mut line = [0u16; 129];
         let mut av = [false; 129];
         let constrained = self.pps.constrained_intra_pred;
-        let ok = |s: &Self, xn: i32, yn: i32| -> bool {
-            if !s.avail(xl, yl, xn, yn) {
+        let (geo, sps, slice_addr_rs, ctb_slice_addr, pred_mode, w4) = (
+            self.geo,
+            self.sps,
+            self.slice_addr_rs,
+            &self.pic.ctb_slice_addr[..],
+            &self.pic.pred_mode[..],
+            self.pic.w4,
+        );
+        let ok = |xn: i32, yn: i32| -> bool {
+            if !geo.avail(sps, ctb_slice_addr, slice_addr_rs, (xl, yl), (xn, yn)) {
                 return false;
             }
-            !constrained || s.pic.pred_mode[s.i4(xn as usize, yn as usize)] == PRED_INTRA
+            !constrained || pred_mode[(yn as usize >> 2) * w4 + (xn as usize >> 2)] == PRED_INTRA
         };
-        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
+        let ctb_h_c = (1usize << sps.log2_ctb) >> sy;
+        let above_from_saved = self.follow.is_some() && y > 0 && (y & (ctb_h_c - 1)) == 0;
+        let (p, stride, row0, above): (&mut [u16], usize, usize, &[u16]) = match self.follow.as_mut() {
+            Some(rf) => rf.plane_tail_and_above(c),
+            None => {
+                let stride = if c == 0 { self.pic.frame.width } else { self.pic.frame.cwidth };
+                (&mut self.pic.frame.planes[c], stride, 0, &[])
+            }
+        };
         // left column, bottom to top
         let mut r = 0;
         while r < 2 * n {
-            let a = ok(self, (x as i32 - 1) << sx, ((y + r) << sy) as i32);
-            if a {
+            if ok((x as i32 - 1) << sx, ((y + r) << sy) as i32) {
                 for k in r..(r + uy).min(2 * n) {
-                    line[2 * n - 1 - k] = self.pic.frame.planes[plane][(y + k) * stride + x - 1];
+                    line[2 * n - 1 - k] = p[(y + k - row0) * stride + x - 1];
                     av[2 * n - 1 - k] = true;
                 }
             }
             r += uy;
         }
-        if ok(self, (x as i32 - 1) << sx, (y as i32 - 1) << sy) {
-            line[2 * n] = self.pic.frame.planes[plane][(y - 1) * stride + x - 1];
+        if ok((x as i32 - 1) << sx, (y as i32 - 1) << sy) {
+            line[2 * n] = if above_from_saved { above[x - 1] } else { p[(y - 1 - row0) * stride + x - 1] };
             av[2 * n] = true;
         }
         let mut i = 0;
         while i < 2 * n {
-            if ok(self, ((x + i) << sx) as i32, (y as i32 - 1) << sy) {
+            if ok(((x + i) << sx) as i32, (y as i32 - 1) << sy) {
                 for k in i..(i + ux).min(2 * n) {
-                    line[2 * n + 1 + k] = self.pic.frame.planes[plane][(y - 1) * stride + x + k];
+                    line[2 * n + 1 + k] = if above_from_saved { above[x + k] } else { p[(y - 1 - row0) * stride + x + k] };
                     av[2 * n + 1 + k] = true;
                 }
             }
@@ -861,13 +946,8 @@ impl<'a> Dec<'a> {
         }
         let len = 4 * n + 1;
         intra::substitute(&mut line[..len], &av[..len], bd);
-        let mut out = [0u16; 32 * 32];
-        let filter = c == 0 || self.sps.chroma_format_idc == 3;
-        intra::predict(&line[..len], log2, mode, filter, c == 0, c == 0 && self.sps.strong_intra_smoothing, bd, &mut out);
-        let p = &mut self.pic.frame.planes[plane];
-        for yy in 0..n {
-            p[(y + yy) * stride + x..(y + yy) * stride + x + n].copy_from_slice(&out[yy * n..yy * n + n]);
-        }
+        let filter = c == 0 || sps.chroma_format_idc == 3;
+        intra::predict_strided(&line[..len], log2, mode, filter, c == 0, c == 0 && sps.strong_intra_smoothing, bd, &mut p[(y - row0) * stride + x..], stride);
     }
 
     // ---------------------------------------------------------------- residual
@@ -886,6 +966,20 @@ impl<'a> Dec<'a> {
         };
         let (skip, max_x, max_y) = self.residual_coding(log2, c, scan_idx)?;
         let bd = if c == 0 { self.bd_y } else { self.bd_c };
+        let maxv = (1i32 << bd) - 1;
+        let dst_tx = intra && c == 0 && log2 == 2;
+        if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
+            let qp = self.block_qp(c);
+            let m: Option<&[u8]> = self.scaling.map(|s| s.get(log2, if intra { c } else { 3 + c }));
+            transform::dequantise(&mut self.coef, log2, qp, bd, m, 0, 0);
+            let shift = 20 - bd;
+            let rnd = 1i32 << (shift - 1);
+            let t = ((64 * self.coef[0] + 64) >> 7).clamp(-32768, 32767);
+            let dc = (64 * t + rnd) >> shift;
+            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+            add_dc_block(&mut p[(y - row0) * stride + x..], stride, n, dc, maxv);
+            return Ok(());
+        }
         if !self.cu_bypass {
             let qp = self.block_qp(c);
             let m: Option<&[u8]> = match self.scaling {
@@ -896,19 +990,11 @@ impl<'a> Dec<'a> {
             if skip {
                 transform::skip(&mut self.coef, log2, bd);
             } else {
-                let dst = intra && c == 0 && log2 == 2;
-                transform::inverse(&mut self.coef, log2, dst, bd, max_x, max_y);
+                transform::inverse(&mut self.coef, log2, dst_tx, bd, max_x, max_y);
             }
         }
-        let (stride, plane) = if c == 0 { (self.pic.frame.width, 0) } else { (self.pic.frame.cwidth, c) };
-        let maxv = (1i32 << bd) - 1;
-        let p = &mut self.pic.frame.planes[plane];
-        for yy in 0..n {
-            let row = &mut p[(y + yy) * stride + x..(y + yy) * stride + x + n];
-            for (d, &r) in row.iter_mut().zip(&self.coef[yy * n..yy * n + n]) {
-                *d = (*d as i32 + r).clamp(0, maxv) as u16;
-            }
-        }
+        let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+        add_residual_block(&mut p[(y - row0) * stride + x..], stride, &self.coef[..n * n], n, maxv);
         Ok(())
     }
 
@@ -938,7 +1024,6 @@ impl<'a> Dec<'a> {
     /// block and returns (transform_skip, max_x, max_y).
     fn residual_coding(&mut self, log2: u32, c: usize, scan_idx: usize) -> Result<(bool, usize, usize)> {
         let n = 1usize << log2;
-        self.coef[..n * n].fill(0);
         let luma = c == 0;
         let skip = self.pps.transform_skip && !self.cu_bypass && log2 <= 2 && self.cab.decision(TRANSFORM_SKIP_FLAG_OFFSET + if luma { 0 } else { 1 }) == 1;
         let (ctx_off, ctx_shift) = if luma { (3 * (log2 as usize - 2) + ((log2 as usize - 1) >> 2), (log2 as usize + 1) >> 2) } else { (15, log2 as usize - 2) };
@@ -971,12 +1056,49 @@ impl<'a> Dec<'a> {
         let nsbw = 1usize << sb_log2;
         let sb_scan = self.scans.scan(sb_log2, scan_idx);
         let pos_scan = self.scans.scan(2, scan_idx);
-        let last_sb = sb_scan.iter().position(|&p| p == ((last_x >> 2) as u8, (last_y >> 2) as u8)).ok_or_else(|| bad("bad last sub-block"))?;
-        let last_pos = pos_scan.iter().position(|&p| p == ((last_x & 3) as u8, (last_y & 3) as u8)).ok_or_else(|| bad("bad last position"))?;
+        let last_sb = self.scans.index(sb_log2, scan_idx, last_x >> 2, last_y >> 2);
+        let last_pos = self.scans.index(2, scan_idx, last_x & 3, last_y & 3);
+        if !skip && !self.cu_bypass {
+            if last_sb == 0 {
+                // Only the top-left 4x4 sub-block is reachable; DC-only (last_pos == 0) writes and
+                // reads only `coef[0]`, so no zeroing is needed at all.
+                if last_pos != 0 {
+                    for row in 0..4 {
+                        self.coef[row * n..row * n + 4].fill(0);
+                    }
+                }
+            } else {
+                // Only sub-blocks `0..=last_sb` are reachable; `dequantise` and `transform::inverse`
+                // never read past `(max_x, max_y)`, which lies inside this bounding box.
+                let (mut mxs, mut mys) = (0usize, 0usize);
+                for &(xs, ys) in &sb_scan[..=last_sb] {
+                    mxs = mxs.max(xs as usize);
+                    mys = mys.max(ys as usize);
+                }
+                let (bw, bh) = ((mxs + 1) * 4, (mys + 1) * 4);
+                if bw == n {
+                    self.coef[..bh * n].fill(0);
+                } else {
+                    for row in 0..bh {
+                        self.coef[row * n..row * n + bw].fill(0);
+                    }
+                }
+            }
+        } else {
+            self.coef[..n * n].fill(0);
+        }
         let mut csbf = [[false; 8]; 8];
         let mut greater1_ctx = 1usize;
         let (mut max_x, mut max_y) = (0usize, 0usize);
         let sign_hiding = self.pps.sign_data_hiding && !self.cu_bypass;
+        let component_offset = if luma { 0 } else { 27 };
+        let size_offset = match (log2, luma, scan_idx) {
+            (2, _, _) => 0,
+            (3, true, 0) | (3, false, _) => 9,
+            (3, true, _) => 15,
+            (_, true, _) => 21,
+            (_, false, _) => 12,
+        };
         for i in (0..=last_sb).rev() {
             let (xs, ys) = (sb_scan[i].0 as usize, sb_scan[i].1 as usize);
             let mut infer_dc = false;
@@ -994,7 +1116,11 @@ impl<'a> Dec<'a> {
                 continue;
             }
             let prev_csbf = right as usize | ((below as usize) << 1);
-            // significant positions in decreasing scan order
+            let ctx_scan = &self.scans.sig_ctx[if log2 == 2 { 4 } else { prev_csbf }][scan_idx];
+            let group_offset = component_offset + size_offset + if luma && i != 0 { 3 } else { 0 };
+            let base = SIGNIFICANT_COEFF_FLAG_OFFSET + group_offset;
+            // significant positions in decreasing scan order; pos == 0 is peeled so the inner loop
+            // has no DC-inference or DC-context branches
             let mut sig = [0u8; 16];
             let mut nsig = 0;
             let start = if i == last_sb {
@@ -1004,74 +1130,27 @@ impl<'a> Dec<'a> {
             } else {
                 15
             };
-            for pos in (0..=start).rev() {
-                let (xp, yp) = (pos_scan[pos as usize].0 as usize, pos_scan[pos as usize].1 as usize);
-                let is_sig = if pos > 0 || !infer_dc {
-                    let sig_ctx = if log2 == 2 {
-                        CTX_IDX_MAP_4X4[(yp << 2) + xp] as usize
-                    } else if xs == 0 && ys == 0 && pos == 0 {
-                        0
-                    } else {
-                        let mut s = match prev_csbf {
-                            0 => {
-                                if xp + yp == 0 {
-                                    2
-                                } else if xp + yp < 3 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            1 => {
-                                if yp == 0 {
-                                    2
-                                } else if yp == 1 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            2 => {
-                                if xp == 0 {
-                                    2
-                                } else if xp == 1 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            _ => 2,
-                        };
-                        if luma {
-                            if xs > 0 || ys > 0 {
-                                s += 3;
-                            }
-                            s += if log2 == 3 {
-                                if scan_idx == 0 {
-                                    9
-                                } else {
-                                    15
-                                }
-                            } else {
-                                21
-                            };
-                        } else {
-                            s += if log2 == 3 { 9 } else { 12 };
-                        }
-                        s
-                    };
-                    let inc = if luma { sig_ctx } else { 27 + sig_ctx };
-                    let v = self.cab.decision(SIGNIFICANT_COEFF_FLAG_OFFSET + inc) == 1;
-                    if v {
-                        infer_dc = false;
+            if start >= 1 {
+                for (idx, &inc) in ctx_scan[1..=start as usize].iter().enumerate().rev() {
+                    if self.cab.decision(base + usize::from(inc)) == 1 {
+                        sig[nsig & 15] = (idx + 1) as u8;
+                        nsig += 1;
                     }
-                    v
-                } else {
-                    // position 0 with no other significant coefficient in a coded sub-block
+                }
+            }
+            if start >= 0 {
+                let dc_sig = if infer_dc && nsig == 0 {
                     true
+                } else {
+                    let dc_ctx = if log2 > 2 && i == 0 {
+                        SIGNIFICANT_COEFF_FLAG_OFFSET + component_offset
+                    } else {
+                        base + usize::from(ctx_scan[0])
+                    };
+                    self.cab.decision(dc_ctx) == 1
                 };
-                if is_sig {
-                    sig[nsig] = pos as u8;
+                if dc_sig {
+                    sig[nsig & 15] = 0;
                     nsig += 1;
                 }
             }
@@ -1084,13 +1163,13 @@ impl<'a> Dec<'a> {
                 ctx_set += 1;
             }
             greater1_ctx = 1;
-            let mut g1 = [false; 16];
+            let mut g1_mask = 0u8;
             let mut first_g1 = usize::MAX;
+            let g1_base = COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + ctx_set * 4 + if luma { 0 } else { 16 };
             for k in 0..nsig.min(8) {
-                let inc = ctx_set * 4 + greater1_ctx + if luma { 0 } else { 16 };
-                let f = self.cab.decision(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc) == 1;
-                g1[k] = f;
+                let f = self.cab.decision(g1_base + greater1_ctx) == 1;
                 if f {
+                    g1_mask |= 1 << k;
                     greater1_ctx = 0;
                     if first_g1 == usize::MAX {
                         first_g1 = k;
@@ -1110,7 +1189,8 @@ impl<'a> Dec<'a> {
             let mut rice = 0u32;
             let mut sum_abs = 0i32;
             for k in 0..nsig {
-                let mut base = 1 + g1[k] as i32;
+                let is_g1 = k < 8 && (g1_mask & (1 << k)) != 0;
+                let mut base = 1 + is_g1 as i32;
                 if k == first_g1 {
                     base += g2 as i32;
                 }
@@ -1154,5 +1234,218 @@ impl<'a> Dec<'a> {
             }
         }
         Ok((skip, max_x, max_y))
+    }
+}
+
+/// Returns mutable access to the active destination plane for component `c`, along with its
+/// stride and starting sample row (`row0` is 0 when decoding into `pic.frame.planes`, or the
+/// published row watermark when decoding directly into `RowFilter`'s shared picture).
+#[inline(always)]
+pub(super) fn plane_mut_target<'b>(
+    follow: &'b mut Option<&mut RowFilter>,
+    pic: &'b mut CurPic,
+    c: usize,
+) -> (&'b mut [u16], usize, usize) {
+    match follow.as_mut() {
+        Some(rf) => rf.plane_tail(c),
+        None => {
+            let stride = if c == 0 { pic.frame.width } else { pic.frame.cwidth };
+            (&mut pic.frame.planes[c], stride, 0)
+        }
+    }
+}
+
+/// Adds a constant DC residual `dc` to an `n` x `n` block in `dst` (row stride `stride`), clamping
+/// samples to `0..=maxv`.
+fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+    if dc == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if maxv <= 4095 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above and `maxv <= 4095` keeps `p + dc` within `i16`.
+        return unsafe { x86::add_dc_block(dst, stride, n, dc, maxv) };
+    }
+    add_dc_block_scalar(dst, stride, n, dc, maxv);
+}
+
+fn add_dc_block_scalar(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+    for yy in 0..n {
+        for d in &mut dst[yy * stride..yy * stride + n] {
+            *d = (*d as i32 + dc).clamp(0, maxv) as u16;
+        }
+    }
+}
+
+/// Adds an `n` x `n` residual block `coef` to `dst` (row stride `stride`), clamping to `0..=maxv`.
+fn add_residual_block(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected just above.
+        return unsafe { x86::add_residual_block(dst, stride, coef, n, maxv) };
+    }
+    add_residual_block_scalar(dst, stride, coef, n, maxv);
+}
+
+fn add_residual_block_scalar(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+    for yy in 0..n {
+        let row = &mut dst[yy * stride..yy * stride + n];
+        for (d, &r) in row.iter_mut().zip(&coef[yy * n..yy * n + n]) {
+            *d = (*d as i32 + r).clamp(0, maxv) as u16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// SAFETY: AVX2 must be available and `maxv <= 4095` (so `p + dc.clamp(-maxv, maxv)` fits in `i16`).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+        if n == 0 {
+            return;
+        }
+        assert!(dst.len() >= (n - 1) * stride + n);
+        let dc_clamped = dc.clamp(-maxv, maxv) as i16;
+        let dp = dst.as_mut_ptr();
+        let vdc256 = _mm256_set1_epi16(dc_clamped);
+        let zero256 = _mm256_setzero_si256();
+        let vmax256 = _mm256_set1_epi16(maxv as i16);
+        let vdc128 = _mm256_castsi256_si128(vdc256);
+        let zero128 = _mm256_castsi256_si128(zero256);
+        let vmax128 = _mm256_castsi256_si128(vmax256);
+        // SAFETY: each row r < n stays within (n - 1) * stride + n <= dst.len().
+        match n {
+            32 => {
+                for r in 0..32 {
+                    let p = dp.add(r * stride);
+                    let v0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.cast()), vdc256), zero256), vmax256);
+                    let v1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.add(16).cast()), vdc256), zero256), vmax256);
+                    _mm256_storeu_si256(p.cast(), v0);
+                    _mm256_storeu_si256(p.add(16).cast(), v1);
+                }
+            }
+            16 => {
+                for r in 0..16 {
+                    let p = dp.add(r * stride);
+                    let v = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(p.cast()), vdc256), zero256), vmax256);
+                    _mm256_storeu_si256(p.cast(), v);
+                }
+            }
+            8 => {
+                for r in 0..8 {
+                    let p = dp.add(r * stride);
+                    let v = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(_mm_loadu_si128(p.cast()), vdc128), zero128), vmax128);
+                    _mm_storeu_si128(p.cast(), v);
+                }
+            }
+            4 => {
+                for r in 0..4 {
+                    let p = dp.add(r * stride);
+                    let v = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(_mm_loadl_epi64(p.cast()), vdc128), zero128), vmax128);
+                    _mm_storel_epi64(p.cast(), v);
+                }
+            }
+            _ => super::add_dc_block_scalar(dst, stride, n, dc, maxv),
+        }
+    }
+
+    /// SAFETY: AVX2 must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_residual_block(dst: &mut [u16], stride: usize, coef: &[i32], n: usize, maxv: i32) {
+        if n == 0 {
+            return;
+        }
+        assert!(dst.len() >= (n - 1) * stride + n);
+        assert!(coef.len() >= n * n);
+        let (dp, rp) = (dst.as_mut_ptr(), coef.as_ptr());
+        let zero256 = _mm256_setzero_si256();
+        let vmax256 = _mm256_set1_epi32(maxv);
+        let zero128 = _mm256_castsi256_si128(zero256);
+        let vmax128 = _mm256_castsi256_si128(vmax256);
+
+        #[inline(always)]
+        unsafe fn add16(d: *mut u16, r: *const i32, zero: __m256i, vmax: __m256i) {
+            let p0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.cast()));
+            let p1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.add(8).cast()));
+            let r0 = _mm256_loadu_si256(r.cast());
+            let r1 = _mm256_loadu_si256(r.add(8).cast());
+            let s0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p0, r0), zero), vmax);
+            let s1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p1, r1), zero), vmax);
+            let packed = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi32(s0, s1));
+            _mm256_storeu_si256(d.cast(), packed);
+        }
+
+        // SAFETY: each row r < n stays within bounds verified above.
+        match n {
+            32 => {
+                for row in 0..32 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 32));
+                    add16(d, r, zero256, vmax256);
+                    add16(d.add(16), r.add(16), zero256, vmax256);
+                }
+            }
+            16 => {
+                for row in 0..16 {
+                    add16(dp.add(row * stride), rp.add(row * 16), zero256, vmax256);
+                }
+            }
+            8 => {
+                for row in 0..8 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 8));
+                    let p = _mm256_cvtepu16_epi32(_mm_loadu_si128(d.cast()));
+                    let rv = _mm256_loadu_si256(r.cast());
+                    let s = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p, rv), zero256), vmax256);
+                    let out = _mm_packus_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+                    _mm_storeu_si128(d.cast(), out);
+                }
+            }
+            4 => {
+                for row in 0..4 {
+                    let (d, r) = (dp.add(row * stride), rp.add(row * 4));
+                    let p = _mm_cvtepu16_epi32(_mm_loadl_epi64(d.cast()));
+                    let rv = _mm_loadu_si128(r.cast());
+                    let s = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(p, rv), zero128), vmax128);
+                    _mm_storel_epi64(d.cast(), _mm_packus_epi32(s, s));
+                }
+            }
+            _ => super::add_residual_block_scalar(dst, stride, coef, n, maxv),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_and_dc_add_match_scalar_across_sizes_and_depths() {
+        let stride = 73usize;
+        let mut seed = 42u32;
+        let mut next = || -> u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for bd in [8u32, 10, 12] {
+            let maxv = (1i32 << bd) - 1;
+            for n in [4usize, 8, 16, 32] {
+                let init: Vec<u16> = (0..stride * n).map(|_| (next() as i32 % (maxv + 1)) as u16).collect();
+                let coef: Vec<i32> = (0..n * n).map(|_| (next() % 65536) as i32 - 32768).collect();
+                let mut got = init.clone();
+                let mut want = init.clone();
+                add_residual_block(&mut got, stride, &coef, n, maxv);
+                add_residual_block_scalar(&mut want, stride, &coef, n, maxv);
+                assert_eq!(got, want, "add_residual_block bd={bd} n={n}");
+
+                for dc in [-50000i32, -maxv, -37, 0, 19, maxv, 50000] {
+                    let mut got = init.clone();
+                    let mut want = init.clone();
+                    add_dc_block(&mut got, stride, n, dc, maxv);
+                    add_dc_block_scalar(&mut want, stride, n, dc, maxv);
+                    assert_eq!(got, want, "add_dc_block bd={bd} n={n} dc={dc}");
+                }
+            }
+        }
     }
 }

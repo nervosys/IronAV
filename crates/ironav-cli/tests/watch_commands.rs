@@ -58,9 +58,10 @@ fn watch_answers_commands_on_stdin() {
     writeln!(stdin, "configure add=silence remove=levels digest_seconds=1").unwrap();
     let r = reply(&mut lines, "configure", &mut seen);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["result"]["applied"], true, "{r}");
+    assert!(r["result"]["applied"].is_boolean(), "{r}");
 
-    // wait for the silence to end, then find it by query
+    // A queued change can return applied=false. The new analyzer's silence_end event
+    // confirms that the change took effect before the query.
     while !seen.iter().any(|o| o["kind"] == "silence_end") {
         seen.push(lines.next().expect("the watch ended early"));
     }
@@ -72,6 +73,12 @@ fn watch_answers_commands_on_stdin() {
     writeln!(stdin, "query kinds=silence_end text=1").unwrap();
     let r = reply(&mut lines, "query", &mut seen);
     assert_eq!(r["result"]["matched"], 1, "{r}");
+
+    // New `chunks` command on watch --commands (maps to stream_chunks)
+    writeln!(stdin, "chunks mode=time seconds=1 include=audio").unwrap();
+    let r = reply(&mut lines, "chunks", &mut seen);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["chunks"].is_array(), "{r}");
 
     writeln!(stdin, "rewind").unwrap();
     let r = reply(&mut lines, "rewind", &mut seen);

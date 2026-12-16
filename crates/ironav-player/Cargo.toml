@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Audio and video playback engine for IronAV: pipelined decoding, an audio-driven clock, and a JSON command interface."
-homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
@@ -31,3 +30,6 @@ ironav-formats.workspace = true
 ironav-hwaccel.workspace = true
 png = "0.17"
 cpal = { version = "0.15", optional = true }
+
+[dev-dependencies]
+crc32fast = "1"

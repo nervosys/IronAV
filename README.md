@@ -1,13 +1,13 @@
 # IronAV
 
 Audio and video conversion in Rust, built to be driven by AI agents as well as people.
-A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so they cannot drift apart.
+A CLI, an MCP server, a full-screen Rust TUI and a HandBrake-style native GUI all sit on one tool registry, so they cannot drift apart.
 
-> **Status: foundation (v0.1.10).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
+> **Status: foundation (v0.2.0).** The architecture, agent interface, ontology, hardware model, CLI, MCP server
 > and both GUIs are working and tested. Containers: **WAV, FLAC, Y4M, MP4, QuickTime MOV (read and write), Matroska/WebM (read and write), Ogg, ADTS, MP3, JPEG and MPEG transport streams (read and write); AVI (read, with OpenDML), FLV, AIFF and AIFF-C, CAF and IVF (read), MPEG program streams (`.mpg`, `.vob`, read) and raw MPEG-1/2 video (`.m2v`, read; MPEG-2 also written); subtitles as streams (`.srt`, `.vtt`, `.ass`/`.ssa` files and Matroska text tracks, read; Blu-ray PGS in `.sup` files and Matroska, and DVD VobSub in Matroska and in MPEG program streams, read as bitmap subtitle streams); `probe` also lists the entries of M3U and PLS playlists and the chapters and attachments of Matroska files; raw H.264 and HEVC (Annex B: read and written as files, and read as live sources).**
 > Audio codecs, each decoded and encoded: **PCM, FLAC, ALAC, AAC-LC (plus HE-AAC v1 and v2 decode), MP3, MP2, AC-3, Opus and Vorbis.** E-AC-3, the DTS core, TrueHD and MLP (lossless), WMA 1 and 2, WavPack (lossless; hybrid files give their lossy part), TTA and Monkey's Audio (APE, lossless), G.711 (A-law and mu-law) and ADPCM (IMA WAV, IMA QuickTime, Microsoft, Flash and Yamaha) are decoded only.
 > Video: **software decoders for H.264, HEVC (including 4:2:2 and 4:4:4), VP8, VP9, Theora, H.263 and Sorenson Spark, Microsoft MPEG-4 v2 and v3, WMV1 and WMV2, and for the lossless FFV1, HuffYUV, FFVHuff and Ut Video; a software H.264 encoder (High profile: CABAC and the 8x8 transform), a software HEVC encoder (Main profile, 8-bit 4:2:0, merge and skip, SAO), a software VP8 encoder, and a software VP9 encoder (key and inter frames), and a software AV1 encoder (key and inter frames, profile 0, 8-bit 4:2:0); JPEG/Motion-JPEG and Apple ProRes decoded and encoded in software; Avid DNxHD and DNxHR decoded in software; MPEG-4 Part 2 (Simple and Advanced Simple profiles) decoded in software, and Simple profile I and P pictures encoded in software, with Advanced Simple B pictures as an option (MP4 and Matroska); MPEG-1 and MPEG-2 video (frame and field pictures, 4:2:0 and 4:2:2) decoded in software, and MPEG-2 video (Main profile, 4:2:0, progressive frames, optional B pictures) encoded in software.**
-> Windows Media Video 9 (WMV3: VC-1 Simple and Main profiles, progressive) is decoded from `.rcv` files and from ASF/WMV, AVI and Matroska files, and the VC-1 Advanced profile (progressive, with B pictures) from raw `.vc1` streams and from ASF/WMV, AVI, Matroska and MP4 (`vc-1` with `dvc1`), bit-exact to FFmpeg; WMV3 is not claimed in MP4 because FFmpeg cannot put it there.
+> Windows Media Video 9 (WMV3: VC-1 Simple and Main profiles, progressive) is decoded from `.rcv` files and from ASF/WMV, AVI and Matroska files, and the VC-1 Advanced profile (progressive, interlaced frame and field-coded pictures, with B pictures) from raw `.vc1` streams and from ASF/WMV, AVI, Matroska and MP4 (`vc-1` with `dvc1`), bit-exact to FFmpeg; WMV3 is not claimed in MP4 because FFmpeg cannot put it there.
 > NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable) and decode H.264, HEVC and AV1 (NVDEC).
 > AV1 is decoded on NVIDIA GPUs (NVDEC) or in software (key, intra-only and inter frames, superres included). VP9 and AV1 copy between WebM, Matroska and MP4.
 > Live sources: **files as they grow, pipes, TCP, UDP, SRT (with encryption), RTSP/RTSPS, HLS over HTTP(S), WebRTC ingest (WHIP, over TLS with `whips://`), YouTube, cameras and microphones (Media Foundation, Video4Linux2, AVFoundation), and screens (DXGI Desktop Duplication, X11, CoreGraphics).**
@@ -15,7 +15,7 @@ A CLI, an MCP server and a HandBrake-style GUI all sit on one tool registry, so 
 
 ## Install
 
-The current release is **0.1.10** ([release notes and SBOM](https://github.com/nervosys/IronAV/releases/latest),
+The current release is **0.2.0** ([release notes and SBOM](https://github.com/nervosys/IronAV/releases/latest),
 [CHANGELOG.md](CHANGELOG.md)). All twelve crates are on [crates.io](https://crates.io/crates/ironav-cli).
 
 - Command line, native GUI and player: `cargo install ironav-cli` (gives `ironav` and `ironav-gui`; on Linux the
@@ -30,15 +30,16 @@ Each release carries a CycloneDX SBOM of the locked dependency graph, made by `t
 
 | Surface | Command | Use |
 |---|---|---|
-| CLI | `ironav convert -i in.wav -o out.wav --acodec pcm_f32le --filter volume:gain=0.5` | humans and scripts |
-| GUI (native) | `ironav gui [file]` | HandBrake-style desktop window (egui): source, tabs, queue, drag-and-drop |
-| Player (terminal) | `ironav play file` | full-screen TUI on a terminal; JSON lines on stdin/stdout otherwise, for agents |
-| Player (window) | `ironav gui --play [file]` | native player window: GPU colour conversion and scaling (CPU fallback), seek bar, volume, snapshot, drag and drop |
-| GUI (browser) | `ironav gui --web` | same layout as a loopback-only web app, for machines without a display stack |
-| Analysis | `ironav analyze file [--level digest\|events\|raw] [--jsonl]` | what is in a file, as typed observations (see below) |
+| CLI | `ironav convert -i in.wav -o out.wav --acodec pcm_f32le --filter volume:gain=0.5 [--emit-job]`, `ironav call [--attach] [--mcp-file PATH] <tool> [JSON\|@file.json\|-\|k=v...]`, `ironav call --batch` | humans, scripts and agents (every tool invocable directly with inline JSON, `key=value` pairs, `@file.json`, stdin, or resident NDJSON `--batch`; `--attach` / `--mcp-file PATH` drives a live `ironav tui` / `ironav play` / `ironav gui --play` player in one shot; `--emit-job` emits declarative `Job` JSON from CLI flags; `--pretty` / `--compact`) |
+| TUI (agentic) | `ironav tui [file\|url...] [--job job.json] [--sub file.srt] [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty\|iterm2] [--scale fit\|fill] [--mcp] [--mcp-file PATH] [--tab …]` | full-screen Rust TUI with direct in-terminal video playback for files, playlists and live streams (half-block, 2×2 quadrant, 2×4 Braille, ASCII, Sixel, Kitty, iTerm2), subtitles across all renderers, live MCP attach, `:` command bar with history & Tab completion, `?` cheatsheet, analysis-to-seek, 30-tool workbench, converter presets and ontology browser |
+| GUI (native) | `ironav gui [file] [--agent] [--job job.json]` | HandBrake-style desktop window (egui): source, 1-click presets, multi-stream tabs, cancellable queue, plus an always-available Agent Control Center (live form-synced lossless Job JSON, 30-tool workbench, MCP config & activity log) |
+| Player (terminal) | `ironav play file [--renderer auto\|half\|quadrant\|braille\|ascii\|sixel\|kitty\|iterm2] [--scale fit\|fill] [--sub FILE.srt] [--mcp] [--mcp-file PATH]` | focused terminal player (`half-block`, `quadrant`, `braille`, `ascii`, `sixel`, `kitty`, `iterm2`, subtitles across all renderers, frame stepping, rate control, live `M`/`--mcp` attach & `y` OSC 52 copy) on a TTY; JSON lines on stdin/stdout otherwise, for agents |
+| Player (window) | `ironav gui --play [file] [--mcp] [--mcp-file PATH] [--agent] [--print-mcp] [--sub file.srt] [--start S] [--volume V] [--loop] [--paused] [--hwaccel P]` | native player window: GPU colour conversion and scaling (CPU fallback), seek bar, speed/reverse, audio tools, live MCP attach (`--print-mcp` / `--mcp-file`), activity log and interactive Agent console |
+| GUI (browser) | `ironav gui --web [file] [--agent] [--job job.json] [--port N] [--no-open]` | same agentic layout (1-click presets, live form-synced lossless Job JSON with Load/Download, 30-tool workbench with Copy CLI, MCP config, encoder & fragmentation controls, cancellable queue, multi-stream codecs) as a loopback-only web app |
+| Analysis | `ironav analyze file [--level digest\|events\|raw] [--inline-thumbnails N] [--jsonl]` | what is in a file, as typed observations (see below) |
 | Chunking | `ironav chunk file [--mode time\|scene] [--seconds N] [--cursor C]`, `ironav chunk-media file --id ID [--frames N]` | a long file as stable, addressable chunks, and the pictures, sound or clip of one (see below) |
-| MCP | `ironav mcp` | agents; resident process, no per-call startup; concurrent calls, progress and cancellation |
-| Tool schemas | `ironav tools` | JSON Schema for function-calling APIs |
+| MCP | `ironav mcp [--attach] [--mcp-file PATH] [--print-config]` | agents; resident process with tools, resources (`ironav://capabilities.json`, ontology, tool schemas, chunks) and workflow prompts (`transcode_safely`, `analyze_media`, `watch_live_stream`, `control_live_player`), `--attach` (via `IRONAV_GUI_ATTACH` or `--mcp-file PATH`) to a live GUI/TUI player, or `--print-config` for ready-to-paste client JSON |
+| Tool schemas | `ironav tools [name] [--summary] [--read-only] [--search TEXT] [--format ironav\|openai\|anthropic\|mcp]` | JSON Schemas, CLI equivalents and MCP annotations exported directly for OpenAI, Anthropic, MCP or IronAV function-calling APIs (`--summary` omits full schemas for low-token browsing) |
 
 Every CLI command prints one JSON envelope: `{"ok":true,"result":…}` or
 `{"ok":false,"error":{"code","message","hint","alternatives"}}`, with a distinct exit code per error class.
@@ -56,6 +57,33 @@ Design choices for agents: declarative JSON jobs; `plan` validates without writi
 Over MCP every tool call runs on its own thread, so a long `run` or `analyze` does not hold up other requests.
 A call that carries `_meta.progressToken` gets `notifications/progress`, and `notifications/cancelled` stops it
 (error code `cancelled`; a cancelled `run` leaves no output).
+
+## Agentic Rust TUI (`ironav tui`)
+
+`ironav tui [FILE]` opens a full-screen agentic terminal workspace (Ratatui, zero extra dependencies) that plays video
+and visualizes audio directly in any true-color terminal alongside live agent tooling:
+
+- **Direct in-terminal video playback** (`1:Player` & `3:Live`): plays static files or auto-routes live stream URIs
+  (`ironav tui rtsp://…`, `device://video/0`, `clip.y4m?pace=realtime`) directly in the terminal, cycling (`v` or
+  `--renderer auto|half|quadrant|braille|ascii|sixel|kitty|iterm2`) between aspect-accurate true-color `half-block` (`▀`),
+  2×2 sub-pixel `quadrant` (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█` with optimal per-cell 2-color RGB partitioning), 2×4 `braille`
+  (`⠀`–`⣿`), `ascii`, pixel-exact **Sixel** (Windows Terminal, WezTerm, xterm, foot, Konsole), pixel-exact **Kitty
+  Graphics Protocol** (Kitty, Ghostty, WezTerm), and pixel-exact **iTerm2 Inline Images** (`OSC 1337`: iTerm2, Warp, WezTerm, Tabby). Supports live subtitle overlays across all seven renderers (reserved
+  bottom strip for Sixel/Kitty/iTerm2, `u` / `:sub <file.srt>`), clickable & draggable seek bar with `◆` scene/analysis timeline markers (`{`/`}` jump) and green `┣━━┫` A–B segment loops (`A`/`B`/`C`/`:ab`, plus `X`/`:inspect-ab` to run `chunk_media` over `[A, B]` straight into the drawer), speed/reverse shuttle (`[`/`]`,
+  `H`/`L`), zoom `fit` ↔ center-crop `fill` (`z` / `:zoom`), interactive playlist modal (`P` / `:playlist` with `n`/`N` stepping), live audio level meter, HDR badge, live playback Stats HUD (`I`), high-resolution dockable 64-band audio spectrum (`w`), policy-checked PNG snapshots (`s` / `S` / `:snap [path.png]`), `y` live status JSON OSC 52 copy, `?` keybindings modal, and a live 64-band spectrum visualizer for audio-only media. Passing a directory (`ironav tui ./clips`) or an `.m3u`/`.pls` playlist (`ironav tui list.m3u`) auto-expands its entries into the interactive playlist (`n`/`N` / `P`).
+- **Live MCP attach & Agent Dock** (`M` / `--mcp` / `--mcp-file PATH`, `a` to toggle dock, `J` for raw status JSON, `y`
+  on `7:Agent` to copy config via OSC 52): starts the same authenticated loopback `desktop::Link` as the native
+  player so an external agent (`ironav mcp --attach`) can inspect `play_status`, seek, change `rate`, and grab inline
+  snapshots while every call appears live in the TUI. `--mcp-file` writes the live attach JSON config with private
+  permissions and deletes it cleanly on exit.
+- **Universal command bar** (`:` with `↑`/`↓` history, `Tab` completion for commands, renderers, and all 30 `!` tools, and an auto-opening scrollable Command Output drawer toggled via `O` / dismissed via `Esc`): runs player commands (`seek to=5`, `rate 2`, `next`/`prev`, `{"cmd":"pause"}`), opens media (`open clip.mp4`), loads subtitles (`sub captions.srt`), jumps to filtered tools (`tools probe`), loads/saves Job JSON (`load-job`/`save-job`, policy-checked), starts watching a live source (`watch rtsp://…`), switches renderers (`renderer quadrant`), or invokes any registered engine tool asynchronously with JSON, `key=value` shorthand, or active-media/A–B auto-seeding (`!probe`, `!chunk_media`, `!ontology_describe id=codec/h264`, `!capabilities`).
+- **Seven integrated tabs** (`Tab` / `F1`–`F7`): `1:Player` (with `o` policy-aware file browser and `,`/`.` frame
+  stepping), `2:Analyze` (run `probe` (including container chapters)/`analyze`/`chunk`, press `m` to inspect the selected item via `chunk_media`, `a` to bind `1:Player`'s A–B loop to the selected scene/chunk/chapter, or `Enter` to seek the live
+  terminal video directly there), `3:Live` (real-time `stream_open` / `stream_events` / `stream_status` (`g`) / `stream_chunks` / `stream_clip` (`K` / `:clip [path]`) / `devices`
+  watcher with live in-terminal video preview across all seven renderers via `v`, zoom `z`, recording `R`, snapshot `S`, and `y` OSC 52 copy), `4:Tools` (all 30 tools with search & `f` read-only filtering, annotations, JSON Schema viewer, `r` reset args, `c` copy `ironav call` CLI, `y` copy JSON, and async cancel),
+  `5:Convert` (editable `Job` JSON with `P` codec presets, live equivalent CLI preview + OSC 52 copy `y` CLI / `Y` Job JSON, `plan` dry-run and `run`), `6:Ontology`
+  (interactive knowledge graph browser with `y` OSC 52 JSON copy), and `7:Agent` (ready-to-paste MCP configs with OSC 52 copy `y`, policy status,
+  and unified activity log).
 
 ## Understanding media (`analyze`)
 
@@ -109,6 +137,7 @@ ironav chunk talk.mp4 --seconds 60 --limit 10 --include thumbnail,audio,stats
 ironav chunk talk.mp4 --mode scene --min-seconds 2 --max-seconds 90 --budget-tokens 2000
 ironav chunk talk.mp4 --seconds 60 --cursor 3f2a91c4.10          # the next_cursor of the last page
 ironav chunk-media talk.mp4 --id 9c1e...-5d7a03b1-3-180000-240000 --frames 4
+ironav chunk-media talk.mp4 --t 0 --t-end 60 --codecmem --hwaccel auto
 ```
 
 `mode` is `time` (windows of `seconds`, 30 by default) or `scene` (cut to cut, from the `scene` analyzer; a cut that
@@ -148,6 +177,15 @@ fingerprint is refused); a changed file has new ids.
 - `frames` (4 when nothing else is asked for, at most 16): evenly spaced pictures, `format` `jpeg` (the default) or
   `png`, each at most `max_side` (320 by default; never above the operator's limits) on a side. Over MCP each is an
   image block with its own mimeType, and the entry says which (`image`).
+- `codecmem: {}` (CLI `--codecmem`): a reference image and multi-scale RGB tubelets from one decode pass. The
+  encoder keeps up to four samples per window and spends its tubelet budget where motion prediction misses new detail.
+  Each tubelet gives the region in reference-image pixels, its scale, and timestamped PNGs up to 32 pixels on a side.
+  MCP returns the PNGs as image blocks, referenced by `image`. Defaults are `sample_fps: 8`, `quality_db: 28`,
+  `tubelets_per_window: 4`, and `max_tubelets: 16`. The PNGs share one `max_bytes` allowance. When the result has
+  `next_t`, use it to start another range with a fresh reference image. Selection uses native CPU block matching,
+  and `hwaccel` controls video decoding. Set `codecmem.sidecar` (CLI `--codecmem-sidecar NAME`) to run a
+  configured model on the segment. Set `include_images: false` (CLI `--codecmem-metadata-only`) to return
+  metadata and observations while still feeding the model the PNGs. See [CodecMem sidecars](docs/sidecars.md#codecmem-input).
 - `audio: true`: a mono 16-bit WAV of the start of the range, at most `audio_seconds` (10) and `max_bytes` (1 MiB; at
   most 8 MiB); `truncated` says when it was cut. Over MCP it is an audio block.
 - `clip: true`: the range's packets copied, without re-encoding, into a fragmented MP4 held in memory (from the keyframe
@@ -317,6 +355,11 @@ resolves (and again at each redirect). The value is a comma-separated list of:
 The cloud metadata endpoints (169.254.169.254, fd00:ec2::254, 169.254.170.2 and .23) are refused whatever is listed, `any`
 included, unless `IRONAV_NET_ALLOW_METADATA=1` is also set. A refusal names the setting that would allow it. A request cannot
 widen the list. A YouTube source is fetched by yt-dlp, which makes its own connections, outside this check.
+
+The `ironav` program also sends usage telemetry to telemetry.nervosys.ai, outside this list and only to that host:
+command and tool names, durations, outcomes, and codec and container names, never file names, paths, URLs, arguments or
+media. It is on by default; `IRONAV_TELEMETRY=0`, `DO_NOT_TRACK=1` or `ironav telemetry disable` turn it off, and
+[docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything it sends. Nervosys can turn on a device profile from its server (hardware identifiers and serial numbers, user name, full name, host name, home folder, and the hardware and software): a notice announces it one run before anything is sent, and `IRONAV_TELEMETRY_DEVICE=0` or `ironav telemetry device-disable` keep it off. The libraries send nothing.
 
 `IRONAV_FIPS=1`, or a build with the `fips` cargo feature (`cargo build -p ironav-cli --features fips`), turns on FIPS mode. TLS then runs
 IronSocketLayer's FIPS 140-3 profile, narrowed to AES-GCM suites, P-256 and P-384 key exchange, and ECDSA and RSA-PSS
@@ -1471,9 +1514,11 @@ Digital Video (codec `dvvideo`, in raw `.dv` and `.dif` files, AVI, MOV, MP4 and
 
 The VC-1 Simple and Main profiles (codec `wmv3`) are decoded in software, translated from FFmpeg's VC-1 decoder: I, P and B pictures, progressive, with DC and AC prediction, one and four motion vectors per macroblock, bicubic and bilinear motion compensation, direct, skipped and interpolated macroblocks, DQUANT, the 8x8, 8x4, 4x8 and 4x4 transforms, overlap smoothing and the in-loop filter. The FATE samples SMM0005 (I, P and B) and SMM0015 (I and P) decode frame for frame to FFmpeg's reference checksums. Files: the RCV test bitstream format (`.rcv`), and WMV3 in ASF and WMV (`.asf`, `.wmv`), AVI and Matroska (`.mkv`). The sequence header is the stream's extradata: the bytes after the BITMAPINFOHEADER in ASF and AVI, and in Matroska's `V_MS/VFW/FOURCC` private data. Key frames come from the container (the AVI index, Matroska's block flags, the ASF payload's key-frame bit), since the WMV3 picture types depend on the sequence header. The ASF, AVI and Matroska remuxes of the two samples made by FFmpeg with `-c copy` decode to the same frames as the FATE references, in order, with increasing presentation times (`crates/ironav-formats/tests/vc1_containers.rs`).
 
-The VC-1 Advanced profile (codec `vc1`) is decoded for progressive pictures, I, P and B, from raw `.vc1` elementary streams and from ASF and WMV (`WVC1` or `WMVA` FourCC), AVI, Matroska (`V_MS/VFW/FOURCC`) and MP4 (the `vc-1` sample entry with its `dvc1` box, SMPTE RP 2025; fragmented files too). The FATE samples SA00040 (176x144), SA00050 (320x240), SA10091 (720x480) and SA20021 (704x480), I and P pictures with slices, match FFmpeg's reference frame for frame, and so do the remuxes of SA00050 and SA10091 into ASF, AVI, Matroska and MP4. The ISM sample `isom/vc1-wmapro.ism` (240x104, fragmented MP4, 2 I, 60 P and 58 B pictures; its WMA Pro audio is not decoded) matches FFmpeg's 120 frames. The container gives the extradata: the bytes after the BITMAPINFOHEADER (ASF, AVI, Matroska), or the `dvc1` payload (MP4), and the decoder finds the sequence header and entry point by their start codes, as FFmpeg does. Key frames come from the container (the ASF payload's key-frame bit), since the Advanced profile's picture types need the sequence header.
+The VC-1 Advanced profile (codec `vc1`) decodes progressive I, P and B pictures from raw `.vc1` elementary streams and from ASF and WMV (`WVC1` or `WMVA` FourCC), AVI, Matroska (`V_MS/VFW/FOURCC`) and MP4 (the `vc-1` sample entry with its `dvc1` box, SMPTE RP 2025; fragmented files too). The FATE samples SA00040 (176x144), SA00050 (320x240), SA10091 (720x480) and SA20021 (704x480), I and P pictures with slices, match FFmpeg's reference frame for frame, and so do the remuxes of SA00050 and SA10091 into ASF, AVI, Matroska and MP4. The ISM sample `isom/vc1-wmapro.ism` (240x104, fragmented MP4, 2 I, 60 P and 58 B pictures; its WMA Pro audio is not decoded) matches FFmpeg's 120 frames. The container gives the extradata: the bytes after the BITMAPINFOHEADER (ASF, AVI, Matroska), or the `dvc1` payload (MP4), and the decoder finds the sequence header and entry point by their start codes, as FFmpeg does. Key frames come from the container (the ASF payload's key-frame bit), since the Advanced profile's picture types need the sequence header.
 
-Not done yet: the Advanced profile's interlaced frames and fields, and the rarely used Complex profile, sprites (WMVP), intra X8 pictures and `RES_FASTTX` 0, which are refused. Intensity compensation, range reduction and BI pictures are translated but no test sample uses them.
+The Advanced profile also decodes interlaced pictures: I, P and B field pairs (FCM FIELD, when the frame has an even number of macroblock rows) and interlaced frame pictures (FCM FRAME, including mixed frame/field streams). All 30 frames of SA10143 (field pictures) and all 13 frames of `ilaced_twomv` (1920x1080, mixed interlaced frames and fields, in raw `.vc1`, ASF, AVI, Matroska and MP4) match FFmpeg's checksums and presentation timestamps. The decoder reports field order for the player's automatic deinterlacing.
+
+The Complex profile, sprites (WMVP), intra X8 pictures, pan-scan, progressive segmented frames and `RES_FASTTX` 0 return unsupported-codec errors. Intensity compensation, range reduction and BI pictures are translated but no test sample uses them.
 
 ## MPEG-4 Part 2 (software decoder and encoder)
 

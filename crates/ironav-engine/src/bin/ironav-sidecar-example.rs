@@ -4,6 +4,8 @@
 //! - `dtmf`: telephone keypad tones in 8 kHz audio, reported as `dtmf` spans with the digit.
 //! - `echo`: reports each speech-gated audio chunk it is sent (`chunk`, with its length and level).
 //! - `pictures`: reports the mean level of each picture it is sent (`picture`).
+//! - `codecmem`: verifies and reports the geometry and timestamps of received tubelet PNGs.
+//! - `codecmem-hang`: accepts CodecMem input and stalls without producing observations.
 //! - `crash N MARKER`: like `echo` without the gate, but exits after N chunks unless MARKER exists
 //!   (which it then creates), so a restart behaves.
 //! - `mute`: exits before its hello, complaining on stderr.
@@ -38,12 +40,13 @@ fn main() {
         "echo" => json!({ "audio": { "rate": 16000, "format": "s16", "chunk_seconds": 1.0, "gate": "speech" } }),
         "crash" => json!({ "audio": { "rate": 16000, "format": "f32", "chunk_seconds": 0.5 } }),
         "pictures" => json!({ "video": { "every_seconds": 0.5, "width": 32, "format": "rgb24" } }),
+        "codecmem" | "codecmem-hang" => json!({ "codecmem": {} }),
         "mute" => {
             eprintln!("no model here");
             std::process::exit(2);
         }
         _ => {
-            eprintln!("usage: ironav-sidecar-example dtmf|echo|pictures|crash N MARKER|mute|slow SECONDS PIDFILE|hog PIDFILE");
+            eprintln!("usage: ironav-sidecar-example dtmf|echo|pictures|codecmem|codecmem-hang|crash N MARKER|mute|slow SECONDS PIDFILE|hog PIDFILE");
             std::process::exit(2);
         }
     };
@@ -61,7 +64,11 @@ fn main() {
         let _ = writeln!(out, "{v}");
         let _ = out.flush();
     };
-    say(json!({ "op": "hello", "protocol": 1, "wants": hello }));
+    let mut greeting = json!({ "op": "hello", "protocol": 1, "wants": hello });
+    if matches!(mode, "codecmem" | "codecmem-hang") {
+        greeting["capabilities"] = json!({ "codecmem_persistent": true });
+    }
+    say(greeting);
     // what a `hog` touched is kept for the rest of the run (touched, so it is committed: a memory
     // limit stops the process here)
     let _held: Vec<Vec<u8>> = if mode == "hog" {
@@ -111,6 +118,49 @@ fn main() {
                 let px = unbase64(m["data"].as_str().unwrap_or(""));
                 let mean = px.iter().map(|&b| b as f64).sum::<f64>() / px.len().max(1) as f64;
                 say(json!({ "op": "observe", "kind": "picture", "t": t, "data": { "width": m["width"], "height": m["height"], "mean": mean.round() } }));
+            }
+            Some("codecmem") if mode == "codecmem-hang" => {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
+            Some("codecmem") if mode == "codecmem" => {
+                let memory = &m["memory"];
+                let anchor = &memory["anchor"];
+                let request_id = m["request_id"].as_u64();
+                let mut observe = |mut value: Value| {
+                    if let Some(id) = request_id {
+                        value["request_id"] = json!(id);
+                    }
+                    say(value);
+                };
+                let png = |f: &Value| {
+                    let bytes = unbase64(f["png_base64"].as_str().unwrap_or(""));
+                    assert_eq!(bytes.get(..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
+                    assert_eq!(bytes.get(16..20), Some((f["width"].as_u64().unwrap() as u32).to_be_bytes().as_slice()));
+                    assert_eq!(bytes.get(20..24), Some((f["height"].as_u64().unwrap() as u32).to_be_bytes().as_slice()));
+                };
+                assert_eq!(m["version"], 1);
+                png(anchor);
+                observe(json!({ "op": "observe", "kind": "memory_anchor", "t": anchor["t"], "data": {
+                    "width": anchor["width"], "height": anchor["height"], "sample_count": memory["sample_count"], "pid": std::process::id(),
+                } }));
+                for tubelet in memory["tubelets"].as_array().unwrap() {
+                    let frames = tubelet["frames"].as_array().unwrap();
+                    for frame in frames {
+                        png(frame);
+                    }
+                    let timestamps: Vec<_> = frames.iter().map(|frame| &frame["t"]).collect();
+                    observe(json!({
+                        "op": "observe", "kind": "memory_region", "t": timestamps[0], "t_end": timestamps.last(),
+                        "data": {
+                            "x": tubelet["x"], "y": tubelet["y"], "scale": tubelet["scale"],
+                            "width": tubelet["width"], "height": tubelet["height"],
+                            "window_index": tubelet["window_index"], "timestamps": timestamps,
+                        }
+                    }));
+                }
+                if let Some(id) = request_id {
+                    say(json!({ "op": "codecmem_done", "request_id": id }));
+                }
             }
             Some("end") => {
                 if let Some((t0, t1, digit)) = dtmf.close() {
