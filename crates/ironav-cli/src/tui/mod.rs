@@ -134,6 +134,8 @@ mod tests {
     use serde_json::json;
     use std::time::Instant;
 
+    const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// 64x48 10 fps 2s Y4M clip: top half red, bottom half blue so both half-block and quadrant renderers show distinct chroma.
     fn write_split_y4m(name: &str) -> String {
         let p = std::env::temp_dir().join(format!("ironav-tui-suite-{}-{name}.y4m", std::process::id()));
@@ -157,7 +159,7 @@ mod tests {
 
     fn wait_for_frame(app: &mut TuiApp, term: &mut Terminal<TestBackend>) {
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(5) {
+        while t0.elapsed() < FRAME_TIMEOUT {
             term.draw(|f| app.draw(f)).unwrap();
             let buf = term.backend().buffer();
             if buf.content().iter().any(|c| matches!(c.fg, Color::Rgb(r, g, b) if r > 200 && g < 30 && b < 30)) {
@@ -165,7 +167,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("video frame did not render in terminal within 5s");
+        panic!("video frame did not render in terminal within {FRAME_TIMEOUT:?}");
     }
 
     #[test]
@@ -314,15 +316,16 @@ mod tests {
         assert!((seek["position"].as_f64().unwrap() - 1.0).abs() < 0.05);
         let rate = client.call("play_control", &json!({ "cmd": "rate", "value": 2.0 })).unwrap();
         assert_eq!(rate["rate"], 2.0);
+        wait_for_frame(&mut app, &mut term);
         let snap = client.call("play_control", &json!({ "cmd": "snapshot", "max_width": 32 })).unwrap();
         assert_eq!(snap["snapshot"]["width"], 32);
-        assert_eq!(link.call_count(), 4);
+        assert_eq!(app.mcp_link().unwrap().call_count(), 4);
 
         // Load external SRT subtitles via command bar and verify overlay renders directly on terminal video
         app.execute_command(&format!("sub {}", srt_file.display()));
         app.execute_command("seek to=0.5");
         assert!((app.player().unwrap().position() - 0.5).abs() < 0.05);
-        term.draw(|f| app.draw(f)).unwrap();
+        wait_for_frame(&mut app, &mut term);
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("ATTACHED"), "Agent dock must show MCP attached state");
         assert!(screen.contains("Hello from IronAV TUI"), "Subtitle overlay must appear over video");
@@ -466,7 +469,7 @@ mod tests {
             if colored > 80 {
                 break colored;
             }
-            assert!(t0.elapsed() < Duration::from_secs(5), "real HEVC frame did not render in terminal");
+            assert!(t0.elapsed() < FRAME_TIMEOUT, "real HEVC frame did not render in terminal");
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(rendered > 80);
@@ -562,13 +565,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        // Wait for decoder to produce a frame before asserting Kitty output + subtitle strip
-        let t0 = Instant::now();
-        while app.player().unwrap().frame().is_none() && t0.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         app.execute_command(&format!("sub {}", srt.display()));
         app.execute_command("seek to=0.5");
+        // Seeking empties the frame queue. Wait for the frame at the new position.
+        let t0 = Instant::now();
+        while app.player().unwrap().frame().is_none() {
+            assert!(t0.elapsed() < FRAME_TIMEOUT, "video frame did not decode after seeking");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         term.draw(|f| app.draw(f)).unwrap();
         let mut out = Vec::new();
         app.flush_post_draw(&mut out).unwrap();

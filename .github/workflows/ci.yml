@@ -30,6 +30,8 @@ jobs:
   test:
     name: test (windows, self-hosted)
     runs-on: [self-hosted, ironav]
+    # Checkout, compilation, and FFmpeg comparisons can exceed six hours on this shared runner.
+    timeout-minutes: 720
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
