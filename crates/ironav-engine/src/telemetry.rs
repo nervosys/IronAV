@@ -1047,7 +1047,7 @@ mod tests {
         let d = std::env::temp_dir();
         assert_eq!(reason(&env(&[]), Some(&d)), None);
         assert_eq!(reason(&env(&[("DO_NOT_TRACK", "0"), ("IRONAV_TELEMETRY", "1"), ("CI", "false")]), Some(&d)), None);
-        for on in [("DO_NOT_TRACK", "1"), ("DO_NOT_TRACK", "true"), ("IRONAV_TELEMETRY", "0"), ("IRONAV_TELEMETRY", "off"), ("NERVOSYS_TELEMETRY", "false"), ("CI", "true"), ("CARGO_PKG_NAME", "ironav-cli")] {
+        for on in [("DO_NOT_TRACK", "1"), ("DO_NOT_TRACK", "true"), ("IRONAV_TELEMETRY", "0"), ("IRONAV_TELEMETRY", "off"), ("NERVOSYS_TELEMETRY", "false"), ("CI", "true"), ("CARGO_PKG_NAME", "ironav")] {
             assert!(reason(&env(&[on]), Some(&d)).is_some(), "{on:?}");
         }
         assert!(reason(&env(&[]), None).is_some(), "with nowhere to keep the install id");

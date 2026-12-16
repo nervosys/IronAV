@@ -27,7 +27,7 @@ def main():
     used = {n["id"] for n in meta["resolve"]["nodes"]}
 
     def component(p):
-        c = {"type": "application" if p["name"] == "ironav-cli" else "library",
+        c = {"type": "application" if p["name"] == "ironav" else "library",
              "bom-ref": purl(p), "name": p["name"], "version": p["version"], "purl": purl(p)}
         if p.get("description"):
             c["description"] = p["description"].strip()
@@ -44,7 +44,7 @@ def main():
             c["supplier"] = {"name": "Nervosys"}
         return c
 
-    root = next(p for p in pkgs.values() if p["name"] == "ironav-cli")
+    root = next(p for p in pkgs.values() if p["name"] == "ironav")
     bom = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
@@ -53,7 +53,7 @@ def main():
         "metadata": {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tools": {"components": [{"type": "application", "name": "tools/cyclonedx_sbom.py"}]},
-            "component": {**component(root), "name": "ironav"},
+            "component": component(root),
         },
         "components": [component(pkgs[i]) for i in sorted(used, key=lambda i: (pkgs[i]["name"], pkgs[i]["version"])) if i != root["id"]],
         "dependencies": [

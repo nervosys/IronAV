@@ -866,7 +866,7 @@ fn native_gui(args: Vec<String>) -> Result<()> {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name))).filter(|p| p.exists());
     let Some(exe) = exe else {
         return Err(Error::new(ironav_core::ErrorCode::UnsupportedFormat, "the native GUI program (ironav-gui) is not installed next to ironav")
-            .hint("build with default features (cargo build --release), or use `ironav tui` / `ironav gui --web`"));
+            .hint("install with default features (`cargo install ironav` or `cargo build --release`), or use `ironav tui` / `ironav gui --web`"));
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);

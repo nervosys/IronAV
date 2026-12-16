@@ -12,7 +12,7 @@ members = [
     "crates/ironav-engine",
     "crates/ironav-webui",
     "crates/ironav-gui",
-    "crates/ironav-cli",
+    "crates/ironav",
 ]
 
 [workspace.package]

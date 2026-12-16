@@ -1,15 +1,16 @@
 [package]
-name = "ironav-cli"
+name = "ironav"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Command-line front end for IronAV: every command prints one JSON envelope on stdout and exits non-zero on error."
+description = "Audio and video conversion and playback in Rust: CLI, TUI, MCP server, and native/browser GUI."
 authors.workspace = true
 rust-version = "1.95" # egui
 readme = "../../README.md"
-keywords = ["video", "audio", "cli", "transcode", "multimedia"]
-categories = ["command-line-utilities", "multimedia::encoding"]
+default-run = "ironav"
+keywords = ["video", "audio", "cli", "gui", "multimedia"]
+categories = ["command-line-utilities", "gui", "multimedia::encoding", "multimedia::video"]
 
 
 [lints]

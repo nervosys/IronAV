@@ -2203,17 +2203,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ironav-analyze"
-version = "0.2.0"
-dependencies = [
- "ironav-codec",
- "ironav-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ironav-cli"
+name = "ironav"
 version = "0.2.0"
 dependencies = [
  "ironav-core",
@@ -2225,6 +2215,16 @@ dependencies = [
  "ironav-player",
  "ironav-webui",
  "ratatui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ironav-analyze"
+version = "0.2.0"
+dependencies = [
+ "ironav-codec",
+ "ironav-core",
  "serde",
  "serde_json",
 ]
