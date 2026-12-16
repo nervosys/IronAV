@@ -652,11 +652,7 @@ pub fn start(command: &str) {
     let Some(dir) = dir() else { return };
     let store = Store { dir };
     let Some(install_id) = store.install_id().filter(|id| valid_install_id(id)) else { return };
-    notice(&store.dir);
-    // device profiles turned on since the notice was last shown: say so now, and send from the next run
-    if device_unwanted(&|k| std::env::var(k).ok(), &store).is_none() && store.device_notice().is_none_or(|(v, _)| v < DEVICE_NOTICE_VERSION) {
-        device_notice(&store.dir);
-    }
+    let started_ns = show_notices(&store, &|k| std::env::var(k).ok());
     let live = Live {
         store,
         install_id,
@@ -664,7 +660,7 @@ pub fn start(command: &str) {
         session: hex(&ironav_live::random_bytes::<16>()),
         command: command.to_string(),
         started: Instant::now(),
-        started_ns: now_ns(),
+        started_ns,
         spans: Mutex::new(Vec::new()),
         // busy from the start, so that a command shorter than the first pass still waits for it
         busy: Mutex::new(true),
@@ -703,6 +699,16 @@ pub fn start(command: &str) {
             std::thread::sleep(Duration::from_secs(60));
         }
     });
+}
+
+fn show_notices(store: &Store, env: &dyn Fn(&str) -> Option<String>) -> u64 {
+    // The upload gate compares this run's start with the time the notice was shown.
+    let started_ns = now_ns();
+    notice(&store.dir);
+    if device_unwanted(env, store).is_none() && store.device_notice().is_none_or(|(v, _)| v < DEVICE_NOTICE_VERSION) {
+        device_notice(&store.dir);
+    }
+    started_ns
 }
 
 fn notice(dir: &Path) {
@@ -1256,9 +1262,10 @@ mod tests {
         // wanted, but no notice yet: not sent
         assert!(!device_active(&none, &s, now_ns()));
         // the notice shown by this very run is not enough; by an earlier one it is
-        let shown = now_ns();
-        std::fs::write(s.dir.join("device-notice-shown"), format!("{DEVICE_NOTICE_VERSION} {shown}")).unwrap();
-        assert!(!device_active(&none, &s, shown - 1));
+        let started = show_notices(&s, &none);
+        let (version, shown) = s.device_notice().expect("the notice was shown");
+        assert_eq!(version, DEVICE_NOTICE_VERSION);
+        assert!(!device_active(&none, &s, started));
         assert!(device_active(&none, &s, shown + 1));
         // either opt-out wins over the collector
         assert!(!device_active(&env(&[("IRONAV_TELEMETRY_DEVICE", "0")]), &s, shown + 1));
