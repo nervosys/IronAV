@@ -7,51 +7,50 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep full workspace builds within the hosted runner's disk budget.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 # least privilege: the jobs only read the repository
 permissions:
   contents: read
 
-# one runner runs the jobs one after another, so a newer push to a pull request cancels the run
-# still going for the older one (master's runs all finish)
+# Cancel superseded PR runs and let the active master run finish.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # actions are pinned to a commit (the tag they were taken from is in the comment)
-# No step uses `shell: bash`: on this runner it would find WSL's bash.exe in System32.
-# All jobs run on this project's self-hosted Windows runner (labels: self-hosted, ironav), which
-# builds with the machine's installed Rust toolchain and tools (clippy, cargo-deny, cargo-audit,
-# FFmpeg) and its shared cargo target directory (CARGO_BUILD_TARGET_DIR in the runner's .env: its
-# work folder is outside the tree where the machine's cargo config is found). So no job installs a toolchain (that would update
-# the toolchain other builds on the machine use) or uses rust-cache (it prunes the target
-# directory, which other projects share there).
 jobs:
   test:
-    name: test (windows, self-hosted)
-    runs-on: [self-hosted, ironav]
-    # Checkout, compilation, and FFmpeg comparisons can exceed six hours on this shared runner.
-    timeout-minutes: 720
+    name: test (windows)
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain and FFmpeg
-        # FFmpeg makes the tests that compare IronAV with FFmpeg run instead of skipping themselves.
+      - name: Install FFmpeg for comparison tests
         shell: pwsh
         run: |
-          rustc --version; cargo --version
-          $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
-          if ($ff) { & $ff.Source -hide_banner -version | Select-Object -First 1 } else { "FFmpeg not installed: the FFmpeg comparison tests skip themselves" }
+          $package = 'ffmpeg-9.0.2-essentials_build'
+          $archive = Join-Path $env:RUNNER_TEMP "$package.7z"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/$package.7z" -OutFile $archive -MaximumRetryCount 2
+          $expected = '4705843ccaaf54257c16ad90f3e952ece33c17df964ecf7bfdbb0f49c7171077'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) {
+            throw 'FFmpeg archive SHA-256 mismatch'
+          }
+          7z x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:RUNNER_TEMP "$package/bin"
+          & (Join-Path $bin 'ffmpeg.exe') -hide_banner -version | Select-Object -First 1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
       - name: FFmpeg FATE samples (for the comparison tests; they skip without them)
-        # fetched from fate-suite.ffmpeg.org and checked against tests/data/fate/SHA256SUMS into the
-        # runner's persistent tool cache; a failure here only skips those tests
+        # The fetcher verifies the samples against tests/data/fate/SHA256SUMS.
         continue-on-error: true
         shell: pwsh
         run: |
-          $py = Get-Command python, python3 -All -ErrorAction SilentlyContinue | Where-Object Source -notlike '*\WindowsApps\*' | Select-Object -First 1
-          if (-not $py) { "Python not installed: the FATE comparison tests skip themselves"; exit 0 }
-          & $py.Source tools/fetch_fate_samples.py "${{ runner.tool_cache }}/ironav-fate" --github-env
+          python tools/fetch_fate_samples.py (Join-Path $env:RUNNER_TEMP 'ironav-fate') --github-env
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Test
@@ -59,7 +58,7 @@ jobs:
 
   lean:
     name: lean build (no GUI, no sound)
-    runs-on: [self-hosted, ironav]
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,7 +78,7 @@ jobs:
 
   clippy:
     name: clippy
-    runs-on: [self-hosted, ironav]
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,11 +87,16 @@ jobs:
 
   supply-chain:
     name: supply chain (cargo deny, cargo audit)
-    runs-on: [self-hosted, ironav]
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install audit tools
+        run: |
+          cargo install --locked cargo-deny --version 0.19.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo install --locked cargo-audit --version 0.23.0
       # advisories (RustSec), licences, bans and sources, as deny.toml sets them
       - run: cargo deny --locked check
       # the advisories deny.toml lists as reviewed are reported but do not fail the job
