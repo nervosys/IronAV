@@ -378,7 +378,9 @@ fn chunk_media_makes_a_small_mp4_clip_in_memory() {
 fn a_chunk_resource_reads_the_cached_descriptor_and_an_uncached_one_says_what_to_do() {
     let d = scratch("resource");
     let wav = d.join("a.wav");
-    tone_silence_tone(&wav);
+    // Identical files with matching timestamps share resource IDs across paths.
+    // Use a fixture unique to this test so forgetting its table makes the URI uncached.
+    write_wav(&wav, &[0; 8_000 * 7], 1, 8_000);
     let input = s(&wav);
     let e = chunk::resource("ironav://chunks/0000000000000000-00000000-0-0-1000").unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
