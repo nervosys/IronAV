@@ -1270,7 +1270,9 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
             if self.pos != s.offset {
                 // relative, so a buffered reader keeps its buffer when the sample is in it: the tracks'
                 // samples interleave, and an absolute seek would read the buffer again at every switch
-                let here = self.r.stream_position()?;
+                let prev = self.pos;
+                self.pos = u64::MAX;
+                let here = if prev != u64::MAX { prev } else { self.r.stream_position()? };
                 self.r.seek_relative(s.offset as i64 - here as i64)?;
             }
             let mut raw = vec![0u8; s.size as usize];

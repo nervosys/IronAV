@@ -33,6 +33,8 @@ const OPEN_SESSION_VER: u32 = struct_ver(1);
 const CREATE_INPUT_VER: u32 = struct_ver(2);
 const CREATE_BITSTREAM_VER: u32 = struct_ver(1);
 const LOCK_INPUT_VER: u32 = struct_ver(1);
+const REGISTER_RESOURCE_VER: u32 = struct_ver(5);
+const MAP_INPUT_RESOURCE_VER: u32 = struct_ver(4);
 const CONFIG_VER: u32 = struct_ver(9) | (1 << 31);
 const INITIALIZE_VER: u32 = struct_ver(7) | (1 << 31);
 const PRESET_CONFIG_VER: u32 = struct_ver(5) | (1 << 31);
@@ -42,6 +44,9 @@ const LOCK_BITSTREAM_VER: u32 = struct_ver(2) | (1 << 31);
 const NV_ENC_SUCCESS: i32 = 0;
 const NV_ENC_ERR_NEED_MORE_INPUT: i32 = 17;
 const DEVICE_TYPE_CUDA: u32 = 1;
+const RESOURCE_TYPE_CUDADEVICEPTR: u32 = 1;
+const BUFFER_USAGE_INPUT_IMAGE: u32 = 0;
+const BUFFER_FORMAT_NV12: u32 = 0x1;
 const BUFFER_FORMAT_IYUV: u32 = 0x100;
 /// 10-bit semi-planar (P010): Y plane then interleaved UV, 16-bit words with the value in the top 10 bits.
 const BUFFER_FORMAT_YUV420_10BIT: u32 = 0x1_0000;
@@ -93,6 +98,9 @@ impl<const N: usize> Blob<N> {
     fn new() -> Box<Self> {
         Box::new(Blob([0; N]))
     }
+    fn reset(&mut self) {
+        self.0.fill(0);
+    }
     fn u32(&mut self, off: usize, v: u32) {
         self.0[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -130,6 +138,8 @@ const SZ_CREATE_BITSTREAM: usize = 776;
 const SZ_PIC_PARAMS: usize = 3360;
 const SZ_LOCK_BITSTREAM: usize = 1544;
 const SZ_LOCK_INPUT: usize = 1544;
+const SZ_REGISTER_RESOURCE: usize = 1536;
+const SZ_MAP_INPUT_RESOURCE: usize = 1544;
 
 /// Offset of `NV_ENC_CONFIG` inside `NV_ENC_PRESET_CONFIG`, and of the codec union inside it.
 const PRESET_CFG: usize = 8;
@@ -146,17 +156,38 @@ const F_LOCK_BITSTREAM: usize = 144;
 const F_UNLOCK_BITSTREAM: usize = 152;
 const F_LOCK_INPUT: usize = 160;
 const F_UNLOCK_INPUT: usize = 168;
+const F_MAP_INPUT: usize = 208;
+const F_UNMAP_INPUT: usize = 216;
 const F_DESTROY_ENCODER: usize = 224;
 const F_OPEN_SESSION_EX: usize = 240;
+const F_REGISTER_RESOURCE: usize = 248;
+const F_UNREGISTER_RESOURCE: usize = 256;
 const F_LAST_ERROR: usize = 304;
+const F_SET_IO_CUDA_STREAMS: usize = 312;
 const F_PRESET_CONFIG_EX: usize = 320;
 
 type Status = i32;
+type FnSetCtx = unsafe extern "system" fn(*mut c_void) -> i32;
 type FnOpenEx = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Status;
 type FnPresetEx = unsafe extern "system" fn(*mut c_void, GuidArg, GuidArg, u32, *mut c_void) -> Status;
 type FnPtr = unsafe extern "system" fn(*mut c_void, *mut c_void) -> Status;
+type FnSetStreams = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> Status;
 type FnDestroy = unsafe extern "system" fn(*mut c_void) -> Status;
 type FnLastError = unsafe extern "system" fn(*mut c_void) -> *const c_char;
+type FnMemAllocPitch = unsafe extern "system" fn(*mut u64, *mut usize, usize, usize, u32) -> i32;
+type FnMemFree = unsafe extern "system" fn(u64) -> i32;
+type FnStreamCreate = unsafe extern "system" fn(*mut *mut c_void, u32) -> i32;
+type FnStreamDestroy = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnEventCreate = unsafe extern "system" fn(*mut *mut c_void, u32) -> i32;
+type FnEventDestroy = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnEventRecord = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+type FnEventQuery = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnEventSync = unsafe extern "system" fn(*mut c_void) -> i32;
+
+const CU_STREAM_NON_BLOCKING: u32 = 1;
+const CU_EVENT_DISABLE_TIMING: u32 = 2;
+const CU_ERROR_NOT_READY: i32 = 600;
+const CUDA_SLOTS: usize = 16;
 
 // ---- Public API -----------------------------------------------------------------------------
 
@@ -178,7 +209,16 @@ pub struct NvencEncoder {
     cuda: Library,
     ctx: *mut c_void,
     dev: i32,
+    set_ctx: FnSetCtx,
     funcs: Box<Blob<SZ_FUNCTION_LIST>>,
+    f_lock_input: FnPtr,
+    f_unlock_input: FnPtr,
+    f_encode_picture: FnPtr,
+    f_lock_bitstream: FnPtr,
+    f_unlock_bitstream: FnPtr,
+    lock_input_blob: Box<Blob<SZ_LOCK_INPUT>>,
+    pic_params_blob: Box<Blob<SZ_PIC_PARAMS>>,
+    lock_bitstream_blob: Box<Blob<SZ_LOCK_BITSTREAM>>,
     enc: *mut c_void,
     width: u32,
     height: u32,
@@ -248,8 +288,7 @@ impl NvencEncoder {
             let cu_retain: libloading::Symbol<unsafe extern "system" fn(*mut *mut c_void, i32) -> i32> = cuda
                 .get(b"cuDevicePrimaryCtxRetain\0")
                 .map_err(|e| unavailable(format!("CUDA entry point missing: {e}")))?;
-            let cu_set: libloading::Symbol<unsafe extern "system" fn(*mut c_void) -> i32> =
-                cuda.get(b"cuCtxSetCurrent\0").map_err(|e| unavailable(format!("CUDA entry point missing: {e}")))?;
+            let set_ctx: FnSetCtx = *cuda.get::<FnSetCtx>(b"cuCtxSetCurrent\0").map_err(|e| unavailable(format!("CUDA entry point missing: {e}")))?;
             let (mut dev, mut ctx) = (0i32, ptr::null_mut());
             let r = cu_init(0);
             if r != 0 {
@@ -263,7 +302,7 @@ impl NvencEncoder {
             if r != 0 {
                 return Err(unavailable(format!("cannot create a CUDA context (CUDA error {r})")));
             }
-            cu_set(ctx);
+            set_ctx(ctx);
 
             let create: libloading::Symbol<unsafe extern "system" fn(*mut c_void) -> Status> =
                 nvenc.get(b"NvEncodeAPICreateInstance\0").map_err(|e| unavailable(format!("NVENC entry point missing: {e}")))?;
@@ -273,13 +312,35 @@ impl NvencEncoder {
                 return Err(unavailable("NvEncodeAPICreateInstance failed"));
             }
 
+            let load_fn = |slot: usize| -> Result<FnPtr> {
+                let raw = u64::from_le_bytes(funcs.0[slot..slot + 8].try_into().unwrap());
+                if raw == 0 {
+                    return Err(Error::new(ErrorCode::Internal, format!("NVENC function table slot {slot} is empty")));
+                }
+                Ok(std::mem::transmute_copy::<u64, FnPtr>(&raw))
+            };
+            let f_lock_input = load_fn(F_LOCK_INPUT)?;
+            let f_unlock_input = load_fn(F_UNLOCK_INPUT)?;
+            let f_encode_picture = load_fn(F_ENCODE_PICTURE)?;
+            let f_lock_bitstream = load_fn(F_LOCK_BITSTREAM)?;
+            let f_unlock_bitstream = load_fn(F_UNLOCK_BITSTREAM)?;
+
             // From here on the struct owns everything, so Drop cleans up on any error path.
             let mut this = NvencEncoder {
                 _nvenc: nvenc,
                 cuda,
                 ctx,
                 dev,
+                set_ctx,
                 funcs,
+                f_lock_input,
+                f_unlock_input,
+                f_encode_picture,
+                f_lock_bitstream,
+                f_unlock_bitstream,
+                lock_input_blob: Blob::<SZ_LOCK_INPUT>::new(),
+                pic_params_blob: Blob::<SZ_PIC_PARAMS>::new(),
+                lock_bitstream_blob: Blob::<SZ_LOCK_BITSTREAM>::new(),
                 enc: ptr::null_mut(),
                 width,
                 height,
@@ -376,9 +437,9 @@ impl NvencEncoder {
             this.check(st, "initialize encoder")?;
             const _: () = assert!(PRESET_CFG + SZ_CONFIG <= SZ_PRESET_CONFIG);
 
-            // A small ring: enough that a driver which holds a few frames never stalls us.
+            // A 12-slot ring keeps up to 10 frames in flight so NVENC stays saturated.
             let aligned_w = (width + 31) & !31;
-            for _ in 0..8 {
+            for _ in 0..12 {
                 let mut ib = Blob::<SZ_CREATE_INPUT>::new();
                 ib.u32(0, CREATE_INPUT_VER);
                 ib.u32(4, aligned_w);
@@ -412,11 +473,9 @@ impl NvencEncoder {
     }
 
     fn bind_context(&self) {
-        // SAFETY: cuCtxSetCurrent takes a context we retained and still own.
+        // SAFETY: `set_ctx` was resolved from `self.cuda` and `self.ctx` is owned until Drop.
         unsafe {
-            if let Ok(set) = self.cuda.get::<unsafe extern "system" fn(*mut c_void) -> i32>(b"cuCtxSetCurrent\0") {
-                set(self.ctx);
-            }
+            (self.set_ctx)(self.ctx);
         }
     }
 
@@ -441,19 +500,19 @@ impl NvencEncoder {
     fn drain(&mut self, out: &mut Vec<Packet>, keep: usize) -> Result<()> {
         while self.pending.len() > keep {
             let slot = self.pending.pop_front().expect("checked length");
-            let mut lock = Blob::<SZ_LOCK_BITSTREAM>::new();
-            lock.u32(0, LOCK_BITSTREAM_VER);
-            lock.ptr(8, self.slots[slot].output);
+            self.lock_bitstream_blob.reset();
+            self.lock_bitstream_blob.u32(0, LOCK_BITSTREAM_VER);
+            self.lock_bitstream_blob.ptr(8, self.slots[slot].output);
             // SAFETY: lock/unlock bracket the read; the bitstream pointer is valid between them.
             unsafe {
-                let f: FnPtr = self.func(F_LOCK_BITSTREAM)?;
-                self.check(f(self.enc, lock.0.as_mut_ptr().cast()), "lock bitstream")?;
-                let size = lock.get_u32(36) as usize;
-                let src = lock.get_ptr(56) as *const u8;
-                let pts = i64::from_le_bytes(lock.0[40..48].try_into().unwrap());
+                let st = (self.f_lock_bitstream)(self.enc, self.lock_bitstream_blob.0.as_mut_ptr().cast());
+                self.check(st, "lock bitstream")?;
+                let size = self.lock_bitstream_blob.get_u32(36) as usize;
+                let src = self.lock_bitstream_blob.get_ptr(56) as *const u8;
+                let pts = i64::from_le_bytes(self.lock_bitstream_blob.0[40..48].try_into().unwrap());
                 let data = std::slice::from_raw_parts(src, size).to_vec();
-                let f: FnPtr = self.func(F_UNLOCK_BITSTREAM)?;
-                self.check(f(self.enc, self.slots[slot].output), "unlock bitstream")?;
+                let st = (self.f_unlock_bitstream)(self.enc, self.slots[slot].output);
+                self.check(st, "unlock bitstream")?;
                 out.push(Packet { stream: 0, pts, duration: 1, data });
             }
         }
@@ -488,19 +547,6 @@ impl Encoder for NvencEncoder {
         if y.len() < w * h * bps || u.len() < cw * ch * bps || vv.len() < cw * ch * bps {
             return Err(Error::invalid_input("video frame planes are smaller than its dimensions"));
         }
-        // 10-bit input goes in as P010: the value in the top ten bits of each word, U and V
-        // interleaved. Build that layout on the host, then copy it row by row like 8-bit input.
-        let staged: Option<(Vec<u8>, Vec<u8>)> = (bps == 2).then(|| {
-            let top = |p: &[u8]| (u16::from_le_bytes([p[0], p[1]]) << 6).to_le_bytes();
-            let ys: Vec<u8> = y[..w * h * 2].as_chunks::<2>().0.iter().flat_map(|c| top(c)).collect();
-            let mut uv = Vec::with_capacity(cw * ch * 4);
-            for (a, b) in u[..cw * ch * 2].as_chunks::<2>().0.iter().zip(vv[..cw * ch * 2].as_chunks::<2>().0) {
-                uv.extend_from_slice(&top(a));
-                uv.extend_from_slice(&top(b));
-            }
-            (ys, uv)
-        });
-
         self.bind_context();
         if self.pending.len() >= self.slots.len() {
             return Err(Error::new(ErrorCode::Internal, "NVENC held more frames than the buffer ring"));
@@ -512,55 +558,45 @@ impl Encoder for NvencEncoder {
         // SAFETY: the input buffer is locked for the copy and unlocked before encoding; rows are
         // copied within the pitch/aligned-height NVENC allocated for this surface.
         let pitch = unsafe {
-            let mut lock = Blob::<SZ_LOCK_INPUT>::new();
-            lock.u32(0, LOCK_INPUT_VER);
-            lock.ptr(8, input);
-            let f: FnPtr = self.func(F_LOCK_INPUT)?;
-            self.check(f(self.enc, lock.0.as_mut_ptr().cast()), "lock input buffer")?;
-            let base = lock.get_ptr(16) as *mut u8;
-            let pitch = lock.get_u32(24) as usize;
-            let copy = |dst_off: usize, dst_pitch: usize, src: &[u8], src_w: usize, rows: usize| {
-                for r in 0..rows {
-                    ptr::copy_nonoverlapping(src.as_ptr().add(r * src_w), base.add(dst_off + r * dst_pitch), src_w);
-                }
-            };
+            self.lock_input_blob.reset();
+            self.lock_input_blob.u32(0, LOCK_INPUT_VER);
+            self.lock_input_blob.ptr(8, input);
+            let st = (self.f_lock_input)(self.enc, self.lock_input_blob.0.as_mut_ptr().cast());
+            self.check(st, "lock input buffer")?;
+            let base = self.lock_input_blob.get_ptr(16) as *mut u8;
+            let pitch = self.lock_input_blob.get_u32(24) as usize;
             let u_off = pitch * self.aligned_h;
-            match &staged {
-                Some((ys, uv)) => {
-                    copy(0, pitch, ys, w * 2, h);
-                    copy(u_off, pitch, uv, cw * 4, ch);
-                }
-                None => {
-                    copy(0, pitch, y, w, h);
-                    copy(u_off, pitch / 2, u, cw, ch);
-                    copy(u_off + (pitch / 2) * (self.aligned_h / 2), pitch / 2, vv, cw, ch);
-                }
+            if bps == 2 {
+                // Pack 10-bit YUV420p10 directly into P010 (top 10 bits, interleaved UV) without staging allocations.
+                pack_p010_y(base, pitch, y, w, h);
+                pack_p010_uv(base.add(u_off), pitch, u, vv, cw, ch);
+            } else {
+                copy_plane_2d(base, pitch, y, w, h);
+                copy_plane_2d(base.add(u_off), pitch / 2, u, cw, ch);
+                copy_plane_2d(base.add(u_off + (pitch / 2) * (self.aligned_h / 2)), pitch / 2, vv, cw, ch);
             }
-            let f: FnPtr = self.func(F_UNLOCK_INPUT)?;
-            self.check(f(self.enc, input), "unlock input buffer")?;
+            let st = (self.f_unlock_input)(self.enc, input);
+            self.check(st, "unlock input buffer")?;
             pitch
         };
 
-        let mut pic = Blob::<SZ_PIC_PARAMS>::new();
-        pic.u32(0, PIC_PARAMS_VER);
-        pic.u32(4, self.width);
-        pic.u32(8, self.height);
-        pic.u32(12, pitch as u32);
-        pic.u32(20, self.frame_idx);
-        pic.u64(24, v.pts as u64);
-        pic.u64(32, 1);
-        pic.ptr(40, input);
-        pic.ptr(48, output);
-        pic.u32(64, self.buffer_format);
-        pic.u32(68, PIC_STRUCT_FRAME);
+        self.pic_params_blob.reset();
+        self.pic_params_blob.u32(0, PIC_PARAMS_VER);
+        self.pic_params_blob.u32(4, self.width);
+        self.pic_params_blob.u32(8, self.height);
+        self.pic_params_blob.u32(12, pitch as u32);
+        self.pic_params_blob.u32(20, self.frame_idx);
+        self.pic_params_blob.u64(24, v.pts as u64);
+        self.pic_params_blob.u64(32, 1);
+        self.pic_params_blob.ptr(40, input);
+        self.pic_params_blob.ptr(48, output);
+        self.pic_params_blob.u32(64, self.buffer_format);
+        self.pic_params_blob.u32(68, PIC_STRUCT_FRAME);
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
         let mut out = Vec::new();
-        // SAFETY: documented call; `pic` holds valid buffer handles from this session.
-        let st = unsafe {
-            let f: FnPtr = self.func(F_ENCODE_PICTURE)?;
-            f(self.enc, pic.0.as_mut_ptr().cast())
-        };
+        // SAFETY: documented call; `pic_params_blob` holds valid buffer handles from this session.
+        let st = unsafe { (self.f_encode_picture)(self.enc, self.pic_params_blob.0.as_mut_ptr().cast()) };
         self.pending.push_back(slot);
         if st == NV_ENC_ERR_NEED_MORE_INPUT {
             return Ok(out); // the driver is buffering; this frame's packet arrives later
@@ -576,14 +612,11 @@ impl Encoder for NvencEncoder {
         }
         self.flushed = true;
         self.bind_context();
-        let mut pic = Blob::<SZ_PIC_PARAMS>::new();
-        pic.u32(0, PIC_PARAMS_VER);
-        pic.u32(16, PIC_FLAG_EOS);
+        self.pic_params_blob.reset();
+        self.pic_params_blob.u32(0, PIC_PARAMS_VER);
+        self.pic_params_blob.u32(16, PIC_FLAG_EOS);
         // SAFETY: an EOS picture with no input tells the driver to emit everything it holds.
-        let st = unsafe {
-            let f: FnPtr = self.func(F_ENCODE_PICTURE)?;
-            f(self.enc, pic.0.as_mut_ptr().cast())
-        };
+        let st = unsafe { (self.f_encode_picture)(self.enc, self.pic_params_blob.0.as_mut_ptr().cast()) };
         self.check(st, "flush")?;
         let mut out = Vec::new();
         self.drain(&mut out, 0)?;
@@ -612,6 +645,691 @@ impl Drop for NvencEncoder {
             if let Ok(release) = self.cuda.get::<unsafe extern "system" fn(i32) -> i32>(b"cuDevicePrimaryCtxRelease\0") {
                 release(self.dev);
             }
+        }
+    }
+}
+
+struct CudaSlot {
+    dev_ptr: u64,
+    pitch: usize,
+    registered: *mut c_void,
+    mapped: *mut c_void,
+    output: *mut c_void,
+    copy_done: *mut c_void,
+    in_use: bool,
+}
+
+/// NVENC session backed by persistent CUDA device surfaces (NV12 / P010) for zero-copy
+/// GPU-to-GPU transcoding directly from NVDEC on the shared primary CUDA context.
+pub(crate) struct NvencCudaEncoder {
+    _nvenc: Library,
+    cuda: Library,
+    ctx: *mut c_void,
+    dev: i32,
+    set_ctx: FnSetCtx,
+    cu_mem_free: FnMemFree,
+    cu_stream_destroy: FnStreamDestroy,
+    cu_event_destroy: FnEventDestroy,
+    cu_event_record: FnEventRecord,
+    cu_event_query: FnEventQuery,
+    cu_event_sync: FnEventSync,
+    copy_stream: *mut c_void,
+    enc_stream: *mut c_void,
+    funcs: Box<Blob<SZ_FUNCTION_LIST>>,
+    f_map_input: FnPtr,
+    f_unmap_input: FnPtr,
+    f_encode_picture: FnPtr,
+    f_lock_bitstream: FnPtr,
+    f_unlock_bitstream: FnPtr,
+    map_input_blob: Box<Blob<SZ_MAP_INPUT_RESOURCE>>,
+    pic_params_blob: Box<Blob<SZ_PIC_PARAMS>>,
+    lock_bitstream_blob: Box<Blob<SZ_LOCK_BITSTREAM>>,
+    enc: *mut c_void,
+    width: u32,
+    height: u32,
+    buffer_format: u32,
+    slots: Vec<CudaSlot>,
+    next: usize,
+    pending: VecDeque<usize>,
+    frame_idx: u32,
+    flushed: bool,
+}
+
+// SAFETY: used by one thread at a time inside `CudaTranscoder`; the CUDA context is bound before every call.
+unsafe impl Send for NvencCudaEncoder {}
+
+impl NvencCudaEncoder {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        codec: CodecId,
+        width: u32,
+        height: u32,
+        bits: u8,
+        frame_rate: Rational,
+        rate: RateControl,
+        low_latency: bool,
+        keyint: Option<u32>,
+    ) -> Result<Self> {
+        let codec_guid = match codec {
+            CodecId::H264 => CODEC_H264,
+            CodecId::Hevc => CODEC_HEVC,
+            other => return Err(Error::invalid_arg(format!("NVENC provider cannot encode {}", other.name())).alternatives(["h264", "hevc"])),
+        };
+        if bits != 8 && !(bits == 10 && codec == CodecId::Hevc) {
+            return Err(Error::invalid_arg(format!(
+                "NVENC provider encodes {} at 8 bits{}, not {bits}",
+                codec.name(),
+                if codec == CodecId::Hevc { " or 10 bits" } else { "" }
+            )));
+        }
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(Error::invalid_arg(format!("NVENC needs even, non-zero dimensions, got {width}x{height}"))
+                .hint("crop or scale the video to even dimensions first"));
+        }
+        let (fps_num, fps_den) = if frame_rate.num > 0 && frame_rate.den > 0 { (frame_rate.num as u32, frame_rate.den as u32) } else { (30, 1) };
+
+        let nvenc = load(&if cfg!(windows) { vec!["nvEncodeAPI64.dll"] } else { vec!["libnvidia-encode.so.1"] })
+            .map_err(|e| unavailable(format!("NVENC driver library not found ({e})")))?;
+        let cuda = load(&if cfg!(windows) { vec!["nvcuda.dll"] } else { vec!["libcuda.so.1"] })
+            .map_err(|e| unavailable(format!("CUDA driver library not found ({e})")))?;
+
+        // SAFETY: all calls follow the documented NVENC SDK 13.1 & CUDA driver API with verified layouts.
+        unsafe {
+            let max_version: libloading::Symbol<unsafe extern "system" fn(*mut u32) -> Status> =
+                nvenc.get(b"NvEncodeAPIGetMaxSupportedVersion\0").map_err(|e| unavailable(format!("NVENC entry point missing: {e}")))?;
+            let mut v = 0u32;
+            if max_version(&mut v) != NV_ENC_SUCCESS {
+                return Err(unavailable("could not query the NVENC driver version"));
+            }
+            if v < API_VERSION_PACKED {
+                return Err(unavailable(format!(
+                    "NVENC driver supports API {}.{}, but this build needs 13.1 or newer",
+                    v >> 4,
+                    v & 15
+                ))
+                .hint("update the NVIDIA driver"));
+            }
+
+            macro_rules! cu_sym {
+                ($name:literal, $ty:ty) => {
+                    *cuda.get::<$ty>(concat!($name, "\0").as_bytes()).map_err(|e| unavailable(format!("CUDA {} missing: {e}", $name)))?
+                };
+            }
+            let cu_init = cu_sym!("cuInit", unsafe extern "system" fn(u32) -> i32);
+            let cu_dev = cu_sym!("cuDeviceGet", unsafe extern "system" fn(*mut i32, i32) -> i32);
+            let cu_retain = cu_sym!("cuDevicePrimaryCtxRetain", unsafe extern "system" fn(*mut *mut c_void, i32) -> i32);
+            let set_ctx = cu_sym!("cuCtxSetCurrent", FnSetCtx);
+            let cu_mem_alloc_pitch = cu_sym!("cuMemAllocPitch_v2", FnMemAllocPitch);
+            let cu_mem_free = cu_sym!("cuMemFree_v2", FnMemFree);
+            let cu_stream_create = cu_sym!("cuStreamCreate", FnStreamCreate);
+            let cu_stream_destroy = cu_sym!("cuStreamDestroy_v2", FnStreamDestroy);
+            let cu_event_create = cu_sym!("cuEventCreate", FnEventCreate);
+            let cu_event_destroy = cu_sym!("cuEventDestroy_v2", FnEventDestroy);
+            let cu_event_record = cu_sym!("cuEventRecord", FnEventRecord);
+            let cu_event_query = cu_sym!("cuEventQuery", FnEventQuery);
+            let cu_event_sync = cu_sym!("cuEventSynchronize", FnEventSync);
+
+            let (mut dev, mut ctx) = (0i32, ptr::null_mut());
+            let r = cu_init(0);
+            if r != 0 {
+                return Err(unavailable(format!("cuInit failed with CUDA error {r}")));
+            }
+            let r = cu_dev(&mut dev, 0);
+            if r != 0 {
+                return Err(unavailable(format!("no CUDA device 0 (CUDA error {r})")));
+            }
+            let r = cu_retain(&mut ctx, dev);
+            if r != 0 {
+                return Err(unavailable(format!("cannot retain CUDA context (CUDA error {r})")));
+            }
+            set_ctx(ctx);
+
+            let create: libloading::Symbol<unsafe extern "system" fn(*mut c_void) -> Status> =
+                nvenc.get(b"NvEncodeAPICreateInstance\0").map_err(|e| unavailable(format!("NVENC entry point missing: {e}")))?;
+            let mut funcs = Blob::<SZ_FUNCTION_LIST>::new();
+            funcs.u32(0, FUNCTION_LIST_VER);
+            if create(funcs.0.as_mut_ptr().cast()) != NV_ENC_SUCCESS {
+                return Err(unavailable("NvEncodeAPICreateInstance failed"));
+            }
+
+            let load_fn = |slot: usize| -> Result<FnPtr> {
+                let raw = u64::from_le_bytes(funcs.0[slot..slot + 8].try_into().unwrap());
+                if raw == 0 {
+                    return Err(Error::new(ErrorCode::Internal, format!("NVENC function table slot {slot} is empty")));
+                }
+                Ok(std::mem::transmute_copy::<u64, FnPtr>(&raw))
+            };
+            let f_map_input = load_fn(F_MAP_INPUT)?;
+            let f_unmap_input = load_fn(F_UNMAP_INPUT)?;
+            let f_encode_picture = load_fn(F_ENCODE_PICTURE)?;
+            let f_lock_bitstream = load_fn(F_LOCK_BITSTREAM)?;
+            let f_unlock_bitstream = load_fn(F_UNLOCK_BITSTREAM)?;
+
+            let buffer_format = if bits == 10 { BUFFER_FORMAT_YUV420_10BIT } else { BUFFER_FORMAT_NV12 };
+            let mut this = NvencCudaEncoder {
+                _nvenc: nvenc,
+                cuda,
+                ctx,
+                dev,
+                set_ctx,
+                cu_mem_free,
+                cu_stream_destroy,
+                cu_event_destroy,
+                cu_event_record,
+                cu_event_query,
+                cu_event_sync,
+                copy_stream: ptr::null_mut(),
+                enc_stream: ptr::null_mut(),
+                funcs,
+                f_map_input,
+                f_unmap_input,
+                f_encode_picture,
+                f_lock_bitstream,
+                f_unlock_bitstream,
+                map_input_blob: Blob::<SZ_MAP_INPUT_RESOURCE>::new(),
+                pic_params_blob: Blob::<SZ_PIC_PARAMS>::new(),
+                lock_bitstream_blob: Blob::<SZ_LOCK_BITSTREAM>::new(),
+                enc: ptr::null_mut(),
+                width,
+                height,
+                buffer_format,
+                slots: Vec::with_capacity(CUDA_SLOTS),
+                next: 0,
+                pending: VecDeque::with_capacity(CUDA_SLOTS),
+                frame_idx: 0,
+                flushed: false,
+            };
+
+            let r = cu_stream_create(&mut this.copy_stream, CU_STREAM_NON_BLOCKING);
+            if r != 0 {
+                return Err(Error::new(ErrorCode::Internal, format!("NVENC: cuStreamCreate failed ({r})")));
+            }
+            let r = cu_stream_create(&mut this.enc_stream, CU_STREAM_NON_BLOCKING);
+            if r != 0 {
+                return Err(Error::new(ErrorCode::Internal, format!("NVENC: cuStreamCreate failed ({r})")));
+            }
+
+            let mut open = Blob::<SZ_OPEN_SESSION>::new();
+            open.u32(0, OPEN_SESSION_VER);
+            open.u32(4, DEVICE_TYPE_CUDA);
+            open.ptr(8, ctx);
+            open.u32(24, API_VERSION);
+            let f: FnOpenEx = this.func(F_OPEN_SESSION_EX)?;
+            let st = f(open.0.as_mut_ptr().cast(), &mut this.enc);
+            if st != NV_ENC_SUCCESS {
+                this.enc = ptr::null_mut();
+                return Err(unavailable(format!("cannot open an NVENC session (status {st}); the GPU may be out of encode sessions")));
+            }
+
+            let mut preset = Blob::<SZ_PRESET_CONFIG>::new();
+            preset.u32(0, PRESET_CONFIG_VER);
+            preset.u32(PRESET_CFG, CONFIG_VER);
+            let f: FnPresetEx = this.func(F_PRESET_CONFIG_EX)?;
+            let tuning = if low_latency { TUNING_LOW_LATENCY } else { TUNING_HIGH_QUALITY };
+            let st = f(this.enc, codec_guid.into(), PRESET_P4.into(), tuning, preset.0.as_mut_ptr().cast());
+            this.check(st, "get preset config")?;
+
+            let gop = keyint.unwrap_or(((fps_num as u64 * if low_latency { 1 } else { 2 } + fps_den as u64 / 2) / fps_den as u64).clamp(1, 600) as u32);
+            let c = PRESET_CFG;
+            preset.u32(c + 20, gop);
+            preset.u32(c + 24, 1);
+            match rate {
+                RateControl::ConstQp(qp) => {
+                    preset.u32(c + 44, RC_CONSTQP);
+                    for i in 0..3 {
+                        preset.u32(c + 48 + 4 * i, qp.min(51) as u32);
+                    }
+                }
+                RateControl::Bitrate(bps) if low_latency => {
+                    let frame_bits = (bps as u64 * fps_den as u64 / fps_num as u64).clamp(1, u32::MAX as u64) as u32;
+                    preset.u32(c + 44, RC_CBR);
+                    preset.u32(c + 60, bps);
+                    preset.u32(c + 64, bps);
+                    preset.u32(c + 68, frame_bits);
+                    preset.u32(c + 72, frame_bits);
+                }
+                RateControl::Bitrate(bps) => {
+                    preset.u32(c + 44, RC_VBR);
+                    preset.u32(c + 60, bps);
+                    preset.u32(c + 64, bps.saturating_mul(2));
+                }
+            }
+            preset.bit(c + 76, 5, false);
+            let cc = c + CODEC_CFG;
+            if codec == CodecId::H264 {
+                preset.u32(cc + 8, gop);
+                preset.bit(cc + 1, 4, true);
+                preset.u32(cc + 192, 1);
+            } else {
+                preset.u32(cc + 20, gop);
+                preset.bit(cc + 16, 7, true);
+                preset.0[cc + 17] = (preset.0[cc + 17] & !0b110) | (1 << 1);
+                if bits == 10 {
+                    preset.bytes(PRESET_CFG + 4, &PROFILE_HEVC_MAIN10);
+                    preset.u32(cc + 200, 10);
+                    preset.u32(cc + 204, 10);
+                }
+            }
+
+            let mut init = Blob::<SZ_INITIALIZE>::new();
+            init.u32(0, INITIALIZE_VER);
+            init.bytes(4, &codec_guid);
+            init.bytes(20, &PRESET_P4);
+            init.u32(36, width);
+            init.u32(40, height);
+            init.u32(44, width);
+            init.u32(48, height);
+            init.u32(52, fps_num);
+            init.u32(56, fps_den);
+            init.u32(64, 1);
+            init.ptr(88, preset.0[PRESET_CFG..].as_ptr().cast());
+            init.u32(136, tuning);
+            init.u32(140, this.buffer_format);
+            let f: FnPtr = this.func(F_INITIALIZE)?;
+            let st = f(this.enc, init.0.as_mut_ptr().cast());
+            this.check(st, "initialize encoder")?;
+
+            // Bind NVENC pre/post-processing to our dedicated non-blocking stream so it never syncs on stream 0.
+            if let Ok(set_streams) = this.func::<FnSetStreams>(F_SET_IO_CUDA_STREAMS) {
+                let mut s_ptr = this.enc_stream;
+                let _ = set_streams(this.enc, (&mut s_ptr as *mut *mut c_void).cast(), (&mut s_ptr as *mut *mut c_void).cast());
+            }
+
+            let width_bytes = width as usize * if bits == 10 { 2 } else { 1 };
+            let total_rows = height as usize + height as usize / 2;
+            let f_reg: FnPtr = this.func(F_REGISTER_RESOURCE)?;
+            let f_bit: FnPtr = this.func(F_CREATE_BITSTREAM)?;
+            for _ in 0..CUDA_SLOTS {
+                let (mut dev_ptr, mut pitch) = (0u64, 0usize);
+                let r = cu_mem_alloc_pitch(&mut dev_ptr, &mut pitch, width_bytes, total_rows, 16);
+                if r != 0 {
+                    return Err(Error::new(ErrorCode::Internal, format!("NVENC: cuMemAllocPitch failed ({r})")));
+                }
+                let mut rr = Blob::<SZ_REGISTER_RESOURCE>::new();
+                rr.u32(0, REGISTER_RESOURCE_VER);
+                rr.u32(4, RESOURCE_TYPE_CUDADEVICEPTR);
+                rr.u32(8, width);
+                rr.u32(12, height);
+                rr.u32(16, pitch as u32);
+                rr.u64(24, dev_ptr);
+                rr.u32(40, this.buffer_format);
+                rr.u32(44, BUFFER_USAGE_INPUT_IMAGE);
+                if let Err(e) = this.check(f_reg(this.enc, rr.0.as_mut_ptr().cast()), "register CUDA resource") {
+                    (this.cu_mem_free)(dev_ptr);
+                    return Err(e);
+                }
+                let registered = rr.get_ptr(32);
+
+                let mut ob = Blob::<SZ_CREATE_BITSTREAM>::new();
+                ob.u32(0, CREATE_BITSTREAM_VER);
+                if let Err(e) = this.check(f_bit(this.enc, ob.0.as_mut_ptr().cast()), "create bitstream buffer") {
+                    if let Ok(unreg) = this.func::<FnPtr>(F_UNREGISTER_RESOURCE) {
+                        unreg(this.enc, registered);
+                    }
+                    (this.cu_mem_free)(dev_ptr);
+                    return Err(e);
+                }
+                let output = ob.get_ptr(16);
+
+                let mut copy_done = ptr::null_mut();
+                let r = cu_event_create(&mut copy_done, CU_EVENT_DISABLE_TIMING);
+                if r != 0 {
+                    if let Ok(unreg) = this.func::<FnPtr>(F_UNREGISTER_RESOURCE) {
+                        unreg(this.enc, registered);
+                    }
+                    if let Ok(dest) = this.func::<FnPtr>(F_DESTROY_BITSTREAM) {
+                        dest(this.enc, output);
+                    }
+                    (this.cu_mem_free)(dev_ptr);
+                    return Err(Error::new(ErrorCode::Internal, format!("NVENC: cuEventCreate failed ({r})")));
+                }
+
+                this.slots.push(CudaSlot { dev_ptr, pitch, registered, mapped: ptr::null_mut(), output, copy_done, in_use: false });
+            }
+            Ok(this)
+        }
+    }
+
+    unsafe fn func<T: Copy>(&self, slot: usize) -> Result<T> {
+        let raw = u64::from_le_bytes(self.funcs.0[slot..slot + 8].try_into().unwrap());
+        if raw == 0 {
+            return Err(Error::new(ErrorCode::Internal, format!("NVENC function table slot {slot} is empty")));
+        }
+        Ok(unsafe { std::mem::transmute_copy::<u64, T>(&raw) })
+    }
+
+    fn bind_context(&self) {
+        unsafe {
+            (self.set_ctx)(self.ctx);
+        }
+    }
+
+    fn check(&self, status: Status, what: &str) -> Result<()> {
+        if status == NV_ENC_SUCCESS {
+            return Ok(());
+        }
+        let detail = unsafe {
+            self.func::<FnLastError>(F_LAST_ERROR)
+                .ok()
+                .filter(|_| !self.enc.is_null())
+                .map(|f| f(self.enc))
+                .filter(|p| !p.is_null())
+                .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        Err(Error::new(ErrorCode::Internal, format!("NVENC {what} failed (status {status}{}{detail})", if detail.is_empty() { "" } else { ": " })))
+    }
+
+    pub(crate) fn copy_stream(&self) -> *mut c_void {
+        self.copy_stream
+    }
+
+    pub(crate) fn acquire_slot(&mut self, out: &mut Vec<Packet>) -> Result<(usize, u64, usize)> {
+        let n = self.slots.len();
+        for off in 0..n {
+            let idx = (self.next + off) % n;
+            if !self.slots[idx].in_use {
+                self.slots[idx].in_use = true;
+                self.next = (idx + 1) % n;
+                return Ok((idx, self.slots[idx].dev_ptr, self.slots[idx].pitch));
+            }
+        }
+        // All slots busy: drain the oldest NVENC bitstream packet to free its slot.
+        if self.pending.is_empty() {
+            return Err(Error::new(ErrorCode::Internal, "NVENC CUDA ring exhausted with no pending encodes"));
+        }
+        let target = self.pending.len() - 1;
+        self.drain(out, target)?;
+        for off in 0..n {
+            let idx = (self.next + off) % n;
+            if !self.slots[idx].in_use {
+                self.slots[idx].in_use = true;
+                self.next = (idx + 1) % n;
+                return Ok((idx, self.slots[idx].dev_ptr, self.slots[idx].pitch));
+            }
+        }
+        Err(Error::new(ErrorCode::Internal, "NVENC CUDA ring slot not freed after drain"))
+    }
+
+    pub(crate) fn release_unsubmitted_slot(&mut self, slot: usize) {
+        self.slots[slot].in_use = false;
+    }
+
+    pub(crate) fn record_copy_done(&self, slot: usize) -> Result<()> {
+        let r = unsafe { (self.cu_event_record)(self.slots[slot].copy_done, self.copy_stream) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorCode::Internal, format!("NVENC: cuEventRecord failed ({r})")))
+        }
+    }
+
+    pub(crate) fn poll_copy_done(&self, slot: usize, wait: bool) -> Result<bool> {
+        let ev = self.slots[slot].copy_done;
+        let r = unsafe { if wait { (self.cu_event_sync)(ev) } else { (self.cu_event_query)(ev) } };
+        if r == 0 {
+            Ok(true)
+        } else if !wait && r == CU_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            Err(Error::new(ErrorCode::Internal, format!("NVENC: CUDA copy event failed ({r})")))
+        }
+    }
+
+    pub(crate) fn submit_slot(&mut self, slot: usize, pts: i64, out: &mut Vec<Packet>) -> Result<()> {
+        if self.flushed {
+            self.slots[slot].in_use = false;
+            return Err(Error::new(ErrorCode::Internal, "NVENC CUDA encoder used after flush"));
+        }
+        self.map_input_blob.reset();
+        self.map_input_blob.u32(0, MAP_INPUT_RESOURCE_VER);
+        self.map_input_blob.ptr(16, self.slots[slot].registered);
+        let st = unsafe { (self.f_map_input)(self.enc, self.map_input_blob.0.as_mut_ptr().cast()) };
+        if let Err(e) = self.check(st, "map input resource") {
+            self.slots[slot].in_use = false;
+            return Err(e);
+        }
+        let mapped = self.map_input_blob.get_ptr(24);
+        let mapped_fmt = self.map_input_blob.get_u32(32);
+        self.slots[slot].mapped = mapped;
+
+        self.pic_params_blob.reset();
+        self.pic_params_blob.u32(0, PIC_PARAMS_VER);
+        self.pic_params_blob.u32(4, self.width);
+        self.pic_params_blob.u32(8, self.height);
+        self.pic_params_blob.u32(12, self.slots[slot].pitch as u32);
+        self.pic_params_blob.u32(20, self.frame_idx);
+        self.pic_params_blob.u64(24, pts as u64);
+        self.pic_params_blob.u64(32, 1);
+        self.pic_params_blob.ptr(40, mapped);
+        self.pic_params_blob.ptr(48, self.slots[slot].output);
+        self.pic_params_blob.u32(64, mapped_fmt);
+        self.pic_params_blob.u32(68, PIC_STRUCT_FRAME);
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+
+        let st = unsafe { (self.f_encode_picture)(self.enc, self.pic_params_blob.0.as_mut_ptr().cast()) };
+        if st == NV_ENC_ERR_NEED_MORE_INPUT {
+            self.pending.push_back(slot);
+            return Ok(());
+        }
+        if let Err(e) = self.check(st, "encode picture") {
+            let m = std::mem::replace(&mut self.slots[slot].mapped, ptr::null_mut());
+            if !m.is_null() {
+                unsafe { (self.f_unmap_input)(self.enc, m) };
+            }
+            self.slots[slot].in_use = false;
+            return Err(e);
+        }
+        self.pending.push_back(slot);
+        // Keep up to 10 frames in flight on NVENC while leaving >= 6 slots free for async NVDEC copies.
+        self.drain(out, 10)
+    }
+
+    fn drain(&mut self, out: &mut Vec<Packet>, keep: usize) -> Result<()> {
+        while self.pending.len() > keep {
+            let slot = self.pending.pop_front().expect("checked length");
+            self.lock_bitstream_blob.reset();
+            self.lock_bitstream_blob.u32(0, LOCK_BITSTREAM_VER);
+            self.lock_bitstream_blob.ptr(8, self.slots[slot].output);
+            let res = unsafe {
+                let st = (self.f_lock_bitstream)(self.enc, self.lock_bitstream_blob.0.as_mut_ptr().cast());
+                self.check(st, "lock bitstream")?;
+                let size = self.lock_bitstream_blob.get_u32(36) as usize;
+                let src = self.lock_bitstream_blob.get_ptr(56) as *const u8;
+                let pts = i64::from_le_bytes(self.lock_bitstream_blob.0[40..48].try_into().unwrap());
+                let data = std::slice::from_raw_parts(src, size).to_vec();
+                let st = (self.f_unlock_bitstream)(self.enc, self.slots[slot].output);
+                self.check(st, "unlock bitstream")?;
+                Ok::<Packet, Error>(Packet { stream: 0, pts, duration: 1, data })
+            };
+            let mapped = std::mem::replace(&mut self.slots[slot].mapped, ptr::null_mut());
+            if !mapped.is_null() {
+                let st = unsafe { (self.f_unmap_input)(self.enc, mapped) };
+                self.slots[slot].in_use = false;
+                let pkt = res?;
+                self.check(st, "unmap input resource")?;
+                out.push(pkt);
+            } else {
+                self.slots[slot].in_use = false;
+                out.push(res?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        if self.flushed {
+            return Ok(());
+        }
+        self.flushed = true;
+        self.bind_context();
+        self.pic_params_blob.reset();
+        self.pic_params_blob.u32(0, PIC_PARAMS_VER);
+        self.pic_params_blob.u32(16, PIC_FLAG_EOS);
+        let st = unsafe { (self.f_encode_picture)(self.enc, self.pic_params_blob.0.as_mut_ptr().cast()) };
+        self.check(st, "flush")?;
+        self.drain(out, 0)
+    }
+}
+
+impl Drop for NvencCudaEncoder {
+    fn drop(&mut self) {
+        self.bind_context();
+        unsafe {
+            let slots = std::mem::take(&mut self.slots);
+            if !self.enc.is_null() {
+                for s in &slots {
+                    if !s.mapped.is_null() {
+                        let _ = (self.f_unmap_input)(self.enc, s.mapped);
+                    }
+                    if let Ok(unreg) = self.func::<FnPtr>(F_UNREGISTER_RESOURCE) {
+                        let _ = unreg(self.enc, s.registered);
+                    }
+                    if let Ok(dest) = self.func::<FnPtr>(F_DESTROY_BITSTREAM) {
+                        let _ = dest(self.enc, s.output);
+                    }
+                }
+                if let Ok(f) = self.func::<FnDestroy>(F_DESTROY_ENCODER) {
+                    let _ = f(self.enc);
+                }
+            }
+            for s in slots {
+                if s.dev_ptr != 0 {
+                    let _ = (self.cu_mem_free)(s.dev_ptr);
+                }
+                if !s.copy_done.is_null() {
+                    let _ = (self.cu_event_destroy)(s.copy_done);
+                }
+            }
+            if !self.enc_stream.is_null() {
+                let _ = (self.cu_stream_destroy)(self.enc_stream);
+            }
+            if !self.copy_stream.is_null() {
+                let _ = (self.cu_stream_destroy)(self.copy_stream);
+            }
+            if let Ok(release) = self.cuda.get::<unsafe extern "system" fn(i32) -> i32>(b"cuDevicePrimaryCtxRelease\0") {
+                release(self.dev);
+            }
+        }
+    }
+}
+
+/// Copy a tightly packed 2D plane into a pitched NVENC surface in one call when strides match.
+unsafe fn copy_plane_2d(dst: *mut u8, dst_pitch: usize, src: &[u8], row_bytes: usize, rows: usize) {
+    if dst_pitch == row_bytes {
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes * rows) };
+        return;
+    }
+    for r in 0..rows {
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr().add(r * row_bytes), dst.add(r * dst_pitch), row_bytes) };
+    }
+}
+
+/// Shift 10-bit `yuv420p10le` luma words left by 6 directly into a P010 NVENC surface.
+unsafe fn pack_p010_y(dst: *mut u8, dst_pitch: usize, src: &[u8], w: usize, h: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if w >= 16 && std::is_x86_feature_detected!("avx2") {
+        unsafe { pack_p010_y_avx2(dst, dst_pitch, src, w, h) };
+        return;
+    }
+    let row_bytes = w * 2;
+    for r in 0..h {
+        let s = &src[r * row_bytes..(r + 1) * row_bytes];
+        let d = unsafe { std::slice::from_raw_parts_mut(dst.add(r * dst_pitch), row_bytes) };
+        for (dc, sc) in d.as_chunks_mut::<2>().0.iter_mut().zip(s.as_chunks::<2>().0) {
+            *dc = (u16::from_le_bytes(*sc) << 6).to_le_bytes();
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_p010_y_avx2(dst: *mut u8, dst_pitch: usize, src: &[u8], w: usize, h: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_slli_epi16, _mm256_storeu_si256};
+
+    let row_bytes = w * 2;
+    let vec_bytes = (w & !15) * 2;
+    for r in 0..h {
+        let sp = unsafe { src.as_ptr().add(r * row_bytes) };
+        let dp = unsafe { dst.add(r * dst_pitch) };
+        let mut x = 0usize;
+        while x < vec_bytes {
+            let v = unsafe { _mm256_loadu_si256(sp.add(x).cast()) };
+            let shifted = _mm256_slli_epi16::<6>(v);
+            unsafe { _mm256_storeu_si256(dp.add(x).cast(), shifted) };
+            x += 32;
+        }
+        while x < row_bytes {
+            let val = u16::from_le_bytes(unsafe { [*sp.add(x), *sp.add(x + 1)] }) << 6;
+            let b = val.to_le_bytes();
+            unsafe {
+                *dp.add(x) = b[0];
+                *dp.add(x + 1) = b[1];
+            }
+            x += 2;
+        }
+    }
+}
+
+/// Shift 10-bit U and V planes left by 6 and interleave into a P010 NVENC chroma surface.
+unsafe fn pack_p010_uv(dst: *mut u8, dst_pitch: usize, u: &[u8], v: &[u8], cw: usize, ch: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if cw >= 16 && std::is_x86_feature_detected!("avx2") {
+        unsafe { pack_p010_uv_avx2(dst, dst_pitch, u, v, cw, ch) };
+        return;
+    }
+    let row_bytes = cw * 2;
+    for r in 0..ch {
+        let su = &u[r * row_bytes..(r + 1) * row_bytes];
+        let sv = &v[r * row_bytes..(r + 1) * row_bytes];
+        let d = unsafe { std::slice::from_raw_parts_mut(dst.add(r * dst_pitch), cw * 4) };
+        for ((dc, uc), vc) in d.as_chunks_mut::<4>().0.iter_mut().zip(su.as_chunks::<2>().0).zip(sv.as_chunks::<2>().0) {
+            let ub = (u16::from_le_bytes(*uc) << 6).to_le_bytes();
+            let vb = (u16::from_le_bytes(*vc) << 6).to_le_bytes();
+            *dc = [ub[0], ub[1], vb[0], vb[1]];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_p010_uv_avx2(dst: *mut u8, dst_pitch: usize, u: &[u8], v: &[u8], cw: usize, ch: usize) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_slli_epi16, _mm256_storeu_si256,
+        _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    };
+
+    let row_bytes = cw * 2;
+    let vec_bytes = (cw & !15) * 2;
+    for r in 0..ch {
+        let up = unsafe { u.as_ptr().add(r * row_bytes) };
+        let vp = unsafe { v.as_ptr().add(r * row_bytes) };
+        let dp = unsafe { dst.add(r * dst_pitch) };
+        let mut x = 0usize;
+        while x < vec_bytes {
+            let vu = _mm256_slli_epi16::<6>(unsafe { _mm256_loadu_si256(up.add(x).cast()) });
+            let vv = _mm256_slli_epi16::<6>(unsafe { _mm256_loadu_si256(vp.add(x).cast()) });
+            // unpacklo/hi operate in-lane; permute2x128 puts samples 0..7 in lo and 8..15 in hi.
+            let lo = _mm256_unpacklo_epi16(vu, vv);
+            let hi = _mm256_unpackhi_epi16(vu, vv);
+            let out0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
+            let out1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
+            unsafe {
+                _mm256_storeu_si256(dp.add(x * 2).cast(), out0);
+                _mm256_storeu_si256(dp.add(x * 2 + 32).cast(), out1);
+            }
+            x += 32;
+        }
+        while x < row_bytes {
+            let ub = (u16::from_le_bytes(unsafe { [*up.add(x), *up.add(x + 1)] }) << 6).to_le_bytes();
+            let vb = (u16::from_le_bytes(unsafe { [*vp.add(x), *vp.add(x + 1)] }) << 6).to_le_bytes();
+            unsafe {
+                *dp.add(x * 2) = ub[0];
+                *dp.add(x * 2 + 1) = ub[1];
+                *dp.add(x * 2 + 2) = vb[0];
+                *dp.add(x * 2 + 3) = vb[1];
+            }
+            x += 2;
         }
     }
 }

@@ -213,23 +213,50 @@ impl Dec {
         let (mx, my) = ((fx & 15) as usize, (fy & 15) as usize);
         let src = &r.planes[pl];
         let ss = r.stride[pl];
-        let tw = bw + 7;
-        let th = bh + 7;
-        let mut tmp = [0u16; 71 * 71];
-        let inside = ix >= 3 && iy >= 3 && ix + bw as i32 + 4 <= w && iy + bh as i32 + 4 <= h;
-        for j in 0..th {
-            let yy = (iy - 3 + j as i32).clamp(0, h - 1) as usize;
-            let row = &src[yy * ss..];
-            let t = &mut tmp[j * tw..j * tw + tw];
+        let stride = self.cur.stride[pl];
+        let dst = &mut self.cur.planes[pl];
+
+        // Fast path for integer motion vectors: zero temporary buffers, direct row copy/average.
+        if mx == 0 && my == 0 {
+            let inside = ix >= 0 && iy >= 0 && ix + bw as i32 <= w && iy + bh as i32 <= h;
             if inside {
-                let o = (ix - 3) as usize;
-                t.copy_from_slice(&row[o..o + tw]);
+                let (ux, uy) = (ix as usize, iy as usize);
+                if !avg {
+                    for j in 0..bh {
+                        let so = (uy + j) * ss + ux;
+                        let do_ = (y + j) * stride + x;
+                        dst[do_..do_ + bw].copy_from_slice(&src[so..so + bw]);
+                    }
+                } else {
+                    for j in 0..bh {
+                        let so = (uy + j) * ss + ux;
+                        let do_ = (y + j) * stride + x;
+                        vp9_avg_row(&mut dst[do_..do_ + bw], &src[so..so + bw]);
+                    }
+                }
             } else {
-                for (i, v) in t.iter_mut().enumerate() {
-                    *v = row[(ix - 3 + i as i32).clamp(0, w - 1) as usize];
+                for j in 0..bh {
+                    let yy = (iy + j as i32).clamp(0, h - 1) as usize;
+                    let srow = &src[yy * ss..];
+                    let do_ = (y + j) * stride + x;
+                    if !avg {
+                        for i in 0..bw {
+                            dst[do_ + i] = srow[(ix + i as i32).clamp(0, w - 1) as usize];
+                        }
+                    } else {
+                        for i in 0..bw {
+                            let v = srow[(ix + i as i32).clamp(0, w - 1) as usize] as i32;
+                            let d = &mut dst[do_ + i];
+                            *d = ((*d as i32 + v + 1) >> 1) as u16;
+                        }
+                    }
                 }
             }
+            return;
         }
+
+        let tw = bw + 7;
+        let th = bh + 7;
         let maxv = (1i32 << self.bpp) - 1;
         let taps = |m: usize| -> [i32; 8] {
             if filt == 3 {
@@ -245,46 +272,107 @@ impl Dec {
                 t
             }
         };
-        // horizontal pass
-        let mut mid = [0u16; 71 * 64];
-        let (r0, r1) = if my != 0 { (0, th) } else { (3, 3 + bh) };
-        if mx != 0 {
-            let f = taps(mx);
-            for j in r0..r1 {
-                for i in 0..bw {
-                    let t = &tmp[j * tw + i..j * tw + i + 8];
-                    let mut s = 64;
-                    for k in 0..8 {
-                        s += f[k] * t[k] as i32;
+
+        // Thread-local scratch avoids zero-initializing 19 KiB on the stack for every subpel block.
+        std::thread_local! {
+            static SCRATCH: std::cell::RefCell<([u16; 71 * 71], [u16; 71 * 64])> =
+                const { std::cell::RefCell::new(([0u16; 71 * 71], [0u16; 71 * 64])) };
+        }
+        SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (tmp, mid) = &mut *guard;
+            let (r0, r1) = if my != 0 { (0, th) } else { (3, 3 + bh) };
+            let inside = ix >= 3 && iy >= 3 && ix + bw as i32 + 4 <= w && iy + bh as i32 + 4 <= h;
+            let (src_buf, src_stride, src_base): (&[u16], usize, usize) = if inside {
+                (src, ss, (iy - 3) as usize * ss + (ix - 3) as usize)
+            } else {
+                for j in r0..r1 {
+                    let yy = (iy - 3 + j as i32).clamp(0, h - 1) as usize;
+                    let row = &src[yy * ss..];
+                    let t = &mut tmp[j * tw..j * tw + tw];
+                    for (i, v) in t.iter_mut().enumerate() {
+                        *v = row[(ix - 3 + i as i32).clamp(0, w - 1) as usize];
                     }
-                    mid[j * 64 + i] = (s >> 7).clamp(0, maxv) as u16;
+                }
+                (&tmp[..], tw, 0)
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = bw >= 8 && std::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
+
+            // Horizontal pass (or direct vertical when mx == 0)
+            if mx != 0 {
+                let f = taps(mx);
+                for j in r0..r1 {
+                    let row_off = src_base + j * src_stride;
+                    let dst_row = &mut mid[j * 64..j * 64 + bw];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: AVX2 checked above and `row_off + bw + 7 <= src_buf.len()`.
+                        unsafe { vp9_horiz_avx2(&src_buf[row_off..], dst_row, &f, maxv) };
+                        continue;
+                    }
+                    for i in 0..bw {
+                        let t = &src_buf[row_off + i..row_off + i + 8];
+                        let s = 64
+                            + f[0] * t[0] as i32
+                            + f[1] * t[1] as i32
+                            + f[2] * t[2] as i32
+                            + f[3] * t[3] as i32
+                            + f[4] * t[4] as i32
+                            + f[5] * t[5] as i32
+                            + f[6] * t[6] as i32
+                            + f[7] * t[7] as i32;
+                        dst_row[i] = (s >> 7).clamp(0, maxv) as u16;
+                    }
+                }
+            } else {
+                for j in r0..r1 {
+                    let row_off = src_base + j * src_stride + 3;
+                    mid[j * 64..j * 64 + bw].copy_from_slice(&src_buf[row_off..row_off + bw]);
                 }
             }
-        } else {
-            for j in r0..r1 {
-                for i in 0..bw {
-                    mid[j * 64 + i] = tmp[j * tw + i + 3];
+
+            // Vertical pass
+            if my != 0 {
+                let f = taps(my);
+                for j in 0..bh {
+                    let do_ = (y + j) * stride + x;
+                    let drow = &mut dst[do_..do_ + bw];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: AVX2 checked above and `(j + 7) * 64 + bw <= mid.len()`.
+                        unsafe { vp9_vert_avx2(&mid[j * 64..], drow, &f, maxv, avg) };
+                        continue;
+                    }
+                    for i in 0..bw {
+                        let s = 64
+                            + f[0] * mid[j * 64 + i] as i32
+                            + f[1] * mid[(j + 1) * 64 + i] as i32
+                            + f[2] * mid[(j + 2) * 64 + i] as i32
+                            + f[3] * mid[(j + 3) * 64 + i] as i32
+                            + f[4] * mid[(j + 4) * 64 + i] as i32
+                            + f[5] * mid[(j + 5) * 64 + i] as i32
+                            + f[6] * mid[(j + 6) * 64 + i] as i32
+                            + f[7] * mid[(j + 7) * 64 + i] as i32;
+                        let v = (s >> 7).clamp(0, maxv);
+                        drow[i] = if avg { ((drow[i] as i32 + v + 1) >> 1) as u16 } else { v as u16 };
+                    }
+                }
+            } else if !avg {
+                for j in 0..bh {
+                    let do_ = (y + j) * stride + x;
+                    dst[do_..do_ + bw].copy_from_slice(&mid[(j + 3) * 64..(j + 3) * 64 + bw]);
+                }
+            } else {
+                for j in 0..bh {
+                    let do_ = (y + j) * stride + x;
+                    vp9_avg_row(&mut dst[do_..do_ + bw], &mid[(j + 3) * 64..(j + 3) * 64 + bw]);
                 }
             }
-        }
-        let stride = self.cur.stride[pl];
-        let dst = &mut self.cur.planes[pl];
-        let f = taps(my);
-        for j in 0..bh {
-            for i in 0..bw {
-                let v = if my != 0 {
-                    let mut s = 64;
-                    for k in 0..8 {
-                        s += f[k] * mid[(j + k) * 64 + i] as i32;
-                    }
-                    (s >> 7).clamp(0, maxv)
-                } else {
-                    mid[(j + 3) * 64 + i] as i32
-                };
-                let d = &mut dst[(y + j) * stride + x + i];
-                *d = if avg { ((*d as i32 + v + 1) >> 1) as u16 } else { v as u16 };
-            }
-        }
+        });
     }
 
     pub(super) fn mc_l(&mut self, r: &Pic, avg: bool, x: usize, y: usize, mv: Mv, bw: usize, bh: usize) {
@@ -429,5 +517,228 @@ impl Dec {
             }
         }
         Ok(())
+    }
+}
+
+#[inline]
+fn vp9_avg_row(dst: &mut [u16], src: &[u16]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 16 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above; `i + 16 <= n <= dst.len(), src.len()`.
+            unsafe {
+                use std::arch::x86_64::*;
+                while i + 16 <= n {
+                    let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+                    let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_avg_epu16(a, b));
+                    i += 16;
+                }
+            }
+        }
+        if i + 8 <= n {
+            // SAFETY: SSE2 is baseline on x86_64; `i + 8 <= n`.
+            unsafe {
+                use std::arch::x86_64::*;
+                while i + 8 <= n {
+                    let a = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+                    let b = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                    _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, _mm_avg_epu16(a, b));
+                    i += 8;
+                }
+            }
+        }
+    }
+    while i < n {
+        dst[i] = ((dst[i] as i32 + src[i] as i32 + 1) >> 1) as u16;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_horiz_avx2(src: &[u16], dst: &mut [u16], f: &[i32; 8], maxv: i32) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    fn pack_pair(a: i32, b: i32) -> i32 {
+        ((a as i16 as u16 as u32) | ((b as i16 as u16 as u32) << 16)) as i32
+    }
+
+    let k01 = _mm256_set1_epi32(pack_pair(f[0], f[1]));
+    let k23 = _mm256_set1_epi32(pack_pair(f[2], f[3]));
+    let k45 = _mm256_set1_epi32(pack_pair(f[4], f[5]));
+    let k67 = _mm256_set1_epi32(pack_pair(f[6], f[7]));
+    let bias = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+
+    let bw = dst.len();
+    debug_assert!(src.len() >= bw + 7);
+    let mut i = 0usize;
+    while i + 8 <= bw {
+        // Load 15 consecutive u16 samples [i .. i+15] with 2 in-bounds loads (bw + 7 total).
+        let v0 = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        let v7 = _mm_loadu_si128(src.as_ptr().add(i + 7) as *const __m128i);
+        let v8 = _mm_srli_si128(v7, 2);
+        let s0 = v0;
+        let s1 = _mm_alignr_epi8(v8, v0, 2);
+        let s2 = _mm_alignr_epi8(v8, v0, 4);
+        let s3 = _mm_alignr_epi8(v8, v0, 6);
+        let s4 = _mm_alignr_epi8(v8, v0, 8);
+        let s5 = _mm_alignr_epi8(v8, v0, 10);
+        let s6 = _mm_alignr_epi8(v8, v0, 12);
+        let s7 = v7;
+
+        let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(s0, s1), _mm_unpacklo_epi16(s0, s1));
+        let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(s2, s3), _mm_unpacklo_epi16(s2, s3));
+        let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(s4, s5), _mm_unpacklo_epi16(s4, s5));
+        let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(s6, s7), _mm_unpacklo_epi16(s6, s7));
+
+        let mut acc = _mm256_add_epi32(bias, _mm256_madd_epi16(p01, k01));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
+
+        let shifted = _mm256_srai_epi32(acc, 7);
+        let clamped = _mm256_min_epi32(_mm256_max_epi32(shifted, zero), vmax);
+        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(clamped, clamped), 0xD8);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(packed));
+        i += 8;
+    }
+    while i < bw {
+        let t = &src[i..i + 8];
+        let s = 64
+            + f[0] * t[0] as i32
+            + f[1] * t[1] as i32
+            + f[2] * t[2] as i32
+            + f[3] * t[3] as i32
+            + f[4] * t[4] as i32
+            + f[5] * t[5] as i32
+            + f[6] * t[6] as i32
+            + f[7] * t[7] as i32;
+        dst[i] = (s >> 7).clamp(0, maxv) as u16;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_vert_avx2(mid: &[u16], dst: &mut [u16], f: &[i32; 8], maxv: i32, avg: bool) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    fn pack_pair(a: i32, b: i32) -> i32 {
+        ((a as i16 as u16 as u32) | ((b as i16 as u16 as u32) << 16)) as i32
+    }
+
+    let k01 = _mm256_set1_epi32(pack_pair(f[0], f[1]));
+    let k23 = _mm256_set1_epi32(pack_pair(f[2], f[3]));
+    let k45 = _mm256_set1_epi32(pack_pair(f[4], f[5]));
+    let k67 = _mm256_set1_epi32(pack_pair(f[6], f[7]));
+    let bias = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+
+    let bw = dst.len();
+    let base = mid.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= bw {
+        let r0 = _mm_loadu_si128(base.add(i) as *const __m128i);
+        let r1 = _mm_loadu_si128(base.add(64 + i) as *const __m128i);
+        let r2 = _mm_loadu_si128(base.add(128 + i) as *const __m128i);
+        let r3 = _mm_loadu_si128(base.add(192 + i) as *const __m128i);
+        let r4 = _mm_loadu_si128(base.add(256 + i) as *const __m128i);
+        let r5 = _mm_loadu_si128(base.add(320 + i) as *const __m128i);
+        let r6 = _mm_loadu_si128(base.add(384 + i) as *const __m128i);
+        let r7 = _mm_loadu_si128(base.add(448 + i) as *const __m128i);
+
+        let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(r0, r1), _mm_unpacklo_epi16(r0, r1));
+        let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(r2, r3), _mm_unpacklo_epi16(r2, r3));
+        let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(r4, r5), _mm_unpacklo_epi16(r4, r5));
+        let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(r6, r7), _mm_unpacklo_epi16(r6, r7));
+
+        let mut acc = _mm256_add_epi32(bias, _mm256_madd_epi16(p01, k01));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
+
+        let shifted = _mm256_srai_epi32(acc, 7);
+        let clamped = _mm256_min_epi32(_mm256_max_epi32(shifted, zero), vmax);
+        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(clamped, clamped), 0xD8);
+        let mut out = _mm256_castsi256_si128(packed);
+        if avg {
+            let cur = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+            out = _mm_avg_epu16(cur, out);
+        }
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out);
+        i += 8;
+    }
+    while i < bw {
+        let s = 64
+            + f[0] * mid[i] as i32
+            + f[1] * mid[64 + i] as i32
+            + f[2] * mid[128 + i] as i32
+            + f[3] * mid[192 + i] as i32
+            + f[4] * mid[256 + i] as i32
+            + f[5] * mid[320 + i] as i32
+            + f[6] * mid[384 + i] as i32
+            + f[7] * mid[448 + i] as i32;
+        let v = (s >> 7).clamp(0, maxv);
+        dst[i] = if avg { ((dst[i] as i32 + v + 1) >> 1) as u16 } else { v as u16 };
+        i += 1;
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod simd_tests {
+    use super::*;
+
+    #[test]
+    fn vp9_subpel_avx2_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for bpp in [8u8, 10, 12] {
+            let maxv = (1i32 << bpp) - 1;
+            let mut src = [0u16; 71 * 64];
+            let mut state = 0x1234_5678u32 ^ (bpp as u32);
+            for s in &mut src {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *s = ((state >> 16) as i32 & maxv) as u16;
+            }
+            for filt in 0..3 {
+                for m in 1..16 {
+                    let mut f = [0i32; 8];
+                    for k in 0..8 {
+                        f[k] = SUBPEL_FILTERS[filt][m][k] as i32;
+                    }
+                    for &bw in &[8usize, 16, 32, 64] {
+                        let mut h_avx = vec![0u16; bw];
+                        let mut h_ref = vec![0u16; bw];
+                        unsafe { vp9_horiz_avx2(&src, &mut h_avx, &f, maxv) };
+                        for i in 0..bw {
+                            let s: i32 = 64 + (0..8).map(|k| f[k] * src[i + k] as i32).sum::<i32>();
+                            h_ref[i] = (s >> 7).clamp(0, maxv) as u16;
+                        }
+                        assert_eq!(h_avx, h_ref, "horiz mismatch bpp={bpp} filt={filt} m={m} bw={bw}");
+
+                        for avg in [false, true] {
+                            let mut v_avx = src[..bw].to_vec();
+                            let mut v_ref = v_avx.clone();
+                            unsafe { vp9_vert_avx2(&src, &mut v_avx, &f, maxv, avg) };
+                            for i in 0..bw {
+                                let s: i32 = 64 + (0..8).map(|k| f[k] * src[k * 64 + i] as i32).sum::<i32>();
+                                let v = (s >> 7).clamp(0, maxv);
+                                v_ref[i] = if avg { ((v_ref[i] as i32 + v + 1) >> 1) as u16 } else { v as u16 };
+                            }
+                            assert_eq!(v_avx, v_ref, "vert mismatch bpp={bpp} filt={filt} m={m} bw={bw} avg={avg}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -10,6 +10,7 @@ pub struct Y4mDemuxer<R: BufRead + Seek + Send> {
     data_start: u64,
     /// Bytes from one frame to the next: the "FRAME" line plus the pixels.
     stride: u64,
+    line: Vec<u8>,
 }
 
 impl<R: BufRead + Seek + Send> Y4mDemuxer<R> {
@@ -40,7 +41,7 @@ impl<R: BufRead + Seek + Send> Y4mDemuxer<R> {
             lead_in: 0,
             params: StreamParams::Video { width: w, height: h, pix_fmt: pix, frame_rate: fps },
         };
-        Ok(Self { r, streams: vec![stream], frame_bytes, index: 0, data_start, stride })
+        Ok(Self { r, streams: vec![stream], frame_bytes, index: 0, data_start, stride, line: Vec::with_capacity(32) })
     }
 }
 
@@ -109,11 +110,11 @@ impl<R: BufRead + Seek + Send> Demuxer for Y4mDemuxer<R> {
         &self.streams
     }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
-        let mut line = Vec::new();
-        if self.r.read_until(b'\n', &mut line)? == 0 {
+        self.line.clear();
+        if self.r.read_until(b'\n', &mut self.line)? == 0 {
             return Ok(None);
         }
-        if !line.starts_with(b"FRAME") {
+        if !self.line.starts_with(b"FRAME") {
             return Err(Error::invalid_input("expected 'FRAME' marker in Y4M stream"));
         }
         let mut data = vec![0u8; self.frame_bytes];

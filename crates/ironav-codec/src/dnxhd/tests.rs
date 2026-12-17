@@ -87,14 +87,14 @@ fn every_code_decodes_to_its_symbol() {
             }
             let mut w = Writer::default();
             w.put(bits, cid.ac_codes[i] as u32);
-            let mut br = Bits { d: &w.bytes, pos: 0 };
+            let mut br = Bits::new(&w.bytes);
             assert_eq!(t.ac.get(&mut br).unwrap(), i as u32, "cid {} ac {i}", cid.cid);
             assert_eq!(br.pos, bits as usize);
         }
         for i in 0..62usize {
             let mut w = Writer::default();
             w.put(cid.run_bits[i] as u32, cid.run_codes[i] as u32);
-            let mut br = Bits { d: &w.bytes, pos: 0 };
+            let mut br = Bits::new(&w.bytes);
             assert_eq!(t.run.get(&mut br).unwrap(), cid.run[i] as u32, "cid {} run {i}", cid.cid);
         }
     }

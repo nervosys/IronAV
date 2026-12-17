@@ -455,23 +455,45 @@ pub fn open_demuxer_lazy(path: &Path) -> Result<Box<dyn Demuxer>> {
 }
 
 fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
-    let mut f = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut file = File::open(path)?;
     // a transport stream shows itself by sync bytes 188 (or 192) bytes apart
     let mut magic = [0u8; 400];
-    let n = f.read(&mut magic)?;
-    f.seek(SeekFrom::Start(0))?;
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
     let magic = &magic[..n];
     // an ID3v2 tag fronts FLAC files as well as MP3 files: look at what follows it
     let behind_id3 = if magic.starts_with(b"ID3") && magic.len() >= 10 {
         let size = magic[6..10].iter().fold(0u64, |a, &b| (a << 7) | (b & 0x7F) as u64);
         let mut next = [0u8; 4];
-        f.seek(SeekFrom::Start(10 + size + if magic[5] & 0x10 != 0 { 10 } else { 0 }))?;
-        let got = f.read(&mut next)?;
-        f.seek(SeekFrom::Start(0))?;
+        file.seek(SeekFrom::Start(10 + size + if magic[5] & 0x10 != 0 { 10 } else { 0 }))?;
+        let got = file.read(&mut next)?;
+        file.seek(SeekFrom::Start(0))?;
         Some(next[..got].to_vec())
     } else {
         None
     };
+    // Formats that do their own buffering (MKV, AVI) take the raw File directly without
+    // allocating and discarding a large BufReader.
+    if mkv::looks_like_mkv(magic) {
+        return if lazy {
+            mkv::lazy::open_indexed(file)
+        } else {
+            Ok(Box::new(mkv::open(file)?))
+        };
+    }
+    if avi::looks_like_avi(magic) {
+        return Ok(Box::new(avi::open(file)?));
+    }
+    if magic.starts_with(b"YUV4MPEG2") {
+        let f = BufReader::with_capacity(4 << 20, file);
+        return Ok(Box::new(y4m::Y4mDemuxer::open(f)?));
+    }
+    let cap = if lazy {
+        64 << 10
+    } else {
+        file.metadata().map_or(2 << 20, |m| (m.len() as usize).clamp(64 << 10, 2 << 20))
+    };
+    let mut f = BufReader::with_capacity(cap, file);
     if ts::packet_size(magic).is_some() {
         Ok(Box::new(ts::TsDemuxer::open(f)?))
     } else if aiff::looks_like_aiff(magic) {
@@ -496,22 +518,12 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(rcv::open(f)?))
     } else if dv::looks_like_dv(magic) {
         Ok(Box::new(dv::DvDemuxer::open(f)?))
-    } else if avi::looks_like_avi(magic) {
-        // Like Matroska, the AVI reader buffers for itself: it seeks over every chunk while indexing.
-        Ok(Box::new(avi::open(f.into_inner())?))
     } else if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
         wav::open_any(f)
     } else if flac::looks_like_flac(magic) && behind_id3.as_ref().is_none_or(|b| b.starts_with(b"fLaC")) {
         Ok(Box::new(flac::FlacDemuxer::open(f)?))
     } else if mp4demux::looks_like_mp4(magic) {
         Ok(Box::new(mp4demux::Mp4Demuxer::open(f)?))
-    } else if mkv::looks_like_mkv(magic) {
-        // Matroska does its own buffering: it seeks over every frame while indexing.
-        if lazy {
-            mkv::lazy::open_indexed(f.into_inner())
-        } else {
-            Ok(Box::new(mkv::open(f.into_inner())?))
-        }
     } else if ogg::looks_like_ogg(magic) {
         Ok(Box::new(ogg::open(f)?))
     } else if ac3::looks_like_ac3(magic) || behind_id3.as_ref().is_some_and(|b| ac3::looks_like_ac3(b)) {
@@ -526,8 +538,6 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(mp3::open(f)?))
     } else if jpeg::looks_like_jpeg(magic) {
         Ok(Box::new(jpeg::JpegDemuxer::open(f)?))
-    } else if magic.starts_with(b"YUV4MPEG2") {
-        Ok(Box::new(y4m::Y4mDemuxer::open(f)?))
     } else if mpegvideo::looks_like_es(magic) || mpegvideo::looks_like_ps(magic) {
         Ok(Box::new(mpegvideo::MpegVideoDemuxer::open(f, mpegvideo::looks_like_ps(magic))?))
     } else if mxf::probe(&mut f) {
@@ -580,7 +590,8 @@ fn build_muxer(path: &Path, format: &str, fragment_seconds: Option<f64>, create:
     if !spec.mux {
         return Err(Error::new(ErrorCode::UnsupportedFormat, format!("format '{format}' cannot be written")));
     }
-    let out: Box<dyn WriteSeek> = Box::new(BufWriter::with_capacity(1 << 20, create(path)?));
+    let out_cap = if spec.name == "y4m" { 8 << 20 } else { 4 << 20 };
+    let out: Box<dyn WriteSeek> = Box::new(BufWriter::with_capacity(out_cap, create(path)?));
     match spec.name {
         "wav" => Ok(Box::new(wav::WavMuxer::new(out))),
         "y4m" => Ok(Box::new(y4m::Y4mMuxer::new(out))),

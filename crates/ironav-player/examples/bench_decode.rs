@@ -67,12 +67,14 @@ fn run() -> Result<(), String> {
     let (mut first, mut count) = (None, 0usize);
     let mut last: Option<VideoFrame> = None;
     let mut decode_secs = 0.0;
-    let mut take = |frames: Vec<Frame>, count: &mut usize, first: &mut Option<f64>| {
+    let take = |frames: Vec<Frame>, dec: &mut Box<dyn ironav_core::Decoder>, count: &mut usize, first: &mut Option<f64>, last: &mut Option<VideoFrame>| {
         for f in frames {
             if let Frame::Video(v) = f {
                 *count += 1;
                 first.get_or_insert_with(|| t0.elapsed().as_secs_f64() * 1000.0);
-                last = Some(v);
+                if let Some(old) = last.replace(v) {
+                    dec.recycle(Frame::Video(old));
+                }
             }
         }
     };
@@ -82,9 +84,10 @@ fn run() -> Result<(), String> {
             continue;
         }
         let out = dec.decode(&p).map_err(|e| e.message)?;
-        take(out, &mut count, &mut first);
+        take(out, &mut dec, &mut count, &mut first, &mut last);
     }
-    take(dec.flush().map_err(|e| e.message)?, &mut count, &mut first);
+    let flushed = dec.flush().map_err(|e| e.message)?;
+    take(flushed, &mut dec, &mut count, &mut first, &mut last);
     decode_secs += t_decode.elapsed().as_secs_f64();
     let last = last.ok_or("the file decoded no pictures")?;
 

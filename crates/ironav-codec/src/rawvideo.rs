@@ -4,11 +4,12 @@ pub struct RawVideoDecoder {
     width: u32,
     height: u32,
     pix_fmt: PixelFormat,
+    pool: Vec<Vec<Vec<u8>>>,
 }
 
 impl RawVideoDecoder {
     pub fn new(width: u32, height: u32, pix_fmt: PixelFormat) -> Self {
-        Self { width, height, pix_fmt }
+        Self { width, height, pix_fmt, pool: Vec::new() }
     }
 }
 
@@ -26,16 +27,46 @@ impl Decoder for RawVideoDecoder {
             )));
         }
         let mut off = 0;
-        let planes = layout
-            .iter()
-            .map(|&(w, h, b)| {
-                let n = w * h * b;
-                let p = packet.data[off..off + n].to_vec();
-                off += n;
-                p
-            })
-            .collect();
+        let planes = if let Some(mut recycled) = self.pool.pop() {
+            if recycled.len() == layout.len() {
+                for (dst, &(w, h, b)) in recycled.iter_mut().zip(&layout) {
+                    let n = w * h * b;
+                    dst.clear();
+                    dst.extend_from_slice(&packet.data[off..off + n]);
+                    off += n;
+                }
+                recycled
+            } else {
+                layout
+                    .iter()
+                    .map(|&(w, h, b)| {
+                        let n = w * h * b;
+                        let p = packet.data[off..off + n].to_vec();
+                        off += n;
+                        p
+                    })
+                    .collect()
+            }
+        } else {
+            layout
+                .iter()
+                .map(|&(w, h, b)| {
+                    let n = w * h * b;
+                    let p = packet.data[off..off + n].to_vec();
+                    off += n;
+                    p
+                })
+                .collect()
+        };
         Ok(vec![Frame::Video(VideoFrame { width: self.width, height: self.height, pix_fmt: self.pix_fmt, pts: packet.pts, planes })])
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let Frame::Video(v) = frame {
+            if v.width == self.width && v.height == self.height && v.pix_fmt == self.pix_fmt && self.pool.len() < 8 {
+                self.pool.push(v.planes);
+            }
+        }
     }
 }
 

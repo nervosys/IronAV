@@ -1,0 +1,308 @@
+// Convert a mapped NV12 or P016 surface to tightly packed planar YUV420p or YUV420p10le.
+// The input addresses already include the aligned NVDEC display window offsets.
+// All three output planes are written consecutively in one device buffer: [Y | U | V].
+.version 6.0
+.target sm_50
+.address_size 64
+
+// Vectorized 8-bit NV12 -> YUV420p: each thread processes a 4x2 luma block and its 2x1 chroma pair.
+// Requires width % 4 == 0, height % 2 == 0, and 4-byte aligned pitch, luma, and chroma pointers.
+.visible .entry ironav_nv12_to_i420_vec4(
+    .param .u64 dst_y,
+    .param .u64 dst_u,
+    .param .u64 dst_v,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height
+)
+{
+    .reg .pred %outside;
+    .reg .b32 %gx, %gy, %x, %y, %width, %height, %pitch, %cw, %cx, %block, %size;
+    .reg .b32 %w0, %w1, %uv, %u_word, %v_word;
+    .reg .b16 %u16, %v16;
+    .reg .b64 %base, %src, %dst, %x64, %cx64, %p64, %w64;
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %gx, %tid.x;
+    mad.lo.u32 %gx, %block, %size, %gx;
+    shl.b32 %x, %gx, 2;
+
+    mov.u32 %block, %ctaid.y;
+    mov.u32 %size, %ntid.y;
+    mov.u32 %gy, %tid.y;
+    mad.lo.u32 %gy, %block, %size, %gy;
+    shl.b32 %y, %gy, 1;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra nv12_done;
+
+    ld.param.u32 %pitch, [pitch];
+    cvt.u64.u32 %x64, %x;
+    cvt.u64.u32 %p64, %pitch;
+    cvt.u64.u32 %w64, %width;
+
+    // Luma rows y and y + 1 (4 pixels per row).
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %src, %y, %pitch, %base;
+    add.u64 %src, %src, %x64;
+    ld.global.u32 %w0, [%src];
+    add.u64 %src, %src, %p64;
+    ld.global.u32 %w1, [%src];
+
+    ld.param.u64 %base, [dst_y];
+    mad.wide.u32 %dst, %y, %width, %base;
+    add.u64 %dst, %dst, %x64;
+    st.global.u32 [%dst], %w0;
+    add.u64 %dst, %dst, %w64;
+    st.global.u32 [%dst], %w1;
+
+    // Interleaved UV row gy: [U0, V0, U1, V1] -> U=[U0, U1], V=[V0, V1].
+    ld.param.u64 %base, [chroma];
+    mad.wide.u32 %src, %gy, %pitch, %base;
+    add.u64 %src, %src, %x64;
+    ld.global.u32 %uv, [%src];
+    prmt.b32 %u_word, %uv, 0, 0x4420;
+    prmt.b32 %v_word, %uv, 0, 0x4431;
+    cvt.u16.u32 %u16, %u_word;
+    cvt.u16.u32 %v16, %v_word;
+
+    shr.u32 %cw, %width, 1;
+    shl.b32 %cx, %gx, 1;
+    cvt.u64.u32 %cx64, %cx;
+
+    ld.param.u64 %base, [dst_u];
+    mad.wide.u32 %dst, %gy, %cw, %base;
+    add.u64 %dst, %dst, %cx64;
+    st.global.u16 [%dst], %u16;
+
+    ld.param.u64 %base, [dst_v];
+    mad.wide.u32 %dst, %gy, %cw, %base;
+    add.u64 %dst, %dst, %cx64;
+    st.global.u16 [%dst], %v16;
+
+nv12_done:
+    ret;
+}
+
+// Vectorized 10-bit P016 -> YUV420p10le: each thread processes a 4x2 luma block and 2x1 chroma pair,
+// shifting each 16-bit sample right by 6 bits (top 10 bits -> bottom 10 bits) and deinterleaving UV.
+// Requires width % 4 == 0, height % 2 == 0, and 8-byte aligned pitch, luma, and chroma pointers.
+.visible .entry ironav_p016_to_i420p10_vec4(
+    .param .u64 dst_y,
+    .param .u64 dst_u,
+    .param .u64 dst_v,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height
+)
+{
+    .reg .pred %outside;
+    .reg .b32 %gx, %gy, %x, %y, %width, %height, %pitch, %w_bytes, %x_bytes, %block, %size;
+    .reg .b32 %w0, %w1, %w2, %w3, %uv0, %uv1, %u01, %v01, %mask;
+    .reg .b64 %base, %src, %dst, %xb64, %x64, %p64, %wb64;
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %gx, %tid.x;
+    mad.lo.u32 %gx, %block, %size, %gx;
+    shl.b32 %x, %gx, 2;
+
+    mov.u32 %block, %ctaid.y;
+    mov.u32 %size, %ntid.y;
+    mov.u32 %gy, %tid.y;
+    mad.lo.u32 %gy, %block, %size, %gy;
+    shl.b32 %y, %gy, 1;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra p016_done;
+
+    ld.param.u32 %pitch, [pitch];
+    shl.b32 %x_bytes, %x, 1;
+    shl.b32 %w_bytes, %width, 1;
+    cvt.u64.u32 %xb64, %x_bytes;
+    cvt.u64.u32 %x64, %x;
+    cvt.u64.u32 %p64, %pitch;
+    cvt.u64.u32 %wb64, %w_bytes;
+    mov.u32 %mask, 0x03FF03FF;
+
+    // Luma rows y and y + 1 (four 16-bit samples per row).
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %src, %y, %pitch, %base;
+    add.u64 %src, %src, %xb64;
+    ld.global.v2.u32 {%w0, %w1}, [%src];
+    add.u64 %src, %src, %p64;
+    ld.global.v2.u32 {%w2, %w3}, [%src];
+
+    shr.b32 %w0, %w0, 6;
+    and.b32 %w0, %w0, %mask;
+    shr.b32 %w1, %w1, 6;
+    and.b32 %w1, %w1, %mask;
+    shr.b32 %w2, %w2, 6;
+    and.b32 %w2, %w2, %mask;
+    shr.b32 %w3, %w3, 6;
+    and.b32 %w3, %w3, %mask;
+
+    ld.param.u64 %base, [dst_y];
+    mad.wide.u32 %dst, %y, %w_bytes, %base;
+    add.u64 %dst, %dst, %xb64;
+    st.global.v2.u32 [%dst], {%w0, %w1};
+    add.u64 %dst, %dst, %wb64;
+    st.global.v2.u32 [%dst], {%w2, %w3};
+
+    // Interleaved 16-bit UV row gy: [U0, V0] in uv0, [U1, V1] in uv1.
+    // Note: planar chroma row stride in bytes = (width/2)*2 = width, col byte offset = (x/2)*2 = x.
+    ld.param.u64 %base, [chroma];
+    mad.wide.u32 %src, %gy, %pitch, %base;
+    add.u64 %src, %src, %xb64;
+    ld.global.v2.u32 {%uv0, %uv1}, [%src];
+
+    shr.b32 %uv0, %uv0, 6;
+    and.b32 %uv0, %uv0, %mask;
+    shr.b32 %uv1, %uv1, 6;
+    and.b32 %uv1, %uv1, %mask;
+    prmt.b32 %u01, %uv0, %uv1, 0x5410;
+    prmt.b32 %v01, %uv0, %uv1, 0x7632;
+
+    ld.param.u64 %base, [dst_u];
+    mad.wide.u32 %dst, %gy, %width, %base;
+    add.u64 %dst, %dst, %x64;
+    st.global.u32 [%dst], %u01;
+
+    ld.param.u64 %base, [dst_v];
+    mad.wide.u32 %dst, %gy, %width, %base;
+    add.u64 %dst, %dst, %x64;
+    st.global.u32 [%dst], %v01;
+
+p016_done:
+    ret;
+}
+
+// General scalar fallback for odd or unaligned display rectangles (both 8-bit NV12 and 10-bit P016).
+.visible .entry ironav_yuv_scalar(
+    .param .u64 dst_y,
+    .param .u64 dst_u,
+    .param .u64 dst_v,
+    .param .u64 luma,
+    .param .u64 chroma,
+    .param .u32 pitch,
+    .param .u32 width,
+    .param .u32 height,
+    .param .u32 sample_bytes
+)
+{
+    .reg .pred %outside, %is10, %odd_xy;
+    .reg .b32 %x, %y, %width, %height, %pitch, %bps, %cx, %cy, %cw, %block, %size, %odd;
+    .reg .b16 %s16, %u16, %v16;
+    .reg .b32 %s8, %u8, %v8;
+    .reg .b64 %base, %src, %dst;
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %size, %ntid.x;
+    mov.u32 %x, %tid.x;
+    mad.lo.u32 %x, %block, %size, %x;
+
+    mov.u32 %block, %ctaid.y;
+    mov.u32 %size, %ntid.y;
+    mov.u32 %y, %tid.y;
+    mad.lo.u32 %y, %block, %size, %y;
+
+    ld.param.u32 %width, [width];
+    ld.param.u32 %height, [height];
+    setp.ge.u32 %outside, %x, %width;
+    setp.ge.or.u32 %outside, %y, %height, %outside;
+    @%outside bra scalar_done;
+
+    ld.param.u32 %pitch, [pitch];
+    ld.param.u32 %bps, [sample_bytes];
+    setp.eq.u32 %is10, %bps, 2;
+
+    or.b32 %odd, %x, %y;
+    and.b32 %odd, %odd, 1;
+    setp.ne.u32 %odd_xy, %odd, 0;
+
+    @%is10 bra scalar_10bit;
+
+    // 8-bit luma
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %src, %y, %pitch, %base;
+    mad.wide.u32 %src, %x, 1, %src;
+    ld.global.u8 %s8, [%src];
+    ld.param.u64 %base, [dst_y];
+    mad.wide.u32 %dst, %y, %width, %base;
+    mad.wide.u32 %dst, %x, 1, %dst;
+    st.global.u8 [%dst], %s8;
+
+    @%odd_xy bra scalar_done;
+    shr.u32 %cx, %x, 1;
+    shr.u32 %cy, %y, 1;
+    add.u32 %cw, %width, 1;
+    shr.u32 %cw, %cw, 1;
+    ld.param.u64 %base, [chroma];
+    mad.wide.u32 %src, %cy, %pitch, %base;
+    mad.wide.u32 %src, %cx, 2, %src;
+    ld.global.u8 %u8, [%src];
+    ld.global.u8 %v8, [%src+1];
+    ld.param.u64 %base, [dst_u];
+    mad.wide.u32 %dst, %cy, %cw, %base;
+    mad.wide.u32 %dst, %cx, 1, %dst;
+    st.global.u8 [%dst], %u8;
+    ld.param.u64 %base, [dst_v];
+    mad.wide.u32 %dst, %cy, %cw, %base;
+    mad.wide.u32 %dst, %cx, 1, %dst;
+    st.global.u8 [%dst], %v8;
+    bra scalar_done;
+
+scalar_10bit:
+    ld.param.u64 %base, [luma];
+    mad.wide.u32 %src, %y, %pitch, %base;
+    mad.wide.u32 %src, %x, 2, %src;
+    ld.global.u16 %s16, [%src];
+    shr.u16 %s16, %s16, 6;
+    ld.param.u64 %base, [dst_y];
+    mul.wide.u32 %dst, %y, %width;
+    mad.wide.u32 %dst, %x, 1, %dst;
+    shl.b64 %dst, %dst, 1;
+    add.u64 %dst, %dst, %base;
+    st.global.u16 [%dst], %s16;
+
+    @%odd_xy bra scalar_done;
+    shr.u32 %cx, %x, 1;
+    shr.u32 %cy, %y, 1;
+    add.u32 %cw, %width, 1;
+    shr.u32 %cw, %cw, 1;
+    ld.param.u64 %base, [chroma];
+    mad.wide.u32 %src, %cy, %pitch, %base;
+    mad.wide.u32 %src, %cx, 4, %src;
+    ld.global.u16 %u16, [%src];
+    ld.global.u16 %v16, [%src+2];
+    shr.u16 %u16, %u16, 6;
+    shr.u16 %v16, %v16, 6;
+
+    ld.param.u64 %base, [dst_u];
+    mul.wide.u32 %dst, %cy, %cw;
+    mad.wide.u32 %dst, %cx, 1, %dst;
+    shl.b64 %dst, %dst, 1;
+    add.u64 %dst, %dst, %base;
+    st.global.u16 [%dst], %u16;
+
+    ld.param.u64 %base, [dst_v];
+    mul.wide.u32 %dst, %cy, %cw;
+    mad.wide.u32 %dst, %cx, 1, %dst;
+    shl.b64 %dst, %dst, 1;
+    add.u64 %dst, %dst, %base;
+    st.global.u16 [%dst], %v16;
+
+scalar_done:
+    ret;
+}

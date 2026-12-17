@@ -150,6 +150,10 @@ fn av1_only(name: &str, media: MediaType, to: CodecId) -> Error {
 }
 
 pub fn plan(job: &Job) -> Result<Plan> {
+    plan_with_demuxers(job).map(|(p, _)| p)
+}
+
+pub(crate) fn plan_with_demuxers(job: &Job) -> Result<(Plan, Vec<Box<dyn ironav_core::Demuxer>>)> {
     for p in std::iter::once(&job.input).chain(&job.extra_inputs) {
         crate::policy::check_read(p)?;
     }
@@ -187,7 +191,7 @@ pub fn plan(job: &Job) -> Result<Plan> {
             .hint("it is the temporary name run writes to, left by an earlier run that did not finish (or put there by someone else); remove it and try again"));
     }
     let policy = HwPolicy::parse(&job.hwaccel)?;
-    let probes = probe_all();
+    let mut probes = None;
 
     let mut warnings = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
@@ -528,7 +532,8 @@ pub fn plan(job: &Job) -> Result<Plan> {
                 crate::policy::new_decoder_for(s)?;
             } else {
                 crate::policy::current().check_decode(s)?;
-                let sel = select(s.codec, Direction::Decode, policy, &probes)?;
+                let p = probes.get_or_insert_with(probe_all);
+                let sel = select(s.codec, Direction::Decode, policy, p)?;
                 if sel.chosen.is_none() && soft {
                     crate::policy::new_decoder_for(s)?;
                 } else if sel.chosen.is_none() {
@@ -563,7 +568,8 @@ pub fn plan(job: &Job) -> Result<Plan> {
             }
             let hw_encodable = provider_codecs(Direction::Encode).contains(&to);
             if media == MediaType::Video || hw_encodable || matches!(policy, HwPolicy::RequireAny | HwPolicy::Require(_)) {
-                hardware.push(select(to, Direction::Encode, policy, &probes)?);
+                let p = probes.get_or_insert_with(probe_all);
+                hardware.push(select(to, Direction::Encode, policy, p)?);
             }
             let hw_chosen = hardware.iter().any(|h| h.direction == Direction::Encode && h.chosen.is_some());
             if hw_chosen && opts.bframes.is_some_and(|n| n > 0) {
@@ -628,12 +634,13 @@ pub fn plan(job: &Job) -> Result<Plan> {
     }
 
     let summary = |path: &str, d: &dyn ironav_core::Demuxer| InputSummary { path: path.to_string(), format: d.format_name(), streams: d.streams().to_vec() };
-    Ok(Plan {
+    let plan = Plan {
         input: summary(&job.input, demuxes[0].as_ref()),
         extra_inputs: job.extra_inputs.iter().zip(&demuxes[1..]).map(|(p, d)| summary(p, d.as_ref())).collect(),
         output: OutputSummary { path: job.output.clone(), format: spec.name, streams: out_streams },
         steps,
         warnings,
         fragment_seconds: job.fragment_seconds,
-    })
+    };
+    Ok((plan, demuxes))
 }

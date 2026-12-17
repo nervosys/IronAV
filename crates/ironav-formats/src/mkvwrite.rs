@@ -16,7 +16,7 @@
 //! delimiter and padding OBUs; VP8 and VP9 go in as they are. There is no SeekHead, no tags and no chapters.
 
 use crate::flac::{flac_audio_params, FlacStats};
-use crate::mp4::{annexb_sample, avcc_body, hvcc_body, ParamSets};
+use crate::mp4::{annexb_sample, annexb_sample_into, avcc_body, hvcc_body, ParamSets};
 use crate::vpxav1::{av1_sample, vp9_is_key};
 use crate::WriteSeek;
 use ironav_core::{CodecId, Error, ErrorCode, Muxer, Packet, Result, StreamInfo, StreamParams};
@@ -29,16 +29,34 @@ fn id_bytes(id: u32) -> Vec<u8> {
     b[skip..].to_vec()
 }
 
-/// An EBML size field in the fewest bytes.
-fn size_bytes(n: u64) -> Vec<u8> {
+/// Encode an EBML size field into a stack buffer and return the written slice length.
+#[inline]
+fn encode_size(n: u64, out: &mut [u8; 8]) -> usize {
     for len in 1..=8u32 {
         // all-ones is reserved for "unknown"
         if n < (1u64 << (7 * len)) - 1 {
             let v = n | (1u64 << (7 * len));
-            return v.to_be_bytes()[8 - len as usize..].to_vec();
+            let bytes = v.to_be_bytes();
+            let l = len as usize;
+            out[..l].copy_from_slice(&bytes[8 - l..]);
+            return l;
         }
     }
     unreachable!("sizes are below 2^56")
+}
+
+/// An EBML size field in the fewest bytes.
+fn size_bytes(n: u64) -> Vec<u8> {
+    let mut buf = [0u8; 8];
+    let l = encode_size(n, &mut buf);
+    buf[..l].to_vec()
+}
+
+#[inline]
+fn push_size(dst: &mut Vec<u8>, n: u64) {
+    let mut buf = [0u8; 8];
+    let l = encode_size(n, &mut buf);
+    dst.extend_from_slice(&buf[..l]);
 }
 
 fn el(id: u32, body: &[u8]) -> Vec<u8> {
@@ -132,6 +150,10 @@ pub struct MatroskaWriter {
     /// Per FLAC track (its index), the offset of its STREAMINFO in the file, patched when the stream ends.
     flac_info_at: Vec<(usize, u64)>,
     cluster: Option<Cluster>,
+    /// Reusable cluster body buffer to avoid reallocating megabytes per cluster.
+    cluster_buf: Vec<u8>,
+    /// Reusable Annex-B to length-prefixed sample staging buffer.
+    sample_buf: Vec<u8>,
     /// (time ms, track number, cluster offset from the segment data)
     cues: Vec<(i64, usize, u64)>,
     end_ms: i64,
@@ -162,6 +184,8 @@ impl MatroskaWriter {
             cues_seek_at: 0,
             flac_info_at: Vec::new(),
             cluster: None,
+            cluster_buf: Vec::new(),
+            sample_buf: Vec::new(),
             cues: Vec::new(),
             end_ms: 0,
             webm,
@@ -350,19 +374,35 @@ impl MatroskaWriter {
     }
 
     fn close_cluster(&mut self) -> Result<()> {
-        if let Some(c) = self.cluster.take() {
+        if let Some(mut c) = self.cluster.take() {
             let at = self.pos()? - self.segment_data;
-            let mut body = uint(0xE7, c.tc as u64);
-            body.extend(c.body);
+            // Encode Cluster Timecode (0xE7) into a small stack buffer and write header + body directly.
+            let tc_be = (c.tc as u64).to_be_bytes();
+            let skip = tc_be.iter().position(|&x| x != 0).unwrap_or(7);
+            let tc_val = &tc_be[skip..];
+            let mut tc_el = [0u8; 10];
+            tc_el[0] = 0xE7;
+            tc_el[1] = 0x80 | tc_val.len() as u8;
+            tc_el[2..2 + tc_val.len()].copy_from_slice(tc_val);
+            let tc_len = 2 + tc_val.len();
+
+            let mut hdr = [0u8; 12];
+            hdr[..4].copy_from_slice(&CLUSTER.to_be_bytes());
+            let mut sz = [0u8; 8];
+            let sz_len = encode_size((tc_len + c.body.len()) as u64, &mut sz);
+            hdr[4..4 + sz_len].copy_from_slice(&sz[..sz_len]);
+
             self.cues.extend(c.cues.into_iter().map(|(ms, track)| (ms, track, at)));
-            self.out.write_all(&id_bytes(CLUSTER))?;
-            self.out.write_all(&size_bytes(body.len() as u64))?;
-            self.out.write_all(&body)?;
+            self.out.write_all(&hdr[..4 + sz_len])?;
+            self.out.write_all(&tc_el[..tc_len])?;
+            self.out.write_all(&c.body)?;
+            c.body.clear();
+            self.cluster_buf = c.body;
         }
         Ok(())
     }
 
-    fn write_block(&mut self, p: &Packet, sample: Vec<u8>, key: bool, discard_ns: Option<i64>) -> Result<()> {
+    fn write_block(&mut self, p: &Packet, sample: &[u8], key: bool, discard_ns: Option<i64>) -> Result<()> {
         let t = p.stream;
         let pts = self.block_ticks(t, p.pts);
         let ms = self.ms(t, pts).max(0);
@@ -378,68 +418,100 @@ impl MatroskaWriter {
         };
         if new {
             self.close_cluster()?;
-            self.cluster = Some(Cluster { tc: ms, body: Vec::new(), cues: Vec::new() });
+            let body = std::mem::take(&mut self.cluster_buf);
+            self.cluster = Some(Cluster { tc: ms, body, cues: Vec::new() });
         }
         let c = self.cluster.as_mut().expect("a cluster is open");
         // one cue per track in each cluster: the first key frame of each video track, or each audio track's first packet
         if key && (video || !any_video) && !c.cues.iter().any(|&(_, track)| track == t + 1) {
             c.cues.push((ms, t + 1));
         }
-        let mut b = vec![0x80 | (t as u8 + 1)];
-        b.extend(((ms - c.tc) as i16).to_be_bytes());
-        b.push(if key { 0x80 } else { 0 });
-        b.extend_from_slice(&sample);
+        let rel = ((ms - c.tc) as i16).to_be_bytes();
+        let flags = if key { 0x80 } else { 0 };
+        let blk_hdr = [0x80 | (t as u8 + 1), rel[0], rel[1], flags];
+        let blk_len = (4 + sample.len()) as u64;
         match discard_ns {
-            // the last Opus packet decodes to more than the stream holds: say how much to drop
+            // the last Opus/AAC packet decodes to more than the stream holds: say how much to drop
             Some(ns) => {
-                let mut g = el(0xA1, &b);
-                g.extend(el(0x75A2, &ns.to_be_bytes()));
-                c.body.extend(el(0xA0, &g));
+                let mut blk_sz = [0u8; 8];
+                let blk_sz_len = encode_size(blk_len, &mut blk_sz);
+                // Block (0xA1) + DiscardPadding (0x75A2, 8-byte payload -> 2 + 1 + 8 = 11 bytes)
+                let group_len = (1 + blk_sz_len + 4 + sample.len() + 11) as u64;
+                c.body.reserve(1 + 8 + group_len as usize);
+                c.body.push(0xA0);
+                push_size(&mut c.body, group_len);
+                c.body.push(0xA1);
+                c.body.extend_from_slice(&blk_sz[..blk_sz_len]);
+                c.body.extend_from_slice(&blk_hdr);
+                c.body.extend_from_slice(sample);
+                c.body.extend_from_slice(&[0x75, 0xA2, 0x88]);
+                c.body.extend_from_slice(&ns.to_be_bytes());
             }
-            None => c.body.extend(el(0xA3, &b)),
+            None => {
+                c.body.reserve(1 + 8 + 4 + sample.len());
+                c.body.push(0xA3);
+                push_size(&mut c.body, blk_len);
+                c.body.extend_from_slice(&blk_hdr);
+                c.body.extend_from_slice(sample);
+            }
         }
         Ok(())
     }
 
     fn put(&mut self, p: &Packet) -> Result<()> {
         let t = p.stream;
-        let (sample, key) = if self.tracks[t].video && self.tracks[t].stream.codec == CodecId::Vp8 {
-            // bit 0 of the frame tag is clear on key frames
-            (p.data.clone(), p.data.first().is_some_and(|b| b & 1 == 0))
-        } else if self.tracks[t].video && self.tracks[t].stream.codec == CodecId::Vp9 {
-            (p.data.clone(), vp9_is_key(&p.data))
-        } else if self.tracks[t].video && self.tracks[t].stream.codec == CodecId::Av1 {
-            match av1_sample(&p.data, &mut self.tracks[t].av1_still) {
-                Some((sample, _)) if sample.is_empty() => return Ok(()),
-                Some(x) => x,
-                None => return Err(Error::invalid_input(format!("an AV1 packet at {} does not parse as OBUs", p.pts))),
+        if self.tracks[t].video {
+            let codec = self.tracks[t].stream.codec;
+            match codec {
+                CodecId::Vp8 => {
+                    // bit 0 of the frame tag is clear on key frames
+                    let key = p.data.first().is_some_and(|b| b & 1 == 0);
+                    return self.write_block(p, &p.data, key, None);
+                }
+                CodecId::Vp9 => {
+                    let key = vp9_is_key(&p.data);
+                    return self.write_block(p, &p.data, key, None);
+                }
+                CodecId::Av1 => {
+                    return match av1_sample(&p.data, &mut self.tracks[t].av1_still) {
+                        Some((sample, _)) if sample.is_empty() => Ok(()),
+                        Some((sample, key)) => self.write_block(p, &sample, key, None),
+                        None => Err(Error::invalid_input(format!("an AV1 packet at {} does not parse as OBUs", p.pts))),
+                    };
+                }
+                CodecId::Mjpeg => {
+                    // every JPEG picture stands alone
+                    return self.write_block(p, &p.data, true, None);
+                }
+                CodecId::Mpeg4 | CodecId::Mpeg2Video => {
+                    // an MPEG-4 or MPEG-2 picture is stored as it is; it is a key picture when its coding type is I
+                    let key = crate::keyframe::is_keyframe(codec, &p.data) != Some(false);
+                    return self.write_block(p, &p.data, key, None);
+                }
+                _ => {
+                    let hevc = codec == CodecId::Hevc;
+                    let mut buf = std::mem::take(&mut self.sample_buf);
+                    buf.clear();
+                    let res = match annexb_sample_into(hevc, &mut self.tracks[t].params, &p.data, &mut buf) {
+                        Some(key) => self.write_block(p, &buf, key, None),
+                        None => Ok(()),
+                    };
+                    self.sample_buf = buf;
+                    return res;
+                }
             }
-        } else if self.tracks[t].video && self.tracks[t].stream.codec == CodecId::Mjpeg {
-            // every JPEG picture stands alone
-            (p.data.clone(), true)
-        } else if self.tracks[t].video && matches!(self.tracks[t].stream.codec, CodecId::Mpeg4 | CodecId::Mpeg2Video) {
-            // an MPEG-4 or MPEG-2 picture is stored as it is; it is a key picture when its coding type is I
-            (p.data.clone(), crate::keyframe::is_keyframe(self.tracks[t].stream.codec, &p.data) != Some(false))
-        } else if self.tracks[t].video {
-            let hevc = self.tracks[t].stream.codec == CodecId::Hevc;
-            match annexb_sample(hevc, &mut self.tracks[t].params, &p.data) {
-                Some(x) => x,
-                None => return Ok(()),
-            }
-        } else {
-            (p.data.clone(), true)
-        };
-        if !self.tracks[t].video && self.tracks[t].stream.codec == CodecId::Flac {
+        }
+        if self.tracks[t].stream.codec == CodecId::Flac {
             self.tracks[t].flac.record(p);
         }
-        if !self.tracks[t].video && (self.tracks[t].stream.codec == CodecId::Opus || holds_aac_end(&self.tracks[t])) {
+        if self.tracks[t].stream.codec == CodecId::Opus || holds_aac_end(&self.tracks[t]) {
             // the track's last packet is held back: it may carry the end padding
             if let Some(prev) = self.tails[t].replace(p.clone()) {
-                return self.write_block(&prev, prev.data.clone(), true, None);
+                return self.write_block(&prev, &prev.data, true, None);
             }
             return Ok(());
         }
-        self.write_block(p, sample, key, None)
+        self.write_block(p, &p.data, true, None)
     }
 
     fn flush_held(&mut self) -> Result<()> {
@@ -556,7 +628,7 @@ impl Muxer for MatroskaWriter {
                 let pad = (have - kept).max(0) as i64 * 1_000_000_000 / 48_000;
                 (pad > 0).then_some(pad)
             };
-            self.write_block(&last, last.data.clone(), true, d)?;
+            self.write_block(&last, &last.data, true, d)?;
         }
         self.close_cluster()?;
 

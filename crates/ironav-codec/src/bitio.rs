@@ -4,16 +4,42 @@ fn eof() -> Error {
     Error::invalid_input("frame ends unexpectedly")
 }
 
-/// MSB-first bit reader over a byte slice.
+/// 64-bit register-cached MSB-first bit reader over a byte slice.
 pub struct BitReader<'a> {
     data: &'a [u8],
+    off: usize,
+    buf: u64,
+    avail: u32,
     pos: usize,
     end: usize,
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, end: data.len() * 8 }
+        let mut r = Self { data, off: 0, buf: 0, avail: 0, pos: 0, end: data.len() * 8 };
+        r.refill();
+        r
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.avail >= 32 {
+            return;
+        }
+        let rem = self.data.len().saturating_sub(self.off);
+        if rem >= 4 {
+            let w = u32::from_be_bytes(self.data[self.off..self.off + 4].try_into().unwrap()) as u64;
+            self.buf |= w << (32 - self.avail);
+            self.off += 4;
+            self.avail += 32;
+        } else {
+            while self.off < self.data.len() && self.avail <= 56 {
+                self.buf |= (self.data[self.off] as u64) << (56 - self.avail);
+                self.off += 1;
+                self.avail += 8;
+            }
+        }
     }
 
     /// Read `n` (0..=32) bits.
@@ -22,36 +48,36 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
-        let n = n as usize;
-        if self.pos + n > self.end {
+        let nu = n as usize;
+        if self.pos + nu > self.end {
             return Err(eof());
         }
-        let byte = self.pos >> 3;
-        let off = self.pos & 7;
-        let acc = if let Some(w) = self.data.get(byte..byte + 8) {
-            // Eight bytes cover any read of up to 32 bits at any bit offset.
-            u64::from_be_bytes(w.try_into().unwrap()) << off >> (64 - n)
-        } else {
-            let nbytes = (off + n + 7) >> 3;
-            let mut acc = 0u64;
-            for i in 0..nbytes {
-                acc = (acc << 8) | self.data[byte + i] as u64;
-            }
-            (acc >> (nbytes * 8 - off - n)) & ((1u64 << n) - 1)
-        };
-        self.pos += n;
-        Ok(acc as u32)
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.buf >> (64 - n)) as u32;
+        self.buf = if n >= 64 { 0 } else { self.buf << n };
+        self.avail -= n;
+        self.pos += nu;
+        Ok(v)
     }
 
     /// The next `n` (0..=32) bits without consuming them; bits past the end read as zero.
+    #[inline]
     pub fn peek(&self, n: u32) -> u32 {
-        let avail = (self.end - self.pos).min(n as usize) as u32;
-        let mut c = Self { data: self.data, pos: self.pos, end: self.end };
-        let v = c.read(avail).unwrap_or(0) as u64;
-        (v << (n - avail)) as u32
+        if n == 0 {
+            return 0;
+        }
+        if self.avail >= n {
+            return (self.buf >> (64 - n)) as u32;
+        }
+        let mut c = Self { data: self.data, off: self.off, buf: self.buf, avail: self.avail, pos: self.pos, end: self.end };
+        c.refill();
+        (c.buf >> (64 - n)) as u32
     }
 
     /// Read up to 33 bits as an unsigned value.
+    #[inline]
     pub fn read_u64(&mut self, n: u32) -> Result<u64> {
         if n <= 32 {
             Ok(self.read(n)? as u64)
@@ -62,6 +88,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read an `n`-bit two's-complement value.
+    #[inline]
     pub fn read_signed(&mut self, n: u32) -> Result<i64> {
         if n == 0 {
             return Ok(0);
@@ -79,32 +106,54 @@ impl<'a> BitReader<'a> {
             if self.pos >= self.end {
                 return Err(eof());
             }
-            let byte = self.pos >> 3;
-            let off = (self.pos & 7) as u32;
-            // Look at up to 56 bits at once; bits past the end of the data read as zero.
-            let (w, avail) = match self.data.get(byte..byte + 8) {
-                Some(b) => (u64::from_be_bytes(b.try_into().unwrap()) << off, 8),
-                None => {
-                    let mut buf = [0u8; 8];
-                    let avail = self.data.len() - byte;
-                    buf[..avail].copy_from_slice(&self.data[byte..]);
-                    (u64::from_be_bytes(buf) << off, avail)
-                }
-            };
-            if w == 0 {
-                let step = (avail as u32 * 8).saturating_sub(off).max(1);
-                count += step;
-                self.pos += step as usize;
-                continue;
+            if self.avail < 32 {
+                self.refill();
             }
-            let lz = w.leading_zeros();
-            if self.pos + lz as usize >= self.end {
+            if self.buf != 0 {
+                let lz = self.buf.leading_zeros();
+                let step = lz + 1;
+                if self.pos + lz as usize >= self.end {
+                    return Err(eof());
+                }
+                count += lz;
+                self.buf = if step >= 64 { 0 } else { self.buf << step };
+                self.avail -= step;
+                self.pos += step as usize;
+                return Ok(count);
+            }
+            let step = self.avail;
+            if step == 0 || self.pos + step as usize >= self.end {
                 return Err(eof());
             }
-            count += lz;
-            self.pos += lz as usize + 1;
-            return Ok(count);
+            count += step;
+            self.avail = 0;
+            self.pos += step as usize;
         }
+    }
+
+    /// Read one Rice-coded signed residual (unary quotient + `k`-bit remainder, zigzag-decoded).
+    #[inline]
+    pub fn read_rice_signed(&mut self, k: u32) -> Result<i64> {
+        if self.avail < 32 {
+            self.refill();
+        }
+        // Fast path: quotient + 1 + k fits inside the currently buffered register bits.
+        if self.buf != 0 {
+            let lz = self.buf.leading_zeros();
+            let total = lz + 1 + k;
+            if total <= self.avail {
+                let rem = if k > 0 { (self.buf << (lz + 1)) >> (64 - k) } else { 0 };
+                self.buf = if total >= 64 { 0 } else { self.buf << total };
+                self.avail -= total;
+                self.pos += total as usize;
+                let u = ((lz as u64) << k) | rem;
+                return Ok((u >> 1) as i64 ^ -((u & 1) as i64));
+            }
+        }
+        let q = self.read_unary()? as u64;
+        let r = if k > 0 { self.read(k)? as u64 } else { 0 };
+        let u = (q << k) | r;
+        Ok((u >> 1) as i64 ^ -((u & 1) as i64))
     }
 
     pub fn bit_pos(&self) -> usize {
@@ -125,6 +174,10 @@ impl BitWriter {
         Self::default()
     }
 
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { bytes: Vec::with_capacity(cap), acc: 0, nbits: 0 }
+    }
+
     /// Write the low `n` (0..=32) bits of `v`.
     #[inline]
     pub fn write(&mut self, v: u64, n: u32) {
@@ -142,6 +195,7 @@ impl BitWriter {
         }
     }
 
+    #[inline]
     pub fn write_signed(&mut self, v: i64, n: u32) {
         self.write(v as u64, n);
     }

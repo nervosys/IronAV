@@ -449,6 +449,70 @@ fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn average_avx2(a: &mut [u16], b: &[u16]) {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_mut_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let va = _mm256_loadu_si256(ap.add(i).cast());
+            let vb = _mm256_loadu_si256(bp.add(i).cast());
+            _mm256_storeu_si256(ap.add(i).cast(), _mm256_avg_epu16(va, vb));
+        }
+        i += 16;
+    }
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm_loadu_si128(ap.add(i).cast());
+            let vb = _mm_loadu_si128(bp.add(i).cast());
+            _mm_storeu_si128(ap.add(i).cast(), _mm_avg_epu16(va, vb));
+        }
+        i += 8;
+    }
+    while i < n {
+        a[i] = (a[i] + b[i] + 1) >> 1;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weight_bi_avx2(a: &mut [u16], b: &[u16], log_wd: u32, w0: i32, w1: i32, o: i32, maxv: i32) {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_mut_ptr();
+    let bp = b.as_ptr();
+    let vw0 = _mm256_set1_epi32(w0);
+    let vw1 = _mm256_set1_epi32(w1);
+    let vrnd = _mm256_set1_epi32(1 << log_wd);
+    let voff = _mm256_set1_epi32(o);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+    let sh = _mm_cvtsi32_si128((log_wd + 1) as i32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm256_cvtepu16_epi32(_mm_loadu_si128(ap.add(i).cast()));
+            let vb = _mm256_cvtepu16_epi32(_mm_loadu_si128(bp.add(i).cast()));
+            let sum = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(va, vw0), _mm256_mullo_epi32(vb, vw1)), vrnd);
+            let val = _mm256_add_epi32(_mm256_sra_epi32(sum, sh), voff);
+            let cl = _mm256_min_epi32(_mm256_max_epi32(val, zero), vmax);
+            let pk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(cl, cl));
+            _mm_storeu_si128(ap.add(i).cast(), _mm256_castsi256_si128(pk));
+        }
+        i += 8;
+    }
+    while i < n {
+        a[i] = clip1(((a[i] as i32 * w0 + b[i] as i32 * w1 + (1 << log_wd)) >> (log_wd + 1)) + o, maxv);
+        i += 1;
+    }
+}
+
 /// Explicit weighting of one prediction.
 pub fn weight_uni(p: &mut [u16], log_wd: u32, w: i32, o: i32, maxv: i32) {
     for v in p.iter_mut() {
@@ -459,6 +523,12 @@ pub fn weight_uni(p: &mut [u16], log_wd: u32, w: i32, o: i32, maxv: i32) {
 
 /// Weighted bi-prediction of two blocks into `a`.
 pub fn weight_bi(a: &mut [u16], b: &[u16], log_wd: u32, w0: i32, w1: i32, o: i32, maxv: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe { weight_bi_avx2(a, b, log_wd, w0, w1, o, maxv) };
+        return;
+    }
     for (x, &y) in a.iter_mut().zip(b) {
         *x = clip1(((*x as i32 * w0 + y as i32 * w1 + (1 << log_wd)) >> (log_wd + 1)) + o, maxv);
     }
@@ -466,6 +536,12 @@ pub fn weight_bi(a: &mut [u16], b: &[u16], log_wd: u32, w0: i32, w1: i32, o: i32
 
 /// Default bi-prediction: the rounded average.
 pub fn average(a: &mut [u16], b: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe { average_avx2(a, b) };
+        return;
+    }
     for (x, &y) in a.iter_mut().zip(b) {
         *x = (*x + y + 1) >> 1;
     }

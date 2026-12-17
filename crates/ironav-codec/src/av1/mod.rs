@@ -72,8 +72,8 @@ pub(crate) fn bands(p: &mut Plane, rows: usize) -> impl Iterator<Item = Band<'_>
     p.data.chunks_mut(stride * rows).enumerate().map(move |(k, data)| Band { data, stride, row0: k * rows })
 }
 
-/// Runs `job` on every item, sharing the items round-robin over `threads` threads (on the
-/// caller's thread when that is 1).
+/// Runs `job` on every item, sharing the items round-robin over `threads` threads via the
+/// persistent codec thread pool (on the caller's thread when that is 1).
 pub(crate) fn for_each_par<T: Send>(items: Vec<T>, threads: usize, job: impl Fn(T) + Sync) {
     let n = threads.min(items.len()).max(1);
     if n == 1 {
@@ -84,11 +84,10 @@ pub(crate) fn for_each_par<T: Send>(items: Vec<T>, threads: usize, job: impl Fn(
     for (i, it) in items.into_iter().enumerate() {
         per[i % n].push(it);
     }
-    std::thread::scope(|s| {
-        let job = &job;
-        for v in per {
-            s.spawn(move || v.into_iter().for_each(job));
-        }
+    let buckets: Vec<std::sync::Mutex<Vec<T>>> = per.into_iter().map(std::sync::Mutex::new).collect();
+    crate::pool::run(n, |i| {
+        let batch = std::mem::take(&mut *buckets[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        batch.into_iter().for_each(&job);
     });
 }
 

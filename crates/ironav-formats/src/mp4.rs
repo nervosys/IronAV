@@ -21,30 +21,95 @@ use crate::vpxav1::{av1_sample, vp9_key, vpcc_body};
 use ironav_codec::alac::specific_config;
 use crate::WriteSeek;
 use ironav_core::{CodecId, Error, ErrorCode, Muxer, Packet, Rational, Result, StreamInfo, StreamParams};
+use std::borrow::Cow;
 use std::io::{Seek, SeekFrom};
 
-/// Split an Annex B buffer into NAL units (start codes removed, trailing zero padding trimmed).
-pub(crate) fn split_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new(); // (start of payload, start of the start-code)
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push((i + 3, i));
-            i += 3;
-        } else {
-            i += 1;
-        }
+/// Find the smallest index `i >= from` with `i + 3 <= data.len()` where `data[i..i+3] == [0, 0, 1]`.
+#[inline]
+fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+    if from + 3 > data.len() {
+        return None;
     }
-    let mut out = Vec::with_capacity(starts.len());
-    for (k, &(s, _)) in starts.iter().enumerate() {
-        let mut e = starts.get(k + 1).map_or(data.len(), |n| n.1);
+    #[cfg(target_arch = "x86_64")]
+    if data.len() - (from + 2) >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above and `from + 2 < data.len()`.
+        return unsafe { find_start_code_avx2(data, from) };
+    }
+    find_start_code_scalar(data, from)
+}
+
+#[inline]
+fn find_start_code_scalar(data: &[u8], from: usize) -> Option<usize> {
+    let mut p = from + 2;
+    while p < data.len() {
+        if data[p] == 1 && data[p - 1] == 0 && data[p - 2] == 0 {
+            return Some(p - 2);
+        }
+        p += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_start_code_avx2(data: &[u8], from: usize) -> Option<usize> {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};
+
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let ones = _mm256_set1_epi8(1);
+    let mut p = from + 2;
+    while p + 32 <= len {
+        // SAFETY: `p + 32 <= len` and `p >= 2`.
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(p).cast()) };
+        let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, ones)) as u32;
+        while mask != 0 {
+            let idx = p + mask.trailing_zeros() as usize;
+            // SAFETY: `idx >= from + 2 >= 2` and `idx < len`.
+            if unsafe { *ptr.add(idx - 1) == 0 && *ptr.add(idx - 2) == 0 } {
+                return Some(idx - 2);
+            }
+            mask &= mask - 1;
+        }
+        p += 32;
+    }
+    while p < len {
+        // SAFETY: `2 <= p < len`.
+        if unsafe { *ptr.add(p) == 1 && *ptr.add(p - 1) == 0 && *ptr.add(p - 2) == 0 } {
+            return Some(p - 2);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Visit each NAL unit in an Annex B buffer (start codes removed, trailing zero padding trimmed)
+/// without allocating an intermediate vector.
+#[inline]
+pub(crate) fn for_each_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) {
+    let Some(mut sc) = find_start_code(data, 0) else { return };
+    loop {
+        let s = sc + 3;
+        let next = find_start_code(data, s);
+        let mut e = next.unwrap_or(data.len());
         while e > s && data[e - 1] == 0 {
             e -= 1;
         }
         if e > s {
-            out.push(&data[s..e]);
+            f(&data[s..e]);
+        }
+        match next {
+            Some(n) => sc = n,
+            None => break,
         }
     }
+}
+
+/// Split an Annex B buffer into NAL units (start codes removed, trailing zero padding trimmed).
+#[cfg(test)]
+pub(crate) fn split_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    for_each_nal(data, |nal| out.push(nal));
     out
 }
 
@@ -529,7 +594,7 @@ impl Track {
     /// The sample for one video packet and whether it is a key frame: an Annex B access unit becomes
     /// length-prefixed (its parameter sets collected), AV1 loses the OBUs MP4 does not store.
     /// Returns `None` if the packet held nothing to store.
-    fn video_sample(&mut self, p: &Packet) -> Result<Option<(Vec<u8>, bool)>> {
+    fn video_sample<'a>(&mut self, p: &'a Packet) -> Result<Option<(Cow<'a, [u8]>, bool)>> {
         match self.codec {
             CodecId::Vp9 => {
                 let key = vp9_key(&p.data);
@@ -537,18 +602,58 @@ impl Track {
                     self.config = vpcc_body(k, *width, *height, Rational::new(self.timescale as i64, self.video_delta as i64))
                         .ok_or_else(|| Error::new(ErrorCode::UnsupportedFormat, "MP4 cannot describe 4:4:0 VP9").hint("write .webm or .mkv"))?;
                 }
-                Ok(Some((p.data.clone(), key.is_some())))
+                Ok(Some((Cow::Borrowed(&p.data), key.is_some())))
             }
             CodecId::Av1 => match av1_sample(&p.data, &mut self.av1_still) {
                 Some((sample, _)) if sample.is_empty() => Ok(None),
-                Some(x) => Ok(Some(x)),
+                Some((sample, key)) => Ok(Some((Cow::Owned(sample), key))),
                 None => Err(Error::invalid_input(format!("an AV1 packet at {} does not parse as OBUs", p.pts))),
             },
-            CodecId::Mjpeg | CodecId::ProRes => Ok(Some((p.data.clone(), true))),
+            CodecId::Mjpeg | CodecId::ProRes => Ok(Some((Cow::Borrowed(&p.data), true))),
             // an MPEG-4 or MPEG-2 picture is stored as it is; it is a key picture when its coding type is I
-            CodecId::Mpeg4 | CodecId::Mpeg2Video => Ok(Some((p.data.clone(), crate::keyframe::is_keyframe(self.codec, &p.data) != Some(false)))),
-            _ => Ok(annexb_sample(self.is_hevc(), &mut self.params, &p.data)),
+            CodecId::Mpeg4 | CodecId::Mpeg2Video => Ok(Some((Cow::Borrowed(&p.data), crate::keyframe::is_keyframe(self.codec, &p.data) != Some(false)))),
+            _ => Ok(annexb_sample(self.is_hevc(), &mut self.params, &p.data).map(|(s, k)| (Cow::Owned(s), k))),
         }
+    }
+
+    /// Append one video packet's sample directly into `self.pending` and return `(sample_len, key)`.
+    /// Avoids allocating a temporary `Vec<u8>` per packet for Annex B H.264/HEVC streams.
+    fn append_video_sample(&mut self, p: &Packet) -> Result<Option<(usize, bool)>> {
+        let start = self.pending.len();
+        let key = match self.codec {
+            CodecId::Vp9 => {
+                let key = vp9_key(&p.data);
+                if let (Some(k), true, Kind::Video { width, height }) = (&key, self.config.is_empty(), &self.kind) {
+                    self.config = vpcc_body(k, *width, *height, Rational::new(self.timescale as i64, self.video_delta as i64))
+                        .ok_or_else(|| Error::new(ErrorCode::UnsupportedFormat, "MP4 cannot describe 4:4:0 VP9").hint("write .webm or .mkv"))?;
+                }
+                self.pending.extend_from_slice(&p.data);
+                key.is_some()
+            }
+            CodecId::Av1 => match av1_sample(&p.data, &mut self.av1_still) {
+                Some((sample, _)) if sample.is_empty() => return Ok(None),
+                Some((sample, key)) => {
+                    self.pending.extend_from_slice(&sample);
+                    key
+                }
+                None => return Err(Error::invalid_input(format!("an AV1 packet at {} does not parse as OBUs", p.pts))),
+            },
+            CodecId::Mjpeg | CodecId::ProRes => {
+                self.pending.extend_from_slice(&p.data);
+                true
+            }
+            CodecId::Mpeg4 | CodecId::Mpeg2Video => {
+                self.pending.extend_from_slice(&p.data);
+                crate::keyframe::is_keyframe(self.codec, &p.data) != Some(false)
+            }
+            _ => {
+                let Some(key) = annexb_sample_into(self.is_hevc(), &mut self.params, &p.data, &mut self.pending) else {
+                    return Ok(None);
+                };
+                key
+            }
+        };
+        Ok(Some((self.pending.len() - start, key)))
     }
 }
 
@@ -626,12 +731,13 @@ pub(crate) fn hvcc_body(params: &ParamSets, missing: &dyn Fn(&str) -> Error) -> 
 }
 
 
-/// Convert one Annex B access unit to a length-prefixed sample, collecting parameter sets.
-/// Returns `None` if the packet held nothing but parameter sets and delimiters.
-pub(crate) fn annexb_sample(hevc: bool, params: &mut ParamSets, data: &[u8]) -> Option<(Vec<u8>, bool)> {
-    let mut sample = Vec::with_capacity(data.len() + 16);
+/// Append one Annex B access unit as length-prefixed NAL units into `out`, collecting parameter sets.
+/// Returns `Some(is_key)` if at least one non-parameter NAL was appended, or `None` otherwise.
+pub(crate) fn annexb_sample_into(hevc: bool, params: &mut ParamSets, data: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+    let start = out.len();
+    out.reserve(data.len() + 16);
     let mut key = false;
-    for nal in split_nals(data) {
+    for_each_nal(data, |nal| {
         let ty = if hevc { (nal[0] >> 1) & 0x3F } else { nal[0] & 0x1F };
         match (hevc, ty) {
             (false, 7) => params.sps = Some(nal.to_vec()),
@@ -642,12 +748,19 @@ pub(crate) fn annexb_sample(hevc: bool, params: &mut ParamSets, data: &[u8]) -> 
             (false, 9) | (true, 35) => {} // access unit delimiters carry nothing MP4 needs
             _ => {
                 key |= if hevc { (16..=21).contains(&ty) } else { ty == 5 };
-                sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                sample.extend_from_slice(nal);
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
             }
         }
-    }
-    (!sample.is_empty()).then_some((sample, key))
+    });
+    (out.len() > start).then_some(key)
+}
+
+/// Convert one Annex B access unit to a length-prefixed sample, collecting parameter sets.
+/// Returns `None` if the packet held nothing but parameter sets and delimiters.
+pub(crate) fn annexb_sample(hevc: bool, params: &mut ParamSets, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut sample = Vec::with_capacity(data.len() + 16);
+    annexb_sample_into(hevc, params, data, &mut sample).map(|key| (sample, key))
 }
 
 pub struct Mp4Muxer {
@@ -859,7 +972,7 @@ impl Mp4Muxer {
                 return Err(Error::new(ErrorCode::Internal, "audio packet has no duration"));
             }
             tr.ac3_config(&p.data)?;
-            (p.data.clone(), true, tr.media_duration(p.duration).min(u32::MAX as i64) as u32, None)
+            (Cow::Borrowed(p.data.as_slice()), true, tr.media_duration(p.duration).min(u32::MAX as i64) as u32, None)
         };
         if sample.len() > u32::MAX as usize {
             return Err(Error::invalid_input("a single sample exceeds 4 GiB"));
@@ -921,12 +1034,22 @@ impl Mp4Muxer {
         // created new: a name that is taken (left by a crash, or planted) is refused, not written through
         let tmp_file = ironav_core::create_new(&tmp)?;
         let result = (|| -> Result<()> {
-            let mut dst = std::io::BufWriter::with_capacity(1 << 20, tmp_file);
+            let mut dst = std::io::BufWriter::with_capacity(4 << 20, tmp_file);
             let mut head = vec![0u8; self.mdat_start as usize];
             src.read_exact(&mut head)?;
             dst.write_all(&head)?;
             dst.write_all(&moov)?;
-            std::io::copy(&mut Read::by_ref(&mut src).take(16 + self.data_len), &mut dst)?;
+            let mut remaining = 16 + self.data_len;
+            let mut buf = vec![0u8; (remaining as usize).min(4 << 20)];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(Error::new(ErrorCode::Io, "unexpected end of file during faststart copy"));
+                }
+                dst.write_all(&buf[..n])?;
+                remaining -= n as u64;
+            }
             dst.flush()?;
             Ok(())
         })();
@@ -1131,23 +1254,26 @@ impl Muxer for Mp4Muxer {
         if matches!(tr.kind, Kind::Subtitle) {
             return self.write_cue(t, p);
         }
-        let (sample, key, delta) = if tr.is_video() {
-            let Some((sample, key)) = tr.video_sample(p)? else { return Ok(()) };
+        let prev_len = tr.pending.len();
+        let (sample_len, key, delta) = if tr.is_video() {
+            let Some((sample_len, key)) = tr.append_video_sample(p)? else { return Ok(()) };
             tr.reordered |= tr.last_pts.is_some_and(|last| p.pts < last);
             tr.last_pts = Some(p.pts);
             tr.pts.push(tr.media_time(p.pts));
-            (sample, key, tr.video_delta)
+            (sample_len, key, tr.video_delta)
         } else {
             if p.duration <= 0 {
                 return Err(Error::new(ErrorCode::Internal, "audio packet has no duration"));
             }
             tr.ac3_config(&p.data)?;
-            (p.data.clone(), false, tr.media_duration(p.duration).min(u32::MAX as i64) as u32)
+            tr.pending.extend_from_slice(&p.data);
+            (p.data.len(), false, tr.media_duration(p.duration).min(u32::MAX as i64) as u32)
         };
-        if sample.len() > u32::MAX as usize {
+        if sample_len > u32::MAX as usize {
+            tr.pending.truncate(prev_len);
             return Err(Error::invalid_input("a single sample exceeds 4 GiB"));
         }
-        tr.sizes.push(sample.len() as u32);
+        tr.sizes.push(sample_len as u32);
         if key {
             tr.sync.push(tr.sizes.len() as u32); // sample numbers are 1-based
         }
@@ -1159,7 +1285,6 @@ impl Muxer for Mp4Muxer {
             tr.flac.record_frame(p.data.len(), tr.media_duration(p.duration));
         }
         tr.duration += delta as u64;
-        tr.pending.extend_from_slice(&sample);
         tr.pending_samples += 1;
         tr.pending_dur += delta as u64;
         if tr.pending_dur * 2 >= tr.timescale as u64 {
@@ -1181,15 +1306,19 @@ impl Muxer for Mp4Muxer {
         for t in 0..self.tracks.len() {
             self.flush_chunk(t)?;
         }
+        if let Some(path) = self.faststart.take() {
+            // Faststart rewrites ftyp + moov + mdat; skip serializing and writing a discarded trailing moov.
+            self.out.seek(SeekFrom::Start(self.mdat_start + 8))?;
+            self.out.write_all(&(16 + self.data_len).to_be_bytes())?;
+            self.out.flush()?;
+            return self.move_index_first(&path);
+        }
         let moov = self.moov(0)?;
         self.out.write_all(&moov)?;
         self.out.seek(SeekFrom::Start(self.mdat_start + 8))?;
         self.out.write_all(&(16 + self.data_len).to_be_bytes())?;
         self.out.flush()?;
-        match self.faststart.take() {
-            Some(path) => self.move_index_first(&path),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 

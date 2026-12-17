@@ -14,9 +14,8 @@ pub struct Decoded {
     pub sample_rate: Option<u32>,
 }
 
-/// Decode one complete FLAC frame (header through CRC-16). `default_bps` is STREAMINFO's depth,
-/// used when the frame header defers to it.
-pub fn decode_frame(data: &[u8], default_bps: u32) -> Result<Decoded> {
+/// Decode one complete FLAC frame (header through CRC-16) into reusable channel buffers.
+fn decode_frame_into(data: &[u8], default_bps: u32, chans: &mut Vec<Vec<i64>>) -> Result<(u32, Option<u32>, usize)> {
     let h = parse_header(data).map_err(|e| match e {
         HeaderError::Incomplete => bad("truncated frame header"),
         HeaderError::Invalid(m) => bad(m),
@@ -35,41 +34,57 @@ pub fn decode_frame(data: &[u8], default_bps: u32) -> Result<Decoded> {
     let n = h.block_size as usize;
     let mut br = BitReader::new(&data[h.len..body_end]);
     let nch = h.assignment.channels();
-    let mut chans = Vec::with_capacity(nch);
-    for ch in 0..nch {
+    if chans.len() < nch {
+        chans.resize_with(nch, || Vec::with_capacity(n));
+    } else {
+        chans.truncate(nch);
+    }
+    for (ch, out) in chans.iter_mut().enumerate() {
         let side = match h.assignment {
             Assignment::LeftSide => ch == 1,
             Assignment::SideRight => ch == 0,
             Assignment::MidSide => ch == 1,
             Assignment::Independent(_) => false,
         };
-        chans.push(decode_subframe(&mut br, n, bps + side as u32)?);
+        out.resize(n, 0);
+        decode_subframe_into(&mut br, n, bps + side as u32, out)?;
     }
     match h.assignment {
         Assignment::Independent(_) => {}
         Assignment::LeftSide => {
-            for i in 0..n {
-                chans[1][i] = chans[0][i] - chans[1][i];
+            let (left, right) = chans.split_at_mut(1);
+            for (l, r) in left[0].iter().zip(&mut right[0]) {
+                *r = *l - *r;
             }
         }
         Assignment::SideRight => {
-            for i in 0..n {
-                chans[0][i] += chans[1][i];
+            let (left, right) = chans.split_at_mut(1);
+            for (l, r) in left[0].iter_mut().zip(&right[0]) {
+                *l += *r;
             }
         }
         Assignment::MidSide => {
-            for i in 0..n {
-                let side = chans[1][i];
-                let mid = (chans[0][i] << 1) | (side & 1);
-                chans[0][i] = (mid + side) >> 1;
-                chans[1][i] = (mid - side) >> 1;
+            let (left, right) = chans.split_at_mut(1);
+            for (l, r) in left[0].iter_mut().zip(&mut right[0]) {
+                let side = *r;
+                let mid = (*l << 1) | (side & 1);
+                *l = (mid + side) >> 1;
+                *r = (mid - side) >> 1;
             }
         }
     }
-    Ok(Decoded { channels: chans, bits_per_sample: bps, sample_rate: h.sample_rate })
+    Ok((bps, h.sample_rate, n))
 }
 
-fn decode_subframe(br: &mut BitReader, n: usize, bps: u32) -> Result<Vec<i64>> {
+/// Decode one complete FLAC frame (header through CRC-16). `default_bps` is STREAMINFO's depth,
+/// used when the frame header defers to it.
+pub fn decode_frame(data: &[u8], default_bps: u32) -> Result<Decoded> {
+    let mut chans = Vec::new();
+    let (bps, sample_rate, _) = decode_frame_into(data, default_bps, &mut chans)?;
+    Ok(Decoded { channels: chans, bits_per_sample: bps, sample_rate })
+}
+
+fn decode_subframe_into(br: &mut BitReader, n: usize, bps: u32, out: &mut [i64]) -> Result<()> {
     if br.read(1)? != 0 {
         return Err(bad("subframe padding bit set"));
     }
@@ -79,14 +94,13 @@ fn decode_subframe(br: &mut BitReader, n: usize, bps: u32) -> Result<Vec<i64>> {
         return Err(bad("wasted bits exceed sample size"));
     }
     let eff = bps - wasted;
-    let mut out = vec![0i64; n];
     match kind {
         0 => {
             let v = br.read_signed(eff)?;
             out.fill(v);
         }
         1 => {
-            for s in &mut out {
+            for s in out.iter_mut() {
                 *s = br.read_signed(eff)?;
             }
         }
@@ -98,8 +112,8 @@ fn decode_subframe(br: &mut BitReader, n: usize, bps: u32) -> Result<Vec<i64>> {
             for s in out.iter_mut().take(order) {
                 *s = br.read_signed(eff)?;
             }
-            read_residual(br, n, order, &mut out)?;
-            restore_fixed(&mut out, order);
+            read_residual(br, n, order, out)?;
+            restore_fixed(out, order);
         }
         32..=63 => {
             let order = (kind - 31) as usize;
@@ -117,8 +131,59 @@ fn decode_subframe(br: &mut BitReader, n: usize, bps: u32) -> Result<Vec<i64>> {
             if shift < 0 {
                 return Err(bad("negative LPC shift"));
             }
-            let coefs: Vec<i64> = (0..order).map(|_| br.read_signed(precision)).collect::<Result<_>>()?;
-            read_residual(br, n, order, &mut out)?;
+            let mut coefs = [0i64; 32];
+            for c in coefs.iter_mut().take(order) {
+                *c = br.read_signed(precision)?;
+            }
+            read_residual(br, n, order, out)?;
+            restore_lpc(out, &coefs[..order], shift as u32);
+        }
+        _ => return Err(bad("reserved subframe type")),
+    }
+    if wasted > 0 {
+        for s in out.iter_mut() {
+            *s <<= wasted;
+        }
+    }
+    Ok(())
+}
+
+/// Unrolled LPC restoration for common orders 1..=12, keeping coefficients and history in registers.
+fn restore_lpc(out: &mut [i64], coefs: &[i64], shift: u32) {
+    let n = out.len();
+    let order = coefs.len();
+    macro_rules! lpc_order {
+        ($ord:expr, [$($j:expr),*]) => {{
+            let mut s = [0i64; $ord];
+            for k in 0..$ord {
+                s[k] = out[$ord - 1 - k];
+            }
+            for v in &mut out[$ord..n] {
+                let mut sum = 0i64;
+                $(sum += coefs[$j] * s[$j];)*
+                let cur = *v + (sum >> shift);
+                *v = cur;
+                for k in (1..$ord).rev() {
+                    s[k] = s[k - 1];
+                }
+                s[0] = cur;
+            }
+        }};
+    }
+    match order {
+        1 => lpc_order!(1, [0]),
+        2 => lpc_order!(2, [0, 1]),
+        3 => lpc_order!(3, [0, 1, 2]),
+        4 => lpc_order!(4, [0, 1, 2, 3]),
+        5 => lpc_order!(5, [0, 1, 2, 3, 4]),
+        6 => lpc_order!(6, [0, 1, 2, 3, 4, 5]),
+        7 => lpc_order!(7, [0, 1, 2, 3, 4, 5, 6]),
+        8 => lpc_order!(8, [0, 1, 2, 3, 4, 5, 6, 7]),
+        9 => lpc_order!(9, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        10 => lpc_order!(10, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        11 => lpc_order!(11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        12 => lpc_order!(12, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        _ => {
             for i in order..n {
                 let mut sum = 0i64;
                 for (j, &c) in coefs.iter().enumerate() {
@@ -127,14 +192,7 @@ fn decode_subframe(br: &mut BitReader, n: usize, bps: u32) -> Result<Vec<i64>> {
                 out[i] += sum >> shift;
             }
         }
-        _ => return Err(bad("reserved subframe type")),
     }
-    if wasted > 0 {
-        for s in &mut out {
-            *s <<= wasted;
-        }
-    }
-    Ok(out)
 }
 
 fn read_residual(br: &mut BitReader, n: usize, order: usize, out: &mut [i64]) -> Result<()> {
@@ -156,19 +214,15 @@ fn read_residual(br: &mut BitReader, n: usize, order: usize, out: &mut [i64]) ->
         let k = br.read(param_bits)?;
         if k == escape {
             let bits = br.read(5)?;
-            for _ in 0..count {
-                out[idx] = br.read_signed(bits)?;
-                idx += 1;
+            for dst in &mut out[idx..idx + count] {
+                *dst = br.read_signed(bits)?;
             }
         } else {
-            for _ in 0..count {
-                let q = br.read_unary()? as u64;
-                let r = if k > 0 { br.read(k)? as u64 } else { 0 };
-                let u = (q << k) | r;
-                out[idx] = (u >> 1) as i64 ^ -((u & 1) as i64);
-                idx += 1;
+            for dst in &mut out[idx..idx + count] {
+                *dst = br.read_rice_signed(k)?;
             }
         }
+        idx += count;
     }
     Ok(())
 }
@@ -189,28 +243,41 @@ pub struct FlacDecoder {
     sample_rate: u32,
     channels: u16,
     default_bps: u32,
+    chans: Vec<Vec<i64>>,
 }
 
 impl FlacDecoder {
     pub fn new(sample_rate: u32, channels: u16, bits: Option<u8>) -> Self {
-        Self { sample_rate, channels, default_bps: bits.unwrap_or(16) as u32 }
+        Self { sample_rate, channels, default_bps: bits.unwrap_or(16) as u32, chans: Vec::new() }
     }
 }
 
 impl Decoder for FlacDecoder {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
-        let d = decode_frame(&packet.data, self.default_bps)?;
-        if d.channels.len() != self.channels as usize {
+        let (bps, sr, n) = decode_frame_into(&packet.data, self.default_bps, &mut self.chans)?;
+        let nch = self.chans.len();
+        if nch != self.channels as usize {
             return Err(bad("frame channel count differs from the stream's"));
         }
-        let n = d.channels[0].len();
-        let scale = 1.0 / (1u64 << (d.bits_per_sample - 1)) as f64;
-        let mut samples = Vec::with_capacity(n * d.channels.len());
-        for i in 0..n {
-            for ch in &d.channels {
-                samples.push(ch[i] as f64 * scale);
+        let scale = 1.0 / (1u64 << (bps - 1)) as f64;
+        let mut samples = Vec::with_capacity(n * nch);
+        if nch == 2 {
+            let (l, r) = (&self.chans[0][..n], &self.chans[1][..n]);
+            for (&a, &b) in l.iter().zip(r) {
+                samples.push(a as f64 * scale);
+                samples.push(b as f64 * scale);
+            }
+        } else if nch == 1 {
+            for &a in &self.chans[0][..n] {
+                samples.push(a as f64 * scale);
+            }
+        } else {
+            for i in 0..n {
+                for ch in &self.chans {
+                    samples.push(ch[i] as f64 * scale);
+                }
             }
         }
-        Ok(vec![Frame::Audio(AudioFrame { sample_rate: d.sample_rate.unwrap_or(self.sample_rate), channels: self.channels, pts: packet.pts, samples })])
+        Ok(vec![Frame::Audio(AudioFrame { sample_rate: sr.unwrap_or(self.sample_rate), channels: self.channels, pts: packet.pts, samples })])
     }
 }

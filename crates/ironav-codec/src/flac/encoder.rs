@@ -7,6 +7,7 @@ use super::bits::BitWriter;
 use super::crc::{crc16, crc8};
 use super::header::write_utf8_number;
 use ironav_core::{Encoder, Error, Frame, Packet, Result};
+use std::sync::Mutex;
 
 const BLOCK_SIZE: usize = 4096;
 const MAX_LPC_ORDER: usize = 12;
@@ -24,7 +25,7 @@ enum Kind {
     Constant(i64),
     Verbatim,
     Fixed(usize),
-    Lpc { order: usize, shift: u32, coefs: Vec<i64> },
+    Lpc { order: usize, shift: u32, coefs: [i64; MAX_LPC_ORDER] },
 }
 
 struct Sub {
@@ -41,10 +42,6 @@ struct Coded {
     bps: u32,
 }
 
-/// Analyse each signal and keep it with its chosen encoding.
-///
-/// Deliberately sequential: spawning threads per 4096-sample block measured no better than
-/// sequential at the median and was far less predictable on a loaded machine.
 fn code_all(signals: Vec<(Vec<i64>, u32)>) -> Vec<Coded> {
     signals
         .into_iter()
@@ -61,10 +58,7 @@ fn zigzag(v: i64) -> u64 {
 }
 
 /// Best Rice parameter and estimated cost for `n` values whose zigzag sum is `sum`.
-///
-/// The cost `n * (k + 1) + (sum >> k)` is convex in `k` (the shifted sum loses half as much with
-/// each step), so the smallest minimum is found by walking from the mean's magnitude instead of
-/// trying all 31 parameters.
+#[inline]
 fn best_k(sum: u64, n: usize) -> (u32, u64) {
     if n == 0 {
         return (0, 0);
@@ -87,44 +81,75 @@ fn plan_residual(res: &[i64], n: usize, order: usize) -> Plan {
     while max_p < MAX_PARTITION_ORDER && n.is_multiple_of(1 << (max_p + 1)) && (n >> (max_p + 1)) >= 8.max(order) {
         max_p += 1;
     }
-    // Sums of zigzag residuals at the finest partitioning, then merged pairwise for coarser ones.
     let parts = 1usize << max_p;
     let psize = n >> max_p;
-    let mut level: Vec<(u64, usize)> = (0..parts)
-        .map(|j| {
-            let lo = (j * psize).saturating_sub(order);
-            let hi = ((j + 1) * psize).saturating_sub(order);
-            (res[lo..hi].iter().map(|&v| zigzag(v)).sum(), hi - lo)
-        })
-        .collect();
-    let mut best: Option<Plan> = None;
+    let mut level = [(0u64, 0usize); 1 << MAX_PARTITION_ORDER];
+    for (j, slot) in level.iter_mut().take(parts).enumerate() {
+        let lo = (j * psize).saturating_sub(order);
+        let hi = ((j + 1) * psize).saturating_sub(order);
+        let mut s = 0u64;
+        for &v in &res[lo..hi] {
+            s += zigzag(v);
+        }
+        *slot = (s, hi - lo);
+    }
+    let mut best_bits = u64::MAX;
+    let mut best_p = 0u32;
+    let mut best_params = [0u32; 1 << MAX_PARTITION_ORDER];
+    let mut cur_params = [0u32; 1 << MAX_PARTITION_ORDER];
+    let mut cur_parts = parts;
     for p in (0..=max_p).rev() {
-        let ks: Vec<(u32, u64)> = level.iter().map(|&(s, c)| best_k(s, c)).collect();
-        let bits = 6 + ks.iter().map(|&(_, c)| 4 + c).sum::<u64>();
-        if best.as_ref().is_none_or(|b| bits < b.bits) {
-            let params: Vec<u32> = ks.iter().map(|&(k, _)| k).collect();
-            let method = if params.iter().any(|&k| k > 14) { 1 } else { 0 };
-            best = Some(Plan { method, porder: p, params, bits });
+        let mut bits = 6u64;
+        for j in 0..cur_parts {
+            let (k, c) = best_k(level[j].0, level[j].1);
+            cur_params[j] = k;
+            bits += 4 + c;
+        }
+        if bits < best_bits {
+            best_bits = bits;
+            best_p = p;
+            best_params[..cur_parts].copy_from_slice(&cur_params[..cur_parts]);
         }
         if p > 0 {
-            level = level.chunks(2).map(|c| (c[0].0 + c[1].0, c[0].1 + c[1].1)).collect();
+            cur_parts >>= 1;
+            for j in 0..cur_parts {
+                level[j] = (level[2 * j].0 + level[2 * j + 1].0, level[2 * j].1 + level[2 * j + 1].1);
+            }
         }
     }
-    best.expect("at least one partition order")
-}
-
-fn fixed_prediction(s: &[i64], order: usize, i: usize) -> i64 {
-    match order {
-        0 => 0,
-        1 => s[i - 1],
-        2 => 2 * s[i - 1] - s[i - 2],
-        3 => 3 * s[i - 1] - 3 * s[i - 2] + s[i - 3],
-        _ => 4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4],
-    }
+    let count = 1usize << best_p;
+    let params = best_params[..count].to_vec();
+    let method = if params.iter().any(|&k| k > 14) { 1 } else { 0 };
+    Plan { method, porder: best_p, params, bits: best_bits }
 }
 
 fn fixed_residual(s: &[i64], order: usize) -> Vec<i64> {
-    (order..s.len()).map(|i| s[i] - fixed_prediction(s, order, i)).collect()
+    let n = s.len();
+    let mut out = Vec::with_capacity(n.saturating_sub(order));
+    match order {
+        0 => out.extend_from_slice(s),
+        1 => {
+            for i in 1..n {
+                out.push(s[i] - s[i - 1]);
+            }
+        }
+        2 => {
+            for i in 2..n {
+                out.push(s[i] - (2 * s[i - 1] - s[i - 2]));
+            }
+        }
+        3 => {
+            for i in 3..n {
+                out.push(s[i] - (3 * s[i - 1] - 3 * s[i - 2] + s[i - 3]));
+            }
+        }
+        _ => {
+            for i in 4..n {
+                out.push(s[i] - (4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4]));
+            }
+        }
+    }
+    out
 }
 
 /// Zigzag sums of the fixed-order residuals of every order 0..=4, from one pass of repeated
@@ -149,7 +174,7 @@ fn fixed_zigzag_sums(s: &[i64]) -> [u64; 5] {
     sums
 }
 
-/// Cheap size estimate (bits) of coding `n` residuals with one Rice parameter.
+#[inline]
 fn rough_bits(sum: u64, n: usize) -> u64 {
     best_k(sum, n).1
 }
@@ -170,8 +195,6 @@ fn tukey(n: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Runs `f` with the window for `n` samples. Full-size blocks share one window across all
-/// threads; the odd short block at the end of a stream gets its own.
 fn with_window<R>(n: usize, f: impl FnOnce(&[f64]) -> R) -> R {
     static FULL: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
     if n == BLOCK_SIZE {
@@ -181,9 +204,7 @@ fn with_window<R>(n: usize, f: impl FnOnce(&[f64]) -> R) -> R {
     }
 }
 
-/// Dot product of `a` and `b` with four independent accumulators, so the additions overlap
-/// instead of waiting on each other.
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
     let mut acc = [0f64; 4];
     let (ca, ra) = a.as_chunks::<4>();
     let (cb, rb) = b.as_chunks::<4>();
@@ -196,30 +217,125 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
 }
 
+/// Compute autocorrelation lags `0..=max_order` using AVX2 (4 lags simultaneously per load).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn autocorr_avx2_fma(x: &[f64], max_order: usize, r: &mut [f64; MAX_LPC_ORDER + 1]) {
+    use std::arch::x86_64::*;
+
+    let n = x.len();
+    let ptr = x.as_ptr();
+    let hsum = |v: __m256d| -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let sum2 = _mm_add_pd(lo, hi);
+        let shuf = _mm_unpackhi_pd(sum2, sum2);
+        _mm_cvtsd_f64(_mm_add_sd(sum2, shuf))
+    };
+
+    let mut lag = 0usize;
+    while lag + 4 <= max_order + 1 {
+        let end = n - (lag + 3);
+        let mut a0 = _mm256_setzero_pd();
+        let mut a1 = _mm256_setzero_pd();
+        let mut a2 = _mm256_setzero_pd();
+        let mut a3 = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 4 <= end {
+            // SAFETY: `i + lag + 3 + 4 <= n`.
+            unsafe {
+                let xv = _mm256_loadu_pd(ptr.add(i));
+                a0 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(ptr.add(i + lag)), a0);
+                a1 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(ptr.add(i + lag + 1)), a1);
+                a2 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(ptr.add(i + lag + 2)), a2);
+                a3 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(ptr.add(i + lag + 3)), a3);
+            }
+            i += 4;
+        }
+        let mut s0 = hsum(a0);
+        let mut s1 = hsum(a1);
+        let mut s2 = hsum(a2);
+        let mut s3 = hsum(a3);
+        for k in i..n - lag {
+            s0 += x[k] * x[k + lag];
+        }
+        for k in i..n - (lag + 1) {
+            s1 += x[k] * x[k + lag + 1];
+        }
+        for k in i..n - (lag + 2) {
+            s2 += x[k] * x[k + lag + 2];
+        }
+        for k in i..n - (lag + 3) {
+            s3 += x[k] * x[k + lag + 3];
+        }
+        r[lag] = s0;
+        r[lag + 1] = s1;
+        r[lag + 2] = s2;
+        r[lag + 3] = s3;
+        lag += 4;
+    }
+    while lag <= max_order {
+        let end = n - lag;
+        let mut acc = _mm256_setzero_pd();
+        let mut i = 0usize;
+        while i + 4 <= end {
+            unsafe {
+                acc = _mm256_fmadd_pd(_mm256_loadu_pd(ptr.add(i)), _mm256_loadu_pd(ptr.add(i + lag)), acc);
+            }
+            i += 4;
+        }
+        let mut s = hsum(acc);
+        for k in i..end {
+            s += x[k] * x[k + lag];
+        }
+        r[lag] = s;
+        lag += 1;
+    }
+}
+
 /// Levinson-Durbin on a Tukey-windowed autocorrelation; returns coefficients for each order 1..=max.
-// NaN must take the bail-out path, so the negated comparison in the loop is kept as written.
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn lpc_coefficients(s: &[i64], max_order: usize) -> Option<Vec<(Vec<f64>, f64)>> {
+fn lpc_coefficients(s: &[i64], max_order: usize) -> Option<([[f64; MAX_LPC_ORDER]; MAX_LPC_ORDER], [f64; MAX_LPC_ORDER], usize)> {
     let n = s.len();
-    let x: Vec<f64> = with_window(n, |w| s.iter().zip(w).map(|(&v, &w)| v as f64 * w).collect());
-    let mut r = vec![0f64; max_order + 1];
-    for (lag, slot) in r.iter_mut().enumerate() {
-        *slot = dot(&x[lag..], &x[..n - lag]);
+    let mut x = [0f64; BLOCK_SIZE];
+    let mut x_dyn = Vec::new();
+    let xs: &mut [f64] = if n <= BLOCK_SIZE { &mut x[..n] } else { x_dyn.resize(n, 0.0); &mut x_dyn };
+    with_window(n, |w| {
+        for ((dst, &v), &win) in xs.iter_mut().zip(s).zip(w) {
+            *dst = v as f64 * win;
+        }
+    });
+    let mut r = [0f64; MAX_LPC_ORDER + 1];
+    #[cfg(target_arch = "x86_64")]
+    if n >= 64 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA verified above; `max_order <= MAX_LPC_ORDER`.
+        unsafe { autocorr_avx2_fma(xs, max_order, &mut r) };
+    } else {
+        for (lag, slot) in r.iter_mut().take(max_order + 1).enumerate() {
+            *slot = dot_scalar(&xs[lag..], &xs[..n - lag]);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (lag, slot) in r.iter_mut().take(max_order + 1).enumerate() {
+        *slot = dot_scalar(&xs[lag..], &xs[..n - lag]);
     }
     if r[0] <= 0.0 {
         return None;
     }
     r[0] *= 1.0 + 1e-9;
-    let mut a = vec![0f64; max_order];
+    let mut a = [0f64; MAX_LPC_ORDER];
+    let mut prev = [0f64; MAX_LPC_ORDER];
     let mut err = r[0];
-    let mut all = Vec::with_capacity(max_order);
+    let mut all_coefs = [[0f64; MAX_LPC_ORDER]; MAX_LPC_ORDER];
+    let mut all_err = [0f64; MAX_LPC_ORDER];
+    let mut count = 0usize;
     for i in 0..max_order {
         let mut acc = r[i + 1];
         for j in 0..i {
             acc -= a[j] * r[i - j];
         }
         let k = acc / err;
-        let prev = a.clone();
+        prev[..i].copy_from_slice(&a[..i]);
         for j in 0..i {
             a[j] = prev[j] - k * prev[i - 1 - j];
         }
@@ -228,12 +344,14 @@ fn lpc_coefficients(s: &[i64], max_order: usize) -> Option<Vec<(Vec<f64>, f64)>>
         if !(err > 0.0) || !k.is_finite() {
             break;
         }
-        all.push((a[..=i].to_vec(), err));
+        all_coefs[count][..=i].copy_from_slice(&a[..=i]);
+        all_err[count] = err;
+        count += 1;
     }
-    (!all.is_empty()).then_some(all)
+    (count > 0).then_some((all_coefs, all_err, count))
 }
 
-fn quantize(coefs: &[f64]) -> Option<(Vec<i64>, u32)> {
+fn quantize(coefs: &[f64]) -> Option<([i64; MAX_LPC_ORDER], u32)> {
     let cmax = coefs.iter().fold(0f64, |m, c| m.max(c.abs()));
     if cmax <= 0.0 || !cmax.is_finite() {
         return None;
@@ -242,16 +360,53 @@ fn quantize(coefs: &[f64]) -> Option<(Vec<i64>, u32)> {
     let limit = (1i64 << (LPC_PRECISION - 1)) - 1;
     let scale = (1i64 << shift) as f64;
     let mut err = 0f64;
-    let q = coefs
-        .iter()
-        .map(|&c| {
-            let v = c * scale + err;
-            let q = (v.round() as i64).clamp(-limit - 1, limit);
-            err = v - q as f64;
-            q
-        })
-        .collect();
+    let mut q = [0i64; MAX_LPC_ORDER];
+    for (slot, &c) in q.iter_mut().zip(coefs) {
+        let v = c * scale + err;
+        let qi = (v.round() as i64).clamp(-limit - 1, limit);
+        err = v - qi as f64;
+        *slot = qi;
+    }
     Some((q, shift))
+}
+
+fn lpc_residual(s: &[i64], coefs: &[i64], shift: u32) -> Vec<i64> {
+    let n = s.len();
+    let order = coefs.len();
+    let mut res = Vec::with_capacity(n - order);
+    macro_rules! res_order {
+        ($ord:expr, [$($j:expr),*]) => {{
+            for i in $ord..n {
+                let mut sum = 0i64;
+                $(sum += coefs[$j] * s[i - 1 - $j];)*
+                res.push(s[i] - (sum >> shift));
+            }
+        }};
+    }
+    match order {
+        1 => res_order!(1, [0]),
+        2 => res_order!(2, [0, 1]),
+        3 => res_order!(3, [0, 1, 2]),
+        4 => res_order!(4, [0, 1, 2, 3]),
+        5 => res_order!(5, [0, 1, 2, 3, 4]),
+        6 => res_order!(6, [0, 1, 2, 3, 4, 5]),
+        7 => res_order!(7, [0, 1, 2, 3, 4, 5, 6]),
+        8 => res_order!(8, [0, 1, 2, 3, 4, 5, 6, 7]),
+        9 => res_order!(9, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        10 => res_order!(10, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        11 => res_order!(11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        12 => res_order!(12, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        _ => {
+            for i in order..n {
+                let mut sum = 0i64;
+                for (j, &c) in coefs.iter().enumerate() {
+                    sum += c * s[i - 1 - j];
+                }
+                res.push(s[i] - (sum >> shift));
+            }
+        }
+    }
+    res
 }
 
 fn analyze(s: &[i64], bps: u32) -> Sub {
@@ -261,9 +416,6 @@ fn analyze(s: &[i64], bps: u32) -> Sub {
     }
     let mut best = Sub { bits: 8 + n as u64 * bps as u64, kind: Kind::Verbatim, residual: Vec::new(), plan: None };
 
-    // Rank the candidates by a one-partition estimate and run the full partition search only on
-    // the best fixed order and the best LPC order. Planning every candidate cost more than
-    // choosing among them.
     let fixed_best = (n > 4).then(|| fixed_zigzag_sums(s)).and_then(|sums| {
         (0..=4usize).map(|order| (order, order as u64 * bps as u64 + rough_bits(sums[order], n - 4))).min_by_key(|&(_, bits)| bits)
     });
@@ -277,25 +429,15 @@ fn analyze(s: &[i64], bps: u32) -> Sub {
     }
 
     if n >= 64 {
-        if let Some(all) = lpc_coefficients(s, MAX_LPC_ORDER.min(n / 4)) {
-            // Choose the order from the prediction error the recursion left at each order, as
-            // libFLAC does, so only one residual has to be computed.
+        if let Some((all_coefs, all_err, count)) = lpc_coefficients(s, MAX_LPC_ORDER.min(n / 4)) {
             let scale = 0.5 / n as f64;
             let est = |order: usize, err: f64| {
                 let per_sample = if err > 0.0 { (0.5 * (err * scale).log2()).max(0.0) } else { 0.0 };
                 per_sample * (n - order) as f64 + (order as u32 * (LPC_PRECISION + bps)) as f64
             };
-            let order = (1..=all.len()).min_by(|&x, &y| est(x, all[x - 1].1).total_cmp(&est(y, all[y - 1].1))).expect("non-empty");
-            if let Some((coefs, shift)) = quantize(&all[order - 1].0) {
-                let res: Vec<i64> = (order..n)
-                    .map(|i| {
-                        let mut sum = 0i64;
-                        for (j, &c) in coefs.iter().enumerate() {
-                            sum += c * s[i - 1 - j];
-                        }
-                        s[i] - (sum >> shift)
-                    })
-                    .collect();
+            let order = (1..=count).min_by(|&x, &y| est(x, all_err[x - 1]).total_cmp(&est(y, all_err[y - 1]))).expect("non-empty");
+            if let Some((coefs, shift)) = quantize(&all_coefs[order - 1][..order]) {
+                let res = lpc_residual(s, &coefs[..order], shift);
                 let plan = plan_residual(&res, n, order);
                 let bits = 8 + order as u64 * bps as u64 + 4 + 5 + order as u64 * LPC_PRECISION as u64 + plan.bits;
                 if bits < best.bits {
@@ -334,7 +476,7 @@ fn write_subframe(w: &mut BitWriter, s: &[i64], sub: &Sub, bps: u32) {
             }
             w.write(LPC_PRECISION as u64 - 1, 4);
             w.write(*shift as u64, 5);
-            for &c in coefs {
+            for &c in &coefs[..*order] {
                 w.write_signed(c, LPC_PRECISION);
             }
             write_residual(w, sub);
@@ -360,15 +502,16 @@ fn write_residual(w: &mut BitWriter, sub: &Sub) {
         let count = if p == 0 { psize - order } else { psize };
         let k = plan.params[p];
         w.write(k as u64, param_bits);
+        let mask = (1u64 << k) - 1;
+        let one_k = 1u64 << k;
         for &v in &sub.residual[idx..idx + count] {
             let u = zigzag(v);
             let q = u >> k;
             if q + 1 + k as u64 <= 32 {
-                // Unary quotient and remainder bits in one write: q zeros, a one, then k bits.
-                w.write((1u64 << k) | (u & ((1u64 << k) - 1)), q as u32 + 1 + k);
+                w.write(one_k | (u & mask), q as u32 + 1 + k);
             } else {
                 w.write_unary(q);
-                w.write(u & ((1u64 << k) - 1), k);
+                w.write(u & mask, k);
             }
         }
         idx += count;
@@ -426,7 +569,6 @@ fn sample_size_code(bits: u32) -> u8 {
     }
 }
 
-/// Everything a block's encoding depends on besides its samples.
 #[derive(Clone, Copy)]
 struct Params {
     sample_rate: u32,
@@ -434,7 +576,6 @@ struct Params {
     bits: u32,
 }
 
-/// One block waiting to be encoded.
 struct Job {
     frame_no: u64,
     pts: i64,
@@ -446,7 +587,6 @@ fn encode_block(p: Params, job: Job) -> Packet {
     let Job { frame_no, pts, chans } = job;
     let n = chans[0].len();
     let bps = p.bits;
-    // Channel-assignment code and the signals each subframe codes.
     let (assignment, coded): (u8, Vec<Coded>) = if p.channels == 2 {
         let side: Vec<i64> = chans[0].iter().zip(&chans[1]).map(|(a, b)| a - b).collect();
         let mid: Vec<i64> = chans[0].iter().zip(&chans[1]).map(|(a, b)| (a + b) >> 1).collect();
@@ -472,7 +612,7 @@ fn encode_block(p: Params, job: Job) -> Packet {
     frame.extend_from_slice(&sr_extra);
     frame.push(crc8(&frame));
 
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(n * p.channels * 2);
     for c in &coded {
         write_subframe(&mut w, &c.sig, &c.sub, c.bps);
     }
@@ -482,9 +622,7 @@ fn encode_block(p: Params, job: Job) -> Packet {
     Packet { stream: 0, pts, duration: n as i64, data: frame }
 }
 
-/// Blocks are independent, so they are encoded in batches across the machine's cores. The price
-/// is that packets come out a batch late (about a second and a half of audio at most); `flush`
-/// releases the rest.
+/// Blocks are independent, so they are encoded in batches across the persistent codec thread pool.
 pub struct FlacEncoder {
     params: Params,
     pending: Vec<Vec<i64>>,
@@ -505,39 +643,88 @@ impl FlacEncoder {
         if sample_rate == 0 || sample_rate > 655_350 {
             return Err(Error::invalid_arg("FLAC sample rate must be 1..=655350 Hz"));
         }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let threads = crate::pool::threads().max(1);
         Ok(Self { params: Params { sample_rate, channels: channels as usize, bits }, pending: vec![Vec::new(); channels as usize], frame_no: 0, emitted: 0, threads })
     }
 
-    /// Encode all full blocks waiting (and the short tail too when `all`), in parallel.
+    /// Encode all full blocks waiting (and the short tail too when `all`), in parallel via `crate::pool`.
     fn drain(&mut self, all: bool) -> Vec<Packet> {
-        let mut jobs: Vec<Job> = Vec::new();
-        while self.pending[0].len() >= BLOCK_SIZE || (all && !self.pending[0].is_empty()) {
-            let n = self.pending[0].len().min(BLOCK_SIZE);
-            jobs.push(Job { frame_no: self.frame_no, pts: self.emitted, chans: self.pending.iter_mut().map(|c| c.drain(..n).collect()).collect() });
+        let total = self.pending[0].len();
+        let mut pos = 0usize;
+        let mut jobs: Vec<Job> = Vec::with_capacity(total / BLOCK_SIZE + 1);
+        while total - pos >= BLOCK_SIZE || (all && pos < total) {
+            let n = (total - pos).min(BLOCK_SIZE);
+            let chans = self.pending.iter().map(|c| c[pos..pos + n].to_vec()).collect();
+            jobs.push(Job { frame_no: self.frame_no, pts: self.emitted, chans });
             self.frame_no += 1;
             self.emitted += n as i64;
+            pos += n;
+        }
+        if pos > 0 {
+            for c in &mut self.pending {
+                if pos == c.len() {
+                    c.clear();
+                } else {
+                    c.drain(..pos);
+                }
+            }
+        }
+        let count = jobs.len();
+        if count == 0 {
+            return Vec::new();
         }
         let p = self.params;
-        let workers = self.threads.min(jobs.len());
+        let workers = self.threads.min(count);
         if workers <= 1 {
             return jobs.into_iter().map(|j| encode_block(p, j)).collect();
         }
-        let count = jobs.len();
-        let mut lanes: Vec<Vec<(usize, Job)>> = (0..workers).map(|_| Vec::new()).collect();
-        for (i, j) in jobs.into_iter().enumerate() {
-            lanes[i % workers].push((i, j));
-        }
-        let mut done: Vec<Option<Packet>> = (0..count).map(|_| None).collect();
-        std::thread::scope(|s| {
-            let handles: Vec<_> = lanes.into_iter().map(|lane| s.spawn(move || lane.into_iter().map(|(i, j)| (i, encode_block(p, j))).collect::<Vec<_>>())).collect();
-            for h in handles {
-                for (i, pkt) in h.join().expect("FLAC worker panicked") {
-                    done[i] = Some(pkt);
-                }
-            }
+        let slots: Vec<Mutex<Option<Job>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+        let done: Vec<Mutex<Option<Packet>>> = (0..count).map(|_| Mutex::new(None)).collect();
+        crate::pool::run(count, |i| {
+            let job = slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("job");
+            let pkt = encode_block(p, job);
+            *done[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pkt);
         });
-        done.into_iter().map(|d| d.expect("every block encoded")).collect()
+        done.into_iter().map(|d| d.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("every block encoded")).collect()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_stereo_avx2(samples: &[f64], scale: f64, left: &mut Vec<i64>, right: &mut Vec<i64>) {
+    use std::arch::x86_64::*;
+
+    let frames = samples.len() / 2;
+    left.reserve(frames);
+    right.reserve(frames);
+    let vscale = _mm256_set1_pd(scale);
+    let vlo = _mm256_set1_pd(-scale);
+    let vhi = _mm256_set1_pd(scale - 1.0);
+    let vhalf = _mm256_set1_pd(0.5);
+    let vsign = _mm256_set1_pd(-0.0);
+
+    let mut i = 0usize;
+    let ptr = samples.as_ptr();
+    let mut tmp = [0i32; 4];
+    while i + 4 <= samples.len() {
+        // SAFETY: `i + 4 <= samples.len()`.
+        let v = _mm256_mul_pd(unsafe { _mm256_loadu_pd(ptr.add(i)) }, vscale);
+        let s = _mm256_and_pd(v, vsign);
+        let a = _mm256_andnot_pd(vsign, v);
+        let r = _mm256_or_pd(_mm256_floor_pd(_mm256_add_pd(a, vhalf)), s);
+        let c = _mm256_min_pd(_mm256_max_pd(r, vlo), vhi);
+        let ints = _mm256_cvttpd_epi32(c);
+        unsafe { _mm_storeu_si128(tmp.as_mut_ptr().cast(), ints) };
+        left.push(tmp[0] as i64);
+        right.push(tmp[1] as i64);
+        left.push(tmp[2] as i64);
+        right.push(tmp[3] as i64);
+        i += 4;
+    }
+    while i + 2 <= samples.len() {
+        left.push((samples[i] * scale).round().clamp(-scale, scale - 1.0) as i64);
+        right.push((samples[i + 1] * scale).round().clamp(-scale, scale - 1.0) as i64);
+        i += 2;
     }
 }
 
@@ -550,8 +737,35 @@ impl Encoder for FlacEncoder {
             return Err(Error::invalid_input("audio frame channel count changed mid-stream"));
         }
         let scale = (1i64 << (self.params.bits - 1)) as f64;
-        for (c, pending) in self.pending.iter_mut().enumerate() {
-            pending.extend(a.samples.iter().skip(c).step_by(self.params.channels).map(|&s| (s * scale).round().clamp(-scale, scale - 1.0) as i64));
+        if self.params.channels == 2 {
+            let (left, right) = self.pending.split_at_mut(1);
+            #[cfg(target_arch = "x86_64")]
+            if a.samples.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked above; `bits <= 24` fits cleanly in `i32`.
+                unsafe { quantize_stereo_avx2(&a.samples, scale, &mut left[0], &mut right[0]) };
+            } else {
+                let frames = a.samples.len() / 2;
+                left[0].reserve(frames);
+                right[0].reserve(frames);
+                for pair in a.samples.as_chunks::<2>().0 {
+                    left[0].push((pair[0] * scale).round().clamp(-scale, scale - 1.0) as i64);
+                    right[0].push((pair[1] * scale).round().clamp(-scale, scale - 1.0) as i64);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let frames = a.samples.len() / 2;
+                left[0].reserve(frames);
+                right[0].reserve(frames);
+                for pair in a.samples.as_chunks::<2>().0 {
+                    left[0].push((pair[0] * scale).round().clamp(-scale, scale - 1.0) as i64);
+                    right[0].push((pair[1] * scale).round().clamp(-scale, scale - 1.0) as i64);
+                }
+            }
+        } else {
+            for (c, pending) in self.pending.iter_mut().enumerate() {
+                pending.extend(a.samples.iter().skip(c).step_by(self.params.channels).map(|&s| (s * scale).round().clamp(-scale, scale - 1.0) as i64));
+            }
         }
         if self.pending[0].len() >= BLOCK_SIZE * self.threads.max(1) * 2 {
             Ok(self.drain(false))

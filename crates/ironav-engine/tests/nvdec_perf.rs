@@ -27,12 +27,20 @@ fn nvdec_decode_only() {
         println!("  decoder created after {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         let mut first = None;
         for p in &packets {
-            frames += dec.decode(p).unwrap().len();
+            let decoded = dec.decode(p).unwrap();
+            frames += decoded.len();
             if first.is_none() && frames > 0 {
                 first = Some(t.elapsed().as_secs_f64());
             }
+            for f in decoded {
+                dec.recycle(f);
+            }
         }
-        frames += dec.flush().unwrap().len();
+        let flushed = dec.flush().unwrap();
+        frames += flushed.len();
+        for f in flushed {
+            dec.recycle(f);
+        }
         let dt = t.elapsed().as_secs_f64();
         println!("  run: {:.0} ms (first frame after {:.0} ms)", dt * 1e3, first.unwrap_or(0.0) * 1e3);
         best = best.min(dt);

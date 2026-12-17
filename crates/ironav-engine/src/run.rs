@@ -1,5 +1,5 @@
 use crate::job::{Job, OpusJob, ProResProfile};
-use crate::plan::{plan, rate_control, Action, Plan};
+use crate::plan::{plan_with_demuxers, rate_control, Action, Plan};
 use ironav_codec::h264::H264Encoder;
 use ironav_codec::hevc::HevcEncoder;
 use ironav_codec::jpeg::JpegEncoder;
@@ -10,8 +10,8 @@ use ironav_codec::vp9::Vp9Encoder;
 use ironav_codec::av1::enc::Av1Encoder;
 use ironav_codec::{build_filter, new_encoder_with_opts, VideoOptions};
 use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result};
-use ironav_hwaccel::{new_video_decoder, new_video_encoder, Direction, RateControl};
-use ironav_formats::{create_muxer_new, open_demuxer};
+use ironav_hwaccel::{new_video_decoder, new_video_encoder, new_video_transcoder, Direction, HardwareTranscoder, RateControl};
+use ironav_formats::create_muxer_new;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -65,6 +65,8 @@ struct Runtime {
     decoder: Option<Box<dyn Decoder>>,
     filters: Vec<Box<dyn Filter>>,
     encoder: Option<Box<dyn Encoder>>,
+    /// Direct GPU-to-GPU video transcoder (zero-copy NVDEC → NVENC in VRAM when filters are empty).
+    hw_transcoder: Option<Box<dyn HardwareTranscoder>>,
     /// A text subtitle written as another text codec: the codec the cues come in, its codec data (a
     /// `tx3g` entry for `mov_text`) and the codec written. Cues are converted one at a time, with no
     /// decoder or encoder.
@@ -81,6 +83,17 @@ impl Runtime {
     /// decoder laid out each frame's fields (frames past its end are `Unknown`); a filter that keeps the
     /// lines as they are passes the order on to what it returns.
     fn through_from(&mut self, start: usize, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<Packet>> {
+        if self.filters[start..].is_empty() {
+            let mut out = Vec::with_capacity(frames.len());
+            for fr in frames {
+                self.rep.frames += 1;
+                out.extend(self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)?);
+                if let Some(dec) = self.decoder.as_mut() {
+                    dec.recycle(fr);
+                }
+            }
+            return Ok(out);
+        }
         let mut cur: Vec<(Frame, FieldOrder)> = frames.into_iter().enumerate().map(|(i, f)| (f, orders.get(i).copied().unwrap_or_default())).collect();
         for f in &mut self.filters[start..] {
             let mut next = Vec::with_capacity(cur.len());
@@ -92,12 +105,13 @@ impl Runtime {
             }
             cur = next;
         }
-        let cur: Vec<Frame> = cur.into_iter().map(|(f, _)| f).collect();
-        let enc = self.encoder.as_mut().expect("transcode steps have an encoder");
-        let mut out = Vec::new();
-        for fr in &cur {
+        let mut out = Vec::with_capacity(cur.len());
+        for (fr, _) in cur {
             self.rep.frames += 1;
-            out.extend(enc.encode(fr)?);
+            out.extend(self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)?);
+            if let Some(dec) = self.decoder.as_mut() {
+                dec.recycle(fr);
+            }
         }
         Ok(out)
     }
@@ -114,8 +128,7 @@ pub fn run(job: &Job, on_progress: &mut dyn FnMut(&Progress)) -> Result<Report> 
 pub fn run_with(job: &Job, on_progress: &mut dyn FnMut(&Progress), cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Report> {
     let t0 = Instant::now();
     crate::policy::check_write(&job.output)?;
-    let plan = plan(job)?;
-    let demuxes = std::iter::once(&job.input).chain(&job.extra_inputs).map(|p| open_demuxer(Path::new(p))).collect::<Result<Vec<_>>>()?;
+    let (plan, demuxes) = plan_with_demuxers(job)?;
     let partial = format!("{}.partial", job.output);
     // exclusive: a leftover or planted <output>.partial is refused, and then not ours to delete
     let mux = create_muxer_new(Path::new(&partial), plan.output.format, plan.fragment_seconds)?;
@@ -183,19 +196,35 @@ fn execute(
         let dst = &plan.output.streams[st.output_stream];
         let (mut hw_name, mut hw_dec_name) = (None, None);
         let text_from = (st.action == Action::Transcode && dst.params.media_type() == MediaType::Subtitle).then(|| (src.codec, src.extradata.clone(), dst.codec));
-        let (decoder, encoder, filters) = if st.action == Action::Transcode && text_from.is_none() {
-            let mut fs = Vec::new();
-            for fc in &st.filters {
-                fs.push(build_filter(&fc.name, &fc.args)?);
-            }
-            let video = VideoOptions {
-                bframes: st.bframes.map(|n| n as usize),
-                tiles: st.tiles.map(|(cols, rows)| (cols.trailing_zeros(), rows.trailing_zeros())),
-                quarter_mv: st.quarter_mv,
-                altref: st.altref.map(|n| n as usize),
-            };
+        let (decoder, encoder, filters, hw_transcoder) = if st.action == Action::Transcode && text_from.is_none() {
             let hw = st.hardware.iter().find(|h| h.direction == Direction::Encode).and_then(|h| h.chosen);
-            let encoder = match hw {
+            let hw_dec = st.hardware.iter().find(|h| h.direction == Direction::Decode).and_then(|h| h.chosen);
+            let direct = if st.filters.is_empty() && dst.params.media_type() == MediaType::Video {
+                if let (Some(dec_b), Some(enc_b)) = (hw_dec, hw) {
+                    crate::policy::current().check_decode(src)?;
+                    new_video_transcoder(dec_b, enc_b, src.codec, &src.params, &src.extradata, dst.codec, &dst.params, rate, st.low_latency, st.keyint)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(tr) = direct {
+                hw_dec_name = hw_dec.map(|b| b.name());
+                hw_name = hw.map(|b| b.name());
+                (None, None, Vec::new(), Some(tr))
+            } else {
+                let mut fs = Vec::new();
+                for fc in &st.filters {
+                    fs.push(build_filter(&fc.name, &fc.args)?);
+                }
+                let video = VideoOptions {
+                    bframes: st.bframes.map(|n| n as usize),
+                    tiles: st.tiles.map(|(cols, rows)| (cols.trailing_zeros(), rows.trailing_zeros())),
+                    quarter_mv: st.quarter_mv,
+                    altref: st.altref.map(|n| n as usize),
+                };
+                let encoder = match hw {
                 Some(backend) if dst.params.media_type() == MediaType::Video => {
                     hw_name = Some(backend.name());
                     new_video_encoder(backend, dst.codec, &dst.params, rate, st.low_latency, st.keyint)?
@@ -292,18 +321,18 @@ fn execute(
                     new_encoder_with_opts(dst.codec, &dst.params, dst.bits, st.bitrate_kbps, opus.as_ref(), st.prores_profile.map(ProResProfile::codec_profile), Some(&video))?
                 }
             };
-            let hw_dec = st.hardware.iter().find(|h| h.direction == Direction::Decode).and_then(|h| h.chosen);
-            let decoder = match hw_dec {
-                Some(backend) => {
-                    crate::policy::current().check_decode(src)?;
-                    hw_dec_name = Some(backend.name());
-                    new_video_decoder(backend, src.codec, &src.params, &src.extradata)?
-                }
-                None => crate::policy::new_decoder_for(src)?,
-            };
-            (Some(decoder), Some(encoder), fs)
+                let decoder = match hw_dec {
+                    Some(backend) => {
+                        crate::policy::current().check_decode(src)?;
+                        hw_dec_name = Some(backend.name());
+                        new_video_decoder(backend, src.codec, &src.params, &src.extradata)?
+                    }
+                    None => crate::policy::new_decoder_for(src)?,
+                };
+                (Some(decoder), Some(encoder), fs, None)
+            }
         } else {
-            (None, None, Vec::new())
+            (None, None, Vec::new(), None)
         };
         by_input[st.input_file][st.input_stream] = Some(runtimes.len());
         runtimes.push(Runtime {
@@ -312,6 +341,7 @@ fn execute(
             decoder,
             filters,
             encoder,
+            hw_transcoder,
             text_from,
             rep: StepReport { input_stream: st.input_stream, hardware_encoder: hw_name, hardware_decoder: hw_dec_name, ..Default::default() },
         });
@@ -432,22 +462,39 @@ fn process(
         let Some(&Some(ri)) = by_input[file].get(p.stream) else { continue };
         let rt = &mut runtimes[ri];
         rt.rep.packets_in += 1;
-        let out = match rt.action {
-            Action::Copy => vec![p],
+        match rt.action {
+            Action::Copy => {
+                let mut q = p;
+                q.stream = rt.out_stream;
+                rt.rep.packets_out += 1;
+                rt.rep.bytes_out += q.data.len() as u64;
+                bytes_out += q.data.len() as u64;
+                if tx.send(q).is_err() {
+                    return Ok((bytes_in, bytes_out));
+                }
+            }
             // a cue is written as a timed-text sample or a SubRip cue; a cue that shows nothing is dropped
             Action::Transcode if rt.text_from.is_some() => {
                 let (from, entry, to) = rt.text_from.as_ref().expect("checked");
                 let data = if *to == CodecId::SubRip { ironav_formats::subtitle::to_subrip_cue(*from, entry, &p.data) } else { ironav_formats::movtext::encode_cue(*from, &p.data) };
-                data.map(|data| Packet { data, ..p }).into_iter().collect()
+                if let Some(data) = data {
+                    emit!(rt, std::iter::once(Packet { data, ..p }));
+                }
+            }
+            Action::Transcode if rt.hw_transcoder.is_some() => {
+                let tr = rt.hw_transcoder.as_mut().expect("checked");
+                let (frames, out) = tr.transcode(&p)?;
+                rt.rep.frames += frames;
+                emit!(rt, out);
             }
             Action::Transcode => {
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
                 let frames = dec.decode(&p)?;
                 let orders = dec.field_orders();
-                rt.through(frames, orders)?
+                let out = rt.through(frames, orders)?;
+                emit!(rt, out);
             }
-        };
-        emit!(rt, out);
+        }
         count += 1;
         if count % PROGRESS_EVERY == 0 {
             on_progress(&Progress { packets: count, bytes_in, bytes_out, elapsed_ms: t0.elapsed().as_millis() as u64 });
@@ -456,6 +503,12 @@ fn process(
 
     for rt in runtimes.iter_mut() {
         if rt.action == Action::Transcode && rt.text_from.is_none() {
+            if let Some(tr) = rt.hw_transcoder.as_mut() {
+                let (frames, out) = tr.flush()?;
+                rt.rep.frames += frames;
+                emit!(rt, out);
+                continue;
+            }
             let dec = rt.decoder.as_mut().expect("decoder");
             let frames = dec.flush()?;
             let orders = dec.field_orders();

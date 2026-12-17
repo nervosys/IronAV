@@ -208,7 +208,7 @@ struct Lazy<R: Read + Seek + Send> {
 impl<R: Read + Seek + Send + Clone> Lazy<R> {
     /// `None` when the file lacks what this needs, or has it wrong; the caller reads the whole file then.
     fn new(reader: R, len: u64) -> Option<Self> {
-        let mut scan = Scan::new(reader.clone(), len);
+        let mut scan = Scan::with_capacity(reader.clone(), len, 64 << 10);
         scan.stop_at_cluster = true;
         scan.file().ok()?;
         let first_cluster = scan.first_cluster.filter(|_| !scan.truncated)?;

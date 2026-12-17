@@ -20,6 +20,8 @@ mod idct;
 mod tables;
 
 use ironav_core::{Decoder, Error, ErrorCode, FieldOrder, Frame, Packet, PixelFormat, Result, VideoFrame};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tables::{Cid, CIDS};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -52,36 +54,77 @@ fn header_prefix(d: &[u8]) -> Option<bool> {
     ((prefix & 0xFFFF_0000_FFFF) == 0x0300 && (0x0280..=0x2170).contains(&data_offset) && data_offset & 3 == 0).then_some(true)
 }
 
-/// The bits of a row, most significant first; reads past the end see zeros.
+/// 64-bit register-cached MSB-first bit reader over a row; reads past the end see zeros.
 struct Bits<'a> {
     d: &'a [u8],
+    off: usize,
+    buf: u64,
+    avail: i32,
     pos: usize,
+    total_bits: usize,
 }
 
-impl Bits<'_> {
-    /// The next `n` bits (1 to 32) without consuming them.
-    fn show(&self, n: u32) -> u32 {
-        let (byte, sh) = (self.pos >> 3, self.pos & 7);
-        let mut w = 0u64;
-        for i in 0..5 {
-            w = (w << 8) | *self.d.get(byte + i).unwrap_or(&0) as u64;
-        }
-        ((w >> (40 - sh as u32 - n)) & ((1u64 << n) - 1)) as u32
+impl<'a> Bits<'a> {
+    #[inline]
+    fn new(d: &'a [u8]) -> Self {
+        let mut b = Self { d, off: 0, buf: 0, avail: 0, pos: 0, total_bits: d.len() * 8 };
+        b.refill();
+        b
     }
 
+    #[inline]
+    fn refill(&mut self) {
+        if self.avail >= 32 {
+            return;
+        }
+        let rem = self.d.len().saturating_sub(self.off);
+        if rem >= 4 {
+            let w = u32::from_be_bytes(self.d[self.off..self.off + 4].try_into().unwrap()) as u64;
+            self.buf |= w << (32 - self.avail);
+            self.off += 4;
+            self.avail += 32;
+        } else {
+            while self.off < self.d.len() && self.avail <= 56 {
+                self.buf |= (self.d[self.off] as u64) << (56 - self.avail);
+                self.off += 1;
+                self.avail += 8;
+            }
+        }
+    }
+
+    /// The next `n` bits (1 to 32) without consuming them.
+    #[inline]
+    fn show(&mut self, n: u32) -> u32 {
+        self.refill();
+        (self.buf >> (64 - n)) as u32
+    }
+
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        self.buf = if n >= 64 { 0 } else { self.buf << n };
+        self.avail = (self.avail - n as i32).max(0);
+        self.pos += n as usize;
+    }
+
+    #[inline]
     fn get(&mut self, n: u32) -> u32 {
         let v = self.show(n);
-        self.pos += n as usize;
+        self.skip(n);
         v
     }
 
+    #[inline]
     fn overrun(&self) -> bool {
-        self.pos > self.d.len() * 8
+        self.pos > self.total_bits
     }
 }
 
-/// A prefix code as a flat lookup table of its longest code's length: each entry is the symbol
-/// shifted left 8 with the code's length below, or 0 where no code starts.
+/// A 2-level L1-cache-resident prefix code table (`L1_BITS = 9`, 2 KiB primary table).
+/// Direct entry: `(sym << 8) | len` (`e & 0x80 == 0`).
+/// Subtable entry: `(sub_off << 8) | 0x80 | sub_bits` (`e & 0x80 != 0`).
+/// Zero entry: invalid code.
+const VLC_L1_BITS: u32 = 9;
+
 struct Vlc {
     bits: u32,
     table: Vec<u32>,
@@ -89,22 +132,64 @@ struct Vlc {
 
 impl Vlc {
     fn new(codes: impl Iterator<Item = (u32, u32, u32)> + Clone) -> Self {
-        let bits = codes.clone().map(|(_, len, _)| len).max().unwrap_or(1).max(1);
+        let list: Vec<(u32, u32, u32)> = codes.filter(|c| c.1 > 0).collect();
+        let max_len = list.iter().map(|&(_, len, _)| len).max().unwrap_or(1).max(1);
+        let bits = max_len.min(VLC_L1_BITS);
         let mut table = vec![0u32; 1 << bits];
-        for (code, len, sym) in codes.filter(|c| c.1 > 0) {
-            let lo = (code << (bits - len)) as usize;
-            table[lo..lo + (1usize << (bits - len))].fill((sym << 8) | len);
+        for &(code, len, sym) in &list {
+            if len <= bits {
+                let lo = (code << (bits - len)) as usize;
+                table[lo..lo + (1usize << (bits - len))].fill((sym << 8) | len);
+            }
+        }
+        if max_len > bits {
+            // Group longer codes by their `bits`-bit prefix into compact second-level subtables.
+            let mut max_sub = vec![0u32; 1 << bits];
+            for &(code, len, _) in &list {
+                if len > bits {
+                    let prefix = (code >> (len - bits)) as usize;
+                    max_sub[prefix] = max_sub[prefix].max(len - bits);
+                }
+            }
+            for (prefix, &sub_bits) in max_sub.iter().enumerate() {
+                if sub_bits == 0 {
+                    continue;
+                }
+                let sub_off = table.len();
+                table.resize(sub_off + (1usize << sub_bits), 0);
+                table[prefix] = ((sub_off as u32) << 8) | 0x80 | sub_bits;
+                for &(code, len, sym) in &list {
+                    if len > bits && (code >> (len - bits)) as usize == prefix {
+                        let rlen = len - bits;
+                        let suf = code & ((1u32 << rlen) - 1);
+                        let lo = sub_off + (suf << (sub_bits - rlen)) as usize;
+                        table[lo..lo + (1usize << (sub_bits - rlen))].fill((sym << 8) | rlen);
+                    }
+                }
+            }
         }
         Self { bits, table }
     }
 
+    #[inline]
     fn get(&self, br: &mut Bits) -> Result<u32> {
         let e = self.table[br.show(self.bits) as usize];
         if e == 0 {
             return Err(bad("an invalid code"));
         }
-        br.pos += (e & 255) as usize;
-        Ok(e >> 8)
+        if e & 0x80 == 0 {
+            br.skip(e & 0x7F);
+            return Ok(e >> 8);
+        }
+        br.skip(self.bits);
+        let sub_bits = e & 0x7F;
+        let sub_off = (e >> 8) as usize;
+        let e2 = self.table[sub_off + br.show(sub_bits) as usize];
+        if e2 == 0 {
+            return Err(bad("an invalid code"));
+        }
+        br.skip(e2 & 0x7F);
+        Ok(e2 >> 8)
     }
 }
 
@@ -167,17 +252,62 @@ impl Header {
     }
 }
 
+struct PlanePool {
+    fmt: Option<(u32, u32, PixelFormat)>,
+    frames: Vec<Vec<Vec<u8>>>,
+}
+
+impl PlanePool {
+    fn new() -> Self {
+        Self { fmt: None, frames: Vec::new() }
+    }
+
+    fn take(&mut self, w: usize, h: usize, pix_fmt: PixelFormat) -> Vec<Vec<u8>> {
+        let key = (w as u32, h as u32, pix_fmt);
+        if self.fmt != Some(key) {
+            self.frames.clear();
+            self.fmt = Some(key);
+        }
+        let layout = pix_fmt.planes(w, h);
+        if let Some(mut planes) = self.frames.pop() {
+            if planes.len() == layout.len() && planes.iter().zip(&layout).all(|(p, &(pw, ph, b))| p.len() == pw * ph * b) {
+                return planes;
+            }
+            planes.clear();
+        }
+        layout.iter().map(|&(pw, ph, b)| vec![0u8; pw * ph * b]).collect()
+    }
+
+    fn recycle(&mut self, v: VideoFrame) {
+        let key = (v.width, v.height, v.pix_fmt);
+        if self.fmt == Some(key) && self.frames.len() < 8 {
+            self.frames.push(v.planes);
+        }
+    }
+}
+
+/// Output plane views shared across disjoint macroblock-row workers.
+#[derive(Clone, Copy)]
+struct OutputPlanes {
+    ptrs: [usize; 3],
+    dims: [(usize, usize); 3],
+    padded_rows: usize,
+    bps: usize,
+    use_avx2: bool,
+}
+
 /// Decodes DNxHD and DNxHR packets (one frame each) to video frames.
 pub struct DnxhdDecoder {
     legacy_hqx: bool,
     tables: Option<Tables>,
     cur_field: bool,
     orders: Vec<FieldOrder>,
+    pool: PlanePool,
 }
 
 impl DnxhdDecoder {
     pub fn new() -> Self {
-        Self { legacy_hqx: false, tables: None, cur_field: false, orders: Vec::new() }
+        Self { legacy_hqx: false, tables: None, cur_field: false, orders: Vec::new(), pool: PlanePool::new() }
     }
 
     /// A decoder that dequantises DNxHR HQX (compression ID 1271) with the weights of CID 1241, as
@@ -281,16 +411,27 @@ impl DnxhdDecoder {
         let mut hdr = self.parse_header(data, true, true)?;
         let (w, h, bd, is_444) = (hdr.width, hdr.height, hdr.bit_depth, hdr.is_444);
         let pix_fmt = hdr.pix_fmt();
-        let stride = [hdr.mb_width * 16, hdr.mb_width * if is_444 { 16 } else { 8 }];
-        let rows = h.div_ceil(16) * 16;
-        let mut planes: [Vec<u16>; 3] = [vec![0u16; stride[0] * rows], vec![0u16; stride[1] * rows], vec![0u16; stride[1] * rows]];
+        let layout = pix_fmt.planes(w, h);
+        let mut out = self.pool.take(w, h, pix_fmt);
+        let padded_rows = h.div_ceil(16) * 16;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        let views = OutputPlanes {
+            ptrs: [out[0].as_mut_ptr() as usize, out[1].as_mut_ptr() as usize, out[2].as_mut_ptr() as usize],
+            dims: [(layout[0].0, layout[0].1), (layout[1].0, layout[1].1), (layout[2].0, layout[2].1)],
+            padded_rows,
+            bps: if bd == 8 { 1 } else { 2 },
+            use_avx2,
+        };
         let top_first = !hdr.cur_field;
-        let mut all_act = true;
+        let all_act = AtomicBool::new(true);
         let mut buf = data;
         let mut first_field = true;
         let interlaced = hdr.interlaced;
         loop {
-            self.decode_unit(&hdr, buf, &mut planes, stride, &mut all_act)?;
+            self.decode_unit(&hdr, buf, views, &all_act)?;
             if first_field && hdr.interlaced {
                 let cus = self.tables.as_ref().unwrap().cid.coding_unit_size as usize;
                 if cus == 0 || cus > buf.len() {
@@ -307,7 +448,7 @@ impl DnxhdDecoder {
             }
             break;
         }
-        if hdr.act && !all_act {
+        if hdr.act && !all_act.load(Ordering::Relaxed) {
             return Err(unsupported("macroblocks with and without the colour transform (RGB) are not supported"));
         }
         self.orders = vec![match (interlaced, top_first) {
@@ -315,81 +456,98 @@ impl DnxhdDecoder {
             (true, true) => FieldOrder::TopFirst,
             (true, false) => FieldOrder::BottomFirst,
         }];
-        let out = pix_fmt
-            .planes(w, h)
-            .iter()
-            .enumerate()
-            .map(|(p, &(pw, ph, _))| {
-                let s = stride[(p > 0) as usize];
-                let mut v = Vec::with_capacity(pw * ph * 2);
-                for row in 0..ph {
-                    let line = &planes[p][row * s..row * s + pw];
-                    if bd == 8 {
-                        v.extend(line.iter().map(|&x| x as u8));
-                    } else {
-                        for x in line {
-                            v.extend_from_slice(&x.to_le_bytes());
-                        }
-                    }
-                }
-                v
-            })
-            .collect();
         Ok(VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts, planes: out })
     }
 
     /// Decodes the macroblock rows of one coding unit (`buf` starts at its header).
-    fn decode_unit(&self, h: &Header, buf: &[u8], planes: &mut [Vec<u16>; 3], stride: [usize; 2], all_act: &mut bool) -> Result<()> {
+    fn decode_unit(&self, h: &Header, buf: &[u8], views: OutputPlanes, all_act: &AtomicBool) -> Result<()> {
         let t = self.tables.as_ref().ok_or_else(|| bad("no tables"))?;
         let (luma_weight, chroma_weight) = match CIDS.iter().find(|c| c.cid == 1241) {
             Some(c) if self.legacy_hqx && t.cid.cid == 1271 => (c.luma_weight, c.chroma_weight),
             _ => (t.cid.luma_weight, t.cid.chroma_weight),
         };
         let body = &buf[h.data_offset..];
-        for (rownb, &offset) in h.scan.iter().enumerate() {
-            let mut br = Bits { d: &body[offset as usize..], pos: 0 };
-            let mut last_dc = [1i32 << (h.bit_depth + 2); 3];
-            let (mut qscale, mut luma_scale, mut chroma_scale) = (-1i32, [0i32; 64], [0i32; 64]);
-            for x in 0..h.mb_width {
-                let (interlaced_mb, q) = if h.mbaff {
-                    let i = br.get(1) != 0;
-                    (i, br.get(10) as i32)
-                } else {
-                    (false, br.get(11) as i32)
-                };
-                if br.get(1) == 0 {
-                    *all_act = false;
-                }
-                if q != qscale {
-                    for i in 0..64 {
-                        luma_scale[i] = q * luma_weight[i] as i32;
-                        chroma_scale[i] = q * chroma_weight[i] as i32;
-                    }
-                    qscale = q;
-                }
-                let n_blocks = 8 + 4 * h.is_444 as usize;
-                let mut blocks = [[0i16; 64]; 12];
-                for (n, block) in blocks.iter_mut().enumerate().take(n_blocks) {
-                    let comp = if !h.is_444 {
-                        if n & 2 != 0 {
-                            1 + (n & 1)
-                        } else {
-                            0
-                        }
-                    } else {
-                        (n >> 1) % 3
-                    };
-                    let (scale, weight) = if comp != 0 { (&chroma_scale, chroma_weight) } else { (&luma_scale, luma_weight) };
-                    decode_block(&mut br, t, h.mode, scale, weight, &mut last_dc[comp], block)?;
-                }
-                if br.overrun() {
-                    return Err(bad("a macroblock row runs past the picture"));
-                }
-                put_macroblock(h, &mut blocks, interlaced_mb, planes, stride, x, rownb)?;
+        let nrows = h.scan.len();
+        let workers = crate::pool::threads().min(nrows).max(1);
+        if workers <= 1 || nrows < 4 {
+            for (rownb, &offset) in h.scan.iter().enumerate() {
+                decode_row(h, t, luma_weight, chroma_weight, &body[offset as usize..], rownb, views, all_act)?;
             }
+            return Ok(());
+        }
+        let rows_per_worker = nrows.div_ceil(workers);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        crate::pool::run(workers, |wid| {
+            let r0 = wid * rows_per_worker;
+            let r1 = (r0 + rows_per_worker).min(nrows);
+            for rownb in r0..r1 {
+                let offset = h.scan[rownb] as usize;
+                if let Err(e) = decode_row(h, t, luma_weight, chroma_weight, &body[offset..], rownb, views, all_act) {
+                    first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                    return;
+                }
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return Err(e);
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_row(
+    h: &Header,
+    t: &Tables,
+    luma_weight: &[u8; 64],
+    chroma_weight: &[u8; 64],
+    row_data: &[u8],
+    rownb: usize,
+    views: OutputPlanes,
+    all_act: &AtomicBool,
+) -> Result<()> {
+    let mut br = Bits::new(row_data);
+    let mut last_dc = [1i32 << (h.bit_depth + 2); 3];
+    let (mut qscale, mut luma_scale, mut chroma_scale) = (-1i32, [0i32; 64], [0i32; 64]);
+    let n_blocks = 8 + 4 * h.is_444 as usize;
+    let mut blocks = [[0i16; 64]; 12];
+    for x in 0..h.mb_width {
+        let (interlaced_mb, q) = if h.mbaff {
+            let i = br.get(1) != 0;
+            (i, br.get(10) as i32)
+        } else {
+            (false, br.get(11) as i32)
+        };
+        if br.get(1) == 0 {
+            all_act.store(false, Ordering::Relaxed);
+        }
+        if q != qscale {
+            for i in 0..64 {
+                luma_scale[i] = q * luma_weight[i] as i32;
+                chroma_scale[i] = q * chroma_weight[i] as i32;
+            }
+            qscale = q;
+        }
+        for (n, block) in blocks.iter_mut().enumerate().take(n_blocks) {
+            block.fill(0);
+            let comp = if !h.is_444 {
+                if n & 2 != 0 {
+                    1 + (n & 1)
+                } else {
+                    0
+                }
+            } else {
+                (n >> 1) % 3
+            };
+            let (scale, weight) = if comp != 0 { (&chroma_scale, chroma_weight) } else { (&luma_scale, luma_weight) };
+            decode_block(&mut br, t, h.mode, scale, weight, &mut last_dc[comp], block)?;
+        }
+        if br.overrun() {
+            return Err(bad("a macroblock row runs past the picture"));
+        }
+        put_macroblock(h, &mut blocks, interlaced_mb, views, x, rownb)?;
+    }
+    Ok(())
 }
 
 impl Default for DnxhdDecoder {
@@ -398,6 +556,7 @@ impl Default for DnxhdDecoder {
     }
 }
 
+#[inline]
 fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weight: &[u8; 64], last_dc: &mut i32, block: &mut [i16; 64]) -> Result<()> {
     let len = t.dc.get(br)?;
     if len > 0 {
@@ -407,13 +566,15 @@ fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weig
     }
     block[0] = *last_dc as i16;
     let mut i = 0usize;
+    let eob = t.cid.eob_index;
+    let ac_info = t.cid.ac_info;
     loop {
         let index = t.ac.get(br)? as usize;
-        if index == t.cid.eob_index {
+        if index == eob {
             break;
         }
-        let mut level = t.cid.ac_info[2 * index] as i32;
-        let flags = t.cid.ac_info[2 * index + 1];
+        let mut level = ac_info[2 * index] as i32;
+        let flags = ac_info[2 * index + 1];
         let sign = -(br.get(1) as i32);
         if flags & 1 != 0 {
             level += (br.get(m.index_bits) << 7) as i32;
@@ -426,8 +587,8 @@ fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weig
             return Err(bad("a block's coefficients run past its end"));
         }
         let j = ZIGZAG[i] as usize;
-        level = level.wrapping_mul(scale[i]);
-        level = level.wrapping_add(scale[i] >> 1);
+        let s = scale[i];
+        level = level.wrapping_mul(s).wrapping_add(s >> 1);
         if m.level_bias < 32 || weight[i] as i32 != m.level_bias {
             level = level.wrapping_add(m.level_bias);
         }
@@ -440,57 +601,81 @@ fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weig
     Ok(())
 }
 
-fn put_block(plane: &mut [u16], at: usize, stride: usize, block: &mut [i16; 64], bd: u32) -> Result<()> {
-    if at + 7 * stride + 8 > plane.len() {
+#[inline]
+fn put_block_direct(views: OutputPlanes, plane: usize, bx: usize, by: usize, row_step: usize, block: &mut [i16; 64], bd: u32) -> Result<()> {
+    if by + 7 * row_step >= views.padded_rows {
         return Err(unsupported("a macroblock outside the picture"));
     }
-    idct::put(block, bd, &mut plane[at..], stride);
+    let (pw, ph) = views.dims[plane];
+    if bx >= pw || by >= ph {
+        return Ok(());
+    }
+    let ptr = views.ptrs[plane] as *mut u8;
+    let bps = views.bps;
+    let line_bytes = pw * bps;
+    if bx + 8 <= pw && by + 7 * row_step < ph {
+        // SAFETY: `bx + 8 <= pw` and `by + 7 * row_step < ph`; each macroblock row owns strictly disjoint rows.
+        unsafe {
+            idct::put_bytes(block, bd, ptr.add(by * line_bytes + bx * bps), row_step * line_bytes, views.use_avx2);
+        }
+        return Ok(());
+    }
+    let mut tmp = [0u16; 64];
+    idct::put(block, bd, &mut tmp, 8);
+    let rw = (pw - bx).min(8);
+    for ry in 0..8 {
+        let yy = by + ry * row_step;
+        if yy >= ph {
+            break;
+        }
+        let dst_row = unsafe { ptr.add(yy * line_bytes + bx * bps) };
+        if bps == 1 {
+            for rx in 0..rw {
+                unsafe { *dst_row.add(rx) = tmp[ry * 8 + rx] as u8 };
+            }
+        } else {
+            for rx in 0..rw {
+                let le = tmp[ry * 8 + rx].to_le_bytes();
+                unsafe {
+                    *dst_row.add(rx * 2) = le[0];
+                    *dst_row.add(rx * 2 + 1) = le[1];
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-fn put_macroblock(h: &Header, b: &mut [[i16; 64]; 12], interlaced_mb: bool, planes: &mut [Vec<u16>; 3], stride: [usize; 2], x: usize, y: usize) -> Result<()> {
-    let (ls0, ls1) = (stride[0], stride[1]);
-    let (mut dl, mut dc) = (ls0, ls1);
-    if h.interlaced {
-        dl <<= 1;
-        dc <<= 1;
-    }
-    let mut dest_y = ((y * dl) << 4) + (x << 4);
-    let mut dest_c = ((y * dc) << 4) + (x << (3 + h.is_444 as usize));
-    if h.interlaced && h.cur_field {
-        dest_y += ls0;
-        dest_c += ls1;
-    }
-    if interlaced_mb {
-        dl <<= 1;
-        dc <<= 1;
-    }
-    let yo_l = if interlaced_mb { ls0 } else { dl << 3 };
-    let yo_c = if interlaced_mb { ls1 } else { dc << 3 };
+fn put_macroblock(h: &Header, b: &mut [[i16; 64]; 12], interlaced_mb: bool, views: OutputPlanes, x: usize, y: usize) -> Result<()> {
+    let field_mul = if h.interlaced { 2usize } else { 1usize };
+    let base_y = (y * 16) * field_mul + usize::from(h.interlaced && h.cur_field);
+    let row_step = field_mul << usize::from(interlaced_mb);
+    let y_off = if interlaced_mb { 1 } else { 8 * field_mul };
+    let x_l = x << 4;
+    let x_c = x << (3 + h.is_444 as usize);
     let bd = h.bit_depth;
-    let [py, pu, pv] = planes;
     if !h.is_444 {
-        put_block(py, dest_y, dl, &mut b[0], bd)?;
-        put_block(py, dest_y + 8, dl, &mut b[1], bd)?;
-        put_block(py, dest_y + yo_l, dl, &mut b[4], bd)?;
-        put_block(py, dest_y + yo_l + 8, dl, &mut b[5], bd)?;
-        put_block(pu, dest_c, dc, &mut b[2], bd)?;
-        put_block(pv, dest_c, dc, &mut b[3], bd)?;
-        put_block(pu, dest_c + yo_c, dc, &mut b[6], bd)?;
-        put_block(pv, dest_c + yo_c, dc, &mut b[7], bd)?;
+        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], bd)?;
+        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[4], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[5], bd)?;
+        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], bd)?;
+        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[3], bd)?;
+        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[6], bd)?;
+        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[7], bd)?;
     } else {
-        put_block(py, dest_y, dl, &mut b[0], bd)?;
-        put_block(py, dest_y + 8, dl, &mut b[1], bd)?;
-        put_block(py, dest_y + yo_l, dl, &mut b[6], bd)?;
-        put_block(py, dest_y + yo_l + 8, dl, &mut b[7], bd)?;
-        put_block(pu, dest_c, dc, &mut b[2], bd)?;
-        put_block(pu, dest_c + 8, dc, &mut b[3], bd)?;
-        put_block(pu, dest_c + yo_c, dc, &mut b[8], bd)?;
-        put_block(pu, dest_c + yo_c + 8, dc, &mut b[9], bd)?;
-        put_block(pv, dest_c, dc, &mut b[4], bd)?;
-        put_block(pv, dest_c + 8, dc, &mut b[5], bd)?;
-        put_block(pv, dest_c + yo_c, dc, &mut b[10], bd)?;
-        put_block(pv, dest_c + yo_c + 8, dc, &mut b[11], bd)?;
+        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], bd)?;
+        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[6], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[7], bd)?;
+        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], bd)?;
+        put_block_direct(views, 1, x_c + 8, base_y, row_step, &mut b[3], bd)?;
+        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[8], bd)?;
+        put_block_direct(views, 1, x_c + 8, base_y + y_off, row_step, &mut b[9], bd)?;
+        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[4], bd)?;
+        put_block_direct(views, 2, x_c + 8, base_y, row_step, &mut b[5], bd)?;
+        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[10], bd)?;
+        put_block_direct(views, 2, x_c + 8, base_y + y_off, row_step, &mut b[11], bd)?;
     }
     Ok(())
 }
@@ -506,6 +691,12 @@ impl Decoder for DnxhdDecoder {
 
     fn field_orders(&self) -> Vec<FieldOrder> {
         self.orders.clone()
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let Frame::Video(v) = frame {
+            self.pool.recycle(v);
+        }
     }
 }
 

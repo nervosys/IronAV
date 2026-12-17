@@ -332,6 +332,58 @@ pub fn new_video_decoder(backend: Backend, codec: CodecId, params: &ironav_core:
     ))
 }
 
+/// Direct GPU-to-GPU video transcoder (keeps decoded frames in device memory across decode -> encode).
+pub trait HardwareTranscoder: Send {
+    /// Feed one encoded input packet; returns `(frames_submitted, encoded_output_packets)`.
+    fn transcode(&mut self, packet: &ironav_core::Packet) -> Result<(u64, Vec<ironav_core::Packet>)>;
+    /// Drain all buffered frames from decoder and encoder at end of stream.
+    fn flush(&mut self) -> Result<(u64, Vec<ironav_core::Packet>)>;
+}
+
+/// Try to open a zero-copy GPU-to-GPU transcoder when both decode and encode use the same
+/// device backend with matching dimensions and bit depth. Returns `Ok(None)` when the combination
+/// does not have a direct device path (caller falls back to separate decoder + encoder).
+#[allow(clippy::too_many_arguments)]
+pub fn new_video_transcoder(
+    dec_backend: Backend,
+    enc_backend: Backend,
+    in_codec: CodecId,
+    in_params: &ironav_core::StreamParams,
+    in_extradata: &[u8],
+    out_codec: CodecId,
+    out_params: &ironav_core::StreamParams,
+    rate: RateControl,
+    low_latency: bool,
+    keyint: Option<u32>,
+) -> Result<Option<Box<dyn HardwareTranscoder>>> {
+    #[cfg(any(windows, target_os = "linux"))]
+    if dec_backend == Backend::Cuda && enc_backend == Backend::Cuda {
+        if let (
+            ironav_core::StreamParams::Video { width: iw, height: ih, pix_fmt: ipf, .. },
+            ironav_core::StreamParams::Video { width: ow, height: oh, frame_rate, pix_fmt: opf, .. },
+        ) = (in_params, out_params)
+        {
+            if iw == ow && ih == oh && ipf == opf && matches!(ipf, ironav_core::PixelFormat::Yuv420p | ironav_core::PixelFormat::Yuv420p10) {
+                let tr = nvdec::CudaTranscoder::new(
+                    in_codec,
+                    *iw,
+                    *ih,
+                    ipf.bit_depth(),
+                    in_extradata,
+                    out_codec,
+                    *frame_rate,
+                    rate,
+                    low_latency,
+                    keyint,
+                )?;
+                return Ok(Some(Box::new(tr)));
+            }
+        }
+    }
+    let _ = (dec_backend, enc_backend, in_codec, in_params, in_extradata, out_codec, out_params, rate, low_latency, keyint);
+    Ok(None)
+}
+
 /// True if this build can drive `codec` in `direction` on `backend`.
 pub fn provider_supports(backend: Backend, codec: CodecId, direction: Direction) -> bool {
     PROVIDERS.iter().any(|p| p.backend == backend && p.direction == direction && p.codecs.contains(&codec))

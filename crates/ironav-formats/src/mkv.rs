@@ -174,12 +174,14 @@ struct Scan<R: Read + Seek> {
 
 impl<R: Read + Seek> Scan<R> {
     fn byte(&mut self) -> Result<Option<u8>> {
-        let mut b = [0u8; 1];
-        if self.r.read(&mut b)? == 0 {
+        let buf = std::io::BufRead::fill_buf(&mut self.r)?;
+        if buf.is_empty() {
             return Ok(None);
         }
+        let b = buf[0];
+        std::io::BufRead::consume(&mut self.r, 1);
         self.pos += 1;
-        Ok(Some(b[0]))
+        Ok(Some(b))
     }
 
     fn need(&mut self) -> Result<u8> {
@@ -235,6 +237,9 @@ impl<R: Read + Seek> Scan<R> {
     }
 
     fn skip_to(&mut self, end: u64) -> Result<()> {
+        if self.pos == end {
+            return Ok(());
+        }
         if self.pos > end {
             return Err(bad("an element is larger than its parent"));
         }
@@ -528,9 +533,23 @@ impl<R: Read + Seek> Scan<R> {
         let key = simple && flags & 0x80 != 0;
         let first = self.frames.len();
         let tc = cluster_tc + rel;
-        let mut sizes: Vec<u64> = Vec::new();
         let lacing = (flags >> 1) & 3;
-        if lacing != 0 {
+        if lacing == 0 {
+            let s = end.checked_sub(self.pos).ok_or_else(|| bad("a block header runs past its block"))?;
+            let size = u32::try_from(s).map_err(|_| bad("a frame is larger than 4 GiB"))?;
+            let offset = self.pos;
+            let mut head = [0u8; 2];
+            for h in head.iter_mut().take(size.min(2) as usize) {
+                *h = self.need()?;
+            }
+            self.min_tc = self.min_tc.min(tc);
+            self.max_tc = self.max_tc.max(tc);
+            self.frames.push(Frame { track, tc, key, offset, size, lace: 0, duration: None, discard: 0, head });
+            self.skip_to(end)?;
+            return Ok(first..self.frames.len());
+        }
+        let mut sizes: Vec<u64> = Vec::new();
+        {
             let n = self.need()? as usize + 1;
             match lacing {
                 1 => {
@@ -572,8 +591,6 @@ impl<R: Read + Seek> Scan<R> {
                 let used: u64 = sizes.iter().sum();
                 sizes.push(data.checked_sub(used).ok_or_else(|| bad("lace sizes add up to more than the block"))?);
             }
-        } else {
-            sizes.push(end.checked_sub(self.pos).ok_or_else(|| bad("a block header runs past its block"))?);
         }
         let mut offset = self.pos;
         for (lace, s) in sizes.into_iter().enumerate() {
@@ -1286,8 +1303,12 @@ fn build_track(t: &MkTrack, index: usize, frames: &[&Frame], scale: u64, samples
 
 impl<R: Read + Seek> Scan<R> {
     fn new(r: R, len: u64) -> Self {
+        Self::with_capacity(r, len, (len as usize).clamp(64 << 10, 2 << 20))
+    }
+
+    fn with_capacity(r: R, len: u64, cap: usize) -> Self {
         Scan {
-            r: BufReader::with_capacity(256 << 10, r),
+            r: BufReader::with_capacity(cap, r),
             pos: 0,
             len,
             pending: None,

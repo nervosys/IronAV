@@ -4,7 +4,7 @@
 use crate::job::Job;
 use ironav_codec::{implemented, is_implemented, FILTERS};
 use ironav_core::{CodecId, Error, ErrorCode, MediaType, Result, StreamParams};
-use ironav_formats::{open_demuxer, FORMATS};
+use ironav_formats::{open_demuxer_lazy, FORMATS};
 use ironav_hwaccel::{linked_backends, probe_all, provider_codecs, select, Backend, Direction, HwPolicy, Platform, BACKENDS, PROVIDERS};
 use ironav_ontology::{entity, Kind, Ontology, Predicate, Status};
 use serde_json::{json, Value};
@@ -345,7 +345,7 @@ fn h_probe(args: &Value) -> Result<Value> {
     if let Some(list) = playlist_entries(path)? {
         return Ok(list);
     }
-    let d = open_demuxer(Path::new(path))?;
+    let d = open_demuxer_lazy(Path::new(path))?;
     let size = std::fs::metadata(path).map(|m| m.len()).ok();
     let duration = d.streams().iter().filter_map(|s| s.duration_secs()).fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
     let mut out = json!({ "path": path, "format": d.format_name(), "size_bytes": size, "duration_seconds": duration, "streams": d.streams() });
@@ -409,9 +409,49 @@ fn hdr_json(h: ironav_core::HdrMetadata) -> Value {
 /// `None` when the file is not a playlist. An HLS playlist (`#EXT-X-` tags) is a stream to open, not a list.
 fn playlist_entries(path: &str) -> Result<Option<Value>> {
     use std::io::Read;
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // Fast skip for common binary media containers so `probe` does not open the file twice.
+    if ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("m4v")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("mov")
+        || ext.eq_ignore_ascii_case("mkv")
+        || ext.eq_ignore_ascii_case("mka")
+        || ext.eq_ignore_ascii_case("webm")
+        || ext.eq_ignore_ascii_case("avi")
+        || ext.eq_ignore_ascii_case("flv")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("ogv")
+        || ext.eq_ignore_ascii_case("oga")
+        || ext.eq_ignore_ascii_case("opus")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("aac")
+        || ext.eq_ignore_ascii_case("ac3")
+        || ext.eq_ignore_ascii_case("mxf")
+        || ext.eq_ignore_ascii_case("y4m")
+        || ext.eq_ignore_ascii_case("ivf")
+        || ext.eq_ignore_ascii_case("ts")
+        || ext.eq_ignore_ascii_case("m2ts")
+        || ext.eq_ignore_ascii_case("mts")
+        || ext.eq_ignore_ascii_case("dv")
+        || ext.eq_ignore_ascii_case("caf")
+        || ext.eq_ignore_ascii_case("aif")
+        || ext.eq_ignore_ascii_case("aiff")
+        || ext.eq_ignore_ascii_case("asf")
+        || ext.eq_ignore_ascii_case("wmv")
+        || ext.eq_ignore_ascii_case("wma")
+        || ext.eq_ignore_ascii_case("wv")
+        || ext.eq_ignore_ascii_case("ape")
+        || ext.eq_ignore_ascii_case("tta")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+    {
+        return Ok(None);
+    }
     let mut magic = [0u8; 2048];
     let n = std::fs::File::open(path)?.read(&mut magic)?;
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
     let Some(kind) = ironav_formats::playlist::sniff(&magic[..n], ext) else { return Ok(None) };
     let hls = || Error::new(ErrorCode::UnsupportedFormat, "this is an HLS playlist (it has #EXT-X- tags), which is a stream, not a list of files").hint("open it as a stream with stream_open, giving its URL");
     if kind == ironav_formats::playlist::Kind::Hls {

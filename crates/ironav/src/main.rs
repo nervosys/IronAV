@@ -906,7 +906,30 @@ fn cli() {
     // `telemetry` itself, which reports and changes it
     let command = rest.first().map(String::as_str).unwrap_or("help");
     if command != "telemetry" {
-        let ours = matches!(command, "help" | "version") || help()["commands"].as_object().is_some_and(|c| c.keys().any(|k| k.split_whitespace().next() == Some(command)));
+        let ours = matches!(
+            command,
+            "help"
+                | "version"
+                | "capabilities"
+                | "call"
+                | "devices"
+                | "onvif"
+                | "probe"
+                | "convert"
+                | "analyze"
+                | "chunk"
+                | "chunk-media"
+                | "watch"
+                | "plan"
+                | "run"
+                | "hw"
+                | "ontology"
+                | "tools"
+                | "mcp"
+                | "tui"
+                | "play"
+                | "gui"
+        );
         ironav_engine::telemetry::start(if ours { command } else { "other" });
     }
 

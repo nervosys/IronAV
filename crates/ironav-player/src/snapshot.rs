@@ -87,12 +87,16 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
     let (w, h) = (src.width as usize, src.height as usize);
     let k = Fixed::new(Colorimetry { bits: 8, ..c });
     #[cfg(target_arch = "x86_64")]
-    if src.pix_fmt == PixelFormat::Yuv420p10 && w >= 16 && w.is_multiple_of(16) && is_x86_feature_detected!("avx2") {
+    if matches!(src.pix_fmt, PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10) && w >= 16 && w.is_multiple_of(16) && is_x86_feature_detected!("avx2") {
         let len = w * h * 3;
         let mut out = Vec::with_capacity(len);
-        // SAFETY: AVX2 is present, whole 16-pixel blocks cover each row, and convert_420 initializes all `len` bytes.
+        // SAFETY: AVX2 is present, whole 16-pixel blocks cover each row, and convert_42x initializes all `len` bytes.
         unsafe {
-            avx2::convert_420::<true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            if src.pix_fmt == PixelFormat::Yuv420p10 {
+                avx2::convert_42x::<true, true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            } else {
+                avx2::convert_42x::<true, false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            }
             out.set_len(len);
         }
         return (src.width, src.height, out);
@@ -105,12 +109,16 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
         });
     }
     #[cfg(target_arch = "x86_64")]
-    if src.pix_fmt == PixelFormat::Yuv420p && w >= 16 && is_x86_feature_detected!("avx2") {
+    if matches!(src.pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv422p) && w >= 16 && is_x86_feature_detected!("avx2") {
         let len = w * h * 3;
         let mut out = Vec::with_capacity(len);
-        // SAFETY: AVX2 is present and convert_420 initializes all `len` bytes (including any tail columns).
+        // SAFETY: AVX2 is present and convert_42x initializes all `len` bytes (including any tail columns).
         unsafe {
-            avx2::convert_420::<false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            if src.pix_fmt == PixelFormat::Yuv420p {
+                avx2::convert_42x::<false, true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            } else {
+                avx2::convert_42x::<false, false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+            }
             out.set_len(len);
         }
         return (w as u32, h as u32, out);
@@ -361,21 +369,22 @@ mod avx2 {
         unsafe { convert_row_blocks::<MAIN10>(&c, y.as_ptr(), u.as_ptr(), v.as_ptr(), out.as_mut_ptr(), blocks) };
     }
 
-    /// Converts a YUV420p (`MAIN10 = false`) or YUV420p10 (`MAIN10 = true`) frame to RGB24 into
-    /// uninitialized storage, writing rows strictly sequentially to preserve clustered demand-zero
-    /// page faulting while computing each chroma pair once per 2 pixels with hoisted constants.
+    /// Converts a horizontally 2:1 subsampled YUV frame (`VSUB = true` for 4:2:0, `VSUB = false` for
+    /// 4:2:2; `MAIN10 = false` for 8-bit, `MAIN10 = true` for 10-bit) to RGB24 into uninitialized
+    /// storage, writing rows strictly sequentially to preserve clustered demand-zero page faulting
+    /// while computing each chroma pair once per 2 pixels with hoisted constants.
     /// Initializes all `w * h * 3` bytes of `out`.
     ///
     /// SAFETY: the caller checked AVX2; for `MAIN10 = true`, `w` must be a multiple of 16.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn convert_420<const MAIN10: bool>(src: &VideoFrame, k: &Fixed, out: &mut [MaybeUninit<u8>]) {
+    pub(super) unsafe fn convert_42x<const MAIN10: bool, const VSUB: bool>(src: &VideoFrame, k: &Fixed, out: &mut [MaybeUninit<u8>]) {
         let (w, h) = (src.width as usize, src.height as usize);
         if w == 0 || h == 0 {
             return;
         }
         let sample_bytes = if MAIN10 { 2 } else { 1 };
         let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
+        let ch = if VSUB { h.div_ceil(2) } else { h };
         let (luma, cb, cr) = (&src.planes[0], &src.planes[1], &src.planes[2]);
         let y_stride = w * sample_bytes;
         let c_stride = cw * sample_bytes;
@@ -390,7 +399,7 @@ mod avx2 {
 
         for row in 0..h {
             let y_off = row * y_stride;
-            let c_off = (row / 2) * c_stride;
+            let c_off = (if VSUB { row / 2 } else { row }) * c_stride;
             let o_off = row * o_stride;
             // SAFETY: upfront assertions guarantee all row pointers cover `blocks` 16-pixel blocks.
             unsafe {

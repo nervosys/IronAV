@@ -355,7 +355,9 @@ fn video_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
             let t = TimedFrame { time: v.pts as f64 * tb, frame: v, color, hdr };
             let order = orders.get(i).copied().unwrap_or_default();
             if seeking && t.time <= target + 1e-6 {
-                held = Some((t, order));
+                if let Some((old, _)) = held.replace((t, order)) {
+                    dec.recycle(Frame::Video(old.frame));
+                }
                 continue;
             }
             seeking = false;
