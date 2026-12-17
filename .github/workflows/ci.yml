@@ -34,7 +34,23 @@ jobs:
         run: |
           $package = 'ffmpeg-9.0.2-essentials_build'
           $archive = Join-Path $env:RUNNER_TEMP "$package.7z"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/$package.7z" -OutFile $archive -MaximumRetryCount 2
+          $urls = @(
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/$package.7z",
+            "https://www.gyan.dev/ffmpeg/builds/packages/$package.7z"
+          )
+          $downloaded = $false
+          foreach ($uri in $urls) {
+            try {
+              Invoke-WebRequest -Uri $uri -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning "Download from $uri failed: $($_.Exception.Message)"
+            }
+          }
+          if (-not $downloaded) {
+            throw 'Failed to download FFmpeg archive from all mirrors'
+          }
           $expected = '4705843ccaaf54257c16ad90f3e952ece33c17df964ecf7bfdbb0f49c7171077'
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) {
             throw 'FFmpeg archive SHA-256 mismatch'
