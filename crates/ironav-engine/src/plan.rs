@@ -1,7 +1,7 @@
 use crate::job::{parse_tiles, FilterCall, Job};
 use ironav_codec::{audio_bitrate_range, build_filter, encoder_extradata_with_opts, new_encoder_with_opts, VideoOptions, FILTERS};
 use ironav_core::{CodecId, Error, ErrorCode, MediaType, PixelFormat, Result, SampleFormat, StreamInfo, StreamParams};
-use ironav_formats::{find_format, format_for_path, open_demuxer};
+use ironav_formats::{find_format, format_for_path, open_demuxer_sequential};
 use crate::job::{Latency, OpusJob, ProResProfile, StreamOpts};
 use ironav_hwaccel::{probe_all, provider_codecs, select, Direction, HwPolicy, RateControl, Selection, DEFAULT_QP};
 use serde::Serialize;
@@ -160,7 +160,7 @@ pub(crate) fn plan_with_demuxers(job: &Job) -> Result<(Plan, Vec<Box<dyn ironav_
     crate::policy::check_write_scope(&job.output)?;
     let out_path = Path::new(&job.output);
     let in_paths: Vec<&Path> = std::iter::once(job.input.as_str()).chain(job.extra_inputs.iter().map(String::as_str)).map(Path::new).collect();
-    let demuxes = in_paths.iter().map(|p| open_demuxer(p)).collect::<Result<Vec<_>>>()?;
+    let demuxes = in_paths.iter().map(|p| open_demuxer_sequential(p)).collect::<Result<Vec<_>>>()?;
     let spec = match &job.format {
         Some(f) => find_format(f)?,
         None => format_for_path(out_path)?,

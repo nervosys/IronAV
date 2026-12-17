@@ -1,6 +1,6 @@
 //! State shared by the block parser, reconstruction and loop filter while one frame is decoded.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::header::*;
 use super::rac::Rac;
@@ -69,20 +69,40 @@ impl Pic {
         }
     }
 
+    pub fn empty() -> Pic {
+        Pic {
+            w: 0,
+            h: 0,
+            ss_h: false,
+            ss_v: false,
+            bpp: 8,
+            planes: [Vec::new(), Vec::new(), Vec::new()],
+            stride: [0; 3],
+            mv: Vec::new(),
+            segmap: Vec::new(),
+            pts: 0,
+        }
+    }
+
     pub fn info(&self) -> RefInfo {
         RefInfo { w: self.w, h: self.h, ss_h: self.ss_h, ss_v: self.ss_v, bpp: self.bpp }
     }
 
+    /// A picture with the given geometry, reusing one from `pool` when one fits.
+    /// Returns `(pic, reused)`: when `reused` is true, columns that will be decoded into it must be cleared.
+    pub fn from_pool_raw(pool: &mut Vec<Pic>, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> (Pic, bool) {
+        if let Some(idx) = pool.iter().rposition(|p| (p.w, p.h, p.ss_h, p.ss_v, p.bpp) == (w, h, ss_h, ss_v, bpp)) {
+            let mut p = pool.swap_remove(idx);
+            p.pts = pts;
+            return (p, true);
+        }
+        (Pic::new(w, h, ss_h, ss_v, bpp, pts), false)
+    }
+
     /// A picture shaped like `like`, reusing one from `pool` when one fits. A reused picture still holds
     /// an earlier frame: `clear_cols` the columns that are to be decoded into it.
-    pub fn from_pool(pool: &mut Vec<Pic>, like: &Pic) -> Pic {
-        while let Some(mut p) = pool.pop() {
-            if (p.w, p.h, p.ss_h, p.ss_v, p.bpp) == (like.w, like.h, like.ss_h, like.ss_v, like.bpp) {
-                p.pts = like.pts;
-                return p;
-            }
-        }
-        Pic::new(like.w, like.h, like.ss_h, like.ss_v, like.bpp, like.pts)
+    pub fn from_pool(pool: &mut Vec<Pic>, like: &Pic) -> (Pic, bool) {
+        Pic::from_pool_raw(pool, like.w, like.h, like.ss_h, like.ss_v, like.bpp, like.pts)
     }
 
     /// Sets the 8x8 columns `col_start..col_end` back to what `Pic::new` puts there.
@@ -283,6 +303,7 @@ pub struct Dec {
     pub uvblock: [Vec<i32>; 2],
     pub eob: Vec<u16>,
     pub uveob: [Vec<u16>; 2],
+    pub coef_cache: [u8; 1024],
     pub lflvl: Vec<Filt>,
     /// Pictures of earlier forks, kept so that forking does not allocate a new picture every frame.
     pub pool: Vec<Pic>,
@@ -354,6 +375,7 @@ impl Dec {
             uvblock: [vec![0; 64 * 64], vec![0; 64 * 64]],
             eob: vec![0; 256],
             uveob: [vec![0; 256], vec![0; 256]],
+            coef_cache: [0; 1024],
             lflvl: vec![Filt::default(); sb_cols * sb_rows],
             pool: Vec::new(),
         }
@@ -365,8 +387,7 @@ impl Dec {
 
     /// A decoder for other tile columns of the same frame: the same headers, probabilities, references
     /// and above contexts, with its own picture, left contexts and counts.
-    pub fn fork(&mut self) -> Dec {
-        let cur = Pic::from_pool(&mut self.pool, &self.cur);
+    pub fn fork_with(&self, cur: Pic) -> Dec {
         let mut d = Dec::new(self.h.clone(), self.p, self.coef, cur);
         d.refs = self.refs.clone();
         d.prev = self.prev.clone();
@@ -414,7 +435,14 @@ impl Dec {
 
 /// Threads to decode with: `IRONAV_VP9_THREADS` if set (1 turns threading off), otherwise one per core.
 pub fn thread_count() -> usize {
-    std::env::var("IRONAV_VP9_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())).max(1)
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("IRONAV_VP9_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .max(1)
+    })
 }
 
 pub fn splat(a: &mut [u8], off: usize, n: usize, v: u8) {

@@ -12,7 +12,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod header;
 
-pub use decoder::{decode_frame, FlacDecoder};
+pub use decoder::{decode_batch_to_pcm_s16_le, decode_frame, FlacDecoder};
 pub use encoder::FlacEncoder;
 pub use header::{parse_header, FrameHeader, HeaderError};
 

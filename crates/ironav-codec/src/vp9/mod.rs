@@ -22,14 +22,30 @@ mod tables;
 
 pub use enc::Vp9Encoder;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, Packet, PixelFormat, Result, VideoFrame};
 
+use crate::plane_copy::{copy_u16_window, PlanePool};
 use dec::*;
 use header::*;
 use rac::Rac;
 use tables::*;
+
+fn nolf_enabled() -> bool {
+    static NOLF: OnceLock<bool> = OnceLock::new();
+    *NOLF.get_or_init(|| std::env::var_os("IRONAV_VP9_NOLF").is_some())
+}
+
+fn recycle_arc(pool: &mut Vec<Pic>, old: Option<Arc<Pic>>) {
+    if let Some(a) = old {
+        if let Ok(p) = Arc::try_unwrap(a) {
+            if pool.len() < 16 {
+                pool.push(p);
+            }
+        }
+    }
+}
 
 fn err(msg: &str) -> Error {
     Error::new(ErrorCode::UnsupportedCodec, msg.to_string())
@@ -54,6 +70,8 @@ pub struct Vp9Decoder {
     out: Vec<OutFrame>,
     /// Picture buffers for the threads that decode tile columns, reused from frame to frame.
     pool: Vec<Pic>,
+    /// Output plane buffers returned via `Decoder::recycle`.
+    out_pool: PlanePool,
 }
 
 impl Vp9Decoder {
@@ -68,6 +86,7 @@ impl Vp9Decoder {
             color: None,
             out: Vec::new(),
             pool: Vec::new(),
+            out_pool: PlanePool::default(),
         }
     }
 
@@ -91,18 +110,8 @@ impl Vp9Decoder {
         let mut planes = Vec::with_capacity(3);
         for pl in 0..3 {
             let (w, h) = if pl == 0 { (p.w, p.h) } else { ((p.w + p.ss_h as usize) >> p.ss_h as usize, (p.h + p.ss_v as usize) >> p.ss_v as usize) };
-            let mut v = Vec::with_capacity(w * h * if wide { 2 } else { 1 });
-            for r in 0..h {
-                let row = &p.planes[pl][r * p.stride[pl]..r * p.stride[pl] + w];
-                if wide {
-                    for s in row {
-                        v.extend_from_slice(&s.to_le_bytes());
-                    }
-                } else {
-                    v.extend(row.iter().map(|&s| s as u8));
-                }
-            }
-            planes.push(v);
+            let buf = self.out_pool.take((w * h) << usize::from(wide));
+            planes.push(copy_u16_window(buf, &p.planes[pl], p.stride[pl], (0, 0), (w, h), wide));
         }
         self.out.push(OutFrame::Video(VideoFrame { width: p.w as u32, height: p.h as u32, pix_fmt, pts: p.pts, planes }));
         Ok(())
@@ -130,7 +139,7 @@ impl Vp9Decoder {
         if !retain_segmap || intra {
             self.segmap_ref = src.as_ref().map(|p| p.segmap.clone());
         }
-        let cur = Pic::new(h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
+        let (cur, cur_reused) = Pic::from_pool_raw(&mut self.pool, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
         if src.as_ref().is_none_or(|p| p.w != cur.w || p.h != cur.h) {
             self.segmap_ref = None;
         }
@@ -144,6 +153,7 @@ impl Vp9Decoder {
             }
         }
         d.prev = if h.use_last_frame_mvs { src.clone() } else { None };
+        drop(src);
 
         if h.refreshctx && h.parallelmode {
             let ctx = &mut self.st.prob_ctx[h.framectxid];
@@ -165,24 +175,29 @@ impl Vp9Decoder {
         }
 
         let tiles = &data[h.uncompressed_size + h.compressed_size..];
-        let res = d.decode_tiles(tiles);
+        let res = d.decode_tiles(tiles, cur_reused);
         self.pool = std::mem::take(&mut d.pool);
         res.map_err(|m| Error::new(ErrorCode::InvalidInput, m.to_string()))?;
 
         if h.refreshctx && !h.parallelmode {
             adapt::adapt_probs(&d, &mut self.st, self.last_keyframe);
         }
-        if std::env::var_os("IRONAV_VP9_NOLF").is_none() {
+        if !nolf_enabled() {
             d.loopfilter(h.lf_sharpness);
         }
 
-        let pic = Arc::new(d.cur);
+        let Dec { cur, refs, prev, .. } = d;
+        drop(refs);
+        drop(prev);
+        let pic = Arc::new(cur);
         for i in 0..8 {
             if h.refreshrefmask & (1 << i) != 0 {
-                self.refs[i] = Some(pic.clone());
+                let old = self.refs[i].replace(pic.clone());
+                recycle_arc(&mut self.pool, old);
             }
         }
-        self.last_pic = Some(pic.clone());
+        let old_last = self.last_pic.replace(pic.clone());
+        recycle_arc(&mut self.pool, old_last);
         self.st.last_invisible = h.invisible;
         self.st.last_size = Some((h.width, h.height));
         self.last_keyframe = h.keyframe;
@@ -265,8 +280,15 @@ impl Decoder for Vp9Decoder {
 
     fn reset(&mut self) -> bool {
         let pool = std::mem::take(&mut self.pool);
-        *self = Self { pool, ..Self::new() };
+        let out_pool = std::mem::take(&mut self.out_pool);
+        *self = Self { pool, out_pool, ..Self::new() };
         true
+    }
+
+    fn recycle(&mut self, frame: OutFrame) {
+        if let OutFrame::Video(v) = frame {
+            self.out_pool.give(v.planes);
+        }
     }
 }
 
@@ -277,7 +299,7 @@ fn set_tile_offset(idx: usize, log2_n: u32, n: usize) -> (usize, usize) {
 }
 
 impl Dec {
-    fn decode_tiles(&mut self, mut data: &[u8]) -> std::result::Result<(), &'static str> {
+    fn decode_tiles(&mut self, mut data: &[u8], cur_reused: bool) -> std::result::Result<(), &'static str> {
         let tile_rows = 1usize << self.h.log2_tile_rows;
         let tile_cols = 1usize << self.h.log2_tile_cols;
         let keyintra = self.keyintra();
@@ -330,9 +352,13 @@ impl Dec {
         }
 
         // Tile columns depend on nothing outside themselves, so several are decoded at once, each by a
-        // fork with its own copy of the picture, and their columns are merged back afterwards.
+        // fork with its own picture, and their columns are merged back afterwards. Job 0 writes directly
+        // into `self.cur` so its columns need no merge.
         let threads = thread_count().min(tile_cols);
         if threads <= 1 {
+            if cur_reused {
+                self.cur.clear_cols(0, self.sb_cols * 8);
+            }
             for (tile_col, r) in racs.into_iter().enumerate() {
                 self.decode_tile_col(tile_col, r)?;
             }
@@ -344,34 +370,77 @@ impl Dec {
             let last = (first + per).min(tile_cols) - 1;
             (set_tile_offset(first, log2_cols, sb_cols).0, set_tile_offset(last, log2_cols, sb_cols).1)
         };
-        let mut jobs: Vec<(usize, (usize, usize), Vec<Vec<Rac>>, Dec)> = Vec::new();
+        struct Job {
+            first: usize,
+            cols_range: (usize, usize),
+            racs: Vec<Vec<Rac>>,
+            dec: Dec,
+            reused: bool,
+            res: std::result::Result<(), &'static str>,
+        }
+        let mut jobs: Vec<Mutex<Job>> = Vec::with_capacity(threads);
         let mut it = racs.into_iter();
-        for first in (0..tile_cols).step_by(per) {
-            jobs.push((first, range(first), it.by_ref().take(per).collect(), self.fork()));
+        let like = self.cur.info();
+        let pts = self.cur.pts;
+        for (job_idx, first) in (0..tile_cols).step_by(per).enumerate() {
+            let (cur, reused) = if job_idx == 0 {
+                (std::mem::replace(&mut self.cur, Pic::empty()), cur_reused)
+            } else {
+                Pic::from_pool_raw(&mut self.pool, like.w, like.h, like.ss_h, like.ss_v, like.bpp, pts)
+            };
+            let dec = self.fork_with(cur);
+            jobs.push(Mutex::new(Job {
+                first,
+                cols_range: range(first),
+                racs: it.by_ref().take(per).collect(),
+                dec,
+                reused,
+                res: Ok(()),
+            }));
         }
-        let results: Vec<std::result::Result<(), &'static str>> = std::thread::scope(|s| {
-            let handles: Vec<_> = jobs
-                .iter_mut()
-                .map(|(first, (col_start, col_end), cols, d)| {
-                    let (first, col_start, col_end, cols) = (*first, *col_start, *col_end, std::mem::take(cols));
-                    s.spawn(move || {
-                        d.cur.clear_cols(col_start, col_end);
-                        for (i, r) in cols.into_iter().enumerate() {
-                            d.decode_tile_col(first + i, r)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        crate::pool::run(jobs.len(), |idx| {
+            let mut j = jobs[idx].lock().unwrap_or_else(PoisonError::into_inner);
+            let (col_start, col_end) = j.cols_range;
+            if j.reused {
+                j.dec.cur.clear_cols(col_start, col_end);
+            }
+            let first = j.first;
+            let cols = std::mem::take(&mut j.racs);
+            let mut r = Ok(());
+            for (i, rac) in cols.into_iter().enumerate() {
+                if let Err(e) = j.dec.decode_tile_col(first + i, rac) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            j.res = r;
         });
-        for r in results {
-            r?;
+        let mut done: Vec<Job> = jobs.into_iter().map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
+        let mut first_err = None;
+        for j in &done {
+            if j.res.is_err() && first_err.is_none() {
+                first_err = Some(j.res);
+            }
         }
-        for (_, (col_start, col_end), _, d) in &jobs {
-            self.merge_cols(d, *col_start, *col_end);
+        let job0 = done.remove(0);
+        self.cur = job0.dec.cur;
+        self.lflvl = job0.dec.lflvl;
+        self.counts = job0.dec.counts;
+        if let Some(err) = first_err {
+            for j in done {
+                if self.pool.len() < 16 {
+                    self.pool.push(j.dec.cur);
+                }
+            }
+            return err;
         }
-        self.pool.extend(jobs.into_iter().map(|(_, _, _, d)| d.cur));
+        for j in done {
+            let (col_start, col_end) = j.cols_range;
+            self.merge_cols(&j.dec, col_start, col_end);
+            if self.pool.len() < 16 {
+                self.pool.push(j.dec.cur);
+            }
+        }
         Ok(())
     }
 

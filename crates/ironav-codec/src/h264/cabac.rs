@@ -95,21 +95,21 @@ impl<'a> Cabac<'a> {
         if self.k < 8 {
             self.refill();
         }
-        let s = self.state[ctx] as usize;
+        debug_assert!(ctx < 1024);
+        let slot = &mut self.state[ctx & 1023];
+        let s = (*slot & 127) as usize;
         let lps = LPS_RANGE[s >> 1][((self.range >> 6) & 3) as usize] as u32;
         let rmps = self.range - lps;
         let scaled = (rmps as u64) << self.k;
         if self.value < scaled {
-            self.state[ctx] = NEXT[s][0];
-            self.range = rmps;
-            if rmps < 256 {
-                self.range = rmps << 1;
-                self.k -= 1;
-            }
+            *slot = NEXT[s][0];
+            let shift = u32::from(rmps < 256);
+            self.range = rmps << shift;
+            self.k -= shift;
             (s & 1) as u32
         } else {
             self.value -= scaled;
-            self.state[ctx] = NEXT[s][1];
+            *slot = NEXT[s][1];
             let n = lps.leading_zeros() - 23;
             self.range = lps << n;
             self.k -= n;
@@ -124,16 +124,13 @@ impl<'a> Cabac<'a> {
         }
         self.k -= 1;
         let scaled = (self.range as u64) << self.k;
-        if self.value >= scaled {
-            self.value -= scaled;
-            1
-        } else {
-            0
-        }
+        let bit = u32::from(self.value >= scaled);
+        self.value -= scaled & 0u64.wrapping_sub(u64::from(bit));
+        bit
     }
 
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        if (2..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
+        if (6..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
             if self.k < n {
                 self.refill();
             }

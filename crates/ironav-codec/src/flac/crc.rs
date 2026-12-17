@@ -34,17 +34,17 @@ const fn table16() -> [u16; 256] {
 }
 
 static T8: [u8; 256] = table8();
-/// `T[k][b]` is the CRC-16 of byte `b` followed by `k` zero bytes, which lets four bytes be
-/// folded in with four independent lookups instead of one dependent chain.
-const fn tables16x4() -> [[u16; 256]; 4] {
+/// `T[k][b]` is the CRC-16 of byte `b` followed by `k` zero bytes, which lets eight bytes be
+/// folded in with eight independent lookups instead of one dependent chain.
+const fn tables16x8() -> [[u16; 256]; 8] {
     let t0 = table16();
-    let mut t = [[0u16; 256]; 4];
+    let mut t = [[0u16; 256]; 8];
     let mut b = 0;
     while b < 256 {
         let mut c = t0[b];
         t[0][b] = c;
         let mut k = 1;
-        while k < 4 {
+        while k < 8 {
             c = (c << 8) ^ t0[(c >> 8) as usize];
             t[k][b] = c;
             k += 1;
@@ -54,7 +54,7 @@ const fn tables16x4() -> [[u16; 256]; 4] {
     t
 }
 
-static T16: [[u16; 256]; 4] = tables16x4();
+static T16: [[u16; 256]; 8] = tables16x8();
 
 pub fn crc8(data: &[u8]) -> u8 {
     data.iter().fold(0u8, |c, &b| T8[(c ^ b) as usize])
@@ -65,14 +65,32 @@ pub fn crc16_update(crc: u16, byte: u8) -> u16 {
     (crc << 8) ^ T16[0][((crc >> 8) as u8 ^ byte) as usize]
 }
 
-pub fn crc16(data: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    let (chunks, rem) = data.as_chunks::<4>();
+/// Advance a running FLAC CRC-16 over `data` using slice-by-8 lookup tables.
+#[inline]
+pub fn crc16_slice(mut crc: u16, data: &[u8]) -> u16 {
+    let (chunks, rem) = data.as_chunks::<8>();
     for c in chunks {
+        let x = crc ^ u16::from_be_bytes([c[0], c[1]]);
+        crc = T16[7][(x >> 8) as usize]
+            ^ T16[6][(x & 0xFF) as usize]
+            ^ T16[5][c[2] as usize]
+            ^ T16[4][c[3] as usize]
+            ^ T16[3][c[4] as usize]
+            ^ T16[2][c[5] as usize]
+            ^ T16[1][c[6] as usize]
+            ^ T16[0][c[7] as usize];
+    }
+    let (chunks4, rem) = rem.as_chunks::<4>();
+    for c in chunks4 {
         let x = crc ^ u16::from_be_bytes([c[0], c[1]]);
         crc = T16[3][(x >> 8) as usize] ^ T16[2][(x & 0xFF) as usize] ^ T16[1][c[2] as usize] ^ T16[0][c[3] as usize];
     }
     rem.iter().fold(crc, |c, &b| crc16_update(c, b))
+}
+
+#[inline]
+pub fn crc16(data: &[u8]) -> u16 {
+    crc16_slice(0, data)
 }
 
 #[cfg(test)]

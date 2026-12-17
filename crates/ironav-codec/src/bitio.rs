@@ -1,5 +1,7 @@
 use ironav_core::{Error, Result};
 
+#[cold]
+#[inline(never)]
 fn eof() -> Error {
     Error::invalid_input("frame ends unexpectedly")
 }
@@ -10,14 +12,12 @@ pub struct BitReader<'a> {
     off: usize,
     buf: u64,
     avail: u32,
-    pos: usize,
-    end: usize,
 }
 
 impl<'a> BitReader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
-        let mut r = Self { data, off: 0, buf: 0, avail: 0, pos: 0, end: data.len() * 8 };
+        let mut r = Self { data, off: 0, buf: 0, avail: 0 };
         r.refill();
         r
     }
@@ -27,9 +27,10 @@ impl<'a> BitReader<'a> {
         if self.avail >= 32 {
             return;
         }
-        let rem = self.data.len().saturating_sub(self.off);
+        let rem = self.data.len() - self.off;
         if rem >= 4 {
-            let w = u32::from_be_bytes(self.data[self.off..self.off + 4].try_into().unwrap()) as u64;
+            // SAFETY: `rem >= 4` guarantees `self.off + 4 <= self.data.len()`.
+            let w = unsafe { u32::from_be_bytes(*(self.data.as_ptr().add(self.off) as *const [u8; 4])) } as u64;
             self.buf |= w << (32 - self.avail);
             self.off += 4;
             self.avail += 32;
@@ -48,17 +49,15 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
-        let nu = n as usize;
-        if self.pos + nu > self.end {
-            return Err(eof());
-        }
         if self.avail < n {
             self.refill();
+            if self.avail < n {
+                return Err(eof());
+            }
         }
         let v = (self.buf >> (64 - n)) as u32;
-        self.buf = if n >= 64 { 0 } else { self.buf << n };
+        self.buf <<= n;
         self.avail -= n;
-        self.pos += nu;
         Ok(v)
     }
 
@@ -71,7 +70,7 @@ impl<'a> BitReader<'a> {
         if self.avail >= n {
             return (self.buf >> (64 - n)) as u32;
         }
-        let mut c = Self { data: self.data, off: self.off, buf: self.buf, avail: self.avail, pos: self.pos, end: self.end };
+        let mut c = Self { data: self.data, off: self.off, buf: self.buf, avail: self.avail };
         c.refill();
         (c.buf >> (64 - n)) as u32
     }
@@ -103,31 +102,25 @@ impl<'a> BitReader<'a> {
     pub fn read_unary(&mut self) -> Result<u32> {
         let mut count = 0u32;
         loop {
-            if self.pos >= self.end {
-                return Err(eof());
-            }
             if self.avail < 32 {
                 self.refill();
+            }
+            if self.avail == 0 {
+                return Err(eof());
             }
             if self.buf != 0 {
                 let lz = self.buf.leading_zeros();
                 let step = lz + 1;
-                if self.pos + lz as usize >= self.end {
+                if step > self.avail {
                     return Err(eof());
                 }
                 count += lz;
                 self.buf = if step >= 64 { 0 } else { self.buf << step };
                 self.avail -= step;
-                self.pos += step as usize;
                 return Ok(count);
             }
-            let step = self.avail;
-            if step == 0 || self.pos + step as usize >= self.end {
-                return Err(eof());
-            }
-            count += step;
+            count += self.avail;
             self.avail = 0;
-            self.pos += step as usize;
         }
     }
 
@@ -137,27 +130,178 @@ impl<'a> BitReader<'a> {
         if self.avail < 32 {
             self.refill();
         }
-        // Fast path: quotient + 1 + k fits inside the currently buffered register bits.
         if self.buf != 0 {
             let lz = self.buf.leading_zeros();
             let total = lz + 1 + k;
             if total <= self.avail {
                 let rem = if k > 0 { (self.buf << (lz + 1)) >> (64 - k) } else { 0 };
-                self.buf = if total >= 64 { 0 } else { self.buf << total };
+                self.buf <<= total;
                 self.avail -= total;
-                self.pos += total as usize;
                 let u = ((lz as u64) << k) | rem;
                 return Ok((u >> 1) as i64 ^ -((u & 1) as i64));
             }
         }
+        self.read_rice_signed_slow(k)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_rice_signed_slow(&mut self, k: u32) -> Result<i64> {
         let q = self.read_unary()? as u64;
         let r = if k > 0 { self.read(k)? as u64 } else { 0 };
         let u = (q << k) | r;
         Ok((u >> 1) as i64 ^ -((u & 1) as i64))
     }
 
+    /// Decode an entire Rice partition into `dst` (`i32`), keeping reader state in CPU registers
+    /// and specializing `k == 0` vs `k > 0` once outside the loop.
+    #[inline]
+    pub fn read_rice_partition_i32(&mut self, k: u32, dst: &mut [i32]) -> Result<()> {
+        let ptr = self.data.as_ptr();
+        let len = self.data.len();
+        let mut off = self.off;
+        let mut buf = self.buf;
+        let mut avail = self.avail;
+
+        if k == 0 {
+            for slot in dst.iter_mut() {
+                if avail < 32 && off + 4 <= len {
+                    // SAFETY: `off + 4 <= len`.
+                    let w = unsafe { u32::from_be_bytes(*(ptr.add(off) as *const [u8; 4])) } as u64;
+                    buf |= w << (32 - avail);
+                    off += 4;
+                    avail += 32;
+                }
+                if buf != 0 {
+                    let lz = buf.leading_zeros();
+                    let total = lz + 1;
+                    if total <= avail {
+                        buf <<= total;
+                        avail -= total;
+                        let u = lz as u64;
+                        *slot = ((u >> 1) as i64 ^ -((u & 1) as i64)) as i32;
+                        continue;
+                    }
+                }
+                self.off = off;
+                self.buf = buf;
+                self.avail = avail;
+                *slot = self.read_rice_signed_slow(0)? as i32;
+                off = self.off;
+                buf = self.buf;
+                avail = self.avail;
+            }
+        } else {
+            let rshift = 64 - k;
+            for slot in dst.iter_mut() {
+                if avail < 32 && off + 4 <= len {
+                    // SAFETY: `off + 4 <= len`.
+                    let w = unsafe { u32::from_be_bytes(*(ptr.add(off) as *const [u8; 4])) } as u64;
+                    buf |= w << (32 - avail);
+                    off += 4;
+                    avail += 32;
+                }
+                if buf != 0 {
+                    let lz = buf.leading_zeros();
+                    let total = lz + 1 + k;
+                    if total <= avail {
+                        let rem = (buf << (lz + 1)) >> rshift;
+                        buf <<= total;
+                        avail -= total;
+                        let u = ((lz as u64) << k) | rem;
+                        *slot = ((u >> 1) as i64 ^ -((u & 1) as i64)) as i32;
+                        continue;
+                    }
+                }
+                self.off = off;
+                self.buf = buf;
+                self.avail = avail;
+                *slot = self.read_rice_signed_slow(k)? as i32;
+                off = self.off;
+                buf = self.buf;
+                avail = self.avail;
+            }
+        }
+        self.off = off;
+        self.buf = buf;
+        self.avail = avail;
+        Ok(())
+    }
+
+    /// Decode an entire Rice partition into `dst` (`i64`) with register-cached reader state.
+    #[inline]
+    pub fn read_rice_partition_i64(&mut self, k: u32, dst: &mut [i64]) -> Result<()> {
+        let ptr = self.data.as_ptr();
+        let len = self.data.len();
+        let mut off = self.off;
+        let mut buf = self.buf;
+        let mut avail = self.avail;
+
+        if k == 0 {
+            for slot in dst.iter_mut() {
+                if avail < 32 && off + 4 <= len {
+                    let w = unsafe { u32::from_be_bytes(*(ptr.add(off) as *const [u8; 4])) } as u64;
+                    buf |= w << (32 - avail);
+                    off += 4;
+                    avail += 32;
+                }
+                if buf != 0 {
+                    let lz = buf.leading_zeros();
+                    let total = lz + 1;
+                    if total <= avail {
+                        buf <<= total;
+                        avail -= total;
+                        let u = lz as u64;
+                        *slot = (u >> 1) as i64 ^ -((u & 1) as i64);
+                        continue;
+                    }
+                }
+                self.off = off;
+                self.buf = buf;
+                self.avail = avail;
+                *slot = self.read_rice_signed_slow(0)?;
+                off = self.off;
+                buf = self.buf;
+                avail = self.avail;
+            }
+        } else {
+            let rshift = 64 - k;
+            for slot in dst.iter_mut() {
+                if avail < 32 && off + 4 <= len {
+                    let w = unsafe { u32::from_be_bytes(*(ptr.add(off) as *const [u8; 4])) } as u64;
+                    buf |= w << (32 - avail);
+                    off += 4;
+                    avail += 32;
+                }
+                if buf != 0 {
+                    let lz = buf.leading_zeros();
+                    let total = lz + 1 + k;
+                    if total <= avail {
+                        let rem = (buf << (lz + 1)) >> rshift;
+                        buf <<= total;
+                        avail -= total;
+                        let u = ((lz as u64) << k) | rem;
+                        *slot = (u >> 1) as i64 ^ -((u & 1) as i64);
+                        continue;
+                    }
+                }
+                self.off = off;
+                self.buf = buf;
+                self.avail = avail;
+                *slot = self.read_rice_signed_slow(k)?;
+                off = self.off;
+                buf = self.buf;
+                avail = self.avail;
+            }
+        }
+        self.off = off;
+        self.buf = buf;
+        self.avail = avail;
+        Ok(())
+    }
+
     pub fn bit_pos(&self) -> usize {
-        self.pos
+        self.off * 8 - self.avail as usize
     }
 }
 
@@ -178,6 +322,11 @@ impl BitWriter {
         Self { bytes: Vec::with_capacity(cap), acc: 0, nbits: 0 }
     }
 
+    /// Continue writing bit-packed data directly onto the end of an existing byte-aligned `Vec<u8>`.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self { bytes, acc: 0, nbits: 0 }
+    }
+
     /// Write the low `n` (0..=32) bits of `v`.
     #[inline]
     pub fn write(&mut self, v: u64, n: u32) {
@@ -187,7 +336,7 @@ impl BitWriter {
         }
         self.acc = (self.acc << n) | (v & ((1u64 << n) - 1));
         self.nbits += n;
-        // Hand finished bytes over four at a time; at most 7 bits stay behind.
+        // Hand finished bytes over four at a time; at most 31 bits stay behind.
         if self.nbits >= 32 {
             self.nbits -= 32;
             self.bytes.extend_from_slice(&((self.acc >> self.nbits) as u32).to_be_bytes());
@@ -208,6 +357,41 @@ impl BitWriter {
             q -= 31;
         }
         self.write(1, q as u32 + 1);
+    }
+
+    /// Encode an entire Rice partition of signed `i32` residuals with register-local bit accumulation.
+    #[inline]
+    pub fn write_rice_partition_i32(&mut self, res: &[i32], k: u32) {
+        let mask = (1u64 << k) - 1;
+        let one_k = 1u64 << k;
+        let mut acc = self.acc;
+        let mut nbits = self.nbits;
+        for &v in res {
+            let v64 = v as i64;
+            let u = ((v64 << 1) ^ (v64 >> 63)) as u64;
+            let q = u >> k;
+            let total = q + 1 + k as u64;
+            if total <= 32 {
+                let bits = total as u32;
+                // `nbits <= 31` and `bits <= 32` -> `nbits + bits <= 63 < 64`.
+                acc = (acc << bits) | (one_k | (u & mask));
+                nbits += bits;
+                if nbits >= 32 {
+                    nbits -= 32;
+                    self.bytes.extend_from_slice(&((acc >> nbits) as u32).to_be_bytes());
+                    acc &= (1u64 << nbits) - 1;
+                }
+            } else {
+                self.acc = acc;
+                self.nbits = nbits;
+                self.write_unary(q);
+                self.write(u & mask, k);
+                acc = self.acc;
+                nbits = self.nbits;
+            }
+        }
+        self.acc = acc;
+        self.nbits = nbits;
     }
 
     /// Pad with zero bits to a byte boundary.

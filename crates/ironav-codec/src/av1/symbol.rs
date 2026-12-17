@@ -32,7 +32,8 @@ impl<'a> SymbolDecoder<'a> {
         d
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill(&mut self) {
         if self.avail >= 32 {
             return;
@@ -52,7 +53,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -66,9 +67,9 @@ impl<'a> SymbolDecoder<'a> {
         x
     }
 
-    #[inline]
+    #[inline(always)]
     fn renormalize(&mut self) {
-        let bits = 15 - (31 - self.range.leading_zeros());
+        let bits = self.range.leading_zeros() - 16;
         self.range <<= bits;
         let num_bits = (bits as i64).min(self.max_bits.max(0)) as u32;
         let new_data = self.bits(num_bits);
@@ -78,13 +79,27 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// read_symbol with a stored CDF of `icdf.len()` symbols, without adaptation.
-    #[inline]
+    #[inline(always)]
     fn decode(&mut self, icdf: &[u16]) -> usize {
         let n = icdf.len() as u32;
+        let r8 = self.range >> 8;
+        if n == 2 {
+            let f = icdf[0] as u32;
+            let cur = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+            let sym = if self.value >= cur {
+                self.range -= cur;
+                self.value -= cur;
+                0
+            } else {
+                self.range = cur;
+                1
+            };
+            self.renormalize();
+            return sym;
+        }
         let mut cur = self.range;
         let mut prev;
         let mut sym = 0u32;
-        let r8 = self.range >> 8;
         loop {
             prev = cur;
             let f = if sym + 1 < n { icdf[sym as usize] as u32 } else { 0 };
@@ -168,17 +183,28 @@ impl<'a> SymbolDecoder<'a> {
 }
 
 /// The adaptation of a CDF after symbol `sym` was read.
+#[inline(always)]
 pub(crate) fn update_cdf(cdf: &mut [u16], sym: usize) {
     let n = cdf.len();
     let count = cdf[n - 1];
     let rate = 3 + (count >> 4) as u32 + (n >> 1).min(2) as u32;
     cdf[n - 1] = count + (count < 32) as u16;
-    for (i, v) in cdf[..n - 1].iter_mut().enumerate() {
-        if i >= sym {
+    if n == 2 {
+        let v = &mut cdf[0];
+        if sym == 0 {
             *v -= *v >> rate;
         } else {
             *v += (32768 - *v) >> rate;
         }
+        return;
+    }
+    let m = n - 1;
+    let split = sym.min(m);
+    for v in &mut cdf[..split] {
+        *v += (32768 - *v) >> rate;
+    }
+    for v in &mut cdf[split..m] {
+        *v -= *v >> rate;
     }
 }
 

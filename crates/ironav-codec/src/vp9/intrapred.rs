@@ -44,6 +44,71 @@ pub fn predict(
     let n = 4usize << log2m4;
     assert!(top.len() > 2 * n && left.len() >= n);
 
+    let max = (1i32 << bd) - 1;
+    let base = 128i32 << (bd - 8);
+    let ni = n as i32;
+    let shift = log2m4 as i32 + 3;
+
+    // Fast paths for the dominant modes: avoid copying top/left into i32 scratch arrays.
+    match mode {
+        VERT_PRED => {
+            let src = &top[1..=n];
+            for y in 0..n {
+                dst[y * stride..y * stride + n].copy_from_slice(src);
+            }
+            return;
+        }
+        HOR_PRED => {
+            for y in 0..n {
+                dst[y * stride..y * stride + n].fill(left[y]);
+            }
+            return;
+        }
+        DC_PRED => {
+            let mut sum = 0i32;
+            for i in 0..n {
+                sum += left[i] as i32 + top[1 + i] as i32;
+            }
+            fill(dst, stride, n, (sum + ni) >> shift);
+            return;
+        }
+        LEFT_DC_PRED => {
+            let sum: i32 = left[..n].iter().map(|&v| v as i32).sum();
+            fill(dst, stride, n, (sum + ni / 2) >> (shift - 1));
+            return;
+        }
+        TOP_DC_PRED => {
+            let sum: i32 = top[1..=n].iter().map(|&v| v as i32).sum();
+            fill(dst, stride, n, (sum + ni / 2) >> (shift - 1));
+            return;
+        }
+        DC_128_PRED => {
+            fill(dst, stride, n, base);
+            return;
+        }
+        DC_127_PRED => {
+            fill(dst, stride, n, base - 1);
+            return;
+        }
+        DC_129_PRED => {
+            fill(dst, stride, n, base + 1);
+            return;
+        }
+        TM_VP8_PRED => {
+            let tl = top[0] as i32;
+            let trow = &top[1..=n];
+            for y in 0..n {
+                let l = left[y] as i32 - tl;
+                let drow = &mut dst[y * stride..y * stride + n];
+                for x in 0..n {
+                    drow[x] = (trow[x] as i32 + l).clamp(0, max) as u16;
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
     // tb[0] = top-left, tb[1 + i] = above sample i.
     let mut tb = [0i32; 2 * MAX_N + 1];
     for (d, &s) in tb.iter_mut().zip(&top[..2 * n + 1]) {
@@ -56,24 +121,7 @@ pub fn predict(
         lf[i] = s as i32;
     }
 
-    let max = (1i32 << bd) - 1;
-    let base = 128i32 << (bd - 8);
-    let ni = n as i32;
-    let shift = log2m4 as i32 + 3;
-    let sum_l: i32 = lf[..n].iter().sum();
-    let sum_t: i32 = tb[1..=n].iter().sum();
-    let tl = tb[0];
-
     match mode {
-        VERT_PRED => vert(dst, stride, n, &tb),
-        HOR_PRED => hor(dst, stride, n, &lf),
-        DC_PRED => fill(dst, stride, n, (sum_l + sum_t + ni) >> shift),
-        LEFT_DC_PRED => fill(dst, stride, n, (sum_l + ni / 2) >> (shift - 1)),
-        TOP_DC_PRED => fill(dst, stride, n, (sum_t + ni / 2) >> (shift - 1)),
-        DC_128_PRED => fill(dst, stride, n, base),
-        DC_127_PRED => fill(dst, stride, n, base - 1),
-        DC_129_PRED => fill(dst, stride, n, base + 1),
-        TM_VP8_PRED => tm(dst, stride, n, &tb, &lf, tl, max),
         DIAG_DOWN_LEFT_PRED => {
             if n == 4 {
                 diag_dl4(dst, stride, &tb)

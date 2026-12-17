@@ -496,6 +496,279 @@ fn tx_1d(adst: bool, n: usize, v: &[i64], out: &mut [i64]) {
     }
 }
 
+/// Adds constant `v` to an `n x n` block in `dst`, clamping to `[0, max]`.
+#[inline]
+fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, v: i64, max: i64) {
+    if v == 0 {
+        return;
+    }
+    let vc = v.clamp(-max, max) as i16;
+    let max16 = max as i16;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked above, `dst` has at least `(n-1)*stride + n` samples.
+            unsafe { add_dc_block_avx2(dst, stride, n, vc, max16) };
+            return;
+        }
+        // SAFETY: SSE2 is baseline on x86_64; `n` is 4, 8, 16, or 32.
+        unsafe { add_dc_block_sse2(dst, stride, n, vc, max16) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for j in 0..n {
+        let row = &mut dst[j * stride..j * stride + n];
+        for p in row {
+            *p = (*p as i32 + vc as i32).clamp(0, max16 as i32) as u16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn add_dc_block_sse2(dst: &mut [u16], stride: usize, n: usize, vc: i16, max16: i16) {
+    use std::arch::x86_64::*;
+    let vd = _mm_set1_epi16(vc);
+    let zero = _mm_setzero_si128();
+    let vmax = _mm_set1_epi16(max16);
+    let base = dst.as_mut_ptr();
+    if n == 4 {
+        for j in 0..4 {
+            let p = base.add(j * stride);
+            let s = _mm_loadl_epi64(p.cast());
+            let r = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(s, vd), zero), vmax);
+            _mm_storel_epi64(p.cast(), r);
+        }
+    } else {
+        for j in 0..n {
+            let row = base.add(j * stride);
+            let mut x = 0usize;
+            while x < n {
+                let p = row.add(x);
+                let s = _mm_loadu_si128(p.cast());
+                let r = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(s, vd), zero), vmax);
+                _mm_storeu_si128(p.cast(), r);
+                x += 8;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_dc_block_avx2(dst: &mut [u16], stride: usize, n: usize, vc: i16, max16: i16) {
+    use std::arch::x86_64::*;
+    let vd = _mm256_set1_epi16(vc);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi16(max16);
+    let base = dst.as_mut_ptr();
+    for j in 0..n {
+        let row = base.add(j * stride);
+        let mut x = 0usize;
+        while x < n {
+            let p = row.add(x);
+            let s = _mm256_loadu_si256(p.cast());
+            let r = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(s, vd), zero), vmax);
+            _mm256_storeu_si256(p.cast(), r);
+            x += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct4x4_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, max: i32) -> bool {
+    use std::arch::x86_64::*;
+    let cp = coefs.as_mut_ptr();
+    let r0 = _mm_loadu_si128(cp.cast());
+    let r1 = _mm_loadu_si128(cp.add(4).cast());
+    let r2 = _mm_loadu_si128(cp.add(8).cast());
+    let r3 = _mm_loadu_si128(cp.add(12).cast());
+
+    let amax = _mm_max_epi32(
+        _mm_max_epi32(_mm_abs_epi32(r0), _mm_abs_epi32(r1)),
+        _mm_max_epi32(_mm_abs_epi32(r2), _mm_abs_epi32(r3)),
+    );
+    if _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(amax, _mm_set1_epi32(24000)))) != 0 {
+        return false;
+    }
+    let zero = _mm_setzero_si128();
+    _mm_storeu_si128(cp.cast(), zero);
+    _mm_storeu_si128(cp.add(4).cast(), zero);
+    _mm_storeu_si128(cp.add(8).cast(), zero);
+    _mm_storeu_si128(cp.add(12).cast(), zero);
+
+    let c11585 = _mm_set1_epi32(11585);
+    let c6270 = _mm_set1_epi32(6270);
+    let c15137 = _mm_set1_epi32(15137);
+    let rnd14 = _mm_set1_epi32(1 << 13);
+
+    macro_rules! idct4_1d {
+        ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {{
+            let t0 = _mm_srai_epi32(_mm_add_epi32(_mm_mullo_epi32(_mm_add_epi32($v0, $v2), c11585), rnd14), 14);
+            let t1 = _mm_srai_epi32(_mm_add_epi32(_mm_mullo_epi32(_mm_sub_epi32($v0, $v2), c11585), rnd14), 14);
+            let t2 = _mm_srai_epi32(
+                _mm_add_epi32(_mm_sub_epi32(_mm_mullo_epi32($v1, c6270), _mm_mullo_epi32($v3, c15137)), rnd14),
+                14,
+            );
+            let t3 = _mm_srai_epi32(
+                _mm_add_epi32(_mm_add_epi32(_mm_mullo_epi32($v1, c15137), _mm_mullo_epi32($v3, c6270)), rnd14),
+                14,
+            );
+            (
+                _mm_add_epi32(t0, t3),
+                _mm_add_epi32(t1, t2),
+                _mm_sub_epi32(t1, t2),
+                _mm_sub_epi32(t0, t3),
+            )
+        }};
+    }
+
+    let (o0, o1, o2, o3) = idct4_1d!(r0, r1, r2, r3);
+    // 4x4 i32 transpose: t_x[i] = o_i[x]
+    let u0 = _mm_unpacklo_epi32(o0, o1);
+    let u1 = _mm_unpackhi_epi32(o0, o1);
+    let u2 = _mm_unpacklo_epi32(o2, o3);
+    let u3 = _mm_unpackhi_epi32(o2, o3);
+    let t0 = _mm_unpacklo_epi64(u0, u2);
+    let t1 = _mm_unpackhi_epi64(u0, u2);
+    let t2 = _mm_unpacklo_epi64(u1, u3);
+    let t3 = _mm_unpackhi_epi64(u1, u3);
+
+    let (y0, y1, y2, y3) = idct4_1d!(t0, t1, t2, t3);
+    let rnd4 = _mm_set1_epi32(8);
+    let vmax = _mm_set1_epi32(max);
+    let base = dst.as_mut_ptr();
+    for (j, y) in [y0, y1, y2, y3].into_iter().enumerate() {
+        let p = base.add(j * stride);
+        let res = _mm_srai_epi32(_mm_add_epi32(y, rnd4), 4);
+        let cur = _mm_cvtepu16_epi32(_mm_loadl_epi64(p.cast()));
+        let sum = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(cur, res), zero), vmax);
+        _mm_storel_epi64(p.cast(), _mm_packus_epi32(sum, sum));
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct8x8_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, max: i32) -> bool {
+    use std::arch::x86_64::*;
+    let cp = coefs.as_mut_ptr();
+    let r = [
+        _mm256_loadu_si256(cp.cast()),
+        _mm256_loadu_si256(cp.add(8).cast()),
+        _mm256_loadu_si256(cp.add(16).cast()),
+        _mm256_loadu_si256(cp.add(24).cast()),
+        _mm256_loadu_si256(cp.add(32).cast()),
+        _mm256_loadu_si256(cp.add(40).cast()),
+        _mm256_loadu_si256(cp.add(48).cast()),
+        _mm256_loadu_si256(cp.add(56).cast()),
+    ];
+    let mut amax = _mm256_abs_epi32(r[0]);
+    for &v in &r[1..] {
+        amax = _mm256_max_epi32(amax, _mm256_abs_epi32(v));
+    }
+    if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(amax, _mm256_set1_epi32(11000)))) != 0 {
+        return false;
+    }
+    let zero = _mm256_setzero_si256();
+    for k in 0..8 {
+        _mm256_storeu_si256(cp.add(k * 8).cast(), zero);
+    }
+
+    let c11585 = _mm256_set1_epi32(11585);
+    let c6270 = _mm256_set1_epi32(6270);
+    let c15137 = _mm256_set1_epi32(15137);
+    let c3196 = _mm256_set1_epi32(3196);
+    let c16069 = _mm256_set1_epi32(16069);
+    let c13623 = _mm256_set1_epi32(13623);
+    let c9102 = _mm256_set1_epi32(9102);
+    let rnd14 = _mm256_set1_epi32(1 << 13);
+
+    macro_rules! r14v {
+        ($x:expr) => {
+            _mm256_srai_epi32(_mm256_add_epi32($x, rnd14), 14)
+        };
+    }
+    macro_rules! idct8_1d {
+        ($v:expr) => {{
+            let t0a = r14v!(_mm256_mullo_epi32(_mm256_add_epi32($v[0], $v[4]), c11585));
+            let t1a = r14v!(_mm256_mullo_epi32(_mm256_sub_epi32($v[0], $v[4]), c11585));
+            let t2a = r14v!(_mm256_sub_epi32(_mm256_mullo_epi32($v[2], c6270), _mm256_mullo_epi32($v[6], c15137)));
+            let t3a = r14v!(_mm256_add_epi32(_mm256_mullo_epi32($v[2], c15137), _mm256_mullo_epi32($v[6], c6270)));
+            let t4a = r14v!(_mm256_sub_epi32(_mm256_mullo_epi32($v[1], c3196), _mm256_mullo_epi32($v[7], c16069)));
+            let t5a = r14v!(_mm256_sub_epi32(_mm256_mullo_epi32($v[5], c13623), _mm256_mullo_epi32($v[3], c9102)));
+            let t6a = r14v!(_mm256_add_epi32(_mm256_mullo_epi32($v[5], c9102), _mm256_mullo_epi32($v[3], c13623)));
+            let t7a = r14v!(_mm256_add_epi32(_mm256_mullo_epi32($v[1], c16069), _mm256_mullo_epi32($v[7], c3196)));
+
+            let t0 = _mm256_add_epi32(t0a, t3a);
+            let t1 = _mm256_add_epi32(t1a, t2a);
+            let t2 = _mm256_sub_epi32(t1a, t2a);
+            let t3 = _mm256_sub_epi32(t0a, t3a);
+            let t4 = _mm256_add_epi32(t4a, t5a);
+            let t5b = _mm256_sub_epi32(t4a, t5a);
+            let t7 = _mm256_add_epi32(t7a, t6a);
+            let t6b = _mm256_sub_epi32(t7a, t6a);
+
+            let t5 = r14v!(_mm256_mullo_epi32(_mm256_sub_epi32(t6b, t5b), c11585));
+            let t6 = r14v!(_mm256_mullo_epi32(_mm256_add_epi32(t6b, t5b), c11585));
+            [
+                _mm256_add_epi32(t0, t7),
+                _mm256_add_epi32(t1, t6),
+                _mm256_add_epi32(t2, t5),
+                _mm256_add_epi32(t3, t4),
+                _mm256_sub_epi32(t3, t4),
+                _mm256_sub_epi32(t2, t5),
+                _mm256_sub_epi32(t1, t6),
+                _mm256_sub_epi32(t0, t7),
+            ]
+        }};
+    }
+
+    let o = idct8_1d!(r);
+    // 8x8 i32 transpose
+    let u0 = _mm256_unpacklo_epi32(o[0], o[1]);
+    let u1 = _mm256_unpackhi_epi32(o[0], o[1]);
+    let u2 = _mm256_unpacklo_epi32(o[2], o[3]);
+    let u3 = _mm256_unpackhi_epi32(o[2], o[3]);
+    let u4 = _mm256_unpacklo_epi32(o[4], o[5]);
+    let u5 = _mm256_unpackhi_epi32(o[4], o[5]);
+    let u6 = _mm256_unpacklo_epi32(o[6], o[7]);
+    let u7 = _mm256_unpackhi_epi32(o[6], o[7]);
+
+    let w0 = _mm256_unpacklo_epi64(u0, u2);
+    let w1 = _mm256_unpackhi_epi64(u0, u2);
+    let w2 = _mm256_unpacklo_epi64(u1, u3);
+    let w3 = _mm256_unpackhi_epi64(u1, u3);
+    let w4 = _mm256_unpacklo_epi64(u4, u6);
+    let w5 = _mm256_unpackhi_epi64(u4, u6);
+    let w6 = _mm256_unpacklo_epi64(u5, u7);
+    let w7 = _mm256_unpackhi_epi64(u5, u7);
+
+    let t = [
+        _mm256_permute2x128_si256(w0, w4, 0x20),
+        _mm256_permute2x128_si256(w1, w5, 0x20),
+        _mm256_permute2x128_si256(w2, w6, 0x20),
+        _mm256_permute2x128_si256(w3, w7, 0x20),
+        _mm256_permute2x128_si256(w0, w4, 0x31),
+        _mm256_permute2x128_si256(w1, w5, 0x31),
+        _mm256_permute2x128_si256(w2, w6, 0x31),
+        _mm256_permute2x128_si256(w3, w7, 0x31),
+    ];
+
+    let y = idct8_1d!(t);
+    let rnd5 = _mm256_set1_epi32(16);
+    let vmax = _mm256_set1_epi32(max);
+    let base = dst.as_mut_ptr();
+    for (j, &yj) in y.iter().enumerate() {
+        let p = base.add(j * stride);
+        let res = _mm256_srai_epi32(_mm256_add_epi32(yj, rnd5), 5);
+        let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
+        let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax);
+        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(sum, sum), 0xD8);
+        _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+    }
+    true
+}
+
 /// Adds the inverse transform of `coefs` (row-major n*n, n = 4<<tx_size) to `dst`,
 /// clipping to bit depth `bd`, then zeroes `coefs`.
 pub fn inverse_add(tx_size: usize, tx_type: usize, coefs: &mut [i32], dst: &mut [u16], stride: usize, eob: usize, bd: u32) {
@@ -504,9 +777,6 @@ pub fn inverse_add(tx_size: usize, tx_type: usize, coefs: &mut [i32], dst: &mut 
     }
     let n = 4usize << tx_size;
     let tx_type = if tx_size == 3 { 0 } else { tx_type };
-    // FFmpeg numbers the types DCT_DCT, DCT_ADST, ADST_DCT, ADST_ADST; the first (vertical) pass is ADST for 1 and 3
-    let first_adst = tx_type == 1 || tx_type == 3;
-    let second_adst = tx_type == 2 || tx_type == 3;
     let bits: usize = match tx_size {
         0 => 4,
         1 => 5,
@@ -514,20 +784,59 @@ pub fn inverse_add(tx_size: usize, tx_type: usize, coefs: &mut [i32], dst: &mut 
     };
     let max = (1i64 << bd) - 1;
 
+    // DC-only fast path for DCT_DCT (exact match to two 1D DC passes).
+    if eob == 1 && tx_type == 0 {
+        let c0 = coefs[0] as i64;
+        coefs[0] = 0;
+        if c0 == 0 {
+            return;
+        }
+        let dc1 = r14(c0 * 11585) as i32 as i64;
+        let dc2 = r14(dc1 * 11585);
+        let v = (dc2 + (1i64 << (bits - 1))) >> bits;
+        add_dc_block(dst, stride, n, v, max);
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if tx_type == 0 && (tx_size == 0 || tx_size == 1) && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above; `coefs.len() >= n*n` and `dst` holds an `n x n` block.
+        let ok = unsafe {
+            if tx_size == 0 {
+                idct4x4_add_avx2(coefs, dst, stride, max as i32)
+            } else {
+                idct8x8_add_avx2(coefs, dst, stride, max as i32)
+            }
+        };
+        if ok {
+            return;
+        }
+    }
+
+    // FFmpeg numbers the types DCT_DCT, DCT_ADST, ADST_DCT, ADST_ADST; the first (vertical) pass is ADST for 1 and 3
+    let first_adst = tx_type == 1 || tx_type == 3;
+    let second_adst = tx_type == 2 || tx_type == 3;
+
     let mut tmp = [0i64; 1024];
     let mut inp = [0i64; 32];
     let mut out = [0i64; 32];
 
     for i in 0..n {
+        let mut nz = 0i32;
         for x in 0..n {
-            inp[x] = coefs[x * n + i] as i64;
+            let v = coefs[x * n + i];
+            coefs[x * n + i] = 0;
+            inp[x] = v as i64;
+            nz |= v;
+        }
+        if nz == 0 {
+            continue;
         }
         tx_1d(first_adst, n, &inp[..n], &mut out[..n]);
         for k in 0..n {
             tmp[i * n + k] = out[k] as i32 as i64;
         }
     }
-    coefs[..n * n].fill(0);
 
     for i in 0..n {
         for x in 0..n {
@@ -626,5 +935,87 @@ mod tests {
         iwht_add(&mut coefs, &mut dst, 4, 16, 8);
         assert!(dst.iter().all(|&p| p == 5));
         assert!(coefs.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn simd_and_dc_fast_paths_match_scalar() {
+        let mut state = 0xCAFE_BABEu32;
+        let mut next = || -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        for &bd in &[8u32, 10, 12] {
+            let max = (1i64 << bd) - 1;
+            for tx_size in 0..4usize {
+                let n = 4usize << tx_size;
+                let bits = match tx_size {
+                    0 => 4,
+                    1 => 5,
+                    _ => 6,
+                };
+                // Test DC-only fast path vs full 2D scalar transform
+                for &dc in &[-20000i32, -513, -1, 0, 1, 64, 999, 20000] {
+                    let mut c1 = vec![0i32; n * n];
+                    c1[0] = dc;
+                    let mut d1: Vec<u16> = (0..n * n).map(|_| (next() % (max as u32 + 1)) as u16).collect();
+                    let mut d2 = d1.clone();
+                    inverse_add(tx_size, 0, &mut c1, &mut d1, n, 1, bd);
+                    // Scalar reference
+                    let mut tmp = vec![0i64; n * n];
+                    let mut inp = [0i64; 32];
+                    let mut out = [0i64; 32];
+                    inp[0] = dc as i64;
+                    tx_1d(false, n, &inp[..n], &mut out[..n]);
+                    for k in 0..n {
+                        tmp[k] = out[k] as i32 as i64;
+                    }
+                    for i in 0..n {
+                        inp[..n].fill(0);
+                        inp[0] = tmp[i];
+                        tx_1d(false, n, &inp[..n], &mut out[..n]);
+                        for j in 0..n {
+                            let v = (out[j] + (1i64 << (bits - 1))) >> bits;
+                            d2[j * n + i] = (d2[j * n + i] as i64 + v).clamp(0, max) as u16;
+                        }
+                    }
+                    assert_eq!(d1, d2, "DC mismatch bd={bd} tx={tx_size} dc={dc}");
+                    assert!(c1.iter().all(|&x| x == 0));
+                }
+                // Test full 4x4 and 8x8 AVX2 vs scalar
+                if tx_size <= 1 {
+                    for _ in 0..16 {
+                        let mut c1: Vec<i32> = (0..n * n).map(|_| ((next() >> 16) as i16 as i32) / 4).collect();
+                        let c2 = c1.clone();
+                        let mut d1: Vec<u16> = (0..n * n).map(|_| (next() % (max as u32 + 1)) as u16).collect();
+                        let mut d2 = d1.clone();
+                        inverse_add(tx_size, 0, &mut c1, &mut d1, n, n * n, bd);
+                        let mut tmp = vec![0i64; n * n];
+                        let mut inp = [0i64; 32];
+                        let mut out = [0i64; 32];
+                        for i in 0..n {
+                            for x in 0..n {
+                                inp[x] = c2[x * n + i] as i64;
+                            }
+                            tx_1d(false, n, &inp[..n], &mut out[..n]);
+                            for k in 0..n {
+                                tmp[i * n + k] = out[k] as i32 as i64;
+                            }
+                        }
+                        for i in 0..n {
+                            for x in 0..n {
+                                inp[x] = tmp[x * n + i];
+                            }
+                            tx_1d(false, n, &inp[..n], &mut out[..n]);
+                            for j in 0..n {
+                                let v = (out[j] + (1i64 << (bits - 1))) >> bits;
+                                d2[j * n + i] = (d2[j * n + i] as i64 + v).clamp(0, max) as u16;
+                            }
+                        }
+                        assert_eq!(d1, d2, "IDCT mismatch bd={bd} tx={tx_size}");
+                        assert!(c1.iter().all(|&x| x == 0));
+                    }
+                }
+            }
+        }
     }
 }

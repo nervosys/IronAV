@@ -260,6 +260,7 @@ pub struct HevcDecoder {
     skipping_picture: bool,
     last_hdr: Option<SliceHeader>,
     geo_cache: Option<(usize, usize, Arc<Geometry>)>,
+    scaling_cache: Option<(usize, usize, Option<Arc<ScalingFactors>>)>,
     /// The colour description of the sequence parameter set the latest picture used.
     color: Option<ColorInfo>,
     /// HDR metadata from the SEI messages seen so far.
@@ -301,6 +302,7 @@ impl HevcDecoder {
             skipping_picture: false,
             last_hdr: None,
             geo_cache: None,
+            scaling_cache: None,
             color: None,
             hdr: HdrMetadata::default(),
         }
@@ -570,7 +572,14 @@ impl HevcDecoder {
                 g
             }
         };
-        let scaling = active_scaling_list(&sps, &pps).map(|l| Arc::new(ScalingFactors::new(&l)));
+        let scaling = match &self.scaling_cache {
+            Some((s, p, sc)) if *s == sps.id && *p == pps.id => sc.clone(),
+            _ => {
+                let sc = active_scaling_list(&sps, &pps).map(|l| Arc::new(ScalingFactors::new(&l)));
+                self.scaling_cache = Some((sps.id, pps.id, sc.clone()));
+                sc
+            }
+        };
         let output = hdr.pic_output;
         self.color = sps.color;
         let (frame, publisher) = Publisher::new(SharedFrame::new(&self.bufs, &sps, poc, pts, false));
@@ -583,8 +592,8 @@ impl HevcDecoder {
         Ok(())
     }
 
-    fn slice(&mut self, nal_type: u8, tid: u8, rbsp: &[u8], pts: i64) -> Result<()> {
-        let hdr = parse_slice_header(rbsp, nal_type, tid, &self.sps, &self.pps, self.last_hdr.as_ref())?;
+    fn slice(&mut self, nal_type: u8, tid: u8, rbsp: Vec<u8>, pts: i64) -> Result<()> {
+        let hdr = parse_slice_header(&rbsp, nal_type, tid, &self.sps, &self.pps, self.last_hdr.as_ref())?;
         if hdr.first_slice_segment {
             self.finish_picture();
             self.start_picture(nal_type, tid, &hdr, pts)?;
@@ -600,9 +609,9 @@ impl HevcDecoder {
         }
         let c = self.cur.as_mut().unwrap();
         if self.threads <= 1 {
-            c.work.slice(&hdr, rbsp, &c.refs)
+            c.work.slice(&hdr, &rbsp, &c.refs)
         } else {
-            c.slices.push((hdr, rbsp.to_vec(), c.refs.clone()));
+            c.slices.push((hdr, rbsp, c.refs.clone()));
             Ok(())
         }
     }
@@ -628,11 +637,13 @@ impl Decoder for HevcDecoder {
                     let id = s.id;
                     self.sps[id] = Some(Arc::new(s));
                     self.geo_cache = None;
+                    self.scaling_cache = None;
                 }),
                 34 => parse_pps(&rbsp).map(|p| {
                     let id = p.id;
                     self.pps[id] = Some(Arc::new(p));
                     self.geo_cache = None;
+                    self.scaling_cache = None;
                 }),
                 // prefix and suffix SEI: a malformed message is ignored, never an error
                 39 | 40 => {
@@ -644,7 +655,7 @@ impl Decoder for HevcDecoder {
                     self.after_eos = true;
                     Ok(())
                 }
-                0..=9 | 16..=21 => self.slice(ty, tid, &rbsp, packet.pts),
+                0..=9 | 16..=21 => self.slice(ty, tid, rbsp, packet.pts),
                 _ => Ok(()),
             };
             if let Err(e) = r {

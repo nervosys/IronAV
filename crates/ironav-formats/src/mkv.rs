@@ -1421,6 +1421,587 @@ fn describe_track(t: &MkTrack) -> String {
     format!("{kind} track {}: codec '{codec}'", t.number)
 }
 
+/// Convert 4-byte big-endian length-prefixed NAL units inside `buf[start..]` to Annex B `[0,0,0,1]` in place.
+#[inline]
+fn rewrite_nal4_in_place(buf: &mut Vec<u8>, start: usize) {
+    let mut i = start;
+    while i + 4 <= buf.len() {
+        let n = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+        if i + 4 + n > buf.len() {
+            break;
+        }
+        buf[i..i + 4].copy_from_slice(&[0, 0, 0, 1]);
+        i += 4 + n;
+    }
+    buf.truncate(i);
+}
+
+fn rewrite_nal_n(raw: &[u8], nal_len: usize, prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + raw.len() + 16);
+    out.extend_from_slice(prefix);
+    let mut i = 0usize;
+    while nal_len > 0 && i + nal_len <= raw.len() {
+        let n = raw[i..i + nal_len].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+        i += nal_len;
+        let Some(nal) = raw.get(i..i + n) else { break };
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+        i += n;
+    }
+    out
+}
+
+struct SeqTrack {
+    number: u64,
+    stream_idx: usize,
+    video: bool,
+    convert: bool,
+    nal_length: usize,
+    prefix: Vec<u8>,
+    primed: bool,
+    default_ticks: i64,
+    fixed_samples: i64,
+    next_audio_pts: i64,
+    discarded: bool,
+    meta: VideoMeta,
+}
+
+/// Single-pass sequential Matroska/WebM demuxer: opens in <1 ms (reading only Info + Tracks up to
+/// the first Cluster) and streams every block in one forward pass without pre-scanning the file.
+struct MkvSeqDemuxer<R: Read + Seek> {
+    r: BufReader<R>,
+    pos: u64,
+    len: u64,
+    name: &'static str,
+    streams: Vec<StreamInfo>,
+    tracks: Vec<SeqTrack>,
+    chapters: Vec<Chapter>,
+    attachments: Vec<Attachment>,
+    unsupported: Vec<String>,
+    in_cluster: bool,
+    cluster_end: Option<u64>,
+    cluster_tc: i64,
+    pending_id: Option<u32>,
+    eof: bool,
+    queue: std::collections::VecDeque<ironav_core::Packet>,
+}
+
+impl<R: Read + Seek> MkvSeqDemuxer<R> {
+    #[inline]
+    fn byte(&mut self) -> Result<Option<u8>> {
+        let buf = std::io::BufRead::fill_buf(&mut self.r)?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let b = buf[0];
+        std::io::BufRead::consume(&mut self.r, 1);
+        self.pos += 1;
+        Ok(Some(b))
+    }
+
+    #[inline]
+    fn need(&mut self) -> Result<u8> {
+        self.byte()?.ok_or_else(|| bad("the file ends inside an element header"))
+    }
+
+    #[inline]
+    fn id(&mut self) -> Result<Option<u32>> {
+        if let Some(id) = self.pending_id.take() {
+            return Ok(Some(id));
+        }
+        let Some(first) = self.byte()? else { return Ok(None) };
+        let n = first.leading_zeros() + 1;
+        if n > 4 {
+            return Err(bad("invalid element id"));
+        }
+        let mut id = first as u32;
+        for _ in 1..n {
+            id = (id << 8) | self.need()? as u32;
+        }
+        Ok(Some(id))
+    }
+
+    #[inline]
+    fn vint(&mut self) -> Result<(u64, u32)> {
+        let first = self.need()?;
+        let n = first.leading_zeros() + 1;
+        if n > 8 {
+            return Err(bad("invalid variable-length integer"));
+        }
+        let mut v = first as u64 & ((1u64 << (8 - n)) - 1);
+        for _ in 1..n {
+            v = (v << 8) | self.need()? as u64;
+        }
+        Ok((v, n))
+    }
+
+    #[inline]
+    fn size(&mut self) -> Result<Option<u64>> {
+        let (v, n) = self.vint()?;
+        Ok(if v == (1u64 << (7 * n)) - 1 { None } else { Some(v) })
+    }
+
+    fn uint(&mut self, n: u64) -> Result<u64> {
+        if n > 8 {
+            return Err(bad("an integer is wider than 8 bytes"));
+        }
+        let mut v = 0u64;
+        for _ in 0..n {
+            v = (v << 8) | self.need()? as u64;
+        }
+        Ok(v)
+    }
+
+    #[inline]
+    fn skip_to(&mut self, end: u64) -> Result<()> {
+        if self.pos == end {
+            return Ok(());
+        }
+        if self.pos > end {
+            return Err(bad("an element is larger than its parent"));
+        }
+        self.r.seek_relative((end - self.pos) as i64)?;
+        self.pos = end;
+        Ok(())
+    }
+
+    fn read_frame_bytes(&mut self, ti: usize, payload_len: usize, key: bool) -> Result<Vec<u8>> {
+        let tr = &mut self.tracks[ti];
+        if tr.convert && tr.nal_length == 4 {
+            let add_prefix = (key || !tr.primed) && !tr.prefix.is_empty();
+            tr.primed = true;
+            let pfx = if add_prefix { tr.prefix.len() } else { 0 };
+            let mut data = vec![0u8; pfx + payload_len];
+            if pfx > 0 {
+                data[..pfx].copy_from_slice(&tr.prefix);
+            }
+            self.r.read_exact(&mut data[pfx..])?;
+            self.pos += payload_len as u64;
+            rewrite_nal4_in_place(&mut data, pfx);
+            Ok(data)
+        } else if tr.convert && tr.nal_length > 0 {
+            let add_prefix = (key || !tr.primed) && !tr.prefix.is_empty();
+            tr.primed = true;
+            let mut raw = vec![0u8; payload_len];
+            self.r.read_exact(&mut raw)?;
+            self.pos += payload_len as u64;
+            let pfx = if add_prefix { tr.prefix.as_slice() } else { &[] };
+            Ok(rewrite_nal_n(&raw, tr.nal_length, pfx))
+        } else {
+            let mut data = vec![0u8; payload_len];
+            self.r.read_exact(&mut data)?;
+            self.pos += payload_len as u64;
+            Ok(data)
+        }
+    }
+
+    fn read_block(&mut self, size: u64, simple: bool, key_override: Option<bool>, dur_override: Option<i64>) -> Result<()> {
+        let end = self.pos.saturating_add(size);
+        if end > self.len {
+            self.eof = true;
+            return Ok(());
+        }
+        let (track_num, _) = self.vint()?;
+        let rel = i16::from_be_bytes([self.need()?, self.need()?]) as i64;
+        let flags = self.need()?;
+        let key = key_override.unwrap_or(simple && (flags & 0x80 != 0));
+        let Some(ti) = self.tracks.iter().position(|t| t.number == track_num) else {
+            return self.skip_to(end);
+        };
+        if self.tracks[ti].discarded {
+            return self.skip_to(end);
+        }
+        let tc = self.cluster_tc + rel;
+        let lacing = (flags >> 1) & 3;
+        if lacing == 0 {
+            let payload_len = end.checked_sub(self.pos).ok_or_else(|| bad("a block header runs past its block"))? as usize;
+            let data = self.read_frame_bytes(ti, payload_len, key)?;
+            let tr = &mut self.tracks[ti];
+            let (pts, duration) = if tr.video {
+                (tc, dur_override.filter(|&d| d > 0).unwrap_or(tr.default_ticks))
+            } else {
+                let p = tr.next_audio_pts;
+                tr.next_audio_pts += tr.fixed_samples;
+                (p, tr.fixed_samples)
+            };
+            self.queue.push_back(ironav_core::Packet { stream: tr.stream_idx, pts, duration, data });
+            return Ok(());
+        }
+        // Laced block (Xiph / fixed / EBML)
+        let n = self.need()? as usize + 1;
+        let mut sizes = Vec::with_capacity(n);
+        match lacing {
+            1 => {
+                for _ in 1..n {
+                    let mut s = 0u64;
+                    loop {
+                        let b = self.need()?;
+                        s += b as u64;
+                        if b != 255 {
+                            break;
+                        }
+                    }
+                    sizes.push(s);
+                }
+                let used: u64 = sizes.iter().sum();
+                let rem = end.checked_sub(self.pos).and_then(|r| r.checked_sub(used)).ok_or_else(|| bad("xiph lace sizes exceed block"))?;
+                sizes.push(rem);
+            }
+            2 => {
+                let rem = end.checked_sub(self.pos).ok_or_else(|| bad("fixed lace exceeds block"))?;
+                if !rem.is_multiple_of(n as u64) {
+                    return Err(bad("fixed-size lace is not evenly divisible"));
+                }
+                sizes.resize(n, rem / n as u64);
+            }
+            3 => {
+                let (first, _) = self.vint()?;
+                let mut cur = first as i64;
+                sizes.push(first);
+                for _ in 2..n {
+                    let (v, len) = self.vint()?;
+                    let bias = (1i64 << (7 * len - 1)) - 1;
+                    cur += v as i64 - bias;
+                    if cur < 0 {
+                        return Err(bad("negative EBML lace size"));
+                    }
+                    sizes.push(cur as u64);
+                }
+                let used: u64 = sizes.iter().sum();
+                let rem = end.checked_sub(self.pos).and_then(|r| r.checked_sub(used)).ok_or_else(|| bad("EBML lace sizes exceed block"))?;
+                sizes.push(rem);
+            }
+            _ => unreachable!(),
+        }
+        for (lace_idx, sz) in sizes.into_iter().enumerate() {
+            let data = self.read_frame_bytes(ti, sz as usize, key && lace_idx == 0)?;
+            let tr = &mut self.tracks[ti];
+            let (pts, duration) = if tr.video {
+                (tc + lace_idx as i64 * tr.default_ticks, tr.default_ticks)
+            } else {
+                let p = tr.next_audio_pts;
+                tr.next_audio_pts += tr.fixed_samples;
+                (p, tr.fixed_samples)
+            };
+            self.queue.push_back(ironav_core::Packet { stream: tr.stream_idx, pts, duration, data });
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek + Send> ironav_core::Demuxer for MkvSeqDemuxer<R> {
+    fn format_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    fn chapters(&self) -> Vec<Chapter> {
+        self.chapters.clone()
+    }
+
+    fn attachments(&self) -> Vec<Attachment> {
+        self.attachments.clone()
+    }
+
+    fn unsupported_streams(&self) -> Vec<String> {
+        self.unsupported.clone()
+    }
+
+    fn color_info(&self, stream: usize) -> Option<ColorInfo> {
+        self.tracks.get(stream).and_then(|t| t.meta.color)
+    }
+
+    fn hdr_metadata(&self, stream: usize) -> Option<HdrMetadata> {
+        self.tracks.get(stream).and_then(|t| t.meta.hdr)
+    }
+
+    fn discard(&mut self, stream: usize) {
+        if let Some(tr) = self.tracks.get_mut(stream) {
+            tr.discarded = true;
+        }
+    }
+
+    fn read_packet(&mut self) -> Result<Option<ironav_core::Packet>> {
+        loop {
+            if let Some(p) = self.queue.pop_front() {
+                return Ok(Some(p));
+            }
+            if self.eof || self.pos >= self.len {
+                return Ok(None);
+            }
+            if !self.in_cluster {
+                let Some(id) = self.id()? else {
+                    self.eof = true;
+                    return Ok(None);
+                };
+                let size = self.size()?;
+                if id == CLUSTER {
+                    self.in_cluster = true;
+                    self.cluster_end = size.map(|s| self.pos.saturating_add(s).min(self.len));
+                    self.cluster_tc = 0;
+                    continue;
+                }
+                match size {
+                    Some(s) => {
+                        let end = self.pos.saturating_add(s);
+                        if end > self.len {
+                            self.eof = true;
+                            return Ok(None);
+                        }
+                        self.skip_to(end)?;
+                    }
+                    None => {
+                        self.eof = true;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            if self.cluster_end.is_some_and(|e| self.pos >= e) {
+                self.in_cluster = false;
+                continue;
+            }
+            let Some(id) = self.id()? else {
+                self.eof = true;
+                return Ok(None);
+            };
+            if self.cluster_end.is_none() && is_level1(id) {
+                self.pending_id = Some(id);
+                self.in_cluster = false;
+                continue;
+            }
+            let Some(size) = self.size()? else {
+                return Err(bad("an element inside a cluster has unknown size"));
+            };
+            let body_end = self.pos.saturating_add(size);
+            if body_end > self.len {
+                self.eof = true;
+                return Ok(None);
+            }
+            match id {
+                CLUSTER_TIMECODE => self.cluster_tc = self.uint(size)? as i64,
+                SIMPLE_BLOCK => self.read_block(size, true, None, None)?,
+                BLOCK_GROUP => {
+                    // Parse BlockGroup sub-elements (usually Block + optional ReferenceBlock / BlockDuration).
+                    let mut block_at: Option<(u64, u64)> = None;
+                    let mut duration = None;
+                    let mut referenced = false;
+                    while self.pos < body_end {
+                        let Some(gid) = self.id()? else { break };
+                        let gsize = self.size()?.ok_or_else(|| bad("an element inside a block group has unknown size"))?;
+                        let gend = self.pos.saturating_add(gsize);
+                        if gend > body_end {
+                            return Err(bad("an element is larger than its block group"));
+                        }
+                        match gid {
+                            BLOCK => {
+                                block_at = Some((self.pos, gsize));
+                                self.skip_to(gend)?;
+                            }
+                            BLOCK_DURATION => duration = Some(self.uint(gsize)? as i64),
+                            REFERENCE_BLOCK => {
+                                referenced = true;
+                                self.skip_to(gend)?;
+                            }
+                            _ => self.skip_to(gend)?,
+                        }
+                    }
+                    if let Some((bpos, bsize)) = block_at {
+                        self.r.seek(SeekFrom::Start(bpos))?;
+                        self.pos = bpos;
+                        self.read_block(bsize, false, Some(!referenced), duration)?;
+                        self.r.seek(SeekFrom::Start(body_end))?;
+                        self.pos = body_end;
+                    }
+                }
+                _ => self.skip_to(body_end)?,
+            }
+        }
+    }
+
+    fn seek(&mut self, _seconds: f64) -> Result<f64> {
+        Err(Error::new(ErrorCode::UnsupportedFormat, "sequential Matroska reader does not support seeking"))
+    }
+}
+
+/// Open a Matroska or WebM file for fast 1-pass sequential reading (no full-file pre-scan).
+/// Falls back to [`open`] whenever tracks need whole-file inspection (subtitles, content encodings,
+/// missing durations, VP9 without private config, etc.).
+pub fn open_sequential<R: Read + Seek + Send + 'static>(mut r: R) -> Result<Box<dyn ironav_core::Demuxer>> {
+    let len = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(0))?;
+    let mut scan = Scan::with_capacity(r, len, 64 << 10);
+    scan.stop_at_cluster = true;
+    scan.file()?;
+
+    let eligible = (|| -> Option<(u64, f64, Vec<MkTrack>)> {
+        let first_cluster = scan.first_cluster?;
+        let seg_dur = scan.duration.filter(|&d| d > 0.0 && d.is_finite())?;
+        let body = scan.tracks.as_deref()?;
+        let mk = parse_tracks(body).ok()?;
+        if mk.is_empty() {
+            return None;
+        }
+        Some((first_cluster, seg_dur, mk))
+    })();
+
+    let Some((first_cluster, seg_dur, mk)) = eligible else {
+        let mut r = scan.r.into_inner();
+        r.seek(SeekFrom::Start(0))?;
+        return Ok(Box::new(open(r)?));
+    };
+
+    let g = gcd(scan.scale as i64, 1_000_000_000);
+    let tick = Rational::new(scan.scale as i64 / g, 1_000_000_000 / g);
+    let mut streams = Vec::new();
+    let mut tracks = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut can_stream = true;
+
+    for t in &mk {
+        if !t.encodings.is_empty() || t.delay_ns != 0 {
+            can_stream = false;
+            break;
+        }
+        if t.kind == TRACK_SUBTITLE {
+            can_stream = false;
+            break;
+        }
+        if t.kind == 1 {
+            let Some(codec) = track_video_codec(t) else {
+                unsupported.push(describe_track(t));
+                continue;
+            };
+            if t.default_ns == 0 || !matches!(codec, CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp8 | CodecId::Mpeg4 | CodecId::Mpeg2Video | CodecId::ProRes | CodecId::Mjpeg) {
+                can_stream = false;
+                break;
+            }
+            let (config, extradata) = match codec {
+                CodecId::H264 if !t.private.is_empty() => match parse_avcc(&t.private) {
+                    Ok(c) => (c, Vec::new()),
+                    Err(_) => { can_stream = false; break; }
+                },
+                CodecId::Hevc if !t.private.is_empty() => match parse_hvcc(&t.private) {
+                    Ok(c) => (c, Vec::new()),
+                    Err(_) => { can_stream = false; break; }
+                },
+                CodecId::Av1 if !t.private.is_empty() => match av1c_config(&t.private) {
+                    Ok(c) => (c, t.private.clone()),
+                    Err(_) => { can_stream = false; break; }
+                },
+                CodecId::Mpeg4 | CodecId::Mpeg2Video => (
+                    Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: crate::mpegvideo::chroma_of(codec, &t.private) },
+                    t.private.clone(),
+                ),
+                CodecId::Vp8 | CodecId::ProRes | CodecId::Mjpeg => (
+                    Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 },
+                    Vec::new(),
+                ),
+                _ => { can_stream = false; break; }
+            };
+            let idx = streams.len();
+            let fps = 1e9 / t.default_ns as f64;
+            let params = StreamParams::Video { width: t.width, height: t.height, pix_fmt: config.pix_fmt(), frame_rate: frame_rate(fps) };
+            let default_ticks = (t.default_ns / scan.scale.max(1)).max(1) as i64;
+            streams.push(StreamInfo { index: idx, codec, time_base: tick, duration: Some(seg_dur.round() as i64), bits: None, extradata, lead_in: 0, params });
+            tracks.push(SeqTrack {
+                number: t.number,
+                stream_idx: idx,
+                video: true,
+                convert: matches!(codec, CodecId::H264 | CodecId::Hevc),
+                nal_length: config.nal_length,
+                prefix: config.prefix,
+                primed: false,
+                default_ticks,
+                fixed_samples: 0,
+                next_audio_pts: 0,
+                discarded: false,
+                meta: t.meta,
+            });
+        } else if t.kind == 2 {
+            let Some(codec) = audio_codec(&t.codec) else {
+                unsupported.push(describe_track(t));
+                continue;
+            };
+            let rate = t.rate.round() as u32;
+            let Some(fixed) = audio_frame_len(t, codec).filter(|&n| n > 0 && rate > 0) else {
+                can_stream = false;
+                break;
+            };
+            if !matches!(codec, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Flac | CodecId::Ac3 | CodecId::Vorbis) {
+                can_stream = false;
+                break;
+            }
+            let extradata = if matches!(codec, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Vorbis | CodecId::Flac) {
+                t.private.clone()
+            } else {
+                Vec::new()
+            };
+            let channels = if codec == CodecId::Aac && ironav_codec::aac::parametric_stereo(&extradata) { 2 } else { t.channels };
+            let idx = streams.len();
+            let dur_samples = ((seg_dur * scan.scale as f64) * rate as f64 / 1e9).round() as i64;
+            streams.push(StreamInfo {
+                index: idx,
+                codec,
+                time_base: Rational::new(1, rate as i64),
+                duration: Some(dur_samples.max(0)),
+                bits: if codec == CodecId::Flac { t.bits } else { None },
+                extradata,
+                lead_in: 0,
+                params: StreamParams::Audio { sample_rate: rate, channels },
+            });
+            tracks.push(SeqTrack {
+                number: t.number,
+                stream_idx: idx,
+                video: false,
+                convert: false,
+                nal_length: 0,
+                prefix: Vec::new(),
+                primed: true,
+                default_ticks: 0,
+                fixed_samples: fixed as i64,
+                next_audio_pts: 0,
+                discarded: false,
+                meta: VideoMeta::default(),
+            });
+        } else {
+            unsupported.push(describe_track(t));
+        }
+    }
+
+    if !can_stream || streams.is_empty() {
+        let mut r = scan.r.into_inner();
+        r.seek(SeekFrom::Start(0))?;
+        return Ok(Box::new(open(r)?));
+    }
+
+    let name = if scan.doc_type == "webm" { "webm" } else { "matroska" };
+    let chapters = scan.chapters.as_deref().and_then(|c| parse_chapters(c).ok()).unwrap_or_default();
+    let attachments = std::mem::take(&mut scan.attachments);
+    let mut r = scan.r.into_inner();
+    r.seek(SeekFrom::Start(first_cluster))?;
+    Ok(Box::new(MkvSeqDemuxer {
+        r: BufReader::with_capacity(4 << 20, r),
+        pos: first_cluster,
+        len,
+        name,
+        streams,
+        tracks,
+        chapters,
+        attachments,
+        unsupported,
+        in_cluster: false,
+        cluster_end: None,
+        cluster_tc: 0,
+        pending_id: None,
+        eof: false,
+        queue: std::collections::VecDeque::new(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

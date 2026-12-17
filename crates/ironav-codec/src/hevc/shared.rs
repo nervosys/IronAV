@@ -109,6 +109,7 @@ pub struct SharedFrame {
     /// Final luma rows. It only grows, and rows below it are never written again. Chroma rows are final
     /// in proportion; a value short of the height is a multiple of 4 and of the chroma row height.
     done: AtomicUsize,
+    waiters: AtomicUsize,
     lock: Mutex<()>,
     cv: Condvar,
     /// The output frame, built by the thread that decoded the picture.
@@ -159,6 +160,7 @@ impl SharedFrame {
             bit_depth: sps.bit_depth_luma,
             chroma_format: sps.chroma_format_idc,
             done: AtomicUsize::new(if grey { h } else { 0 }),
+            waiters: AtomicUsize::new(0),
             lock: Mutex::new(()),
             cv: Condvar::new(),
             output: Mutex::new(None),
@@ -179,13 +181,16 @@ impl SharedFrame {
             return d;
         }
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            let d = self.done.load(Ordering::Acquire);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let res = loop {
+            let d = self.done.load(Ordering::SeqCst);
             if d >= rows {
-                return d;
+                break d;
             }
             g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
-        }
+        };
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        res
     }
 
     /// Rows of component `c` that `d` final luma rows make final.
@@ -362,10 +367,11 @@ impl Publisher {
 
     fn mark(&self, rows: usize) {
         let p = &*self.pic;
-        p.done.store(rows, Ordering::Release);
-        // taking the lock orders this with a reader between its check and its wait
-        drop(p.lock.lock().unwrap_or_else(PoisonError::into_inner));
-        p.cv.notify_all();
+        p.done.store(rows, Ordering::SeqCst);
+        if p.waiters.load(Ordering::SeqCst) != 0 {
+            drop(p.lock.lock().unwrap_or_else(PoisonError::into_inner));
+            p.cv.notify_all();
+        }
     }
 }
 

@@ -137,7 +137,13 @@ pub fn run(n: usize, f: impl Fn(usize) + Sync) {
         st.0 += 1;
         st.1 = Some(job.clone());
     }
-    pool.wake.notify_all();
+    if n >= threads() {
+        pool.wake.notify_all();
+    } else {
+        for _ in 1..n {
+            pool.wake.notify_one();
+        }
+    }
     // from here the closure is borrowed by other threads: whatever happens next, including a panic in this
     // thread, `run` does not return or unwind until every share is done and the job is out of the pool
     let wait = WaitForJob { job: &job, pool };

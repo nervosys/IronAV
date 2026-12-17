@@ -116,7 +116,7 @@ impl<'a> Cabac<'a> {
 
     /// `n` bypass bins as an unsigned number, most significant first.
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        if (2..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
+        if (6..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
             if self.k < n {
                 self.refill();
             }

@@ -2,7 +2,7 @@
 //! other blocks such as Vorbis comments and pictures are skipped), then frames.
 
 use crate::WriteSeek;
-use ironav_codec::flac::crc::crc16_update;
+use ironav_codec::flac::crc::crc16_slice;
 use ironav_codec::flac::header::{parse_header, MAX_HEADER_LEN};
 use ironav_core::{CodecId, Demuxer, Error, ErrorCode, Muxer, Packet, Rational, Result, StreamInfo, StreamParams};
 use std::io::{Read, Seek, SeekFrom};
@@ -168,24 +168,36 @@ impl<R: Read + Seek + Send> FlacDemuxer<R> {
         };
 
         let (start, min_end) = (self.start, self.start + header.len + 2);
-        let mut p = start;
+        let mut p = min_end;
+        let mut crc_pos = start;
         let mut crc = 0u16;
         let end = loop {
             if p + 2 * MAX_HEADER_LEN > self.buf.len() && !self.eof {
                 self.fill()?;
                 continue;
             }
-            if p >= self.buf.len() {
-                if crc == 0 && p >= min_end {
-                    break p;
+            let scan_end = if self.eof { self.buf.len() } else { self.buf.len().saturating_sub(2 * MAX_HEADER_LEN - 1) };
+            if let Some(hit) = find_flac_sync(&self.buf, p, scan_end) {
+                if parse_header(&self.buf[hit..]).is_ok() {
+                    crc = crc16_slice(crc, &self.buf[crc_pos..hit]);
+                    crc_pos = hit;
+                    if crc == 0 {
+                        break hit;
+                    }
                 }
-                return Err(corrupt("last frame is truncated or corrupt (CRC-16 mismatch)"));
+                p = hit + 1;
+                continue;
             }
-            if p >= min_end && crc == 0 && self.buf[p] == 0xFF && parse_header(&self.buf[p..]).is_ok() {
-                break p;
+            if !self.eof {
+                p = scan_end.max(p);
+                self.fill()?;
+                continue;
             }
-            crc = crc16_update(crc, self.buf[p]);
-            p += 1;
+            crc = crc16_slice(crc, &self.buf[crc_pos..self.buf.len()]);
+            if crc == 0 && self.buf.len() >= min_end {
+                break self.buf.len();
+            }
+            return Err(corrupt("last frame is truncated or corrupt (CRC-16 mismatch)"));
         };
 
         let data = self.buf[start..end].to_vec();
@@ -194,6 +206,51 @@ impl<R: Read + Seek + Send> FlacDemuxer<R> {
         self.pts += header.block_size as i64;
         Ok(Some(Packet { stream: 0, pts, duration: header.block_size as i64, data }))
     }
+}
+
+/// Find the first offset `i` in `from..limit` where `buf[i] == 0xFF` and `(buf[i + 1] & 0xFE) == 0xF8`
+/// (the 15-bit FLAC frame sync code), scanning 32 bytes at a time with AVX2 when available.
+#[inline]
+fn find_flac_sync(buf: &[u8], from: usize, limit: usize) -> Option<usize> {
+    if from >= limit || buf.len() < 2 {
+        return None;
+    }
+    let end = limit.min(buf.len() - 1);
+    #[cfg(target_arch = "x86_64")]
+    if end - from >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above; `end <= buf.len() - 1` guarantees `i + 1 < buf.len()`.
+        return unsafe { find_flac_sync_avx2(buf, from, end) };
+    }
+    (from..end).find(|&i| buf[i] == 0xFF && (buf[i + 1] & 0xFE) == 0xF8)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_flac_sync_avx2(buf: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let ptr = buf.as_ptr();
+    let vff = _mm256_set1_epi8(0xFFu8 as i8);
+    let vfe = _mm256_set1_epi8(0xFEu8 as i8);
+    let vf8 = _mm256_set1_epi8(0xF8u8 as i8);
+    while i + 32 <= end {
+        // SAFETY: `i + 32 <= end <= buf.len() - 1`, so `i + 1 + 32 <= buf.len()`.
+        let b0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
+        let b1 = unsafe { _mm256_loadu_si256(ptr.add(i + 1).cast()) };
+        let m0 = _mm256_cmpeq_epi8(b0, vff);
+        let m1 = _mm256_cmpeq_epi8(_mm256_and_si256(b1, vfe), vf8);
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(m0, m1)) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < end {
+        if unsafe { *ptr.add(i) == 0xFF && (*ptr.add(i + 1) & 0xFE) == 0xF8 } {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Running totals over the FLAC frames written to a container, enough to fill STREAMINFO.

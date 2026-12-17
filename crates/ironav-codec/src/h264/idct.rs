@@ -202,6 +202,74 @@ mod avx2 {
     }
 }
 
+/// Fast DC-only 4x4 inverse transform add: adds `(dc + 32) >> 6` to every sample of the 4x4 block.
+#[inline]
+pub fn idct4_dc_add(dc: i32, dst: &mut [u16], stride: usize, maxv: i32) {
+    let d = dc.wrapping_add(32) >> 6;
+    if d == 0 {
+        return;
+    }
+    assert!(dst.len() >= 3 * stride + 4);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let dc_clamped = d.clamp(-(maxv + 1), maxv + 1) as i16;
+        // SAFETY: SSE2 is baseline on x86_64; `dst` bounds asserted above.
+        unsafe {
+            let vd = _mm_set1_epi16(dc_clamped);
+            let zero = _mm_setzero_si128();
+            let vmax = _mm_set1_epi16(maxv as i16);
+            let dp = dst.as_mut_ptr();
+            for i in 0..4 {
+                let p = dp.add(i * stride);
+                let v = _mm_loadl_epi64(p.cast());
+                let s = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(v, vd), zero), vmax);
+                _mm_storel_epi64(p.cast(), s);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for i in 0..4 {
+        for p in &mut dst[i * stride..i * stride + 4] {
+            *p = clip(*p as i32 + d, maxv);
+        }
+    }
+}
+
+/// Fast DC-only 8x8 inverse transform add: adds `(dc + 32) >> 6` to every sample of the 8x8 block.
+#[inline]
+pub fn idct8_dc_add(dc: i32, dst: &mut [u16], stride: usize, maxv: i32) {
+    let d = dc.wrapping_add(32) >> 6;
+    if d == 0 {
+        return;
+    }
+    assert!(dst.len() >= 7 * stride + 8);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let dc_clamped = d.clamp(-(maxv + 1), maxv + 1) as i16;
+        // SAFETY: SSE2 is baseline on x86_64; `dst` bounds asserted above.
+        unsafe {
+            let vd = _mm_set1_epi16(dc_clamped);
+            let zero = _mm_setzero_si128();
+            let vmax = _mm_set1_epi16(maxv as i16);
+            let dp = dst.as_mut_ptr();
+            for i in 0..8 {
+                let p = dp.add(i * stride);
+                let v = _mm_loadu_si128(p.cast());
+                let s = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(v, vd), zero), vmax);
+                _mm_storeu_si128(p.cast(), s);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for i in 0..8 {
+        for p in &mut dst[i * stride..i * stride + 8] {
+            *p = clip(*p as i32 + d, maxv);
+        }
+    }
+}
+
 /// Inverse 4x4 transform of scaled coefficients, added to the prediction already in `dst`.
 pub fn idct4_add(c: &[i32; 16], dst: &mut [u16], stride: usize, maxv: i32) {
     assert!(dst.len() >= 3 * stride + 4);

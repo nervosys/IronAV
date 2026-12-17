@@ -27,26 +27,28 @@ pub(crate) mod tables;
 
 use bits::{split_annexb, unescape};
 use crate::picture_workers::PictureWorkers;
-use crate::plane_copy::{copy_u16_window, PlanePool};
+use crate::plane_copy::{append_u16_window, copy_u16_window};
 pub use enc::H264Encoder;
 use dpb::{DecodedPic, Pending, RefList};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
 use mb::{LevelScale, Picture, SliceDec, SliceParams};
 use ps::{parse_pps, parse_slice_header, parse_sps, Pps, SliceHeader, SliceType, Sps};
-use shared::{Published, Publisher};
+use shared::{BufPool, Published, Publisher};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub struct H264Decoder {
     sps: Vec<Option<Sps>>,
+    sps_arc: Vec<Option<Arc<Sps>>>,
     pps: Vec<Option<Pps>>,
+    pps_arc: Vec<Option<(Arc<Pps>, Arc<LevelScale>)>>,
     cur: Option<Current>,
     dpb: Dpb,
     out: Vec<Frame>,
     /// Pictures decoded at once, each on its own thread; 1 decodes on the caller's thread.
     threads: usize,
     /// Pictures being decoded on other threads, in decoding order.
-    running: PictureWorkers<(Picture, Option<Error>)>,
+    running: PictureWorkers<Option<Error>>,
     /// Pictures in output order, waiting for their decoding to finish.
     ready: VecDeque<Pending>,
     /// An error of a picture decoded on another thread, for the next call to return.
@@ -58,8 +60,8 @@ pub struct H264Decoder {
     color: Option<ColorInfo>,
     /// HDR metadata from the SEI messages seen so far.
     hdr: HdrMetadata,
-    /// Output frame planes handed back by the caller.
-    planes: Arc<PlanePool>,
+    /// Shared buffer pool for decoded planes, collocated MV grids, work metadata, and output planes.
+    bufs: Arc<BufPool>,
 }
 
 struct Current {
@@ -67,8 +69,9 @@ struct Current {
     pic: Option<Picture>,
     /// The slices to decode on another thread.
     slices: Vec<SliceJob>,
-    sps: Sps,
-    pps: Pps,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    scale: Arc<LevelScale>,
     hdr: SliceHeader,
     pts: i64,
     /// Order counts of the top and bottom fields.
@@ -82,55 +85,209 @@ struct SliceJob {
     refs: [RefList; 2],
 }
 
-/// The pixel work of a picture on another thread: its slices, then the loop filter, a macroblock
-/// row behind the decoding, publishing each row as it becomes final.
-fn decode_picture(sps: Sps, pps: Pps, slices: Vec<SliceJob>, poc: [i32; 2], mut pic: Picture, out: Publisher) -> (Picture, Option<Error>) {
-    struct Rows {
-        out: Publisher,
-        bd: u32,
-        /// Macroblock rows decoded, and rows filtered.
-        decoded: usize,
-        filtered: usize,
+/// Direct-into-`Published` progressive row publisher: slice decoding writes directly into
+/// `Publisher`'s unpublished plane tail, deblocking runs in place one MB row behind, rows are
+/// published immediately for waiting frames, and output bytes are packed row-by-row while L2-hot.
+pub(super) struct RowPub {
+    out: Publisher,
+    bd: u32,
+    decoded: usize,
+    filtered: usize,
+    out_planes: Option<Vec<Vec<u8>>>,
+}
+
+impl RowPub {
+    fn new(out: Publisher, bd: u32) -> Self {
+        let mut rp = RowPub { out, bd, decoded: 0, filtered: 0, out_planes: None };
+        rp.prepare_output();
+        rp
     }
-    impl Rows {
-        fn advance(&mut self, pic: &mut Picture) {
-            let w = pic.mb_w;
-            while self.decoded < pic.mb_h && pic.mbs[self.decoded * w..][..w].iter().all(|m| m.slice != 0) {
-                self.decoded += 1;
-            }
-            // a row is filtered once the row below is decoded, as intra prediction there reads it
-            // unfiltered; it is final once the row below is filtered too. MBAFF pictures go by
-            // macroblock pair rows.
-            let u = if pic.mbaff { 2 } else { 1 };
-            let decoded = self.decoded - self.decoded % u;
-            if decoded > self.filtered + u {
-                deblock::deblock_rows(pic, self.bd, self.filtered..decoded - u);
-                self.filtered = decoded - u;
-                self.out.publish(pic, self.filtered - u);
+
+    fn prepare_output(&mut self) {
+        let pic = self.out.pic();
+        let [cl, cr, ct, cb] = pic.crop;
+        let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
+        let c422 = pic.cf == 2;
+        let c444 = pic.cf == 3;
+        let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
+        let wide = pic.bit_depth > 8;
+        let gray = pic.cf == 0 && !wide;
+        let mut planes = Vec::with_capacity(if gray { 1 } else { 3 });
+        planes.push(pic.planes.take((w * h) << usize::from(wide)));
+        if !gray {
+            let cbytes = (cw * ch) << usize::from(wide);
+            planes.push(pic.planes.take(cbytes));
+            planes.push(pic.planes.take(cbytes));
+        }
+        self.out_planes = Some(planes);
+    }
+
+    fn pack_rows(&mut self, from_mb: usize, to_mb: usize) {
+        let Some(planes) = self.out_planes.as_mut() else {
+            return;
+        };
+        if to_mb <= from_mb {
+            return;
+        }
+        let pic = self.out.pic();
+        let [cl, cr, ct, cb] = pic.crop;
+        let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
+        let wide = pic.bit_depth > 8;
+        let y0 = (from_mb * 16).max(ct);
+        let y1 = (to_mb * 16).min(ct + h);
+        if y0 < y1 {
+            append_u16_window(&mut planes[0], self.out.published_plane(0), pic.mb_w * 16, (cl, y0), (w, y1 - y0), wide);
+        }
+        let gray = pic.cf == 0 && !wide;
+        if !gray {
+            let c422 = pic.cf == 2;
+            let c444 = pic.cf == 3;
+            let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
+            let ch_mb = if c422 || c444 { 16 } else { 8 };
+            let (cx, cy_ct) = (if c444 { cl } else { cl / 2 }, if c422 || c444 { ct } else { ct / 2 });
+            let cy0 = (from_mb * ch_mb).max(cy_ct);
+            let cy1 = (to_mb * ch_mb).min(cy_ct + ch);
+            if cy0 < cy1 {
+                let cs = pic.mb_w * pic.cw;
+                for pl in 1..3 {
+                    append_u16_window(&mut planes[pl], self.out.published_plane(pl), cs, (cx, cy0), (cw, cy1 - cy0), wide);
+                }
             }
         }
     }
-    let mut rows = Rows { out, bd: sps.bit_depth_luma, decoded: 0, filtered: 0 };
-    let scale = LevelScale::new(&pps);
+
+    fn take_output_frame(&mut self) -> Option<VideoFrame> {
+        let planes = self.out_planes.take()?;
+        let pic = self.out.pic();
+        let [cl, cr, ct, cb] = pic.crop;
+        let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
+        let c422 = pic.cf == 2;
+        let c444 = pic.cf == 3;
+        let wide = pic.bit_depth > 8;
+        let gray = pic.cf == 0 && !wide;
+        let pix_fmt = match (c422, wide) {
+            _ if gray => PixelFormat::Gray8,
+            _ if c444 && wide => PixelFormat::Yuv444p10,
+            _ if c444 => PixelFormat::Yuv444p,
+            (true, true) => PixelFormat::Yuv422p10,
+            (true, false) => PixelFormat::Yuv422p,
+            (false, true) => PixelFormat::Yuv420p10,
+            (false, false) => PixelFormat::Yuv420p,
+        };
+        Some(VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: 0, planes })
+    }
+
+    #[inline(always)]
+    pub(super) fn rows(&self) -> usize {
+        self.out.rows()
+    }
+
+    #[inline(always)]
+    pub(super) fn plane_tail_ref(&self, pl: usize) -> &[u16] {
+        self.out.plane_tail_ref(pl)
+    }
+
+    #[inline(always)]
+    pub(super) fn plane_tail(&mut self, pl: usize) -> &mut [u16] {
+        self.out.plane_tail(pl)
+    }
+
+    pub(super) fn advance(&mut self, pic: &Picture) {
+        let w = pic.mb_w;
+        while self.decoded < pic.mb_h && pic.mbs[self.decoded * w..][..w].iter().all(|m| m.slice != 0) {
+            self.decoded += 1;
+        }
+        // Filter row r once row r + 1 is decoded (so intra prediction sees unfiltered row r);
+        // publish row r once row r + 1 is filtered too.
+        if self.decoded > self.filtered + 1 {
+            let row0 = self.out.rows();
+            let mut tails = self.out.plane_tails();
+            deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..self.decoded - 1);
+            self.filtered = self.decoded - 1;
+            let new_done = self.filtered - 1;
+            self.out.publish_direct(&pic.mbs, new_done);
+            self.pack_rows(row0, self.out.rows());
+        }
+    }
+
+    fn finish(mut self, pic: &Picture) {
+        let h = pic.mb_h;
+        let row0 = self.out.rows();
+        let mut tails = self.out.plane_tails();
+        deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..h);
+        // Publish final rows BEFORE packing the last rows so dependent frames wake immediately.
+        self.out.publish_direct(&pic.mbs, h);
+        self.pack_rows(row0, h);
+        if let Some(frame) = self.take_output_frame() {
+            *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+        }
+    }
+}
+
+/// The pixel work of a picture on another thread: allocates/resets work metadata on the worker
+/// thread, decodes slices, deblocks row-by-row, publishes rows as they finish, and packs output
+/// planes while L2-hot.
+#[allow(clippy::too_many_arguments)]
+fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: Vec<SliceJob>, poc: [i32; 2], out: Publisher, pool: Arc<BufPool>) -> Option<Error> {
+    let (mb_w, mb_h, cf, bd) = (sps.mb_width, sps.mb_height, sps.chroma_format_idc as u8, sps.bit_depth_luma);
+    let mbs = pool.take_work_mbs(mb_w * mb_h);
     let mut err = None;
+
+    if !sps.mb_adaptive_frame_field {
+        // Progressive zero-copy fast path: decode & deblock directly in `Published::planes`.
+        let mut pic = Picture::metadata_only(mb_w, mb_h, cf, mbs);
+        let mut row_pub = RowPub::new(out, bd);
+        for s in &slices {
+            let hdr = &s.hdr;
+            pic.slices.push(SliceParams { disable_deblocking: hdr.disable_deblocking, alpha_offset: hdr.alpha_offset, beta_offset: hdr.beta_offset, chroma_qp_offset: pps.chroma_qp_offset });
+            let id = pic.slices.len() as u16;
+            let r = SliceDec::new(&sps, &pps, hdr, &mut pic, &scale, id, &s.rbsp, &s.refs, poc, Some(&mut row_pub)).and_then(|mut d| d.decode());
+            if let Err(e) = r {
+                err.get_or_insert(e);
+            }
+        }
+        row_pub.finish(&pic);
+        pool.give_work_mbs(pic.mbs);
+        return err;
+    }
+
+    // MBAFF path: decode into pooled work planes and publish MB-pair rows to `Published`.
+    let ch = if cf >= 2 { 16 } else { 8 };
+    let cw = if cf == 3 { 16 } else { 8 };
+    let grey = 1u16 << (bd - 1);
+    let lens = [mb_w * mb_h * 256, mb_w * mb_h * cw * ch, mb_w * mb_h * cw * ch];
+    let planes = pool.take_work_planes(lens, grey, cf);
+    let mut pic = Picture::from_parts(mb_w, mb_h, cf, planes, mbs, true);
+    let mut decoded = 0usize;
+    let mut filtered = 0usize;
+    let mut out = out;
     for s in &slices {
         let hdr = &s.hdr;
         pic.slices.push(SliceParams { disable_deblocking: hdr.disable_deblocking, alpha_offset: hdr.alpha_offset, beta_offset: hdr.beta_offset, chroma_qp_offset: pps.chroma_qp_offset });
         let id = pic.slices.len() as u16;
-        let mut on_row = |p: &mut Picture| rows.advance(p);
-        let r = SliceDec::new(&sps, &pps, hdr, &mut pic, &scale, id, &s.rbsp, &s.refs, poc, Some(&mut on_row)).and_then(|mut d| d.decode());
+        let r = SliceDec::new(&sps, &pps, hdr, &mut pic, &scale, id, &s.rbsp, &s.refs, poc, None).and_then(|mut d| d.decode());
         if let Err(e) = r {
             err.get_or_insert(e);
         }
+        let w = pic.mb_w;
+        while decoded < pic.mb_h && pic.mbs[decoded * w..][..w].iter().all(|m| m.slice != 0) {
+            decoded += 1;
+        }
+        let dec_even = decoded & !1;
+        if dec_even > filtered + 2 {
+            deblock::deblock_rows(&mut pic, bd, filtered..dec_even - 2);
+            filtered = dec_even - 2;
+            out.publish_copy(&pic, filtered - 2);
+        }
     }
-    let h = pic.mb_h;
-    deblock::deblock_rows(&mut pic, rows.bd, rows.filtered..h);
-    // the output frame too, here rather than on the caller's thread
-    let shared = rows.out.pic();
+    deblock::deblock_rows(&mut pic, bd, filtered..mb_h);
+    out.publish_copy(&pic, mb_h);
+    let shared = out.pic();
     let frame = output(shared, [&pic.planes[0][..], &pic.planes[1], &pic.planes[2]]);
     *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
-    rows.out.publish(&pic, h);
-    (pic, err)
+    pool.give_work_planes(pic.planes);
+    pool.give_work_mbs(pic.mbs);
+    err
 }
 
 /// The output frame of a picture whose samples are `planes`.
@@ -168,19 +325,33 @@ fn unsupported(msg: &str) -> Error {
 }
 
 impl H264Decoder {
-    /// Decodes up to as many pictures at once as there are cores, at most 12. Pictures then come
+    /// Decodes up to as many pictures at once as there are cores, at most 16. Pictures then come
     /// out a few calls later than with one thread.
     pub fn new() -> Self {
-        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
+        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(16))
     }
 
     /// Decodes up to `n` pictures at once, each on its own thread; 1 decodes on the caller's thread.
     pub fn with_threads(n: usize) -> Self {
         let n = n.max(1);
-        let mut dpb = Dpb::default();
-        // a picture in flight holds two buffers: the one it is decoded in and the one it is shared in
-        dpb.spare_extra = if n > 1 { n } else { 0 };
-        H264Decoder { sps: vec![None; 32], pps: vec![None; 256], cur: None, dpb, out: Vec::new(), threads: n, running: PictureWorkers::new(n, "h264", None), ready: VecDeque::new(), failed: None, out_orders: Vec::new(), last_orders: Vec::new(), color: None, hdr: HdrMetadata::default(), planes: Arc::default() }
+        H264Decoder {
+            sps: vec![None; 32],
+            sps_arc: vec![None; 32],
+            pps: vec![None; 256],
+            pps_arc: vec![None; 256],
+            cur: None,
+            dpb: Dpb::default(),
+            out: Vec::new(),
+            threads: n,
+            running: PictureWorkers::new(n, "h264", None),
+            ready: VecDeque::new(),
+            failed: None,
+            out_orders: Vec::new(),
+            last_orders: Vec::new(),
+            color: None,
+            hdr: HdrMetadata::default(),
+            bufs: Arc::new(BufPool::default()),
+        }
     }
 
     /// For live sources: when the stream does not declare how deep its reordering goes (VUI
@@ -238,23 +409,37 @@ impl H264Decoder {
             (false, std::cmp::Ordering::Greater) => FieldOrder::BottomFirst,
             (false, std::cmp::Ordering::Equal) => FieldOrder::Interlaced,
         };
-        let planes = self.planes.clone();
-        let decoded = |data| DecodedPic { data, frame: Mutex::new(None), planes: planes.clone(), mb_w, mb_h, cf, cw: if cf == 3 { 16 } else { 8 }, poc, field_poc, id, crop, bit_depth: bd, order };
+        let bufs = self.bufs.clone();
+        let decoded = |data| DecodedPic {
+            data,
+            frame: Mutex::new(None),
+            planes: bufs.planes.clone(),
+            mb_w,
+            mb_h,
+            cf,
+            cw: if cf == 3 { 16 } else { 8 },
+            poc,
+            field_poc,
+            id,
+            crop,
+            bit_depth: bd,
+            order,
+        };
         let pic = match c.pic.take() {
             Some(mut p) => {
                 deblock::deblock_picture(&mut p, bd);
-                Arc::new(decoded(Published::new((p.planes, p.mbs), mb_w, mb_h)))
+                let published = Published::from_decoded(&self.bufs, p.planes, &p.mbs, mb_w, mb_h);
+                self.bufs.give_work_mbs(p.mbs);
+                Arc::new(decoded(published))
             }
             None => {
                 while self.running.len() >= self.threads {
                     self.join_oldest();
                 }
-                let mut work = Picture::with_spare(mb_w, mb_h, cf, bd, self.dpb.spare.pop());
-                work.mbaff = c.sps.mb_adaptive_frame_field;
-                let to = Picture::with_spare(mb_w, mb_h, cf, bd, self.dpb.spare.pop());
-                let (pic, out) = Publisher::new(decoded(Published::new((to.planes, to.mbs), mb_w, mb_h)));
-                let (sps, pps, slices, poc) = (c.sps.clone(), c.pps.clone(), std::mem::take(&mut c.slices), c.poc);
-                if let Err(e) = self.running.start(move || decode_picture(sps, pps, slices, poc, work, out)) {
+                let published = Published::alloc(&self.bufs, mb_w, mb_h, cf, bd);
+                let (pic, out) = Publisher::new(decoded(published));
+                let (sps, pps, scale, slices, poc, pool) = (c.sps.clone(), c.pps.clone(), c.scale.clone(), std::mem::take(&mut c.slices), c.poc, self.bufs.clone());
+                if let Err(e) = self.running.start(move || decode_picture(sps, pps, scale, slices, poc, out, pool)) {
                     self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an H.264 decoding thread: {e}")));
                 }
                 pic
@@ -265,15 +450,14 @@ impl H264Decoder {
         self.emit_ready(false);
     }
 
-    /// Waits for the oldest picture decoded on another thread and keeps its error and buffers.
+    /// Waits for the oldest picture decoded on another thread and keeps its error.
     fn join_oldest(&mut self) {
         let Some(result) = self.running.join_oldest() else { return };
         match result {
-            Ok((pic, err)) => {
+            Ok(err) => {
                 if let Some(e) = err {
                     self.failed.get_or_insert(e);
                 }
-                self.dpb.keep((pic.planes, pic.mbs));
             }
             Err(()) => {
                 self.failed.get_or_insert(Error::new(ErrorCode::Internal, "an H.264 decoding thread panicked"));
@@ -292,8 +476,8 @@ impl H264Decoder {
         }
     }
 
-    fn slice(&mut self, nal_type: u8, nal_ref_idc: u32, rbsp: &[u8], pts: i64) -> Result<()> {
-        let hdr = parse_slice_header(rbsp, nal_type, nal_ref_idc, &self.sps, &self.pps)?;
+    fn slice(&mut self, nal_type: u8, nal_ref_idc: u32, rbsp: Vec<u8>, pts: i64) -> Result<()> {
+        let hdr = parse_slice_header(&rbsp, nal_type, nal_ref_idc, &self.sps, &self.pps)?;
         if hdr.redundant_pic_cnt > 0 {
             return Ok(());
         }
@@ -308,30 +492,32 @@ impl H264Decoder {
         };
         if starts_new {
             self.finish_picture();
-            let sps = self.sps[sps_id].as_ref().unwrap();
-            let pps = self.pps[hdr.pps_id as usize].as_ref().unwrap();
-            let poc = self.dpb.compute_poc(sps, &hdr);
+            let sps = self.sps_arc[sps_id].as_ref().unwrap().clone();
+            let (pps, scale) = self.pps_arc[hdr.pps_id as usize].as_ref().unwrap().clone();
+            let poc = self.dpb.compute_poc(&sps, &hdr);
             self.color = sps.color;
             let pic = (self.threads == 1).then(|| {
-                let mut p = Picture::with_spare(sps.mb_width, sps.mb_height, sps.chroma_format_idc as u8, sps.bit_depth_luma, self.dpb.spare.pop());
-                p.mbaff = sps.mb_adaptive_frame_field;
-                p
+                let (mb_w, mb_h, cf, bd) = (sps.mb_width, sps.mb_height, sps.chroma_format_idc as u8, sps.bit_depth_luma);
+                let ch = if cf >= 2 { 16 } else { 8 };
+                let cw = if cf == 3 { 16 } else { 8 };
+                let grey = 1u16 << (bd - 1);
+                let lens = [mb_w * mb_h * 256, mb_w * mb_h * cw * ch, mb_w * mb_h * cw * ch];
+                let planes = self.bufs.take_work_planes(lens, grey, cf);
+                let mbs = self.bufs.take_work_mbs(mb_w * mb_h);
+                Picture::from_parts(mb_w, mb_h, cf, planes, mbs, sps.mb_adaptive_frame_field)
             });
-            self.cur = Some(Current { pic, slices: Vec::new(), sps: sps.clone(), pps: pps.clone(), hdr: hdr.clone(), pts, poc, mbs_done: 0 });
+            self.cur = Some(Current { pic, slices: Vec::new(), sps, pps, scale, hdr: hdr.clone(), pts, poc, mbs_done: 0 });
         }
         let cur = self.cur.as_mut().unwrap();
-        let sps = self.sps[sps_id].as_ref().unwrap();
-        let pps = self.pps[hdr.pps_id as usize].as_ref().unwrap();
-        let refs: [RefList; 2] = if hdr.slice_type == SliceType::I { [Vec::new(), Vec::new()] } else { self.dpb.ref_lists(sps, &hdr, cur.poc[0].min(cur.poc[1]))? };
+        let refs: [RefList; 2] = if hdr.slice_type == SliceType::I { [Vec::new(), Vec::new()] } else { self.dpb.ref_lists(&cur.sps, &hdr, cur.poc[0].min(cur.poc[1]))? };
         let Some(pic) = cur.pic.as_mut() else {
-            cur.slices.push(SliceJob { rbsp: rbsp.to_vec(), hdr: hdr.clone(), refs });
+            cur.slices.push(SliceJob { rbsp, hdr: hdr.clone(), refs });
             cur.hdr = hdr;
             return Ok(());
         };
-        let scale = LevelScale::new(pps);
-        pic.slices.push(SliceParams { disable_deblocking: hdr.disable_deblocking, alpha_offset: hdr.alpha_offset, beta_offset: hdr.beta_offset, chroma_qp_offset: pps.chroma_qp_offset });
+        pic.slices.push(SliceParams { disable_deblocking: hdr.disable_deblocking, alpha_offset: hdr.alpha_offset, beta_offset: hdr.beta_offset, chroma_qp_offset: cur.pps.chroma_qp_offset });
         let id = pic.slices.len() as u16;
-        let mut dec = SliceDec::new(sps, pps, &hdr, pic, &scale, id, rbsp, &refs, cur.poc, None)?;
+        let mut dec = SliceDec::new(&cur.sps, &cur.pps, &hdr, pic, &cur.scale, id, &rbsp, &refs, cur.poc, None)?;
         let r = dec.decode();
         cur.mbs_done = pic.mbs.iter().filter(|m| m.slice != 0).count();
         cur.hdr = hdr;
@@ -357,17 +543,20 @@ impl Decoder for H264Decoder {
             let r = match ty {
                 7 => parse_sps(&rbsp).map(|s| {
                     let id = s.id as usize;
+                    self.sps_arc[id] = Some(Arc::new(s.clone()));
                     self.sps[id] = Some(s);
                 }),
                 8 => parse_pps(&rbsp, &self.sps).map(|p| {
                     let id = p.id as usize;
+                    let scale = Arc::new(LevelScale::new(&p));
+                    self.pps_arc[id] = Some((Arc::new(p.clone()), scale));
                     self.pps[id] = Some(p);
                 }),
                 6 => {
                     crate::hdr::parse_sei(&rbsp, &mut self.hdr);
                     Ok(())
                 }
-                1 | 5 => self.slice(ty, ref_idc, &rbsp, packet.pts),
+                1 | 5 => self.slice(ty, ref_idc, rbsp, packet.pts),
                 _ => Ok(()),
             };
             if let Err(e) = r {
@@ -437,7 +626,7 @@ impl Decoder for H264Decoder {
 
     fn recycle(&mut self, frame: Frame) {
         if let Frame::Video(v) = frame {
-            self.planes.give(v.planes);
+            self.bufs.planes.give(v.planes);
         }
     }
 }

@@ -10,10 +10,11 @@ use super::bits::BitReader;
 use super::cabac::Cabac;
 use super::cavlc;
 use super::dpb::RefList;
-use super::idct::{hadamard4, idct4_add, idct8_add};
+use super::idct::{hadamard4, idct4_add, idct4_dc_add, idct8_add, idct8_dc_add};
 use super::inter;
 use super::intra::*;
 use super::ps::{Pps, SliceHeader, SliceType, Sps, FIELD4, FIELD8, ZIGZAG4};
+use super::shared::ColMb;
 use super::tables::*;
 use ironav_core::{Error, Result};
 
@@ -146,6 +147,21 @@ impl Picture {
             _ => ([vec![0; ylen], vec![grey; clen], vec![grey; clen]], vec![MbInfo::default(); mb_w * mb_h]),
         };
         Picture { mb_w, mb_h, cf, cw, ch, planes, mbs, slices: Vec::new(), mbaff: false }
+    }
+
+    /// Picture metadata without sample planes (used when progressive decoding writes directly into
+    /// `Published::planes` via `RowPub`).
+    pub fn metadata_only(mb_w: usize, mb_h: usize, cf: u8, mbs: Vec<MbInfo>) -> Self {
+        let ch = if cf >= 2 { 16 } else { 8 };
+        let cw = if cf == 3 { 16 } else { 8 };
+        Picture { mb_w, mb_h, cf, cw, ch, planes: [Vec::new(), Vec::new(), Vec::new()], mbs, slices: Vec::new(), mbaff: false }
+    }
+
+    /// Picture built from pooled planes and macroblock metadata buffers.
+    pub fn from_parts(mb_w: usize, mb_h: usize, cf: u8, planes: [Vec<u16>; 3], mbs: Vec<MbInfo>, mbaff: bool) -> Self {
+        let ch = if cf >= 2 { 16 } else { 8 };
+        let cw = if cf == 3 { 16 } else { 8 };
+        Picture { mb_w, mb_h, cf, cw, ch, planes, mbs, slices: Vec::new(), mbaff }
     }
 }
 
@@ -314,8 +330,10 @@ pub struct SliceDec<'a> {
     /// Inter prediction scratch: luma per list, and chroma per list and component.
     mcl: [[u16; 256]; 2],
     mcc: [[[u16; 256]; 2]; 2],
-    /// Called when a macroblock row's last macroblock is decoded.
-    on_row: Option<&'a mut dyn FnMut(&mut Picture)>,
+    /// Reusable macroblock residual coefficient scratch (avoids 4.35 KB stack zeroing per MB).
+    res: Res,
+    /// Optional row publisher receiving progressive samples directly in `Published::planes`.
+    row_pub: Option<&'a mut super::RowPub>,
 }
 
 /// A motion partition: (x, y, width, height) in 4x4 units, list mask, prediction direction, direct.
@@ -373,7 +391,7 @@ fn block_pos(n: usize) -> (usize, usize) {
 
 impl<'a> SliceDec<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(sps: &'a Sps, pps: &'a Pps, hdr: &'a SliceHeader, pic: &'a mut Picture, scale: &'a LevelScale, slice_id: u16, rbsp: &'a [u8], refs: &'a [RefList; 2], field_poc: [i32; 2], on_row: Option<&'a mut dyn FnMut(&mut Picture)>) -> Result<Self> {
+    pub(super) fn new(sps: &'a Sps, pps: &'a Pps, hdr: &'a SliceHeader, pic: &'a mut Picture, scale: &'a LevelScale, slice_id: u16, rbsp: &'a [u8], refs: &'a [RefList; 2], field_poc: [i32; 2], row_pub: Option<&'a mut super::RowPub>) -> Result<Self> {
         let mbaff = sps.mb_adaptive_frame_field;
         if mbaff && !pic.mb_h.is_multiple_of(2) {
             return Err(Error::invalid_input("H.264 MBAFF picture has an odd number of macroblock rows"));
@@ -430,10 +448,32 @@ impl<'a> SliceDec<'a> {
             qp_off: 6 * (sps.bit_depth_luma as i32 - 8),
             mcl: [[0; 256]; 2],
             mcc: [[[0; 256]; 2]; 2],
-            on_row,
+            res: Res::new(),
+            row_pub,
         };
         d.rs = [d.pic.mb_w * 16, d.pic.mb_w * d.pic.cw];
         Ok(d)
+    }
+
+    #[inline(always)]
+    fn row0(&self) -> usize {
+        self.row_pub.as_ref().map_or(0, |rp| rp.rows())
+    }
+
+    #[inline(always)]
+    fn plane(&self, c: usize) -> &[u16] {
+        match self.row_pub.as_ref() {
+            Some(rp) => rp.plane_tail_ref(c),
+            None => &self.pic.planes[c],
+        }
+    }
+
+    #[inline(always)]
+    fn plane_mut(&mut self, c: usize) -> &mut [u16] {
+        match self.row_pub.as_mut() {
+            Some(rp) => rp.plane_tail(c),
+            None => &mut self.pic.planes[c],
+        }
     }
 
     /// Makes macroblock `addr` (in decoding order: in MBAFF frames the top and bottom macroblocks
@@ -458,6 +498,9 @@ impl<'a> SliceDec<'a> {
             self.mbx = addr % w;
             self.mby = addr / w;
         }
+        if self.mby < self.row0() {
+            return Err(Error::invalid_input("H.264 slice writes into an already-published macroblock row"));
+        }
         self.cur = MbInfo { slice: self.slice_id, field: self.field, ..MbInfo::default() };
         self.done = [0; 2];
         self.set_geometry();
@@ -476,14 +519,15 @@ impl<'a> SliceDec<'a> {
         let w = self.pic.mb_w;
         let (ls, cs, cw, ch) = (w * 16, w * self.pic.cw, self.pic.cw, self.pic.ch);
         let (mbx, mby) = (self.mbx, self.mby);
+        let row0 = self.row0();
         if self.field {
-            let (top, bot) = (mby & !1, mby & 1);
+            let (top, bot) = ((mby & !1) - row0, mby & 1);
             self.org = [top * 16 * ls + bot * ls + mbx * 16, top * ch * cs + bot * cs + mbx * cw];
             self.rs = [2 * ls, 2 * cs];
             self.scan4 = &FIELD4;
             self.scan8 = &FIELD8;
         } else {
-            self.org = [mby * 16 * ls + mbx * 16, mby * ch * cs + mbx * cw];
+            self.org = [(mby - row0) * 16 * ls + mbx * 16, (mby - row0) * ch * cs + mbx * cw];
             self.rs = [ls, cs];
             self.scan4 = &ZIGZAG4;
             self.scan8 = &ZIGZAG_DIRECT;
@@ -538,8 +582,8 @@ impl<'a> SliceDec<'a> {
         self.pic.mbs[i] = self.cur;
         let row_done = self.mbx == self.pic.mb_w - 1 && (!self.mbaff || self.mby & 1 == 1);
         if row_done {
-            if let Some(f) = self.on_row.as_mut() {
-                f(&mut *self.pic);
+            if let Some(rp) = self.row_pub.as_mut() {
+                rp.advance(&*self.pic);
             }
         }
     }
@@ -704,7 +748,6 @@ impl<'a> SliceDec<'a> {
         if mb_type == 25 {
             return self.decode_pcm();
         }
-        let mut res = Res::new();
         let mut i16_mode = 0u8;
         let cbp;
         let mut ipm_syntax = [(false, 0u8); 16];
@@ -740,14 +783,14 @@ impl<'a> SliceDec<'a> {
             let dqp = self.read_qp_delta()?;
             self.qp = (self.qp + dqp + 52 + 2 * self.qp_off).rem_euclid(52 + self.qp_off) - self.qp_off;
             self.last_dqp = dqp != 0;
-            self.read_residual(&mut res, cbp, self.cur.kind == Kind::I16x16)?;
+            self.read_residual(cbp, self.cur.kind == Kind::I16x16)?;
         } else {
             self.last_dqp = false;
         }
         if nxn {
             self.assign_pred_modes(&ipm_syntax)?;
         }
-        self.reconstruct(&res, i16_mode, cbp)?;
+        self.reconstruct(i16_mode, cbp)?;
         Ok(())
     }
 
@@ -973,17 +1016,22 @@ impl<'a> SliceDec<'a> {
                 c.restart_at(start + len);
             }
         }
-        for y in 0..16 {
-            let o = self.org[0] + y * self.rs[0];
-            self.pic.planes[0][o..o + 16].copy_from_slice(&samples[y * 16..y * 16 + 16]);
+        let (org0, rs0, org1, rs1) = (self.org[0], self.rs[0], self.org[1], self.rs[1]);
+        {
+            let pl0 = self.plane_mut(0);
+            for y in 0..16 {
+                let o = org0 + y * rs0;
+                pl0[o..o + 16].copy_from_slice(&samples[y * 16..y * 16 + 16]);
+            }
         }
         let (cw, chh) = (self.pic.cw, self.pic.ch);
         if self.pic.cf != 0 {
             for c in 0..2 {
+                let plc = self.plane_mut(1 + c);
                 for y in 0..chh {
-                    let o = self.org[1] + y * self.rs[1];
+                    let o = org1 + y * rs1;
                     let s = 256 + c * chh * cw + y * cw;
-                    self.pic.planes[1 + c][o..o + cw].copy_from_slice(&samples[s..s + cw]);
+                    plc[o..o + cw].copy_from_slice(&samples[s..s + cw]);
                 }
             }
         }
@@ -1155,17 +1203,15 @@ impl<'a> SliceDec<'a> {
 
     /// Motion of the co-located block in RefPicList1[0] for the 4x4 block (bx, by):
     /// (reference index in the co-located picture's own list, vector, id of the picture it names).
-    fn col_block(&self, m: Option<&MbInfo>, bx: usize, by: usize) -> Option<(i8, [i16; 2], i32)> {
+    fn col_block(&self, m: Option<&ColMb>, bx: usize, by: usize) -> Option<(i8, [i16; 2], i32)> {
         let m = m?;
         let (cx, cy) = if self.sps.direct_8x8_inference { ((bx >> 1) * 3, (by >> 1) * 3) } else { (bx, by) };
-        if m.kind != Kind::Inter {
+        if !m.inter {
             return None;
         }
         let b8 = (cy >> 1) * 2 + (cx >> 1);
-        for l in 0..2 {
-            if m.ref_idx[l][b8] >= 0 {
-                return Some((m.ref_idx[l][b8], m.mv[l][cy * 4 + cx], m.ref_id[l][b8]));
-            }
+        if m.ref_idx[b8] >= 0 {
+            return Some((m.ref_idx[b8], m.mv[cy * 4 + cx], m.ref_id[b8]));
         }
         None
     }
@@ -1194,13 +1240,11 @@ impl<'a> SliceDec<'a> {
             (Some(m0), y8 * 2 + x8, 3 * y8 * 4 + 3 * x8)
         };
         let Some(m) = m else { return Ok(None) };
-        if m.kind != Kind::Inter {
+        if !m.inter {
             return Ok(None);
         }
-        for l in 0..2 {
-            if m.ref_idx[l][b8] >= 0 {
-                return Ok(Some((m.ref_idx[l][b8], m.mv[l][b4], m.ref_id[l][b8], m.field)));
-            }
+        if m.ref_idx[b8] >= 0 {
+            return Ok(Some((m.ref_idx[b8], m.mv[b4], m.ref_id[b8], m.field)));
         }
         Ok(None)
     }
@@ -1804,10 +1848,9 @@ impl<'a> SliceDec<'a> {
             let dqp = self.read_qp_delta()?;
             self.qp = (self.qp + dqp + 52 + 2 * self.qp_off).rem_euclid(52 + self.qp_off) - self.qp_off;
             self.last_dqp = dqp != 0;
-            let mut res = Res::new();
-            self.read_residual(&mut res, cbp, false)?;
+            self.read_residual(cbp, false)?;
             self.mc_mb()?;
-            return self.add_inter_residual(&res);
+            return self.add_inter_residual();
         }
         self.last_dqp = false;
         self.mc_mb()
@@ -1900,18 +1943,21 @@ impl<'a> SliceDec<'a> {
                     inter::prefetch(&plane[co..], cst, cpw, cph, x / 2 + (mv[0] as i32 >> 3) + ahead / 2, cy + (mv[1] as i32 >> 3), cw + 1, ch + 1);
                 }
             }
+            let maxv = self.maxv;
             if direct {
-                inter::luma_mc_st(pl0, st, pw, ph, x, y, mv[0] as i32, mv[1] as i32, bw, bh, &mut self.pic.planes[0][dl..], rsl, self.maxv);
+                let dst = self.plane_mut(0);
+                inter::luma_mc_st(pl0, st, pw, ph, x, y, mv[0] as i32, mv[1] as i32, bw, bh, &mut dst[dl..], rsl, maxv);
             } else {
-                inter::luma_mc_st(pl0, st, pw, ph, x, y, mv[0] as i32, mv[1] as i32, bw, bh, &mut self.mcl[l], bw, self.maxv);
+                inter::luma_mc_st(pl0, st, pw, ph, x, y, mv[0] as i32, mv[1] as i32, bw, bh, &mut self.mcl[l], bw, maxv);
             }
             if c444 {
                 // 4:4:4 chroma is interpolated exactly like luma
                 for (c, plane) in chroma_planes.into_iter().enumerate() {
                     if direct {
-                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc, self.maxv);
+                        let dst = self.plane_mut(1 + c);
+                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut dst[dc..], rsc, maxv);
                     } else {
-                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.mcc[l][c], cw, self.maxv);
+                        inter::luma_mc_st(&plane[co..], cst, cpw, cph, cx, cy, mv[0] as i32, mv[1] as i32, cw, ch, &mut self.mcc[l][c], cw, maxv);
                     }
                 }
             } else if self.pic.cf != 0 {
@@ -1926,7 +1972,8 @@ impl<'a> SliceDec<'a> {
                 };
                 for (c, plane) in chroma_planes.into_iter().enumerate() {
                     if direct {
-                        inter::chroma_mc_st(&plane[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.pic.planes[1 + c][dc..], rsc);
+                        let dst = self.plane_mut(1 + c);
+                        inter::chroma_mc_st(&plane[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut dst[dc..], rsc);
                     } else {
                         inter::chroma_mc_st(&plane[co..], cst, cpw, cph, x / 2, cy, mv[0] as i32, my, cw, ch, &mut self.mcc[l][c], cw);
                     }
@@ -1969,21 +2016,37 @@ impl<'a> SliceDec<'a> {
                         w0 = 64 - w1;
                     }
                 }
-                wts = Some([(5, w0, w1, 0); 3]);
+                if w0 != 32 || w1 != 32 {
+                    wts = Some([(5, w0, w1, 0); 3]);
+                }
             }
+            if wts.is_none() {
+                // Unweighted / symmetric implicit bi-pred: average directly into the destination plane.
+                let a = &self.mcl[0][..bw * bh];
+                let bb = &self.mcl[1][..bw * bh];
+                match self.row_pub.as_mut() {
+                    Some(rp) => inter::average_to(&mut rp.plane_tail(0)[dl..], rsl, a, bb, bw, bh),
+                    None => inter::average_to(&mut self.pic.planes[0][dl..], rsl, a, bb, bw, bh),
+                }
+                let nch = if self.pic.cf != 0 { 2usize } else { 0 };
+                for c in 0..nch {
+                    let a = &self.mcc[0][c][..cw * ch];
+                    let bb = &self.mcc[1][c][..cw * ch];
+                    match self.row_pub.as_mut() {
+                        Some(rp) => inter::average_to(&mut rp.plane_tail(1 + c)[dc..], rsc, a, bb, cw, ch),
+                        None => inter::average_to(&mut self.pic.planes[1 + c][dc..], rsc, a, bb, cw, ch),
+                    }
+                }
+                return Ok(());
+            }
+            let wt = wts.unwrap();
             let (l0, l1) = self.mcl.split_at_mut(1);
             let (a, bb) = (&mut l0[0][..bw * bh], &l1[0][..bw * bh]);
-            match wts {
-                Some(wt) => inter::weight_bi(a, bb, wt[0].0, wt[0].1, wt[0].2, wt[0].3, self.maxv),
-                None => inter::average(a, bb),
-            }
+            inter::weight_bi(a, bb, wt[0].0, wt[0].1, wt[0].2, wt[0].3, self.maxv);
             for c in 0..if self.pic.cf != 0 { 2usize } else { 0 } {
                 let (c0, c1) = self.mcc.split_at_mut(1);
                 let (a, bb) = (&mut c0[0][c][..cw * ch], &c1[0][c][..cw * ch]);
-                match wts {
-                    Some(wt) => inter::weight_bi(a, bb, wt[1 + c].0, wt[1 + c].1, wt[1 + c].2, wt[1 + c].3, self.maxv),
-                    None => inter::average(a, bb),
-                }
+                inter::weight_bi(a, bb, wt[1 + c].0, wt[1 + c].1, wt[1 + c].2, wt[1 + c].3, self.maxv);
             }
         } else {
             let l = if pics[0].is_some() { 0 } else { 1 };
@@ -1999,30 +2062,43 @@ impl<'a> SliceDec<'a> {
         }
         // the prediction is in list 0's scratch, or in list 1's when only list 1 is used
         let o = usize::from(pics[0].is_none());
-        for row in 0..bh {
-            let d = self.org[0] + (by * 4 + row) * self.rs[0] + bx * 4;
-            inter::copy_row(&mut self.pic.planes[0][d..d + bw], &self.mcl[o][row * bw..row * bw + bw]);
+        let (org0, org1, nch) = (self.org[0], self.org[1], if self.pic.cf != 0 { 2usize } else { 0 });
+        {
+            let src = &self.mcl[o];
+            let dst = match self.row_pub.as_mut() {
+                Some(rp) => rp.plane_tail(0),
+                None => &mut self.pic.planes[0],
+            };
+            for row in 0..bh {
+                let d = org0 + (by * 4 + row) * rsl + bx * 4;
+                inter::copy_row(&mut dst[d..d + bw], &src[row * bw..row * bw + bw]);
+            }
         }
-        for c in 0..if self.pic.cf != 0 { 2usize } else { 0 } {
+        for c in 0..nch {
+            let src = &self.mcc[o][c];
+            let dst = match self.row_pub.as_mut() {
+                Some(rp) => rp.plane_tail(1 + c),
+                None => &mut self.pic.planes[1 + c],
+            };
             for row in 0..ch {
-                let d = self.org[1] + (cby + row) * self.rs[1] + cbx;
-                inter::copy_row(&mut self.pic.planes[1 + c][d..d + cw], &self.mcc[o][c][row * cw..row * cw + cw]);
+                let d = org1 + (cby + row) * rsc + cbx;
+                inter::copy_row(&mut dst[d..d + cw], &src[row * cw..row * cw + cw]);
             }
         }
         Ok(())
     }
 
     /// Adds the decoded residual of an inter macroblock to its prediction.
-    fn add_inter_residual(&mut self, res: &Res) -> Result<()> {
+    fn add_inter_residual(&mut self) -> Result<()> {
         for c in 0..self.ncomp() {
-            self.add_inter_residual_comp(res, c);
+            self.add_inter_residual_comp(c);
         }
-        self.reconstruct_chroma(res)
+        self.reconstruct_chroma()
     }
 
-    fn add_inter_residual_comp(&mut self, res: &Res, c: usize) {
+    fn add_inter_residual_comp(&mut self, c: usize) {
         if self.bypass() {
-            self.add_inter_residual_bypass(res, c);
+            self.add_inter_residual_bypass(c);
             return;
         }
         let qp = self.comp_qp(c);
@@ -2030,22 +2106,47 @@ impl<'a> SliceDec<'a> {
         let vb = self.vb[(c > 0) as usize];
         let (x0, y0) = (self.mbx * 16, self.mby * 16);
         let cbp = self.cur.cbp as u32;
+        let maxv = self.maxv;
         if self.cur.t8x8 {
             for i8 in 0..4usize {
                 if cbp & (1 << i8) == 0 {
                     continue;
                 }
-                let mut co = [0i32; 64];
-                let lsv = &self.scale.l8[2 * c + 1][(qp % 6) as usize];
-                for k in 0..64 {
-                    let v = res.luma[c][i8 * 64 + k];
+                let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
+                let mut any_nz = false;
+                let mut nz_count = 0u32;
+                for j in 0..4usize {
+                    let v = self.cur.nnz[c * 16 + (by0 + (j >> 1)) * 4 + bx0 + (j & 1)];
                     if v != 0 {
-                        co[k] = if qp >= 36 { v.wrapping_mul(lsv[k]) << (qp / 6 - 6) } else { (v.wrapping_mul(lsv[k]) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                        any_nz = true;
+                        nz_count = nz_count.saturating_add(v as u32);
                     }
                 }
-                if co.iter().any(|&v| v != 0) {
-                    let (x, y) = (x0 + (i8 & 1) * 8, y0 + (i8 >> 1) * 8);
-                    idct8_add(&co, &mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, self.maxv);
+                if !any_nz {
+                    continue;
+                }
+                let (x, y) = (x0 + (i8 & 1) * 8, y0 + (i8 >> 1) * 8);
+                let off = vb.wrapping_add(y * ls + x);
+                let lsv = &self.scale.l8[2 * c + 1][(qp % 6) as usize];
+                let dc_lv = self.res.luma[c][i8 * 64];
+                if nz_count <= 4 && dc_lv != 0 && self.res.luma[c][i8 * 64 + 1..i8 * 64 + 64].iter().all(|&v| v == 0) {
+                    let dc = if qp >= 36 { dc_lv.wrapping_mul(lsv[0]) << (qp / 6 - 6) } else { (dc_lv.wrapping_mul(lsv[0]) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                    let dst = self.plane_mut(c);
+                    idct8_dc_add(dc, &mut dst[off..], ls, maxv);
+                    continue;
+                }
+                let mut co = [0i32; 64];
+                let mut non_zero = false;
+                for k in 0..64 {
+                    let v = self.res.luma[c][i8 * 64 + k];
+                    if v != 0 {
+                        co[k] = if qp >= 36 { v.wrapping_mul(lsv[k]) << (qp / 6 - 6) } else { (v.wrapping_mul(lsv[k]) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                        non_zero |= co[k] != 0;
+                    }
+                }
+                if non_zero {
+                    let dst = self.plane_mut(c);
+                    idct8_add(&co, &mut dst[off..], ls, maxv);
                 }
             }
         } else {
@@ -2053,10 +2154,24 @@ impl<'a> SliceDec<'a> {
                 if cbp & (1 << ((b / 8) * 2 + (b % 4) / 2)) == 0 {
                     continue;
                 }
-                let co = self.scale4(&res.luma[c][b * 16..b * 16 + 16], 3 + c, qp, false);
+                let nnz = self.cur.nnz[c * 16 + b];
+                if nnz == 0 {
+                    continue;
+                }
+                let (bx, by) = (b % 4, b / 4);
+                let off = vb.wrapping_add((y0 + by * 4) * ls + x0 + bx * 4);
+                if nnz == 1 && self.res.luma[c][b * 16] != 0 {
+                    let v = self.res.luma[c][b * 16];
+                    let ls0 = self.scale.l4[3 + c][(qp % 6) as usize][0];
+                    let dc = if qp >= 24 { v.wrapping_mul(ls0) << (qp / 6 - 4) } else { (v.wrapping_mul(ls0) + (1 << (3 - qp / 6))) >> (4 - qp / 6) };
+                    let dst = self.plane_mut(c);
+                    idct4_dc_add(dc, &mut dst[off..], ls, maxv);
+                    continue;
+                }
+                let co = self.scale4(&self.res.luma[c][b * 16..b * 16 + 16], 3 + c, qp, false);
                 if co.iter().any(|&v| v != 0) {
-                    let (bx, by) = (b % 4, b / 4);
-                    idct4_add(&co, &mut self.pic.planes[c][vb.wrapping_add((y0 + by * 4) * ls + x0 + bx * 4)..], ls, self.maxv);
+                    let dst = self.plane_mut(c);
+                    idct4_add(&co, &mut dst[off..], ls, maxv);
                 }
             }
         }
@@ -2197,7 +2312,7 @@ impl<'a> SliceDec<'a> {
     }
 
     /// Residual of a component coded like luma: luma itself, or Cb or Cr in 4:4:4.
-    fn read_residual_luma(&mut self, res: &mut Res, cbp: u32, i16: bool, c: usize) -> Result<()> {
+    fn read_residual_luma(&mut self, cbp: u32, i16: bool, c: usize) -> Result<()> {
         let t8 = self.cur.t8x8;
         if i16 {
             // Intra16x16DCLevel
@@ -2205,9 +2320,9 @@ impl<'a> SliceDec<'a> {
             let n = self.block(c, 0, 0, 16, &mut lv, BlockKind::LumaDc)?;
             if n > 0 {
                 self.cur.cbf_dc |= 1 << c;
-            }
-            for (k, &p) in self.scan4.iter().enumerate() {
-                res.dc[c][p as usize] = lv[k];
+                for (k, &p) in self.scan4.iter().enumerate() {
+                    self.res.dc[c][p as usize] = lv[k];
+                }
             }
         }
         for i8 in 0..4usize {
@@ -2215,7 +2330,7 @@ impl<'a> SliceDec<'a> {
                 continue;
             }
             if t8 {
-                self.read_luma8x8(res, i8, c)?;
+                self.read_luma8x8(i8, c)?;
                 continue;
             }
             for i4 in 0..4usize {
@@ -2224,18 +2339,24 @@ impl<'a> SliceDec<'a> {
                 let (kind, max) = if i16 { (BlockKind::LumaAc, 15) } else { (BlockKind::Luma4x4, 16) };
                 let n = self.block(c, bx, by, max, &mut lv, kind)?;
                 self.cur.nnz[c * 16 + by * 4 + bx] = n as u8;
-                let start = if i16 { 1 } else { 0 };
-                for k in 0..max {
-                    res.luma[c][(by * 4 + bx) * 16 + self.scan4[k + start] as usize] = lv[k];
+                if n > 0 {
+                    let start = if i16 { 1 } else { 0 };
+                    let base = (by * 4 + bx) * 16;
+                    if i16 {
+                        self.res.luma[c][base] = 0;
+                    }
+                    for k in 0..max {
+                        self.res.luma[c][base + self.scan4[k + start] as usize] = lv[k];
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn read_residual(&mut self, res: &mut Res, cbp: u32, i16: bool) -> Result<()> {
+    fn read_residual(&mut self, cbp: u32, i16: bool) -> Result<()> {
         for c in 0..self.ncomp() {
-            self.read_residual_luma(res, cbp, i16, c)?;
+            self.read_residual_luma(cbp, i16, c)?;
         }
         let chroma = if matches!(self.pic.cf, 1 | 2) { cbp >> 4 } else { 0 };
         let nblk = self.pic.ch / 2;
@@ -2245,8 +2366,8 @@ impl<'a> SliceDec<'a> {
                 let n = self.block(comp + 1, 0, 0, nblk, &mut lv, BlockKind::ChromaDc)?;
                 if n > 0 {
                     self.cur.cbf_dc |= 2 << comp;
+                    self.res.cdc[comp][..nblk].copy_from_slice(&lv[..nblk]);
                 }
-                res.cdc[comp][..nblk].copy_from_slice(&lv[..nblk]);
             }
         }
         if chroma == 2 {
@@ -2256,8 +2377,11 @@ impl<'a> SliceDec<'a> {
                     let mut lv = [0i32; 16];
                     let n = self.block(comp + 1, bx, by, 15, &mut lv, BlockKind::ChromaAc)?;
                     self.cur.nnz[16 + 8 * comp + by * 2 + bx] = n as u8;
-                    for k in 0..15 {
-                        res.cac[comp * 8 + blk][self.scan4[k + 1] as usize] = lv[k];
+                    if n > 0 {
+                        self.res.cac[comp * 8 + blk][0] = 0;
+                        for k in 0..15 {
+                            self.res.cac[comp * 8 + blk][self.scan4[k + 1] as usize] = lv[k];
+                        }
                     }
                 }
             }
@@ -2265,7 +2389,7 @@ impl<'a> SliceDec<'a> {
         Ok(())
     }
 
-    fn read_luma8x8(&mut self, res: &mut Res, i8: usize, c: usize) -> Result<()> {
+    fn read_luma8x8(&mut self, i8: usize, c: usize) -> Result<()> {
         let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
         let cavlc_mode = matches!(self.rd, Reader::Cavlc(_));
         match cavlc_mode {
@@ -2276,15 +2400,17 @@ impl<'a> SliceDec<'a> {
                     let n = self.block(c, bx, by, 16, &mut lv, BlockKind::Luma4x4)?;
                     self.cur.nnz[c * 16 + by * 4 + bx] = n as u8;
                     for k in 0..16 {
-                        res.luma[c][i8 * 64 + self.scan8[4 * k + j] as usize] = lv[k];
+                        self.res.luma[c][i8 * 64 + self.scan8[4 * k + j] as usize] = lv[k];
                     }
                 }
             }
             false => {
                 let mut lv = [0i32; 64];
                 let n = self.cabac_block(c, bx0, by0, 64, BlockKind::Luma8x8, &mut lv)?;
-                for (k, &v) in lv.iter().enumerate() {
-                    res.luma[c][i8 * 64 + self.scan8[k] as usize] = v;
+                if n > 0 {
+                    for (k, &v) in lv.iter().enumerate() {
+                        self.res.luma[c][i8 * 64 + self.scan8[k] as usize] = v;
+                    }
                 }
                 for j in 0..4usize {
                     self.cur.nnz[c * 16 + (by0 + (j >> 1)) * 4 + bx0 + (j & 1)] = n.min(255) as u8;
@@ -2326,7 +2452,6 @@ impl<'a> SliceDec<'a> {
     // ---- CABAC residual ----------------------------------------------------------------------------
 
     fn cabac_block(&mut self, comp: usize, bx: usize, by: usize, max: usize, kind: BlockKind, out: &mut [i32]) -> Result<usize> {
-        out.fill(0);
         let cc = comp.min(2);
         let cat = match kind {
             BlockKind::LumaDc => [0, 6, 10][cc],
@@ -2388,6 +2513,7 @@ impl<'a> SliceDec<'a> {
                 return Ok(0);
             }
         }
+        out.fill(0);
         let Reader::Cabac(c) = &mut self.rd else { unreachable!() };
         let mut sig = 0u64;
         let sig_base = SIG_OFF[fo][cat] as usize;
@@ -2481,14 +2607,14 @@ impl<'a> SliceDec<'a> {
     /// its rows (and those next to it) are `stride` apart.
     fn pix(&self, plane: usize, x: usize, y: usize) -> i32 {
         let k = (plane > 0) as usize;
-        self.pic.planes[plane][self.vb[k].wrapping_add(y * self.rs[k] + x)] as i32
+        self.plane(plane)[self.vb[k].wrapping_add(y * self.rs[k] + x)] as i32
     }
 
-    fn reconstruct(&mut self, res: &Res, i16_mode: u8, _cbp: u32) -> Result<()> {
+    fn reconstruct(&mut self, i16_mode: u8, _cbp: u32) -> Result<()> {
         for c in 0..self.ncomp() {
-            self.reconstruct_comp(res, i16_mode, c)?;
+            self.reconstruct_comp(i16_mode, c)?;
         }
-        self.reconstruct_chroma(res)
+        self.reconstruct_chroma()
     }
 
     /// Lossless coding: qpprime_y_zero_transform_bypass_flag with QP'Y equal to 0.
@@ -2498,11 +2624,12 @@ impl<'a> SliceDec<'a> {
 
     /// `reconstruct_comp` for a lossless macroblock: levels are residual samples, with DPCM along
     /// horizontal and vertical intra prediction.
-    fn reconstruct_comp_bypass(&mut self, res: &Res, i16_mode: u8, c: usize) -> Result<()> {
+    fn reconstruct_comp_bypass(&mut self, i16_mode: u8, c: usize) -> Result<()> {
         let (mbx, mby) = (self.mbx, self.mby);
         let (la, ta, tla) = (self.avail_left_i(), self.avail_top_i(), self.avail_topleft_i());
         let ls = self.stride(c);
         let vb = self.vb[(c > 0) as usize];
+        let maxv = self.maxv;
         match self.cur.kind {
             Kind::I16x16 => {
                 if (i16_mode == 0 && !ta) || (i16_mode == 1 && !la) || (i16_mode == 3 && !(ta && la && tla)) {
@@ -2524,20 +2651,29 @@ impl<'a> SliceDec<'a> {
                 let tl = if tla { self.pix(c, x0 - 1, y0 - 1) } else { 0 };
                 let mut pred = [0u16; 256];
                 predict_16x16(i16_mode, &top, &left, tl, ta, la, &mut pred, self.bd);
-                for y in 0..16 {
-                    self.pic.planes[c][vb.wrapping_add((y0 + y) * ls + x0)..vb.wrapping_add((y0 + y) * ls + x0 + 16)].copy_from_slice(&pred[y * 16..y * 16 + 16]);
-                }
+                let has_dc = self.cur.cbf_dc & (1 << c) != 0;
                 let mut r = [0i32; 256];
                 for b in 0..16 {
                     let (bx, by) = (b % 4, b / 4);
+                    let has_ac = self.cur.nnz[c * 16 + b] != 0;
                     for k in 0..16 {
-                        r[(by * 4 + k / 4) * 16 + bx * 4 + k % 4] = if k == 0 { res.dc[c][b] } else { res.luma[c][b * 16 + k] };
+                        r[(by * 4 + k / 4) * 16 + bx * 4 + k % 4] = if k == 0 {
+                            if has_dc { self.res.dc[c][b] } else { 0 }
+                        } else if has_ac {
+                            self.res.luma[c][b * 16 + k]
+                        } else {
+                            0
+                        };
                     }
                 }
                 if i16_mode < 2 {
                     dpcm(&mut r, 16, 16, i16_mode == 1);
                 }
-                add_residual(&mut self.pic.planes[c][vb.wrapping_add(y0 * ls + x0)..], ls, 16, 16, &r, self.maxv);
+                let dst = self.plane_mut(c);
+                for y in 0..16 {
+                    dst[vb.wrapping_add((y0 + y) * ls + x0)..vb.wrapping_add((y0 + y) * ls + x0 + 16)].copy_from_slice(&pred[y * 16..y * 16 + 16]);
+                }
+                add_residual(&mut dst[vb.wrapping_add(y0 * ls + x0)..], ls, 16, 16, &r, maxv);
             }
             Kind::I4x4 => {
                 for n in 0..16 {
@@ -2548,15 +2684,18 @@ impl<'a> SliceDec<'a> {
                     let mut pred = [0u16; 16];
                     predict_nxn(4, mode, &e, &mut pred, self.bd);
                     let (x, y) = (mbx * 16 + bx * 4, mby * 16 + by * 4);
-                    for r in 0..4 {
-                        self.pic.planes[c][vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 4)].copy_from_slice(&pred[r * 4..r * 4 + 4]);
-                    }
                     let mut r = [0i32; 16];
-                    r.copy_from_slice(&res.luma[c][(by * 4 + bx) * 16..(by * 4 + bx) * 16 + 16]);
+                    if self.cur.nnz[c * 16 + by * 4 + bx] != 0 {
+                        r.copy_from_slice(&self.res.luma[c][(by * 4 + bx) * 16..(by * 4 + bx) * 16 + 16]);
+                    }
                     if mode < 2 {
                         dpcm(&mut r, 4, 4, mode == H_PRED);
                     }
-                    add_residual(&mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, 4, 4, &r, self.maxv);
+                    let dst = self.plane_mut(c);
+                    for row in 0..4 {
+                        dst[vb.wrapping_add((y + row) * ls + x)..vb.wrapping_add((y + row) * ls + x + 4)].copy_from_slice(&pred[row * 4..row * 4 + 4]);
+                    }
+                    add_residual(&mut dst[vb.wrapping_add(y * ls + x)..], ls, 4, 4, &r, maxv);
                 }
             }
             Kind::I8x8 => {
@@ -2569,15 +2708,19 @@ impl<'a> SliceDec<'a> {
                     let mut pred = [0u16; 64];
                     predict_nxn(8, mode, &e, &mut pred, self.bd);
                     let (x, y) = (mbx * 16 + bx * 4, mby * 16 + by * 4);
-                    for r in 0..8 {
-                        self.pic.planes[c][vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
-                    }
                     let mut r = [0i32; 64];
-                    r.copy_from_slice(&res.luma[c][i8 * 64..i8 * 64 + 64]);
+                    let any_nz = (0..4usize).any(|j| self.cur.nnz[c * 16 + (by + (j >> 1)) * 4 + bx + (j & 1)] != 0);
+                    if any_nz {
+                        r.copy_from_slice(&self.res.luma[c][i8 * 64..i8 * 64 + 64]);
+                    }
                     if mode < 2 {
                         dpcm(&mut r, 8, 8, mode == H_PRED);
                     }
-                    add_residual(&mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, 8, 8, &r, self.maxv);
+                    let dst = self.plane_mut(c);
+                    for row in 0..8 {
+                        dst[vb.wrapping_add((y + row) * ls + x)..vb.wrapping_add((y + row) * ls + x + 8)].copy_from_slice(&pred[row * 8..row * 8 + 8]);
+                    }
+                    add_residual(&mut dst[vb.wrapping_add(y * ls + x)..], ls, 8, 8, &r, maxv);
                 }
             }
             _ => {}
@@ -2586,37 +2729,48 @@ impl<'a> SliceDec<'a> {
     }
 
     /// Residual of an inter macroblock in lossless coding.
-    fn add_inter_residual_bypass(&mut self, res: &Res, c: usize) {
+    fn add_inter_residual_bypass(&mut self, c: usize) {
         let ls = self.stride(c);
         let vb = self.vb[(c > 0) as usize];
         let (x0, y0) = (self.mbx * 16, self.mby * 16);
         let cbp = self.cur.cbp as u32;
+        let maxv = self.maxv;
         if self.cur.t8x8 {
             for i8 in 0..4usize {
                 if cbp & (1 << i8) != 0 {
-                    let (x, y) = (x0 + (i8 & 1) * 8, y0 + (i8 >> 1) * 8);
-                    add_residual(&mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, 8, 8, &res.luma[c][i8 * 64..i8 * 64 + 64], self.maxv);
+                    let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
+                    if (0..4usize).any(|j| self.cur.nnz[c * 16 + (by0 + (j >> 1)) * 4 + bx0 + (j & 1)] != 0) {
+                        let (x, y) = (x0 + (i8 & 1) * 8, y0 + (i8 >> 1) * 8);
+                        let mut r = [0i32; 64];
+                        r.copy_from_slice(&self.res.luma[c][i8 * 64..i8 * 64 + 64]);
+                        let dst = self.plane_mut(c);
+                        add_residual(&mut dst[vb.wrapping_add(y * ls + x)..], ls, 8, 8, &r, maxv);
+                    }
                 }
             }
         } else {
             for b in 0..16usize {
-                if cbp & (1 << ((b / 8) * 2 + (b % 4) / 2)) != 0 {
+                if cbp & (1 << ((b / 8) * 2 + (b % 4) / 2)) != 0 && self.cur.nnz[c * 16 + b] != 0 {
                     let (x, y) = (x0 + (b % 4) * 4, y0 + (b / 4) * 4);
-                    add_residual(&mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, 4, 4, &res.luma[c][b * 16..b * 16 + 16], self.maxv);
+                    let mut r = [0i32; 16];
+                    r.copy_from_slice(&self.res.luma[c][b * 16..b * 16 + 16]);
+                    let dst = self.plane_mut(c);
+                    add_residual(&mut dst[vb.wrapping_add(y * ls + x)..], ls, 4, 4, &r, maxv);
                 }
             }
         }
     }
 
-    fn reconstruct_comp(&mut self, res: &Res, i16_mode: u8, c: usize) -> Result<()> {
+    fn reconstruct_comp(&mut self, i16_mode: u8, c: usize) -> Result<()> {
         if self.bypass() {
-            return self.reconstruct_comp_bypass(res, i16_mode, c);
+            return self.reconstruct_comp_bypass(i16_mode, c);
         }
         let qp = self.comp_qp(c);
         let (mbx, mby) = (self.mbx, self.mby);
         let (la, ta, tla) = (self.avail_left_i(), self.avail_top_i(), self.avail_topleft_i());
         let ls = self.stride(c);
         let vb = self.vb[(c > 0) as usize];
+        let maxv = self.maxv;
         match self.cur.kind {
             Kind::I16x16 => {
                 if (i16_mode == 0 && !ta) || (i16_mode == 1 && !la) || (i16_mode == 3 && !(ta && la && tla)) {
@@ -2638,22 +2792,36 @@ impl<'a> SliceDec<'a> {
                 let tl = if tla { self.pix(c, x0 - 1, y0 - 1) } else { 0 };
                 let mut pred = [0u16; 256];
                 predict_16x16(i16_mode, &top, &left, tl, ta, la, &mut pred, self.bd);
-                for y in 0..16 {
-                    self.pic.planes[c][vb.wrapping_add((y0 + y) * ls + x0)..vb.wrapping_add((y0 + y) * ls + x0 + 16)].copy_from_slice(&pred[y * 16..y * 16 + 16]);
+                {
+                    let dst = self.plane_mut(c);
+                    for y in 0..16 {
+                        dst[vb.wrapping_add((y0 + y) * ls + x0)..vb.wrapping_add((y0 + y) * ls + x0 + 16)].copy_from_slice(&pred[y * 16..y * 16 + 16]);
+                    }
                 }
                 // DC: inverse Hadamard, then scale
-                let f = hadamard4(&res.dc[c]);
-                let lsd = self.scale.l4[c][(qp % 6) as usize][0];
                 let mut dcy = [0i32; 16];
-                for k in 0..16 {
-                    dcy[k] = if qp >= 36 { f[k].wrapping_mul(lsd) << (qp / 6 - 6) } else { (f[k].wrapping_mul(lsd) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                if self.cur.cbf_dc & (1 << c) != 0 {
+                    let f = hadamard4(&self.res.dc[c]);
+                    let lsd = self.scale.l4[c][(qp % 6) as usize][0];
+                    for k in 0..16 {
+                        dcy[k] = if qp >= 36 { f[k].wrapping_mul(lsd) << (qp / 6 - 6) } else { (f[k].wrapping_mul(lsd) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                    }
                 }
                 for b in 0..16 {
-                    let mut co = self.scale4(&res.luma[c][b * 16..b * 16 + 16], c, qp, true);
-                    co[0] = dcy[b];
-                    if co.iter().any(|&v| v != 0) {
-                        let (bx, by) = (b % 4, b / 4);
-                        idct4_add(&co, &mut self.pic.planes[c][vb.wrapping_add((y0 + by * 4) * ls + x0 + bx * 4)..], ls, self.maxv);
+                    let (bx, by) = (b % 4, b / 4);
+                    let off = vb.wrapping_add((y0 + by * 4) * ls + x0 + bx * 4);
+                    if self.cur.nnz[c * 16 + b] == 0 {
+                        if dcy[b] != 0 {
+                            let dst = self.plane_mut(c);
+                            idct4_dc_add(dcy[b], &mut dst[off..], ls, maxv);
+                        }
+                    } else {
+                        let mut co = self.scale4(&self.res.luma[c][b * 16..b * 16 + 16], c, qp, true);
+                        co[0] = dcy[b];
+                        if co.iter().any(|&v| v != 0) {
+                            let dst = self.plane_mut(c);
+                            idct4_add(&co, &mut dst[off..], ls, maxv);
+                        }
                     }
                 }
             }
@@ -2666,12 +2834,32 @@ impl<'a> SliceDec<'a> {
                     let mut pred = [0u16; 16];
                     predict_nxn(4, mode, &e, &mut pred, self.bd);
                     let (x, y) = (mbx * 16 + bx * 4, mby * 16 + by * 4);
-                    for r in 0..4 {
-                        self.pic.planes[c][vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 4)].copy_from_slice(&pred[r * 4..r * 4 + 4]);
-                    }
-                    let co = self.scale4(&res.luma[c][(by * 4 + bx) * 16..(by * 4 + bx) * 16 + 16], c, qp, false);
-                    if co.iter().any(|&v| v != 0) {
-                        idct4_add(&co, &mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, self.maxv);
+                    let b = by * 4 + bx;
+                    let nnz = self.cur.nnz[c * 16 + b];
+                    let off = vb.wrapping_add(y * ls + x);
+                    if nnz == 0 {
+                        let dst = self.plane_mut(c);
+                        for r in 0..4 {
+                            dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 4)].copy_from_slice(&pred[r * 4..r * 4 + 4]);
+                        }
+                    } else if nnz == 1 && self.res.luma[c][b * 16] != 0 {
+                        let v = self.res.luma[c][b * 16];
+                        let ls0 = self.scale.l4[c][(qp % 6) as usize][0];
+                        let dc = if qp >= 24 { v.wrapping_mul(ls0) << (qp / 6 - 4) } else { (v.wrapping_mul(ls0) + (1 << (3 - qp / 6))) >> (4 - qp / 6) };
+                        let dst = self.plane_mut(c);
+                        for r in 0..4 {
+                            dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 4)].copy_from_slice(&pred[r * 4..r * 4 + 4]);
+                        }
+                        idct4_dc_add(dc, &mut dst[off..], ls, maxv);
+                    } else {
+                        let co = self.scale4(&self.res.luma[c][b * 16..b * 16 + 16], c, qp, false);
+                        let dst = self.plane_mut(c);
+                        for r in 0..4 {
+                            dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 4)].copy_from_slice(&pred[r * 4..r * 4 + 4]);
+                        }
+                        if co.iter().any(|&v| v != 0) {
+                            idct4_add(&co, &mut dst[off..], ls, maxv);
+                        }
                     }
                 }
             }
@@ -2685,19 +2873,31 @@ impl<'a> SliceDec<'a> {
                     let mut pred = [0u16; 64];
                     predict_nxn(8, mode, &e, &mut pred, self.bd);
                     let (x, y) = (mbx * 16 + bx * 4, mby * 16 + by * 4);
-                    for r in 0..8 {
-                        self.pic.planes[c][vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
+                    let off = vb.wrapping_add(y * ls + x);
+                    let any_nz = (0..4usize).any(|j| self.cur.nnz[c * 16 + (by + (j >> 1)) * 4 + bx + (j & 1)] != 0);
+                    if !any_nz {
+                        let dst = self.plane_mut(c);
+                        for r in 0..8 {
+                            dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
+                        }
+                        continue;
                     }
                     let mut co = [0i32; 64];
                     let lsv = &self.scale.l8[2 * c][(qp % 6) as usize];
+                    let mut non_zero = false;
                     for k in 0..64 {
-                        let v = res.luma[c][i8 * 64 + k];
+                        let v = self.res.luma[c][i8 * 64 + k];
                         if v != 0 {
                             co[k] = if qp >= 36 { v.wrapping_mul(lsv[k]) << (qp / 6 - 6) } else { (v.wrapping_mul(lsv[k]) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                            non_zero |= co[k] != 0;
                         }
                     }
-                    if co.iter().any(|&v| v != 0) {
-                        idct8_add(&co, &mut self.pic.planes[c][vb.wrapping_add(y * ls + x)..], ls, self.maxv);
+                    let dst = self.plane_mut(c);
+                    for r in 0..8 {
+                        dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
+                    }
+                    if non_zero {
+                        idct8_add(&co, &mut dst[off..], ls, maxv);
                     }
                 }
             }
@@ -2720,7 +2920,7 @@ impl<'a> SliceDec<'a> {
         c
     }
 
-    fn reconstruct_chroma(&mut self, res: &Res) -> Result<()> {
+    fn reconstruct_chroma(&mut self) -> Result<()> {
         if matches!(self.pic.cf, 0 | 3) {
             return Ok(());
         }
@@ -2735,6 +2935,7 @@ impl<'a> SliceDec<'a> {
         let chh = self.pic.ch;
         let (x0, y0) = (mbx * 8, mby * chh);
         let chroma_cbp = self.cur.cbp >> 4;
+        let maxv = self.maxv;
         for comp in 0..2usize {
             let plane = 1 + comp;
             if !inter {
@@ -2753,73 +2954,96 @@ impl<'a> SliceDec<'a> {
                 let tl = if tla { self.pix(plane, x0 - 1, y0 - 1) } else { 0 };
                 let mut pred = [0u16; 128];
                 predict_chroma(mode, &top, &left, tl, ta, la, &mut pred, self.bd, chh);
+                let dst = self.plane_mut(plane);
                 for y in 0..chh {
-                    self.pic.planes[plane][vb.wrapping_add((y0 + y) * cs + x0)..vb.wrapping_add((y0 + y) * cs + x0 + 8)].copy_from_slice(&pred[y * 8..y * 8 + 8]);
+                    dst[vb.wrapping_add((y0 + y) * cs + x0)..vb.wrapping_add((y0 + y) * cs + x0 + 8)].copy_from_slice(&pred[y * 8..y * 8 + 8]);
                 }
             }
             let list = if inter { 4 + comp } else { 1 + comp };
             if chroma_cbp == 0 {
                 continue;
             }
+            let has_dc = self.cur.cbf_dc & (2 << comp) != 0;
             if self.bypass() {
                 // levels are residual samples; the DC levels sit at the first position of each block
-                let c = &res.cdc[comp];
                 let mut dc = [0i32; 8];
-                if chh == 8 {
-                    dc[..4].copy_from_slice(&c[..4]);
-                } else {
-                    let m = [[c[0], c[2]], [c[1], c[5]], [c[3], c[6]], [c[4], c[7]]];
-                    for r in 0..4 {
-                        dc[2 * r] = m[r][0];
-                        dc[2 * r + 1] = m[r][1];
+                if has_dc {
+                    let c = &self.res.cdc[comp];
+                    if chh == 8 {
+                        dc[..4].copy_from_slice(&c[..4]);
+                    } else {
+                        let m = [[c[0], c[2]], [c[1], c[5]], [c[3], c[6]], [c[4], c[7]]];
+                        for r in 0..4 {
+                            dc[2 * r] = m[r][0];
+                            dc[2 * r + 1] = m[r][1];
+                        }
                     }
                 }
                 let mut r = [0i32; 128];
                 for blk in 0..chh / 2 {
                     let (bx, by) = (blk & 1, blk >> 1);
+                    let has_ac = self.cur.nnz[16 + 8 * comp + by * 2 + bx] != 0;
                     for k in 0..16 {
-                        r[(by * 4 + k / 4) * 8 + bx * 4 + k % 4] = if k == 0 { dc[blk] } else { res.cac[comp * 8 + blk][k] };
+                        r[(by * 4 + k / 4) * 8 + bx * 4 + k % 4] = if k == 0 {
+                            dc[blk]
+                        } else if has_ac {
+                            self.res.cac[comp * 8 + blk][k]
+                        } else {
+                            0
+                        };
                     }
                 }
                 if !inter && (mode == 1 || mode == 2) {
                     dpcm(&mut r, 8, chh, mode == 1);
                 }
-                add_residual(&mut self.pic.planes[plane][vb.wrapping_add(y0 * cs + x0)..], cs, 8, chh, &r, self.maxv);
+                let dst = self.plane_mut(plane);
+                add_residual(&mut dst[vb.wrapping_add(y0 * cs + x0)..], cs, 8, chh, &r, maxv);
                 continue;
             }
             let qpc = chroma_qp(self.qp, self.pps.chroma_qp_offset[comp], self.bd) + self.qp_off;
-            let c = &res.cdc[comp];
             let mut dc = [0i32; 8];
-            if chh == 8 {
-                // 2x2 transform, then scale
-                let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
-                let lsd = self.scale.l4[list][(qpc % 6) as usize][0];
-                for k in 0..4 {
-                    dc[k] = (f[k].wrapping_mul(lsd) << (qpc / 6)) >> 5;
-                }
-            } else {
-                // 2x4 transform of the DC levels, which are coded in a fixed non-raster order
-                let m = [[c[0], c[2]], [c[1], c[5]], [c[3], c[6]], [c[4], c[7]]];
-                const A: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
-                let qdc = qpc + 3;
-                let lsd = self.scale.l4[list][(qdc % 6) as usize][0];
-                for r in 0..4 {
-                    let (mut t0, mut t1) = (0i32, 0i32);
+            if has_dc {
+                let c = &self.res.cdc[comp];
+                if chh == 8 {
+                    // 2x2 transform, then scale
+                    let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
+                    let lsd = self.scale.l4[list][(qpc % 6) as usize][0];
                     for k in 0..4 {
-                        t0 += A[r][k] * m[k][0];
-                        t1 += A[r][k] * m[k][1];
+                        dc[k] = (f[k].wrapping_mul(lsd) << (qpc / 6)) >> 5;
                     }
-                    for (j, f) in [t0 + t1, t0 - t1].into_iter().enumerate() {
-                        dc[2 * r + j] = if qdc >= 36 { f.wrapping_mul(lsd) << (qdc / 6 - 6) } else { (f.wrapping_mul(lsd) + (1 << (5 - qdc / 6))) >> (6 - qdc / 6) };
+                } else {
+                    // 2x4 transform of the DC levels, which are coded in a fixed non-raster order
+                    let m = [[c[0], c[2]], [c[1], c[5]], [c[3], c[6]], [c[4], c[7]]];
+                    const A: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
+                    let qdc = qpc + 3;
+                    let lsd = self.scale.l4[list][(qdc % 6) as usize][0];
+                    for r in 0..4 {
+                        let (mut t0, mut t1) = (0i32, 0i32);
+                        for k in 0..4 {
+                            t0 += A[r][k] * m[k][0];
+                            t1 += A[r][k] * m[k][1];
+                        }
+                        for (j, f) in [t0 + t1, t0 - t1].into_iter().enumerate() {
+                            dc[2 * r + j] = if qdc >= 36 { f.wrapping_mul(lsd) << (qdc / 6 - 6) } else { (f.wrapping_mul(lsd) + (1 << (5 - qdc / 6))) >> (6 - qdc / 6) };
+                        }
                     }
                 }
             }
             for blk in 0..chh / 2 {
-                let mut cf = self.scale4(&res.cac[comp * 8 + blk], list, qpc, true);
-                cf[0] = dc[blk];
-                if cf.iter().any(|&v| v != 0) {
-                    let (bx, by) = (blk & 1, blk >> 1);
-                    idct4_add(&cf, &mut self.pic.planes[plane][vb.wrapping_add((y0 + by * 4) * cs + x0 + bx * 4)..], cs, self.maxv);
+                let (bx, by) = (blk & 1, blk >> 1);
+                let off = vb.wrapping_add((y0 + by * 4) * cs + x0 + bx * 4);
+                if self.cur.nnz[16 + 8 * comp + by * 2 + bx] == 0 {
+                    if dc[blk] != 0 {
+                        let dst = self.plane_mut(plane);
+                        idct4_dc_add(dc[blk], &mut dst[off..], cs, maxv);
+                    }
+                } else {
+                    let mut cf = self.scale4(&self.res.cac[comp * 8 + blk], list, qpc, true);
+                    cf[0] = dc[blk];
+                    if cf.iter().any(|&v| v != 0) {
+                        let dst = self.plane_mut(plane);
+                        idct4_add(&cf, &mut dst[off..], cs, maxv);
+                    }
                 }
             }
         }

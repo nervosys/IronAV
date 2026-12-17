@@ -201,13 +201,8 @@ pub fn predict_intra(p: &mut Plane, x: usize, y: usize, log2w: u32, log2h: u32, 
     above[OFF - 1] = corner;
     left[OFF - 1] = corner;
 
-    let mut pred = vec![0i32; w * h];
-    if let Some(fmode) = filter {
-        filter_intra(&mut pred, &mut above, &mut left, w, h, fmode, bd);
-    } else if (1..=8).contains(&mode) {
-        let p_angle = mode_to_angle(mode) + angle_delta * 3;
-        directional(&mut pred, &mut above, &mut left, w, h, p_angle, x, y, e, smooth, edge_filter, bd);
-    } else {
+    // Fast paths writing directly into `p.data` without touching a scratch buffer.
+    if filter.is_none() && !(1..=8).contains(&mode) {
         match mode {
             0 => {
                 let v = if e.have_above && e.have_left {
@@ -221,69 +216,104 @@ pub fn predict_intra(p: &mut Plane, x: usize, y: usize, log2w: u32, log2h: u32, 
                     (s + (h >> 1) as i32) >> log2h
                 } else {
                     base
-                };
-                pred.fill(v);
+                } as u16;
+                for i in 0..h {
+                    let row = (y + i) * p.stride + x;
+                    p.data[row..row + w].fill(v);
+                }
+                return;
             }
             9 => {
                 let wy = &SM_WEIGHTS[h..2 * h];
                 let wx = &SM_WEIGHTS[w..2 * w];
+                let bl = left[OFF + h - 1];
+                let tr = above[OFF + w - 1];
                 for i in 0..h {
+                    let wyi = wy[i] as i32;
+                    let wbl = (256 - wyi) * bl;
+                    let li = left[OFF + i];
+                    let row = &mut p.data[(y + i) * p.stride + x..(y + i) * p.stride + x + w];
                     for j in 0..w {
-                        let s = wy[i] as i32 * above[OFF + j]
-                            + (256 - wy[i] as i32) * left[OFF + h - 1]
-                            + wx[j] as i32 * left[OFF + i]
-                            + (256 - wx[j] as i32) * above[OFF + w - 1];
-                        pred[i * w + j] = round2(s, 9);
+                        let wxj = wx[j] as i32;
+                        let s = wyi * above[OFF + j] + wbl + wxj * li + (256 - wxj) * tr;
+                        row[j] = round2(s, 9) as u16;
                     }
                 }
+                return;
             }
             10 => {
                 let wy = &SM_WEIGHTS[h..2 * h];
+                let bl = left[OFF + h - 1];
                 for i in 0..h {
+                    let wyi = wy[i] as i32;
+                    let wbl = (256 - wyi) * bl;
+                    let row = &mut p.data[(y + i) * p.stride + x..(y + i) * p.stride + x + w];
                     for j in 0..w {
-                        let s = wy[i] as i32 * above[OFF + j] + (256 - wy[i] as i32) * left[OFF + h - 1];
-                        pred[i * w + j] = round2(s, 8);
+                        row[j] = round2(wyi * above[OFF + j] + wbl, 8) as u16;
                     }
                 }
+                return;
             }
             11 => {
                 let wx = &SM_WEIGHTS[w..2 * w];
+                let tr = above[OFF + w - 1];
                 for i in 0..h {
+                    let li = left[OFF + i];
+                    let row = &mut p.data[(y + i) * p.stride + x..(y + i) * p.stride + x + w];
                     for j in 0..w {
-                        let s = wx[j] as i32 * left[OFF + i] + (256 - wx[j] as i32) * above[OFF + w - 1];
-                        pred[i * w + j] = round2(s, 8);
+                        let wxj = wx[j] as i32;
+                        row[j] = round2(wxj * li + (256 - wxj) * tr, 8) as u16;
                     }
                 }
+                return;
             }
             _ => {
-                // Paeth
                 let tl = above[OFF - 1];
                 for i in 0..h {
+                    let l = left[OFF + i];
+                    let row = &mut p.data[(y + i) * p.stride + x..(y + i) * p.stride + x + w];
                     for j in 0..w {
                         let t = above[OFF + j];
-                        let l = left[OFF + i];
                         let b = t + l - tl;
                         let pl = (b - l).abs();
                         let pt = (b - t).abs();
                         let ptl = (b - tl).abs();
-                        pred[i * w + j] = if pl <= pt && pl <= ptl {
+                        row[j] = (if pl <= pt && pl <= ptl {
                             l
                         } else if pt <= ptl {
                             t
                         } else {
                             tl
-                        };
+                        }) as u16;
                     }
                 }
+                return;
             }
         }
     }
-    for i in 0..h {
-        let row = (y + i) * p.stride + x;
-        for j in 0..w {
-            p.data[row + j] = pred[i * w + j] as u16;
-        }
+
+    std::thread_local! {
+        static PRED_SCRATCH: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    PRED_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.len() < w * h {
+            guard.resize(w * h, 0);
+        }
+        let pred = &mut guard[..w * h];
+        if let Some(fmode) = filter {
+            filter_intra(pred, &mut above, &mut left, w, h, fmode, bd);
+        } else {
+            let p_angle = mode_to_angle(mode) + angle_delta * 3;
+            directional(pred, &mut above, &mut left, w, h, p_angle, x, y, e, smooth, edge_filter, bd);
+        }
+        for i in 0..h {
+            let row = (y + i) * p.stride + x;
+            for j in 0..w {
+                p.data[row + j] = pred[i * w + j] as u16;
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,7 +451,14 @@ fn filter_intra(pred: &mut [i32], above: &mut [i32; 288], left: &mut [i32; 288],
 #[allow(clippy::too_many_arguments)]
 pub fn predict_cfl(c: &mut Plane, x: usize, y: usize, log2w: u32, log2h: u32, sub_x: u32, sub_y: u32, alpha: i32, luma: &Plane, max_w: usize, max_h: usize, bd: u32) {
     let (w, h) = (1usize << log2w, 1usize << log2h);
-    let mut l = vec![0i32; w * h];
+    let mut stack = [0i32; 1024];
+    let mut heap = Vec::new();
+    let l: &mut [i32] = if w * h <= stack.len() {
+        &mut stack[..w * h]
+    } else {
+        heap.resize(w * h, 0);
+        &mut heap[..w * h]
+    };
     let mut sum = 0i32;
     for i in 0..h {
         for j in 0..w {

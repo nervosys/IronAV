@@ -10,6 +10,7 @@ fn clip_intp2(x: i32, bits: u32) -> i32 {
 pub trait Samples {
     fn get(&self, i: usize) -> u16;
     fn set(&mut self, i: usize, v: u16);
+    fn as_mut_ptr_len(&mut self) -> (*mut u16, usize);
 }
 
 impl Samples for [u16] {
@@ -21,6 +22,11 @@ impl Samples for [u16] {
     #[inline]
     fn set(&mut self, i: usize, v: u16) {
         self[i] = v;
+    }
+
+    #[inline]
+    fn as_mut_ptr_len(&mut self) -> (*mut u16, usize) {
+        (self.as_mut_ptr(), self.len())
     }
 }
 
@@ -46,13 +52,365 @@ fn wide_smooth(s: &[i32], out: &mut [i32; 16]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn transpose8x8_u16(r: [std::arch::x86_64::__m128i; 8]) -> [std::arch::x86_64::__m128i; 8] {
+    use std::arch::x86_64::*;
+    let t0 = _mm_unpacklo_epi16(r[0], r[1]);
+    let t1 = _mm_unpackhi_epi16(r[0], r[1]);
+    let t2 = _mm_unpacklo_epi16(r[2], r[3]);
+    let t3 = _mm_unpackhi_epi16(r[2], r[3]);
+    let t4 = _mm_unpacklo_epi16(r[4], r[5]);
+    let t5 = _mm_unpackhi_epi16(r[4], r[5]);
+    let t6 = _mm_unpacklo_epi16(r[6], r[7]);
+    let t7 = _mm_unpackhi_epi16(r[6], r[7]);
+
+    let s0 = _mm_unpacklo_epi32(t0, t2);
+    let s1 = _mm_unpackhi_epi32(t0, t2);
+    let s2 = _mm_unpacklo_epi32(t1, t3);
+    let s3 = _mm_unpackhi_epi32(t1, t3);
+    let s4 = _mm_unpacklo_epi32(t4, t6);
+    let s5 = _mm_unpackhi_epi32(t4, t6);
+    let s6 = _mm_unpacklo_epi32(t5, t7);
+    let s7 = _mm_unpackhi_epi32(t5, t7);
+
+    [
+        _mm_unpacklo_epi64(s0, s4),
+        _mm_unpackhi_epi64(s0, s4),
+        _mm_unpacklo_epi64(s1, s5),
+        _mm_unpackhi_epi64(s1, s5),
+        _mm_unpacklo_epi64(s2, s6),
+        _mm_unpackhi_epi64(s2, s6),
+        _mm_unpacklo_epi64(s3, s7),
+        _mm_unpackhi_epi64(s3, s7),
+    ]
+}
+
+/// Filters 8 edge lines in parallel using signed 16-bit SSE4.1 (exact for `bd <= 10`).
+/// Returns `true` if any sample was modified, and `Some([o0..o7])` if 16-tap outer samples were modified.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter8_sse41(
+    inner: &mut [std::arch::x86_64::__m128i; 8],
+    load_outer: impl FnOnce() -> [std::arch::x86_64::__m128i; 8],
+    wd: usize,
+    elim: i16,
+    ilim: i16,
+    hlim: i16,
+    flat_thr: i16,
+    pmax: i16,
+    slim: i16,
+    smin: i16,
+) -> (bool, Option<[std::arch::x86_64::__m128i; 8]>) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    unsafe fn ad(a: __m128i, b: __m128i) -> __m128i {
+        _mm_abs_epi16(_mm_sub_epi16(a, b))
+    }
+    #[inline(always)]
+    unsafe fn le(a: __m128i, b: __m128i) -> __m128i {
+        _mm_cmpeq_epi16(_mm_max_epi16(a, b), b)
+    }
+
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = *inner;
+    let vilim = _mm_set1_epi16(ilim);
+    let velim = _mm_set1_epi16(elim);
+
+    let m0 = _mm_and_si128(le(ad(p3, p2), vilim), le(ad(p2, p1), vilim));
+    let m1 = _mm_and_si128(le(ad(p1, p0), vilim), le(ad(q1, q0), vilim));
+    let m2 = _mm_and_si128(le(ad(q2, q1), vilim), le(ad(q3, q2), vilim));
+    let e_lhs = _mm_add_epi16(_mm_slli_epi16(ad(p0, q0), 1), _mm_srai_epi16(ad(p1, q1), 1));
+    let fm = _mm_and_si128(_mm_and_si128(m0, m1), _mm_and_si128(m2, le(e_lhs, velim)));
+    if _mm_movemask_epi8(fm) == 0 {
+        return (false, None);
+    }
+
+    let vflat = _mm_set1_epi16(flat_thr);
+    let fi_active = if wd >= 8 {
+        let f0 = _mm_and_si128(le(ad(p3, p0), vflat), le(ad(p2, p0), vflat));
+        let f1 = _mm_and_si128(le(ad(p1, p0), vflat), le(ad(q1, q0), vflat));
+        let f2 = _mm_and_si128(le(ad(q2, q0), vflat), le(ad(q3, q0), vflat));
+        _mm_and_si128(fm, _mm_and_si128(_mm_and_si128(f0, f1), f2))
+    } else {
+        _mm_setzero_si128()
+    };
+
+    let mut out_inner = *inner;
+    let mut out_outer: Option<[__m128i; 8]> = None;
+    let mut fo_active = _mm_setzero_si128();
+
+    // 16-tap wide smooth (wd >= 16 && flat_in && flat_out).
+    if wd >= 16 && _mm_movemask_epi8(fi_active) != 0 {
+        let outer = load_outer();
+        let g0 = _mm_and_si128(le(ad(outer[0], p0), vflat), le(ad(outer[1], p0), vflat));
+        let g1 = _mm_and_si128(le(ad(outer[2], p0), vflat), le(ad(outer[3], p0), vflat));
+        let g2 = _mm_and_si128(le(ad(outer[4], q0), vflat), le(ad(outer[5], q0), vflat));
+        let g3 = _mm_and_si128(le(ad(outer[6], q0), vflat), le(ad(outer[7], q0), vflat));
+        fo_active = _mm_and_si128(fi_active, _mm_and_si128(_mm_and_si128(g0, g1), _mm_and_si128(g2, g3)));
+        if _mm_movemask_epi8(fo_active) != 0 {
+            let s = [
+                outer[0], outer[1], outer[2], outer[3], p3, p2, p1, p0, q0, q1, q2, q3, outer[4], outer[5], outer[6],
+                outer[7],
+            ];
+            let v8 = _mm_set1_epi16(8);
+            // win = 7 * s[0] + s[1] + ... + s[8]
+            let mut win = _mm_sub_epi16(_mm_slli_epi16(s[0], 3), s[0]);
+            for &sv in &s[1..=8] {
+                win = _mm_add_epi16(win, sv);
+            }
+            let mut res_outer = outer;
+            for c in 1..15 {
+                let sm = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(win, s[c]), v8), 4);
+                if c < 4 {
+                    res_outer[c] = _mm_blendv_epi8(res_outer[c], sm, fo_active);
+                } else if c < 12 {
+                    out_inner[c - 4] = _mm_blendv_epi8(out_inner[c - 4], sm, fo_active);
+                } else {
+                    res_outer[c - 8] = _mm_blendv_epi8(res_outer[c - 8], sm, fo_active);
+                }
+                win = _mm_sub_epi16(_mm_add_epi16(win, s[(c + 8).min(15)]), s[c.saturating_sub(7)]);
+            }
+            out_outer = Some(res_outer);
+        }
+    }
+
+    // 8-tap wide smooth (flat_in && !flat_out).
+    let f8_mask = _mm_andnot_si128(fo_active, fi_active);
+    if _mm_movemask_epi8(f8_mask) != 0 {
+        let v4 = _mm_set1_epi16(4);
+        let mut win = _mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(p3, 1), p3), _mm_add_epi16(p2, p1));
+        win = _mm_add_epi16(win, _mm_add_epi16(p0, q0));
+        let s = [p3, p2, p1, p0, q0, q1, q2, q3];
+        for c in 1..7 {
+            let sm = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(win, s[c]), v4), 3);
+            out_inner[c] = _mm_blendv_epi8(out_inner[c], sm, f8_mask);
+            win = _mm_sub_epi16(_mm_add_epi16(win, s[(c + 4).min(7)]), s[c.saturating_sub(3)]);
+        }
+    }
+
+    // Narrow filter (fm && !flat_in).
+    let narrow_mask = _mm_andnot_si128(fi_active, fm);
+    if _mm_movemask_epi8(narrow_mask) != 0 {
+        let vhlim = _mm_set1_epi16(hlim);
+        let vslim = _mm_set1_epi16(slim);
+        let vsmin = _mm_set1_epi16(smin);
+        let vpmax = _mm_set1_epi16(pmax);
+        let zero = _mm_setzero_si128();
+        let v1 = _mm_set1_epi16(1);
+        let v3 = _mm_set1_epi16(3);
+        let v4 = _mm_set1_epi16(4);
+
+        let hev = _mm_or_si128(_mm_cmpgt_epi16(ad(p1, p0), vhlim), _mm_cmpgt_epi16(ad(q1, q0), vhlim));
+        let d0 = _mm_sub_epi16(q0, p0);
+        let d0_3 = _mm_add_epi16(_mm_slli_epi16(d0, 1), d0);
+        let d1_clip = _mm_min_epi16(_mm_max_epi16(_mm_sub_epi16(p1, q1), vsmin), vslim);
+        let f_in = _mm_add_epi16(d0_3, _mm_and_si128(hev, d1_clip));
+        let f = _mm_min_epi16(_mm_max_epi16(f_in, vsmin), vslim);
+        let f1 = _mm_srai_epi16(_mm_min_epi16(_mm_add_epi16(f, v4), vslim), 3);
+        let f2 = _mm_srai_epi16(_mm_min_epi16(_mm_add_epi16(f, v3), vslim), 3);
+
+        let np0 = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(p0, f2), zero), vpmax);
+        let nq0 = _mm_min_epi16(_mm_max_epi16(_mm_sub_epi16(q0, f1), zero), vpmax);
+        out_inner[3] = _mm_blendv_epi8(out_inner[3], np0, narrow_mask);
+        out_inner[4] = _mm_blendv_epi8(out_inner[4], nq0, narrow_mask);
+
+        let p1q1_mask = _mm_andnot_si128(hev, narrow_mask);
+        if _mm_movemask_epi8(p1q1_mask) != 0 {
+            let fp1 = _mm_srai_epi16(_mm_add_epi16(f1, v1), 1);
+            let np1 = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(p1, fp1), zero), vpmax);
+            let nq1 = _mm_min_epi16(_mm_max_epi16(_mm_sub_epi16(q1, fp1), zero), vpmax);
+            out_inner[2] = _mm_blendv_epi8(out_inner[2], np1, p1q1_mask);
+            out_inner[5] = _mm_blendv_epi8(out_inner[5], nq1, p1q1_mask);
+        }
+    }
+
+    *inner = out_inner;
+    (true, out_outer)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter_edge_sse41(
+    ptr: *mut u16,
+    pos: usize,
+    across: usize,
+    along: usize,
+    count: usize,
+    wd: usize,
+    e: i32,
+    i: i32,
+    h: i32,
+    bd: u32,
+) {
+    use std::arch::x86_64::*;
+    let sh = bd - 8;
+    let flat_thr = (1i32 << sh) as i16;
+    let elim = (e << sh) as i16;
+    let ilim = (i << sh) as i16;
+    let hlim = (h << sh) as i16;
+    let pmax = ((1i32 << bd) - 1) as i16;
+    let sclip = bd - 1;
+    let slim = ((1i32 << sclip) - 1) as i16;
+    let smin = -(1i32 << sclip) as i16;
+
+    if along == 1 {
+        // Horizontal edge: 8 edge positions are contiguous per row -> zero transpose!
+        let mut k = 0usize;
+        while k + 8 <= count {
+            let q0 = ptr.add(pos + k);
+            let mut inner = [
+                _mm_loadu_si128(q0.sub(4 * across).cast()),
+                _mm_loadu_si128(q0.sub(3 * across).cast()),
+                _mm_loadu_si128(q0.sub(2 * across).cast()),
+                _mm_loadu_si128(q0.sub(across).cast()),
+                _mm_loadu_si128(q0.cast()),
+                _mm_loadu_si128(q0.add(across).cast()),
+                _mm_loadu_si128(q0.add(2 * across).cast()),
+                _mm_loadu_si128(q0.add(3 * across).cast()),
+            ];
+            let (changed, outer) = filter8_sse41(
+                &mut inner,
+                || {
+                    [
+                        _mm_loadu_si128(q0.sub(8 * across).cast()),
+                        _mm_loadu_si128(q0.sub(7 * across).cast()),
+                        _mm_loadu_si128(q0.sub(6 * across).cast()),
+                        _mm_loadu_si128(q0.sub(5 * across).cast()),
+                        _mm_loadu_si128(q0.add(4 * across).cast()),
+                        _mm_loadu_si128(q0.add(5 * across).cast()),
+                        _mm_loadu_si128(q0.add(6 * across).cast()),
+                        _mm_loadu_si128(q0.add(7 * across).cast()),
+                    ]
+                },
+                wd,
+                elim,
+                ilim,
+                hlim,
+                flat_thr,
+                pmax,
+                slim,
+                smin,
+            );
+            if changed {
+                if let Some(o) = outer {
+                    _mm_storeu_si128(q0.sub(7 * across).cast(), o[1]);
+                    _mm_storeu_si128(q0.sub(6 * across).cast(), o[2]);
+                    _mm_storeu_si128(q0.sub(5 * across).cast(), o[3]);
+                    _mm_storeu_si128(q0.sub(4 * across).cast(), inner[0]);
+                    _mm_storeu_si128(q0.add(3 * across).cast(), inner[7]);
+                    _mm_storeu_si128(q0.add(4 * across).cast(), o[4]);
+                    _mm_storeu_si128(q0.add(5 * across).cast(), o[5]);
+                    _mm_storeu_si128(q0.add(6 * across).cast(), o[6]);
+                }
+                _mm_storeu_si128(q0.sub(3 * across).cast(), inner[1]);
+                _mm_storeu_si128(q0.sub(2 * across).cast(), inner[2]);
+                _mm_storeu_si128(q0.sub(across).cast(), inner[3]);
+                _mm_storeu_si128(q0.cast(), inner[4]);
+                _mm_storeu_si128(q0.add(across).cast(), inner[5]);
+                _mm_storeu_si128(q0.add(2 * across).cast(), inner[6]);
+            }
+            k += 8;
+        }
+    } else if across == 1 {
+        // Vertical edge: load 8 rows of [p3..q3], transpose 8x8, filter 8 lanes, transpose back if changed.
+        let mut k = 0usize;
+        while k + 8 <= count {
+            let base = ptr.add(pos + k * along);
+            let rows = [
+                _mm_loadu_si128(base.sub(4).cast()),
+                _mm_loadu_si128(base.add(along).sub(4).cast()),
+                _mm_loadu_si128(base.add(2 * along).sub(4).cast()),
+                _mm_loadu_si128(base.add(3 * along).sub(4).cast()),
+                _mm_loadu_si128(base.add(4 * along).sub(4).cast()),
+                _mm_loadu_si128(base.add(5 * along).sub(4).cast()),
+                _mm_loadu_si128(base.add(6 * along).sub(4).cast()),
+                _mm_loadu_si128(base.add(7 * along).sub(4).cast()),
+            ];
+            let mut inner = transpose8x8_u16(rows);
+            let (changed, outer) = filter8_sse41(
+                &mut inner,
+                || {
+                    let mut orows = [_mm_setzero_si128(); 8];
+                    for r in 0..8 {
+                        let rp = base.add(r * along);
+                        let lo = _mm_loadl_epi64(rp.sub(8).cast());
+                        let hi = _mm_loadl_epi64(rp.add(4).cast());
+                        orows[r] = _mm_unpacklo_epi64(lo, hi);
+                    }
+                    transpose8x8_u16(orows)
+                },
+                wd,
+                elim,
+                ilim,
+                hlim,
+                flat_thr,
+                pmax,
+                slim,
+                smin,
+            );
+            if changed {
+                let back = transpose8x8_u16(inner);
+                for (r, &v) in back.iter().enumerate() {
+                    _mm_storeu_si128(base.add(r * along).sub(4).cast(), v);
+                }
+                if let Some(o) = outer {
+                    let oback = transpose8x8_u16(o);
+                    for (r, &v) in oback.iter().enumerate() {
+                        let rp = base.add(r * along);
+                        _mm_storel_epi64(rp.sub(8).cast(), v);
+                        _mm_storel_epi64(rp.add(4).cast(), _mm_srli_si128(v, 8));
+                    }
+                }
+            }
+            k += 8;
+        }
+    }
+}
+
 /// Filters `count` consecutive positions along an edge.
 ///
 /// `pos` is the index of q0 for the first position. `across` is the step
 /// perpendicular to the edge, `along` the step between positions. `e`, `i`
 /// and `h` are the 8-bit-scale mb limit, interior limit and hev threshold;
 /// they are shifted left by `bd - 8` here, as the FFmpeg template does.
+#[allow(clippy::too_many_arguments)]
 pub fn filter_edge<B: Samples + ?Sized>(
+    buf: &mut B,
+    pos: usize,
+    across: usize,
+    along: usize,
+    count: usize,
+    wd: usize,
+    e: i32,
+    i: i32,
+    h: i32,
+    bd: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if bd <= 10
+        && count >= 8
+        && count.is_multiple_of(8)
+        && (along == 1 || across == 1)
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        let (ptr, len) = buf.as_mut_ptr_len();
+        let span = if wd >= 16 { 8 } else { 4 };
+        let first = pos.checked_sub(span * across);
+        let last = pos.checked_add((count - 1) * along + (span - 1) * across);
+        if first.is_some() && last.is_some_and(|l| l < len) {
+            // SAFETY: SSE4.1 verified above; all reads/writes stay within `[0, len)`.
+            unsafe { filter_edge_sse41(ptr, pos, across, along, count, wd, e, i, h, bd) };
+            return;
+        }
+    }
+    filter_edge_scalar(buf, pos, across, along, count, wd, e, i, h, bd);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_edge_scalar<B: Samples + ?Sized>(
     buf: &mut B,
     pos: usize,
     across: usize,
@@ -224,5 +582,48 @@ mod tests {
         let mut buf = vec![600u16; 256];
         filter_edge(&mut buf[..], 8, 1, 16, 16, 16, 20, 10, 2, 10);
         assert!(buf.iter().all(|&v| v == 600));
+    }
+
+    #[test]
+    fn simd_matches_scalar_all_modes() {
+        let mut state = 0x5EED_CAFEu32;
+        let mut next = |mask: u32| -> u16 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 16) & mask) as u16
+        };
+        for &bd in &[8u32, 10] {
+            let mask = (1u32 << bd) - 1;
+            for &wd in &[4usize, 8, 16] {
+                for &count in &[8usize, 16] {
+                    for &horiz in &[false, true] {
+                        for &(e, i, h) in &[(60, 20, 2), (25, 10, 1), (10, 4, 0), (120, 50, 3)] {
+                            for trial in 0..8 {
+                                let stride = 32usize;
+                                let mut a = vec![0u16; stride * 32];
+                                // Mix flat, near-flat, and noisy blocks so every branch executes.
+                                let base = next(mask) & !7;
+                                for v in &mut a {
+                                    *v = match trial % 4 {
+                                        0 => (base as i32 + (next(3) as i32 - 1)).clamp(0, mask as i32) as u16,
+                                        1 => (base as i32 + (next(15) as i32 - 7)).clamp(0, mask as i32) as u16,
+                                        2 => (base as i32 + (next(63) as i32 - 31)).clamp(0, mask as i32) as u16,
+                                        _ => next(mask),
+                                    };
+                                }
+                                let mut b = a.clone();
+                                let (pos, across, along) = if horiz {
+                                    (16 * stride + 8, stride, 1)
+                                } else {
+                                    (8 * stride + 16, 1, stride)
+                                };
+                                filter_edge(&mut a[..], pos, across, along, count, wd, e, i, h, bd);
+                                filter_edge_scalar(&mut b[..], pos, across, along, count, wd, e, i, h, bd);
+                                assert_eq!(a, b, "bd={bd} wd={wd} count={count} horiz={horiz} e={e} i={i} h={h} trial={trial}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

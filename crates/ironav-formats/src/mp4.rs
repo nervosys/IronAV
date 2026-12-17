@@ -53,23 +53,25 @@ fn find_start_code_scalar(data: &[u8], from: usize) -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_start_code_avx2(data: &[u8], from: usize) -> Option<usize> {
-    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};
+    use std::arch::x86_64::{_mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setzero_si256};
 
     let len = data.len();
     let ptr = data.as_ptr();
     let ones = _mm256_set1_epi8(1);
+    let zeros = _mm256_setzero_si256();
     let mut p = from + 2;
     while p + 32 <= len {
-        // SAFETY: `p + 32 <= len` and `p >= 2`.
-        let chunk = unsafe { _mm256_loadu_si256(ptr.add(p).cast()) };
-        let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, ones)) as u32;
-        while mask != 0 {
-            let idx = p + mask.trailing_zeros() as usize;
-            // SAFETY: `idx >= from + 2 >= 2` and `idx < len`.
-            if unsafe { *ptr.add(idx - 1) == 0 && *ptr.add(idx - 2) == 0 } {
-                return Some(idx - 2);
-            }
-            mask &= mask - 1;
+        // SAFETY: `p >= from + 2 >= 2` and `p + 32 <= len`, so `p - 2..p + 32` is strictly in-bounds.
+        let cur = unsafe { _mm256_loadu_si256(ptr.add(p).cast()) };
+        let prev1 = unsafe { _mm256_loadu_si256(ptr.add(p - 1).cast()) };
+        let prev2 = unsafe { _mm256_loadu_si256(ptr.add(p - 2).cast()) };
+        let hit = _mm256_and_si256(
+            _mm256_cmpeq_epi8(cur, ones),
+            _mm256_and_si256(_mm256_cmpeq_epi8(prev1, zeros), _mm256_cmpeq_epi8(prev2, zeros)),
+        );
+        let mask = _mm256_movemask_epi8(hit) as u32;
+        if mask != 0 {
+            return Some(p + mask.trailing_zeros() as usize - 2);
         }
         p += 32;
     }
@@ -470,7 +472,7 @@ impl Track {
     }
 
     /// `shift` is added to every chunk offset (used when the movie box is moved in front of the data).
-    fn trak(&self, id: u32, shift: u64, movie_ts: u64) -> Result<Vec<u8>> {
+    fn trak(&self, id: u32, shift: i64, movie_ts: u64) -> Result<Vec<u8>> {
         let ms = self.movie_units(movie_ts) as u32;
         let mut tkhd = u32s(&[0, 0, id, 0, ms]); // created, modified, track id, reserved, duration
         tkhd.extend_from_slice(&[0u8; 8]); // reserved
@@ -537,7 +539,8 @@ impl Track {
         let stsz = full(b"stsz", 0, 0, &stsz);
         let mut co64 = u32s(&[self.chunks.len() as u32]);
         for &(offset, _) in &self.chunks {
-            co64.extend_from_slice(&(offset + shift).to_be_bytes());
+            let shifted = offset.checked_add_signed(shift).ok_or_else(|| Error::new(ErrorCode::Internal, "MP4 chunk offset overflow"))?;
+            co64.extend_from_slice(&shifted.to_be_bytes());
         }
         let co64 = full(b"co64", 0, 0, &co64);
 
@@ -766,9 +769,12 @@ pub(crate) fn annexb_sample(hevc: bool, params: &mut ParamSets, data: &[u8]) -> 
 pub struct Mp4Muxer {
     out: Box<dyn WriteSeek>,
     tracks: Vec<Track>,
+    ftyp_end: u64,
+    /// Bytes reserved right after `ftyp` so `moov` + `free` can be patched in place without copying `mdat`.
+    reserved: u64,
     mdat_start: u64,
     data_len: u64,
-    /// When set, `finish` rewrites this file with the movie box in front of the media data.
+    /// When set, `finish` ensures the movie box sits in front of `mdat` (in-place when `reserved` fits, else via copy).
     faststart: Option<std::path::PathBuf>,
     /// QuickTime (MOV): a `qt  ` brand, and PCM and Motion-JPEG tracks as well.
     quicktime: bool,
@@ -843,7 +849,7 @@ fn hevc_bit_depths(sps: &[u8]) -> Option<(u8, u8)> {
 
 impl Mp4Muxer {
     pub fn new(out: Box<dyn WriteSeek>) -> Self {
-        Self { out, tracks: Vec::new(), mdat_start: 0, data_len: 0, faststart: None, quicktime: false, fragments: None }
+        Self { out, tracks: Vec::new(), ftyp_end: 0, reserved: 0, mdat_start: 0, data_len: 0, faststart: None, quicktime: false, fragments: None }
     }
 
     /// A fragmented MP4 (or QuickTime MOV) writer: the index comes first, with no samples in it, and then
@@ -874,7 +880,7 @@ impl Mp4Muxer {
         }
     }
 
-    fn moov(&self, shift: u64) -> Result<Vec<u8>> {
+    fn moov(&self, shift: i64) -> Result<Vec<u8>> {
         let movie_ts = self.movie_timescale();
         let ms = self.tracks.iter().map(|t| t.movie_units(movie_ts)).max().unwrap_or(0) as u32;
         let mut mvhd = u32s(&[0, 0, movie_ts as u32, ms]);
@@ -1023,10 +1029,11 @@ impl Mp4Muxer {
 
     /// Copy the finished file to a new one in the order ftyp, moov, mdat, then replace it.
     fn move_index_first(&mut self, path: &std::path::Path) -> Result<()> {
-        use std::io::{Read, Write};
+        use std::io::{Read, Seek, Write};
         // The index has the same size wherever it sits, because offsets are fixed-width.
         let size = self.moov(0)?.len() as u64;
-        let moov = self.moov(size)?;
+        let shift = size as i64 - self.reserved as i64;
+        let moov = self.moov(shift)?;
         // Close our handle first: Windows cannot replace a file that is still open.
         self.out = Box::new(std::io::Cursor::new(Vec::new()));
         let mut src = std::fs::File::open(path)?;
@@ -1035,10 +1042,13 @@ impl Mp4Muxer {
         let tmp_file = ironav_core::create_new(&tmp)?;
         let result = (|| -> Result<()> {
             let mut dst = std::io::BufWriter::with_capacity(4 << 20, tmp_file);
-            let mut head = vec![0u8; self.mdat_start as usize];
+            let mut head = vec![0u8; self.ftyp_end as usize];
             src.read_exact(&mut head)?;
             dst.write_all(&head)?;
             dst.write_all(&moov)?;
+            if self.reserved > 0 {
+                src.seek(SeekFrom::Start(self.mdat_start))?;
+            }
             let mut remaining = 16 + self.data_len;
             let mut buf = vec![0u8; (remaining as usize).min(4 << 20)];
             while remaining > 0 {
@@ -1237,7 +1247,38 @@ impl Muxer for Mp4Muxer {
         if self.fragments.is_some() {
             return Ok(()); // the moov follows with the first fragment, when every stream's description is known
         }
-        self.mdat_start = ftyp.len() as u64;
+        self.ftyp_end = ftyp.len() as u64;
+        // When faststart is enabled and every stream declares a duration, reserve headroom right after
+        // `ftyp` so `finish` writes `[moov][free]` in place without re-copying the entire `mdat`.
+        self.reserved = if self.faststart.is_some() && streams.iter().all(|s| s.duration.is_some()) {
+            let mut est = 16_384u64;
+            for (s, tr) in streams.iter().zip(&self.tracks) {
+                let dur_secs = s.duration_secs().unwrap_or(0.0).max(0.0);
+                if tr.is_video() {
+                    let fps = (tr.timescale as f64 / tr.video_delta.max(1) as f64).clamp(1.0, 240.0);
+                    let frames = (dur_secs * fps).ceil() as u64;
+                    est = est.saturating_add(frames.saturating_mul(18));
+                } else if matches!(tr.kind, Kind::Audio { .. }) {
+                    let pkts = (dur_secs * 50.0).ceil() as u64;
+                    est = est.saturating_add(pkts.saturating_mul(8));
+                } else {
+                    est = est.saturating_add(8192);
+                }
+            }
+            ((est + est / 4 + 7) & !7).min(64 << 20)
+        } else {
+            0
+        };
+        if self.reserved > 0 {
+            let zeros = [0u8; 65_536];
+            let mut rem = self.reserved as usize;
+            while rem > 0 {
+                let n = rem.min(zeros.len());
+                self.out.write_all(&zeros[..n])?;
+                rem -= n;
+            }
+        }
+        self.mdat_start = self.ftyp_end + self.reserved;
         // 64-bit mdat header: size field 1, then the real size, patched in finish().
         self.out.write_all(&1u32.to_be_bytes())?;
         self.out.write_all(b"mdat")?;
@@ -1307,7 +1348,37 @@ impl Muxer for Mp4Muxer {
             self.flush_chunk(t)?;
         }
         if let Some(path) = self.faststart.take() {
-            // Faststart rewrites ftyp + moov + mdat; skip serializing and writing a discarded trailing moov.
+            if self.reserved > 0 {
+                let moov = self.moov(0)?;
+                let moov_len = moov.len() as u64;
+                if moov_len <= self.reserved {
+                    let gap = self.reserved - moov_len;
+                    if gap == 0 || (gap >= 8 && gap <= u32::MAX as u64) {
+                        self.out.seek(SeekFrom::Start(self.ftyp_end))?;
+                        self.out.write_all(&moov)?;
+                        if gap >= 8 {
+                            self.out.write_all(&(gap as u32).to_be_bytes())?;
+                            self.out.write_all(b"free")?;
+                        }
+                        self.out.seek(SeekFrom::Start(self.mdat_start + 8))?;
+                        self.out.write_all(&(16 + self.data_len).to_be_bytes())?;
+                        self.out.flush()?;
+                        return Ok(());
+                    } else if (1..=7).contains(&gap) && 8 + self.data_len <= u32::MAX as u64 {
+                        // Shrink the 16-byte mdat header to 8 bytes at mdat_start+8 so sample offsets stay identical.
+                        self.out.seek(SeekFrom::Start(self.ftyp_end))?;
+                        self.out.write_all(&moov)?;
+                        self.out.write_all(&((gap + 8) as u32).to_be_bytes())?;
+                        self.out.write_all(b"free")?;
+                        self.out.write_all(&[0u8; 7][..gap as usize])?;
+                        self.out.write_all(&((8 + self.data_len) as u32).to_be_bytes())?;
+                        self.out.write_all(b"mdat")?;
+                        self.out.flush()?;
+                        return Ok(());
+                    }
+                }
+            }
+            // Fallback: copy ftyp + moov + mdat when reservation was unused or underestimated.
             self.out.seek(SeekFrom::Start(self.mdat_start + 8))?;
             self.out.write_all(&(16 + self.data_len).to_be_bytes())?;
             self.out.flush()?;

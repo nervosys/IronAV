@@ -1,9 +1,16 @@
 //! Block level syntax: modes, references, coefficients, and the loop filter masks a block implies.
 
+use std::sync::OnceLock;
+
 use super::dec::*;
 use super::header::*;
 use super::rac::Rac;
 use super::tables::*;
+
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("IRONAV_VP9_TRACE").is_some())
+}
 
 const DECODE_ERR: &str = "corrupt VP9 block data";
 
@@ -12,6 +19,7 @@ const DECODE_ERR: &str = "corrupt VP9 block data";
 fn coeffs_b(
     c: &mut Rac,
     coef: &mut [i32],
+    cache: &mut [u8; 1024],
     n_coeffs: usize,
     is32: bool,
     bpp: u32,
@@ -24,17 +32,24 @@ fn coeffs_b(
     bc: &[i16; 8],
     qmul: [i32; 2],
 ) -> usize {
+    let mut tp = &p[0][nnz];
+    let first_more = c.get(tp[0]);
+    eob[0][nnz][first_more as usize] += 1;
+    if !first_more {
+        return 0;
+    }
+    cache[..n_coeffs].fill(0);
     let mut i = 0usize;
     let mut band = 0usize;
     let mut band_left = bc[0] as i32;
-    let mut tp = &p[0][nnz];
-    let mut cache = [0u8; 1024];
 
     loop {
-        let more = c.get(tp[0]);
-        eob[band][nnz][more as usize] += 1;
-        if !more {
-            break;
+        if i > 0 {
+            let more = c.get(tp[0]);
+            eob[band][nnz][more as usize] += 1;
+            if !more {
+                break;
+            }
         }
         loop {
             if c.get(tp[1]) {
@@ -786,6 +801,7 @@ impl Dec {
                 let ret = coeffs_b(
                     &mut self.c,
                     &mut self.block[16 * n..],
+                    &mut self.coef_cache,
                     16 * step * step,
                     btx == 3,
                     bpp,
@@ -831,6 +847,7 @@ impl Dec {
                 let ret = coeffs_b(
                     &mut self.c,
                     &mut self.uvblock[pl][16 * n..],
+                    &mut self.coef_cache,
                     16 * step * step,
                     uvtx == 3,
                     bpp,
@@ -899,7 +916,7 @@ impl Dec {
             }
         }
 
-        if std::env::var_os("IRONAV_VP9_TRACE").is_some() {
+        if trace_enabled() {
             eprintln!("blk r{} c{} bs{} tx{} uvtx{} skip{} intra{} mode{:?} uv{} eob{:?}", row, col, bs, self.b.tx, self.b.uvtx, self.b.skip, self.b.intra, self.b.mode, self.b.uvmode, &self.eob[..4]);
         }
         if self.b.intra {

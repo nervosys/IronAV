@@ -4,21 +4,23 @@ pub struct PcmDecoder {
     fmt: SampleFormat,
     sample_rate: u32,
     channels: u16,
+    pool: Vec<Vec<f64>>,
 }
 
 impl PcmDecoder {
     pub fn new(fmt: SampleFormat, sample_rate: u32, channels: u16) -> Self {
-        Self { fmt, sample_rate, channels }
+        Self { fmt, sample_rate, channels, pool: Vec::new() }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_s16_avx2(d: &[u8]) -> Vec<f64> {
+unsafe fn decode_s16_avx2(d: &[u8], out: &mut Vec<f64>) {
     use std::arch::x86_64::*;
 
     let n = d.len() / 2;
-    let mut out = Vec::<f64>::with_capacity(n);
+    out.clear();
+    out.reserve(n);
     let scale = _mm256_set1_pd(1.0 / 32768.0);
     let sp = d.as_ptr();
     let dp = out.as_mut_ptr();
@@ -41,7 +43,6 @@ unsafe fn decode_s16_avx2(d: &[u8]) -> Vec<f64> {
     }
     // SAFETY: all `n` elements initialized above.
     unsafe { out.set_len(n) };
-    out
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,35 +99,49 @@ impl Decoder for PcmDecoder {
                 self.fmt.name()
             )));
         }
-        let samples: Vec<f64> = match self.fmt {
-            SampleFormat::U8 => d.iter().map(|&b| (b as f64 - 128.0) / 128.0).collect(),
+        let mut samples = self.pool.pop().unwrap_or_default();
+        samples.clear();
+        match self.fmt {
+            SampleFormat::U8 => samples.extend(d.iter().map(|&b| (b as f64 - 128.0) / 128.0)),
             SampleFormat::S16 => {
                 #[cfg(target_arch = "x86_64")]
                 if d.len() >= 16 && std::is_x86_feature_detected!("avx2") {
                     // SAFETY: AVX2 checked above.
-                    unsafe { decode_s16_avx2(d) }
+                    unsafe { decode_s16_avx2(d, &mut samples) };
                 } else {
-                    d.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect()
+                    samples.extend(d.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0));
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                    d.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0).collect()
+                    samples.extend(d.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0));
                 }
             }
-            SampleFormat::S24 => d
-                .as_chunks::<3>().0.iter()
-                .map(|c| (((i32::from_le_bytes([0, c[0], c[1], c[2]])) >> 8) as f64) / 8388608.0)
-                .collect(),
+            SampleFormat::S24 => samples.extend(
+                d.as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| (((i32::from_le_bytes([0, c[0], c[1], c[2]])) >> 8) as f64) / 8388608.0),
+            ),
             SampleFormat::S32 => {
-                d.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / 2147483648.0).collect()
+                samples.extend(d.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / 2147483648.0));
             }
-            SampleFormat::F32 => d.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
-            SampleFormat::F64 => d
-                .as_chunks::<8>().0.iter()
-                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect(),
+            SampleFormat::F32 => samples.extend(d.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)),
+            SampleFormat::F64 => samples.extend(
+                d.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])),
+            ),
         };
         Ok(vec![Frame::Audio(AudioFrame { sample_rate: self.sample_rate, channels: self.channels, pts: packet.pts, samples })])
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let Frame::Audio(a) = frame {
+            if self.pool.len() < 8 {
+                self.pool.push(a.samples);
+            }
+        }
     }
 }
 

@@ -8,8 +8,9 @@ use ironav_codec::mpeg4::enc::Mpeg4Encoder;
 use ironav_codec::vp8::Vp8Encoder;
 use ironav_codec::vp9::Vp9Encoder;
 use ironav_codec::av1::enc::Av1Encoder;
+use ironav_codec::flac::{decode_batch_to_pcm_s16_le, FlacEncoder};
 use ironav_codec::{build_filter, new_encoder_with_opts, VideoOptions};
-use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result};
+use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, StreamParams};
 use ironav_hwaccel::{new_video_decoder, new_video_encoder, new_video_transcoder, Direction, HardwareTranscoder, RateControl};
 use ironav_formats::create_muxer_new;
 use serde::Serialize;
@@ -59,6 +60,16 @@ pub struct Report {
     pub plan: Plan,
 }
 
+/// Zero-f64, parallel fast paths for lossless audio transcodes without filters.
+enum FastAudio {
+    /// Batch FLAC frames and decode directly to interleaved 16-bit LE PCM in parallel.
+    FlacToPcmS16 { default_bps: u32, channels: u16, batch: Vec<Packet> },
+    /// Feed interleaved 16-bit LE PCM directly into the 16-bit FLAC encoder.
+    PcmS16ToFlac { encoder: FlacEncoder },
+}
+
+const FLAC_DECODE_BATCH: usize = 64;
+
 struct Runtime {
     action: Action,
     out_stream: usize,
@@ -67,6 +78,8 @@ struct Runtime {
     encoder: Option<Box<dyn Encoder>>,
     /// Direct GPU-to-GPU video transcoder (zero-copy NVDEC → NVENC in VRAM when filters are empty).
     hw_transcoder: Option<Box<dyn HardwareTranscoder>>,
+    /// Direct integer/parallel audio transcoder bypassing intermediate `f64` `AudioFrame`s.
+    fast_audio: Option<FastAudio>,
     /// A text subtitle written as another text codec: the codec the cues come in, its codec data (a
     /// `tx3g` entry for `mov_text`) and the codec written. Cues are converted one at a time, with no
     /// decoder or encoder.
@@ -196,7 +209,7 @@ fn execute(
         let dst = &plan.output.streams[st.output_stream];
         let (mut hw_name, mut hw_dec_name) = (None, None);
         let text_from = (st.action == Action::Transcode && dst.params.media_type() == MediaType::Subtitle).then(|| (src.codec, src.extradata.clone(), dst.codec));
-        let (decoder, encoder, filters, hw_transcoder) = if st.action == Action::Transcode && text_from.is_none() {
+        let (decoder, encoder, filters, hw_transcoder, fast_audio) = if st.action == Action::Transcode && text_from.is_none() {
             let hw = st.hardware.iter().find(|h| h.direction == Direction::Encode).and_then(|h| h.chosen);
             let hw_dec = st.hardware.iter().find(|h| h.direction == Direction::Decode).and_then(|h| h.chosen);
             let direct = if st.filters.is_empty() && dst.params.media_type() == MediaType::Video {
@@ -209,10 +222,39 @@ fn execute(
             } else {
                 None
             };
+            let fast = if direct.is_none() && st.filters.is_empty() {
+                match (&src.params, &dst.params) {
+                    (
+                        StreamParams::Audio { sample_rate: sr_in, channels: ch_in },
+                        StreamParams::Audio { sample_rate: sr_out, channels: ch_out },
+                    ) if sr_in == sr_out && ch_in == ch_out => {
+                        if src.codec == CodecId::Flac && dst.codec == CodecId::PcmS16Le {
+                            crate::policy::current().check_decode(src)?;
+                            Some(FastAudio::FlacToPcmS16 {
+                                default_bps: src.bits.unwrap_or(16) as u32,
+                                channels: *ch_in,
+                                batch: Vec::with_capacity(FLAC_DECODE_BATCH),
+                            })
+                        } else if src.codec == CodecId::PcmS16Le && dst.codec == CodecId::Flac && dst.bits.unwrap_or(16) == 16 {
+                            crate::policy::current().check_decode(src)?;
+                            Some(FastAudio::PcmS16ToFlac {
+                                encoder: FlacEncoder::new(*sr_out, *ch_out, Some(16))?,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             if let Some(tr) = direct {
                 hw_dec_name = hw_dec.map(|b| b.name());
                 hw_name = hw.map(|b| b.name());
-                (None, None, Vec::new(), Some(tr))
+                (None, None, Vec::new(), Some(tr), None)
+            } else if let Some(fa) = fast {
+                (None, None, Vec::new(), None, Some(fa))
             } else {
                 let mut fs = Vec::new();
                 for fc in &st.filters {
@@ -329,10 +371,10 @@ fn execute(
                     }
                     None => crate::policy::new_decoder_for(src)?,
                 };
-                (Some(decoder), Some(encoder), fs, None)
+                (Some(decoder), Some(encoder), fs, None, None)
             }
         } else {
-            (None, None, Vec::new(), None)
+            (None, None, Vec::new(), None, None)
         };
         by_input[st.input_file][st.input_stream] = Some(runtimes.len());
         runtimes.push(Runtime {
@@ -342,6 +384,7 @@ fn execute(
             filters,
             encoder,
             hw_transcoder,
+            fast_audio,
             text_from,
             rep: StepReport { input_stream: st.input_stream, hardware_encoder: hw_name, hardware_decoder: hw_dec_name, ..Default::default() },
         });
@@ -412,6 +455,9 @@ impl Merge {
     }
 
     fn next(&mut self) -> Option<(usize, Packet)> {
+        if self.rxs.len() == 1 {
+            return self.rxs[0].recv().ok().map(|p| (0, p));
+        }
         for i in 0..self.rxs.len() {
             if self.heads[i].is_none() && !self.done[i] {
                 match self.rxs[i].recv() {
@@ -487,6 +533,22 @@ fn process(
                 rt.rep.frames += frames;
                 emit!(rt, out);
             }
+            Action::Transcode if rt.fast_audio.is_some() => match rt.fast_audio.as_mut().expect("checked") {
+                FastAudio::FlacToPcmS16 { default_bps, channels, batch } => {
+                    batch.push(p);
+                    if batch.len() >= FLAC_DECODE_BATCH {
+                        let out = decode_batch_to_pcm_s16_le(batch, *default_bps, *channels)?;
+                        batch.clear();
+                        rt.rep.frames += out.len() as u64;
+                        emit!(rt, out);
+                    }
+                }
+                FastAudio::PcmS16ToFlac { encoder } => {
+                    rt.rep.frames += 1;
+                    let out = encoder.encode_pcm_s16_le(&p.data)?;
+                    emit!(rt, out);
+                }
+            },
             Action::Transcode => {
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
                 let frames = dec.decode(&p)?;
@@ -507,6 +569,23 @@ fn process(
                 let (frames, out) = tr.flush()?;
                 rt.rep.frames += frames;
                 emit!(rt, out);
+                continue;
+            }
+            if let Some(fa) = rt.fast_audio.as_mut() {
+                match fa {
+                    FastAudio::FlacToPcmS16 { default_bps, channels, batch } => {
+                        if !batch.is_empty() {
+                            let out = decode_batch_to_pcm_s16_le(batch, *default_bps, *channels)?;
+                            batch.clear();
+                            rt.rep.frames += out.len() as u64;
+                            emit!(rt, out);
+                        }
+                    }
+                    FastAudio::PcmS16ToFlac { encoder } => {
+                        let out = encoder.flush()?;
+                        emit!(rt, out);
+                    }
+                }
                 continue;
             }
             let dec = rt.decoder.as_mut().expect("decoder");

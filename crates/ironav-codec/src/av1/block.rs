@@ -1659,16 +1659,15 @@ impl FrameDec {
             let (eob, tx_type) = self.coeffs(t, plane, sx, sy, tx)?;
             if eob > 0 {
                 let lossless = self.b.lossless;
-                inverse_transform(&self.dq, tx, tx_type, self.bd, lossless, &mut self.res);
-                let (w, h) = (1usize << log2w, 1usize << log2h);
-                let max = (1i32 << self.bd) - 1;
                 let p = &mut self.planes[plane];
-                for i in 0..h {
-                    let row = (py + i) * p.stride + px;
-                    for j in 0..w {
-                        let v = &mut p.data[row + j];
-                        *v = (*v as i32 + self.res[i * w + j]).clamp(0, max) as u16;
-                    }
+                let off = py * p.stride + px;
+                if eob == 1 && tx_type == 0 && !lossless {
+                    super::itx::dc_only_add(self.dq[0], tx, self.bd, &mut p.data[off..], p.stride);
+                } else {
+                    inverse_transform(&self.dq, tx, tx_type, self.bd, lossless, &mut self.res);
+                    let (w, h) = (1usize << log2w, 1usize << log2h);
+                    let max = (1i32 << self.bd) - 1;
+                    super::itx::add_residual_block(&mut p.data[off..], p.stride, &self.res, w, h, max);
                 }
             }
         }
@@ -1886,7 +1885,11 @@ impl FrameDec {
             let qm = (qm_level < 15).then(|| weights(qm_level, plane, tx, 1 << log2w.min(5), 1 << log2h.min(5)));
             let dq_shift = (1usize << (log2w + log2h) > 256) as u32 + (1usize << (log2w + log2h) > 1024) as u32;
             let lim = 1i64 << (7 + self.bd);
-            self.dq[..n].fill(0);
+            if eob == 1 && tt == 0 && !self.b.lossless {
+                self.dq[0] = 0;
+            } else {
+                self.dq[..n].fill(0);
+            }
             for ci in 0..eob {
                 let pos = scan[ci] as usize;
                 let mut level = self.quant[pos];

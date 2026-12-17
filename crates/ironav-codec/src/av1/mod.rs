@@ -28,10 +28,11 @@ pub mod superres;
 pub mod symbol;
 pub mod tables;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
 
+use crate::plane_copy::{copy_u16_window, PlanePool};
 use block::{FrameDec, Picture};
 use ipred::Plane;
 use obu::*;
@@ -49,7 +50,7 @@ pub(crate) fn postfilter(f: &mut FrameDec, threads: usize) {
         lf::deblock(f, threads);
     }
     let mut deblocked = f.h.uses_lr.then(|| f.planes.clone());
-    cdef::cdef(f, threads);
+    cdef::cdef_with_pre(f, deblocked.as_ref(), threads);
     if let Some(pre) = deblocked.as_mut() {
         superres::upscale(f, pre);
     }
@@ -115,6 +116,8 @@ pub struct Av1Decoder {
     threads: usize,
     /// HDR metadata from the metadata OBUs seen so far.
     hdr: HdrMetadata,
+    /// Output plane buffers returned via `Decoder::recycle`.
+    out_pool: PlanePool,
 }
 
 impl Av1Decoder {
@@ -128,7 +131,15 @@ impl Av1Decoder {
     /// As `new`, with the tiles and post filters on up to `threads` threads; 1 runs them on the
     /// caller's thread. The output is the same either way.
     pub fn with_threads(extradata: &[u8], threads: usize) -> Self {
-        let mut d = Av1Decoder { seq: None, refs: Default::default(), cur: None, out: Vec::new(), threads: threads.max(1), hdr: HdrMetadata::default() };
+        let mut d = Av1Decoder {
+            seq: None,
+            refs: Default::default(),
+            cur: None,
+            out: Vec::new(),
+            threads: threads.max(1),
+            hdr: HdrMetadata::default(),
+            out_pool: PlanePool::default(),
+        };
         if extradata.len() > 4 && extradata[0] & 0x80 != 0 {
             if let Ok(obus) = split_obus(&extradata[4..]) {
                 for o in obus.iter().filter(|o| o.kind == OBU_SEQUENCE_HEADER) {
@@ -283,31 +294,30 @@ impl Av1Decoder {
         let next = std::sync::atomic::AtomicUsize::new(0);
         type Done = (usize, Result<Box<Cdfs>>, [lr::Units; 3], [usize; 4]);
         let mut done: Vec<Done> = {
-            let outs: Vec<std::sync::Mutex<Option<block::TileOut>>> = f.split_outputs().into_iter().map(|o| std::sync::Mutex::new(Some(o))).collect();
-            std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads.min(tiles.len()))
-                    .map(|_| {
-                        s.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&(tn, data)) = tiles.get(i) else { break };
-                                let mut w = shared.tile_worker(tn / cols, tn % cols);
-                                let res = w.decode_tile(data, tn / cols, tn % cols, Box::new(cdf.clone()));
-                                if res.is_ok() {
-                                    if let Some(mut o) = outs[tn].lock().ok().and_then(|mut o| o.take()) {
-                                        w.write_out(&mut o);
-                                    }
-                                }
-                                // the worker's buffers are freed here, on its thread
-                                out.push((i, res, std::mem::take(&mut w.lr), w.tile));
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-            })
+            let outs: Vec<Mutex<Option<block::TileOut>>> = f.split_outputs().into_iter().map(|o| Mutex::new(Some(o))).collect();
+            let nworkers = threads.min(tiles.len()).min(crate::pool::threads()).max(1);
+            let buckets: Vec<Mutex<Vec<Done>>> = (0..nworkers).map(|_| Mutex::new(Vec::new())).collect();
+            crate::pool::run(nworkers, |wi| {
+                let mut out = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(tn, data)) = tiles.get(i) else { break };
+                    let mut w = shared.tile_worker(tn / cols, tn % cols);
+                    let res = w.decode_tile(data, tn / cols, tn % cols, Box::new(cdf.clone()));
+                    if res.is_ok() {
+                        if let Some(mut o) = outs[tn].lock().ok().and_then(|mut o| o.take()) {
+                            w.write_out(&mut o);
+                        }
+                    }
+                    // the worker's buffers are freed here, on its thread
+                    out.push((i, res, std::mem::take(&mut w.lr), w.tile));
+                }
+                *buckets[wi].lock().unwrap_or_else(PoisonError::into_inner) = out;
+            });
+            buckets
+                .into_iter()
+                .flat_map(|b| b.into_inner().unwrap_or_else(PoisonError::into_inner))
+                .collect()
         };
         done.sort_by_key(|d| d.0);
         done.into_iter()
@@ -425,20 +435,13 @@ impl Av1Decoder {
             (12, _, [0, 0]) => PixelFormat::Yuv444p12,
             _ => return Err(unsupported("this subsampling has no output format")),
         };
+        let wide = p.bd > 8;
         let mut planes = Vec::with_capacity(3);
         for pl in 0..if p.mono { 1 } else { 3 } {
             let (w, h) = if pl == 0 { (p.width, p.height) } else { ((p.width + p.ss[0]) >> p.ss[0], (p.height + p.ss[1]) >> p.ss[1]) };
             let src = &pix[pl];
-            let mut v = Vec::with_capacity(w * h * if p.bd > 8 { 2 } else { 1 });
-            for r in 0..h {
-                let row = &src.data[r * src.stride..r * src.stride + w];
-                if p.bd > 8 {
-                    v.extend(row.iter().flat_map(|s| s.to_le_bytes()));
-                } else {
-                    v.extend(row.iter().map(|&s| s as u8));
-                }
-            }
-            planes.push(v);
+            let buf = self.out_pool.take((w * h) << usize::from(wide));
+            planes.push(copy_u16_window(buf, &src.data, src.stride, (0, 0), (w, h), wide));
         }
         self.out.push(Frame::Video(VideoFrame { width: p.width as u32, height: p.height as u32, pix_fmt, pts, planes }));
         Ok(())
@@ -457,6 +460,12 @@ impl Decoder for Av1Decoder {
         self.cur = None;
         self.out.clear();
         true
+    }
+
+    fn recycle(&mut self, frame: Frame) {
+        if let Frame::Video(v) = frame {
+            self.out_pool.give(v.planes);
+        }
     }
 
     fn color_info(&self) -> Option<ColorInfo> {

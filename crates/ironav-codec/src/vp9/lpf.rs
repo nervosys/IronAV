@@ -2,6 +2,7 @@
 
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use super::dec::*;
 use super::lpf_dsp::{filter_edge, Samples};
@@ -49,15 +50,65 @@ impl Samples for Shared<'_> {
         // SAFETY: in bounds, and no other thread is using this sample (see `Shared`).
         unsafe { *self.ptr.add(i) = v }
     }
+
+    #[inline]
+    fn as_mut_ptr_len(&mut self) -> (*mut u16, usize) {
+        (self.ptr, self.len)
+    }
+}
+
+/// Cache-line-aligned row progress with waiters-guarded condvar sleep (avoids false sharing and
+/// `yield_now()` spin-wait thrashing under CPU contention).
+#[repr(align(64))]
+struct DoneRow {
+    pos: AtomicUsize,
+    waiters: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl DoneRow {
+    fn new() -> Self {
+        Self { pos: AtomicUsize::new(0), waiters: AtomicUsize::new(0), mu: Mutex::new(()), cv: Condvar::new() }
+    }
+
+    #[inline]
+    fn advance(&self, val: usize) {
+        self.pos.store(val, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn wait_for(&self, need: usize) {
+        if self.pos.load(Ordering::Acquire) >= need {
+            return;
+        }
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if self.pos.load(Ordering::Acquire) >= need {
+                return;
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.pos.load(Ordering::SeqCst) < need {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Marks a superblock row finished when dropped, also when filtering it panicked, so that the
 /// threads waiting on it do not wait for ever.
-struct RowDone<'a>(&'a AtomicUsize);
+struct RowDone<'a>(&'a DoneRow);
 
 impl Drop for RowDone<'_> {
     fn drop(&mut self) {
-        self.0.store(usize::MAX, Ordering::Release);
+        self.0.advance(usize::MAX);
     }
 }
 
@@ -273,7 +324,7 @@ impl Dec {
             }
         };
 
-        let threads = thread_count().min(sb_rows);
+        let threads = thread_count().min(crate::pool::threads()).min(4).min(sb_rows);
         if threads <= 1 {
             for sbr in 0..sb_rows {
                 for sbc in 0..sb_cols {
@@ -284,33 +335,20 @@ impl Dec {
         }
         // Each thread takes the next unfiltered superblock row and follows two superblocks behind the
         // row above it (see `Shared`).
-        let done: Vec<AtomicUsize> = (0..sb_rows).map(|_| AtomicUsize::new(0)).collect();
+        let done: Vec<DoneRow> = (0..sb_rows).map(|_| DoneRow::new()).collect();
         let next = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| loop {
-                    let sbr = next.fetch_add(1, Ordering::Relaxed);
-                    if sbr >= sb_rows {
-                        break;
-                    }
-                    let _done = RowDone(&done[sbr]);
-                    for sbc in 0..sb_cols {
-                        if sbr > 0 {
-                            let need = (sbc + 2).min(sb_cols);
-                            let mut spins = 0u32;
-                            while done[sbr - 1].load(Ordering::Acquire) < need {
-                                if spins < 100 {
-                                    std::hint::spin_loop();
-                                    spins += 1;
-                                } else {
-                                    std::thread::yield_now();
-                                }
-                            }
-                        }
-                        filter_sb(sbr, sbc);
-                        done[sbr].store(sbc + 1, Ordering::Release);
-                    }
-                });
+        crate::pool::run(threads, |_| loop {
+            let sbr = next.fetch_add(1, Ordering::Relaxed);
+            if sbr >= sb_rows {
+                break;
+            }
+            let _done = RowDone(&done[sbr]);
+            for sbc in 0..sb_cols {
+                if sbr > 0 {
+                    done[sbr - 1].wait_for((sbc + 2).min(sb_cols));
+                }
+                filter_sb(sbr, sbc);
+                done[sbr].advance(sbc + 1);
             }
         });
     }

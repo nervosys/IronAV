@@ -21,8 +21,23 @@ impl Rac {
         Some(r)
     }
 
+    #[cold]
+    #[inline(never)]
     fn fill(&mut self) {
         let mut shift = 64 - 8 - (self.count + 8);
+        if self.pos + 8 <= self.buf.len() && shift >= 48 {
+            let raw = u64::from_be_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+            if shift == 56 {
+                self.value |= raw;
+                self.pos += 8;
+                self.count += 64;
+            } else {
+                self.value |= (raw >> 8) << (shift - 48);
+                self.pos += 7;
+                self.count += 56;
+            }
+            return;
+        }
         while shift >= 0 {
             if self.pos >= self.buf.len() {
                 self.count += LOTS_OF_BITS;
@@ -35,21 +50,20 @@ impl Rac {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&mut self, prob: u8) -> bool {
         let split = (self.range * prob as u32 + (256 - prob as u32)) >> 8;
         if self.count < 0 {
             self.fill();
         }
         let big = (split as u64) << 56;
-        let bit = if self.value >= big {
+        let bit = self.value >= big;
+        if bit {
             self.range -= split;
             self.value -= big;
-            true
         } else {
             self.range = split;
-            false
-        };
+        }
         let shift = self.range.leading_zeros() - 24;
         self.range <<= shift;
         self.value <<= shift;
@@ -57,9 +71,25 @@ impl Rac {
         bit
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bit(&mut self) -> bool {
-        self.get(128)
+        let split = (self.range + 1) >> 1;
+        if self.count < 0 {
+            self.fill();
+        }
+        let big = (split as u64) << 56;
+        let bit = self.value >= big;
+        if bit {
+            self.range -= split;
+            self.value -= big;
+        } else {
+            self.range = split;
+        }
+        let shift = self.range.leading_zeros() - 24;
+        self.range <<= shift;
+        self.value <<= shift;
+        self.count -= shift as i32;
+        bit
     }
 
     pub fn uint(&mut self, n: u32) -> u32 {

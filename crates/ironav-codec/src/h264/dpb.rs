@@ -1,7 +1,6 @@
 //! Picture order count, reference picture marking and reference list construction
 //! (ITU-T H.264 8.2.1, 8.2.4 and 8.2.5), for frame pictures.
 
-use super::mb::Spare;
 use super::ps::{Marking, SliceHeader, SliceType, Sps};
 use super::shared::Published;
 use crate::plane_copy::PlanePool;
@@ -74,10 +73,6 @@ pub struct Dpb {
     last_out: Option<i32>,
     /// Pictures dropped from the output in low-delay mode because they came after a later one.
     pub late: u64,
-    /// Buffers of finished pictures, for the next pictures to reuse.
-    pub spare: Vec<Spare>,
-    /// How many buffers to keep beyond 4.
-    pub spare_extra: usize,
 }
 
 /// MaxDpbMbs for a level_idc (Table A-1).
@@ -404,19 +399,10 @@ impl Dpb {
         }
     }
 
-    /// Keeps the buffers of a picture that nothing refers to any more. Only a complete picture is
-    /// kept: an incomplete one may hold samples and macroblocks that a new picture must not inherit.
+    /// Drops a picture handle; its sample and collocated-MV buffers automatically return to
+    /// `BufPool` via `Drop for Published` once the last `Arc<DecodedPic>` is released.
     pub fn release(&mut self, pic: Arc<DecodedPic>) {
-        if let Ok(p) = Arc::try_unwrap(pic) {
-            self.keep(p.data.into_spare());
-        }
-    }
-
-    /// Keeps the buffers of a picture if all its macroblocks were decoded.
-    pub fn keep(&mut self, (planes, mbs): Spare) {
-        if self.spare.len() < 4 + self.spare_extra && mbs.iter().all(|m| m.slice != 0) {
-            self.spare.push((planes, mbs));
-        }
+        drop(pic);
     }
 
     /// Memory management control operations; returns the long-term index given to the current

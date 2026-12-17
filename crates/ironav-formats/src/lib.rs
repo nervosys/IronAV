@@ -443,7 +443,7 @@ pub fn format_for_path(path: &Path) -> Result<&'static FormatSpec> {
 
 /// Open `path` and pick a demuxer from the file's magic bytes (extension is ignored).
 pub fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>> {
-    open_with(path, false)
+    open_with(path, OpenMode::Full)
 }
 
 /// [`open_demuxer`] for playback: a Matroska or WebM file whose Cues allow it is not indexed in full, but
@@ -451,10 +451,23 @@ pub fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>> {
 /// it. Its streams carry the Info's duration, and a video track is reordered a window at a time. Other
 /// formats, and Matroska without usable Cues, open as with [`open_demuxer`].
 pub fn open_demuxer_lazy(path: &Path) -> Result<Box<dyn Demuxer>> {
-    open_with(path, true)
+    open_with(path, OpenMode::Lazy)
 }
 
-fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
+/// [`open_demuxer`] for one-pass sequential jobs (remux / transcode): Matroska/WebM files with known
+/// track timing stream in a single forward pass without pre-scanning the entire file.
+pub fn open_demuxer_sequential(path: &Path) -> Result<Box<dyn Demuxer>> {
+    open_with(path, OpenMode::Sequential)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Full,
+    Lazy,
+    Sequential,
+}
+
+fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
     let mut file = File::open(path)?;
     // a transport stream shows itself by sync bytes 188 (or 192) bytes apart
     let mut magic = [0u8; 400];
@@ -475,20 +488,23 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
     // Formats that do their own buffering (MKV, AVI) take the raw File directly without
     // allocating and discarding a large BufReader.
     if mkv::looks_like_mkv(magic) {
-        return if lazy {
-            mkv::lazy::open_indexed(file)
-        } else {
-            Ok(Box::new(mkv::open(file)?))
+        return match mode {
+            OpenMode::Lazy => mkv::lazy::open_indexed(file),
+            OpenMode::Sequential => mkv::open_sequential(file),
+            OpenMode::Full => Ok(Box::new(mkv::open(file)?)),
         };
     }
     if avi::looks_like_avi(magic) {
         return Ok(Box::new(avi::open(file)?));
     }
+    if flac::looks_like_flac(magic) && behind_id3.as_ref().is_none_or(|b| b.starts_with(b"fLaC")) {
+        return Ok(Box::new(flac::FlacDemuxer::open(file)?));
+    }
     if magic.starts_with(b"YUV4MPEG2") {
         let f = BufReader::with_capacity(4 << 20, file);
         return Ok(Box::new(y4m::Y4mDemuxer::open(f)?));
     }
-    let cap = if lazy {
+    let cap = if mode == OpenMode::Lazy {
         64 << 10
     } else {
         file.metadata().map_or(2 << 20, |m| (m.len() as usize).clamp(64 << 10, 2 << 20))
@@ -520,8 +536,6 @@ fn open_with(path: &Path, lazy: bool) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(dv::DvDemuxer::open(f)?))
     } else if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
         wav::open_any(f)
-    } else if flac::looks_like_flac(magic) && behind_id3.as_ref().is_none_or(|b| b.starts_with(b"fLaC")) {
-        Ok(Box::new(flac::FlacDemuxer::open(f)?))
     } else if mp4demux::looks_like_mp4(magic) {
         Ok(Box::new(mp4demux::Mp4Demuxer::open(f)?))
     } else if ogg::looks_like_ogg(magic) {

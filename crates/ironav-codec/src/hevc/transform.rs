@@ -94,6 +94,11 @@ pub fn inverse(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y
     let shift = 20 - bd;
     if dst {
         debug_assert_eq!(log2, 2);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 (and SSE4.1) detected above.
+            return unsafe { x86::inverse4_avx2::<true>(c, shift, max_x, max_y) };
+        }
         return inverse_block(c, shift, max_x, max_y, transform4::<true>);
     }
     let n = 1usize << log2;
@@ -105,7 +110,14 @@ pub fn inverse(c: &mut [i32], log2: u32, dst: bool, bd: u32, max_x: usize, max_y
         return;
     }
     match log2 {
-        2 => inverse_block(c, shift, max_x, max_y, transform4::<false>),
+        2 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 (and SSE4.1) detected above.
+                return unsafe { x86::inverse4_avx2::<false>(c, shift, max_x, max_y) };
+            }
+            inverse_block(c, shift, max_x, max_y, transform4::<false>)
+        }
         3 => {
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx2") {
@@ -258,6 +270,84 @@ mod x86 {
     use super::TRANSFORM;
     use std::arch::x86_64::*;
     use std::mem::MaybeUninit;
+
+    #[inline(always)]
+    unsafe fn transpose4x4(r: &mut [__m128i; 4]) {
+        let t0 = _mm_unpacklo_epi32(r[0], r[1]);
+        let t1 = _mm_unpackhi_epi32(r[0], r[1]);
+        let t2 = _mm_unpacklo_epi32(r[2], r[3]);
+        let t3 = _mm_unpackhi_epi32(r[2], r[3]);
+        r[0] = _mm_unpacklo_epi64(t0, t2);
+        r[1] = _mm_unpackhi_epi64(t0, t2);
+        r[2] = _mm_unpacklo_epi64(t1, t3);
+        r[3] = _mm_unpackhi_epi64(t1, t3);
+    }
+
+    #[inline(always)]
+    unsafe fn transform4_4cols<const DST: bool>([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
+        if DST {
+            let ac = _mm_add_epi32(a, c);
+            let cd = _mm_add_epi32(c, d);
+            let ad = _mm_sub_epi32(a, d);
+            let v29 = _mm_set1_epi32(29);
+            let v55 = _mm_set1_epi32(55);
+            let v74 = _mm_set1_epi32(74);
+            let vb = _mm_mullo_epi32(v74, b);
+            [
+                _mm_add_epi32(_mm_add_epi32(_mm_mullo_epi32(v29, ac), _mm_mullo_epi32(v55, cd)), vb),
+                _mm_add_epi32(_mm_sub_epi32(_mm_mullo_epi32(v55, ad), _mm_mullo_epi32(v29, cd)), vb),
+                _mm_mullo_epi32(v74, _mm_add_epi32(_mm_sub_epi32(a, c), d)),
+                _mm_sub_epi32(_mm_add_epi32(_mm_mullo_epi32(v55, ac), _mm_mullo_epi32(v29, ad)), vb),
+            ]
+        } else {
+            let e0 = _mm_slli_epi32::<6>(_mm_add_epi32(a, c));
+            let e1 = _mm_slli_epi32::<6>(_mm_sub_epi32(a, c));
+            let v83 = _mm_set1_epi32(83);
+            let v36 = _mm_set1_epi32(36);
+            let o0 = _mm_add_epi32(_mm_mullo_epi32(v83, b), _mm_mullo_epi32(v36, d));
+            let o1 = _mm_sub_epi32(_mm_mullo_epi32(v36, b), _mm_mullo_epi32(v83, d));
+            [
+                _mm_add_epi32(e0, o0),
+                _mm_add_epi32(e1, o1),
+                _mm_sub_epi32(e1, o1),
+                _mm_sub_epi32(e0, o0),
+            ]
+        }
+    }
+
+    /// 4x4 inverse DCT or DST in four XMM registers. Never depends on samples outside `(0..=max_y, 0..=max_x)`.
+    ///
+    /// SAFETY: AVX2 (and SSE4.1) must be available.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn inverse4_avx2<const DST: bool>(c: &mut [i32], shift: u32, max_x: usize, max_y: usize) {
+        assert!(c.len() >= 16);
+        let ptr = c.as_mut_ptr();
+        let zero = _mm_setzero_si128();
+        let mut r = [zero; 4];
+        for (y, slot) in r.iter_mut().enumerate().take(max_y + 1) {
+            *slot = _mm_loadu_si128(ptr.add(y * 4).cast());
+        }
+        r = transform4_4cols::<DST>(r);
+        let v64 = _mm_set1_epi32(64);
+        let lo = _mm_set1_epi32(-32768);
+        let hi = _mm_set1_epi32(32767);
+        for v in &mut r {
+            let shifted = _mm_srai_epi32::<7>(_mm_add_epi32(*v, v64));
+            *v = _mm_max_epi32(_mm_min_epi32(shifted, hi), lo);
+        }
+        transpose4x4(&mut r);
+        for slot in r.iter_mut().skip(max_x + 1) {
+            *slot = zero;
+        }
+        r = transform4_4cols::<DST>(r);
+        transpose4x4(&mut r);
+        let rnd = _mm_set1_epi32(1i32 << (shift - 1));
+        let sh = _mm_cvtsi32_si128(shift as i32);
+        for (y, &v) in r.iter().enumerate() {
+            let out = _mm_sra_epi32(_mm_add_epi32(v, rnd), sh);
+            _mm_storeu_si128(ptr.add(y * 4).cast(), out);
+        }
+    }
 
     #[inline(always)]
     unsafe fn transpose8x8(r: &mut [__m256i; 8]) {

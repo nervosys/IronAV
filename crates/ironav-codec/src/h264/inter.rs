@@ -151,6 +151,90 @@ mod avx2 {
         _mm256_min_epi16(_mm256_max_epi16(p, _mm256_setzero_si256()), _mm256_set1_epi16(255))
     }
 
+    /// 10-bit AVX2 6-tap luma MC (8 columns at a time in 32-bit lanes, 2 passes when `w > 8`).
+    ///
+    /// SAFETY: AVX2 must be available; `src` must hold `w + 5` samples per row for `h + 5` rows.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn luma_hi(src: &[u16], stride: usize, base: usize, fx: usize, fy: usize, w: usize, h: usize, out: &mut [u16], os: usize, maxv: i32) {
+        let sp = src.as_ptr().add(base);
+        let op = out.as_mut_ptr();
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(maxv);
+        let r16 = _mm256_set1_epi32(16);
+        let r512 = _mm256_set1_epi32(512);
+        let ld8 = |r: usize, c: usize| -> __m256i { _mm256_cvtepu16_epi32(_mm_loadu_si128(sp.add(r * stride + c).cast())) };
+        let pack_clamp = |v: __m256i| -> __m128i {
+            let cl = _mm256_min_epi32(_mm256_max_epi32(v, zero), vmax);
+            _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(cl, cl)))
+        };
+        let store_part = |dst: *mut u16, v: __m128i, cols: usize| match cols {
+            8 => _mm_storeu_si128(dst.cast(), v),
+            4 => _mm_storel_epi64(dst.cast(), v),
+            2 => dst.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v)),
+            n => {
+                let mut tmp = [0u16; 8];
+                _mm_storeu_si128(tmp.as_mut_ptr().cast(), v);
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, n);
+            }
+        };
+
+        let jj_case = (fx == 2 && fy != 0) || (fy == 2 && fx != 0);
+        let (a_src, b_src) = match (fx, fy) {
+            (1, 0) => (Src::G(0, 0), Some(Src::Bh(0))),
+            (2, 0) => (Src::Bh(0), None),
+            (3, 0) => (Src::G(0, 1), Some(Src::Bh(0))),
+            (0, 1) => (Src::G(0, 0), Some(Src::Hv(0))),
+            (0, 2) => (Src::Hv(0), None),
+            (0, 3) => (Src::G(1, 0), Some(Src::Hv(0))),
+            (1, 1) => (Src::Bh(0), Some(Src::Hv(0))),
+            (3, 1) => (Src::Bh(0), Some(Src::Hv(1))),
+            (1, 3) => (Src::Bh(1), Some(Src::Hv(0))),
+            (3, 3) => (Src::Bh(1), Some(Src::Hv(1))),
+            (2, 1) => (Src::Bh(0), Some(Src::Jj)),
+            (2, 3) => (Src::Bh(1), Some(Src::Jj)),
+            (1, 2) => (Src::Hv(0), Some(Src::Jj)),
+            (3, 2) => (Src::Hv(1), Some(Src::Jj)),
+            _ => (Src::Jj, None),
+        };
+
+        let mut col = 0usize;
+        while col < w {
+            let cols = (w - col).min(8);
+            let mut b1 = [zero; 21];
+            if fx != 0 {
+                let (rb, re) = if jj_case { (0, h + 5) } else { (2, h + 3) };
+                for rr in rb..re {
+                    b1[rr] = tap6_32(ld8(rr, col), ld8(rr, col + 1), ld8(rr, col + 2), ld8(rr, col + 3), ld8(rr, col + 4), ld8(rr, col + 5));
+                }
+            }
+            let fetch = |s: Src, r: usize| -> __m128i {
+                match s {
+                    Src::G(ro, co) => _mm_loadu_si128(sp.add((r + 2 + ro) * stride + col + 2 + co).cast()),
+                    Src::Bh(ro) => pack_clamp(_mm256_srai_epi32::<5>(_mm256_add_epi32(b1[r + 2 + ro], r16))),
+                    Src::Hv(co) => {
+                        let o = col + 2 + co;
+                        let s = tap6_32(ld8(r, o), ld8(r + 1, o), ld8(r + 2, o), ld8(r + 3, o), ld8(r + 4, o), ld8(r + 5, o));
+                        pack_clamp(_mm256_srai_epi32::<5>(_mm256_add_epi32(s, r16)))
+                    }
+                    Src::Jj => {
+                        let s = tap6_32(b1[r], b1[r + 1], b1[r + 2], b1[r + 3], b1[r + 4], b1[r + 5]);
+                        pack_clamp(_mm256_srai_epi32::<10>(_mm256_add_epi32(s, r512)))
+                    }
+                }
+            };
+            for r in 0..h {
+                let va = fetch(a_src, r);
+                let res = match b_src {
+                    None => va,
+                    Some(bs) => _mm_avg_epu16(va, fetch(bs, r)),
+                };
+                store_part(op.add(r * os + col), res, cols);
+            }
+            col += 8;
+        }
+    }
+
     /// Interpolates the quarter-sample position (`fx`, `fy`) (not 0, 0) of a `w` x `h` block (at
     /// most 16 x 16) from the window of (w + 5) x (h + 5) samples at `base` of `src`, whose rows are
     /// `stride` apart, into `out`.
@@ -299,10 +383,18 @@ fn luma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i3
         (&win[..], ww, 0)
     };
     #[cfg(target_arch = "x86_64")]
-    if maxv == 255 && w <= 16 && h <= 16 && base + (wh - 1) * st + 21 <= src.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is supported (checked above), and the window's last row has 21 samples
-        unsafe { avx2::luma8(src, st, base, fx, fy, w, h, out, os) };
-        return;
+    if w <= 16 && h <= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        if maxv == 255 && base + (wh - 1) * st + 21 <= src.len() {
+            // SAFETY: AVX2 is supported (checked above), and the window's last row has 21 samples
+            unsafe { avx2::luma8(src, st, base, fx, fy, w, h, out, os) };
+            return;
+        }
+        let need_cols = if w > 8 { 21 } else { 13 };
+        if base + (wh - 1) * st + need_cols <= src.len() {
+            // SAFETY: AVX2 is supported and the window has at least `need_cols` samples on its last row.
+            unsafe { avx2::luma_hi(src, st, base, fx, fy, w, h, out, os, maxv) };
+            return;
+        }
     }
     let wrow = |r: usize| &src[base + r * st..base + r * st + ww];
     // unrounded horizontal sums b1 per window row; only the rows the case reads
@@ -433,6 +525,24 @@ fn bilinear_fast(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i3
 fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize) {
     let (fx, fy) = (mx & 7, my & 7);
     let (x0, y0) = (x + (mx >> 3), y + (my >> 3));
+    if fx == 0 && fy == 0 {
+        if x0 >= 0 && y0 >= 0 && (x0 as usize + w) <= pw && (y0 as usize + h) <= ph {
+            let base = y0 as usize * stride + x0 as usize;
+            for r in 0..h {
+                copy_row(&mut out[r * os..r * os + w], &refp[base + r * stride..base + r * stride + w]);
+            }
+        } else {
+            for r in 0..h {
+                let yy = (y0 + r as i32).clamp(0, ph as i32 - 1) as usize * stride;
+                let o = &mut out[r * os..r * os + w];
+                for (c, dst) in o.iter_mut().enumerate() {
+                    let xx = (x0 + c as i32).clamp(0, pw as i32 - 1) as usize;
+                    *dst = refp[yy + xx];
+                }
+            }
+        }
+        return;
+    }
     // one sample past the block on each axis is read when the vector is fractional
     if x0 >= 0 && y0 >= 0 && (x0 as usize + w) < pw && (y0 as usize + h) < ph {
         bilinear_fast(out, os, w, h, fx, fy, refp, stride, y0 as usize * stride + x0 as usize);
@@ -446,37 +556,6 @@ fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
             }
         }
         bilinear_fast(out, os, w, h, fx, fy, &win, 17, 0);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn average_avx2(a: &mut [u16], b: &[u16]) {
-    use std::arch::x86_64::*;
-    let n = a.len().min(b.len());
-    let ap = a.as_mut_ptr();
-    let bp = b.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n`.
-        unsafe {
-            let va = _mm256_loadu_si256(ap.add(i).cast());
-            let vb = _mm256_loadu_si256(bp.add(i).cast());
-            _mm256_storeu_si256(ap.add(i).cast(), _mm256_avg_epu16(va, vb));
-        }
-        i += 16;
-    }
-    while i + 8 <= n {
-        unsafe {
-            let va = _mm_loadu_si128(ap.add(i).cast());
-            let vb = _mm_loadu_si128(bp.add(i).cast());
-            _mm_storeu_si128(ap.add(i).cast(), _mm_avg_epu16(va, vb));
-        }
-        i += 8;
-    }
-    while i < n {
-        a[i] = (a[i] + b[i] + 1) >> 1;
-        i += 1;
     }
 }
 
@@ -513,11 +592,116 @@ unsafe fn weight_bi_avx2(a: &mut [u16], b: &[u16], log_wd: u32, w0: i32, w1: i32
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weight_uni_avx2(p: &mut [u16], log_wd: u32, w: i32, o: i32, maxv: i32) {
+    use std::arch::x86_64::*;
+    let n = p.len();
+    let ptr = p.as_mut_ptr();
+    let vw = _mm256_set1_epi32(w);
+    let vo = _mm256_set1_epi32(o);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+    let vrnd = _mm256_set1_epi32(if log_wd >= 1 { 1 << (log_wd - 1) } else { 0 });
+    let sh = _mm_cvtsi32_si128(log_wd as i32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(i).cast()));
+            let mul = _mm256_mullo_epi32(va, vw);
+            let shifted = if log_wd >= 1 { _mm256_sra_epi32(_mm256_add_epi32(mul, vrnd), sh) } else { mul };
+            let cl = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(shifted, vo), zero), vmax);
+            let pk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(cl, cl));
+            _mm_storeu_si128(ptr.add(i).cast(), _mm256_castsi256_si128(pk));
+        }
+        i += 8;
+    }
+    while i < n {
+        let s = p[i] as i32;
+        p[i] = clip1(if log_wd >= 1 { ((s * w + (1 << (log_wd - 1))) >> log_wd) + o } else { s * w + o }, maxv);
+        i += 1;
+    }
+}
+
 /// Explicit weighting of one prediction.
 pub fn weight_uni(p: &mut [u16], log_wd: u32, w: i32, o: i32, maxv: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if p.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe { weight_uni_avx2(p, log_wd, w, o, maxv) };
+        return;
+    }
     for v in p.iter_mut() {
         let s = *v as i32;
         *v = clip1(if log_wd >= 1 { ((s * w + (1 << (log_wd - 1))) >> log_wd) + o } else { s * w + o }, maxv);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn average_to_avx2(dst: &mut [u16], ds: usize, a: &[u16], b: &[u16], bw: usize, bh: usize) {
+    use std::arch::x86_64::*;
+    assert!(dst.len() >= (bh - 1) * ds + bw);
+    assert!(a.len() >= bh * bw && b.len() >= bh * bw);
+    let dp = dst.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    match bw {
+        16 => {
+            for r in 0..bh {
+                _mm256_storeu_si256(
+                    dp.add(r * ds).cast(),
+                    _mm256_avg_epu16(_mm256_loadu_si256(ap.add(r * 16).cast()), _mm256_loadu_si256(bp.add(r * 16).cast())),
+                );
+            }
+        }
+        8 => {
+            for r in 0..bh {
+                _mm_storeu_si128(
+                    dp.add(r * ds).cast(),
+                    _mm_avg_epu16(_mm_loadu_si128(ap.add(r * 8).cast()), _mm_loadu_si128(bp.add(r * 8).cast())),
+                );
+            }
+        }
+        4 => {
+            for r in 0..bh {
+                _mm_storel_epi64(
+                    dp.add(r * ds).cast(),
+                    _mm_avg_epu16(_mm_loadl_epi64(ap.add(r * 4).cast()), _mm_loadl_epi64(bp.add(r * 4).cast())),
+                );
+            }
+        }
+        _ => {
+            for r in 0..bh {
+                let d = &mut dst[r * ds..r * ds + bw];
+                let ar = &a[r * bw..r * bw + bw];
+                let br = &b[r * bw..r * bw + bw];
+                for ((o, &x), &y) in d.iter_mut().zip(ar).zip(br) {
+                    *o = (x + y + 1) >> 1;
+                }
+            }
+        }
+    }
+}
+
+/// Default bi-prediction written directly to a strided destination block (`dst[r*ds..r*ds+bw]`).
+pub fn average_to(dst: &mut [u16], ds: usize, a: &[u16], b: &[u16], bw: usize, bh: usize) {
+    if bh == 0 || bw == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (bw == 4 || bw == 8 || bw == 16) && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above; bounds asserted inside.
+        unsafe { average_to_avx2(dst, ds, a, b, bw, bh) };
+        return;
+    }
+    for r in 0..bh {
+        let d = &mut dst[r * ds..r * ds + bw];
+        let ar = &a[r * bw..r * bw + bw];
+        let br = &b[r * bw..r * bw + bw];
+        for ((o, &x), &y) in d.iter_mut().zip(ar).zip(br) {
+            *o = (x + y + 1) >> 1;
+        }
     }
 }
 
@@ -531,19 +715,6 @@ pub fn weight_bi(a: &mut [u16], b: &[u16], log_wd: u32, w0: i32, w1: i32, o: i32
     }
     for (x, &y) in a.iter_mut().zip(b) {
         *x = clip1(((*x as i32 * w0 + y as i32 * w1 + (1 << log_wd)) >> (log_wd + 1)) + o, maxv);
-    }
-}
-
-/// Default bi-prediction: the rounded average.
-pub fn average(a: &mut [u16], b: &[u16]) {
-    #[cfg(target_arch = "x86_64")]
-    if a.len().min(b.len()) >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 checked above.
-        unsafe { average_avx2(a, b) };
-        return;
-    }
-    for (x, &y) in a.iter_mut().zip(b) {
-        *x = (*x + y + 1) >> 1;
     }
 }
 

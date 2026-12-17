@@ -204,6 +204,12 @@ impl<'a> Dec<'a> {
             }
             last_qp_y = carry.last_qp_y;
         }
+        let mut coef = std::mem::take(&mut pic.coef);
+        if coef.len() < 32 * 32 {
+            coef.resize(32 * 32, 0);
+        }
+        let mut mc = std::mem::take(&mut pic.mc);
+        mc.ensure();
         Ok(Dec {
             sps: ctx.sps,
             pps: ctx.pps,
@@ -234,8 +240,8 @@ impl<'a> Dec<'a> {
             intra_split: false,
             ctb_x: 0,
             ctb_y: 0,
-            coef: vec![0; 32 * 32],
-            mc: super::inter::McScratch::new(),
+            coef,
+            mc,
             bd_y: ctx.sps.bit_depth_luma,
             bd_c: ctx.sps.bit_depth_chroma,
         })
@@ -1234,6 +1240,13 @@ impl<'a> Dec<'a> {
             }
         }
         Ok((skip, max_x, max_y))
+    }
+}
+
+impl Drop for Dec<'_> {
+    fn drop(&mut self) {
+        self.pic.coef = std::mem::take(&mut self.coef);
+        self.pic.mc = std::mem::take(&mut self.mc);
     }
 }
 

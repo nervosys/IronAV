@@ -98,6 +98,9 @@ pub struct CurPic {
     pub slices: Vec<SliceInfo>,
     pub sao: Vec<Sao>,
     pub ctbs_done: usize,
+    /// Reusable slice decoding scratch buffers (kept across pictures in `BufPool`).
+    pub coef: Vec<i32>,
+    pub(super) mc: super::inter::McScratch,
 }
 
 impl CurPic {
@@ -203,6 +206,8 @@ impl CurPic {
             slices: Vec::new(),
             sao: vec![Sao::default(); nctb],
             ctbs_done: 0,
+            coef: vec![0; 32 * 32],
+            mc: super::inter::McScratch::new(),
         }
     }
 

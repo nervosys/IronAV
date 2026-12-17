@@ -109,19 +109,20 @@ mod simd {
             (self.clip(_mm_add_epi16(p0, d)), self.clip(_mm_sub_epi16(q0, d)))
         }
 
-        /// Luma lines `[p3, p2, p1, p0, q0, q1, q2, q3]`, filtered.
+        /// Luma lines `[p3, p2, p1, p0, q0, q1, q2, q3]`, filtered. Returns `None` if no line was active.
         #[target_feature(enable = "sse2")]
-    #[inline]
-        fn luma(&self, v: [__m128i; 8]) -> [__m128i; 8] {
+        #[inline]
+        fn luma(&self, v: [__m128i; 8]) -> Option<([__m128i; 8], bool)> {
             let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
             let mf = self.active(p1, p0, q0, q1);
             if _mm_movemask_epi8(mf) == 0 {
-                return v;
+                return None;
             }
             let lt = _mm_cmplt_epi16;
             let ap = lt(abs(_mm_sub_epi16(p2, p0)), self.beta);
             let aq = lt(abs(_mm_sub_epi16(q2, q0)), self.beta);
             let strong = _mm_cmpgt_epi16(self.bs, _mm_set1_epi16(3));
+            let has_strong = _mm_movemask_epi8(_mm_and_si128(mf, strong)) != 0;
             // bS < 4: tc is tc0 plus one for each side that is smooth (a set mask is -1)
             let tc = _mm_sub_epi16(_mm_sub_epi16(self.tc0, ap), aq);
             let (p0w, q0w) = self.weak(tc, p1, p0, q0, q1);
@@ -130,6 +131,9 @@ mod simd {
             let side = |s2: __m128i, s1: __m128i| _mm_add_epi16(s1, _mm_min_epi16(_mm_max_epi16(_mm_srai_epi16(_mm_sub_epi16(_mm_add_epi16(s2, avg), sh1(s1)), 1), ntc0), self.tc0));
             let p1w = sel(ap, side(p2, p1), p1);
             let q1w = sel(aq, side(q2, q1), q1);
+            if !has_strong {
+                return Some(([p3, p2, sel(mf, p1w, p1), sel(mf, p0w, p0), sel(mf, q0w, q0), sel(mf, q1w, q1), q2, q3], false));
+            }
             // bS == 4
             let small = lt(abs(_mm_sub_epi16(p0, q0)), _mm_add_epi16(_mm_srai_epi16(self.alpha, 2), _mm_set1_epi16(2)));
             let (sp, sq) = (_mm_and_si128(ap, small), _mm_and_si128(aq, small));
@@ -145,24 +149,158 @@ mod simd {
             let q1s = sel(sq, _mm_srai_epi16(sum(&[p0, q0, q1, q2, c2]), 2), q1);
             let q2s = sel(sq, _mm_srai_epi16(sum(&[sh1(q3), sh1(q2), q2, q1, q0, p0, c4]), 3), q2);
             let pick = |w: __m128i, s: __m128i, orig: __m128i| sel(mf, sel(strong, s, w), orig);
-            [p3, pick(p2, p2s, p2), pick(p1w, p1s, p1), pick(p0w, p0s, p0), pick(q0w, q0s, q0), pick(q1w, q1s, q1), pick(q2, q2s, q2), q3]
+            Some(([p3, pick(p2, p2s, p2), pick(p1w, p1s, p1), pick(p0w, p0s, p0), pick(q0w, q0s, q0), pick(q1w, q1s, q1), pick(q2, q2s, q2), q3], true))
         }
 
-        /// Chroma lines `[p1, p0, q0, q1]`, filtered.
+        /// Chroma lines `[p1, p0, q0, q1]`, filtered. Returns `None` if no line was active.
         #[target_feature(enable = "sse2")]
-    #[inline]
-        fn chroma(&self, v: [__m128i; 4]) -> [__m128i; 4] {
+        #[inline]
+        fn chroma(&self, v: [__m128i; 4]) -> Option<[__m128i; 4]> {
             let [p1, p0, q0, q1] = v;
             let mf = self.active(p1, p0, q0, q1);
             if _mm_movemask_epi8(mf) == 0 {
-                return v;
+                return None;
             }
             let strong = _mm_cmpgt_epi16(self.bs, _mm_set1_epi16(3));
             let (p0w, q0w) = self.weak(_mm_add_epi16(self.tc0, _mm_set1_epi16(1)), p1, p0, q0, q1);
+            if _mm_movemask_epi8(_mm_and_si128(mf, strong)) == 0 {
+                return Some([p1, sel(mf, p0w, p0), sel(mf, q0w, q0), q1]);
+            }
             let c2 = _mm_set1_epi16(2);
             let p0s = _mm_srai_epi16(sum(&[sh1(p1), p0, q1, c2]), 2);
             let q0s = _mm_srai_epi16(sum(&[sh1(q1), q0, p1, c2]), 2);
-            [p1, sel(mf, sel(strong, p0s, p0w), p0), sel(mf, sel(strong, q0s, q0w), q0), q1]
+            Some([p1, sel(mf, sel(strong, p0s, p0w), p0), sel(mf, sel(strong, q0s, q0w), q0), q1])
+        }
+    }
+
+    /// 16-wide AVX2 luma edge filter for progressive 16-line edges (`per_bs == 4`, `!chroma`).
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn filter_luma16_avx2(buf: &mut [u16], pos: usize, xs: usize, ys: usize, bs: &[u8; 4], alpha: i32, beta: i32, index_a: usize, bd: u32) {
+        let tc = |b: u8| -> i16 {
+            if (1..4).contains(&b) {
+                ((TC0[index_a][b as usize].max(0) as i32) << (bd - 8)) as i16
+            } else {
+                0
+            }
+        };
+        let (b0, b1, b2, b3) = (bs[0] as i16, bs[1] as i16, bs[2] as i16, bs[3] as i16);
+        let (t0, t1, t2, t3) = (tc(bs[0]), tc(bs[1]), tc(bs[2]), tc(bs[3]));
+        let vbs = _mm256_setr_epi16(b0, b0, b0, b0, b1, b1, b1, b1, b2, b2, b2, b2, b3, b3, b3, b3);
+        let vtc0 = _mm256_setr_epi16(t0, t0, t0, t0, t1, t1, t1, t1, t2, t2, t2, t2, t3, t3, t3, t3);
+        let valpha = _mm256_set1_epi16(alpha as i16);
+        let vbeta = _mm256_set1_epi16(beta as i16);
+        let vmaxv = _mm256_set1_epi16(((1u32 << bd) - 1) as i16);
+        let zero = _mm256_setzero_si256();
+
+        #[inline(always)]
+        unsafe fn sel256(m: __m256i, a: __m256i, b: __m256i) -> __m256i {
+            _mm256_blendv_epi8(b, a, m)
+        }
+
+        let (v, is_vert) = if xs == 1 {
+            let at = |r: usize| pos + r * ys - 4;
+            let c_lo = transpose(std::array::from_fn(|r| ld(buf, at(r))));
+            let c_hi = transpose(std::array::from_fn(|r| ld(buf, at(8 + r))));
+            let v: [__m256i; 8] = std::array::from_fn(|k| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(c_lo[k]), c_hi[k]));
+            (v, true)
+        } else {
+            let at = |k: usize| pos + k * xs - 4 * xs;
+            let bp = buf.as_ptr();
+            assert!(at(7) + 16 <= buf.len());
+            let v: [__m256i; 8] = std::array::from_fn(|k| _mm256_loadu_si256(bp.add(at(k)).cast()));
+            (v, false)
+        };
+
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
+        let m0 = _mm256_and_si256(_mm256_cmpgt_epi16(vbs, zero), _mm256_cmpgt_epi16(valpha, _mm256_abs_epi16(_mm256_sub_epi16(p0, q0))));
+        let mf = _mm256_and_si256(
+            m0,
+            _mm256_and_si256(
+                _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(p1, p0))),
+                _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(q1, q0))),
+            ),
+        );
+        let mf_mask = _mm256_movemask_epi8(mf) as u32;
+        if mf_mask == 0 {
+            return;
+        }
+        let ap = _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(p2, p0)));
+        let aq = _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(q2, q0)));
+        let strong = _mm256_cmpgt_epi16(vbs, _mm256_set1_epi16(3));
+        let has_strong = _mm256_movemask_epi8(_mm256_and_si256(mf, strong)) != 0;
+
+        // bS < 4 weak filter
+        let tc_w = _mm256_sub_epi16(_mm256_sub_epi16(vtc0, ap), aq);
+        let d = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(_mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)), _mm256_sub_epi16(p1, q1)), _mm256_set1_epi16(4)));
+        let d = _mm256_min_epi16(_mm256_max_epi16(d, _mm256_sub_epi16(zero, tc_w)), tc_w);
+        let p0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(p0, d), zero), vmaxv);
+        let q0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_sub_epi16(q0, d), zero), vmaxv);
+        let avg = _mm256_avg_epu16(p0, q0);
+        let ntc0 = _mm256_sub_epi16(zero, vtc0);
+        let side = |s2: __m256i, s1: __m256i| {
+            _mm256_add_epi16(
+                s1,
+                _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_srai_epi16::<1>(_mm256_sub_epi16(_mm256_add_epi16(s2, avg), _mm256_slli_epi16::<1>(s1))), ntc0),
+                    vtc0,
+                ),
+            )
+        };
+        let p1w = sel256(ap, side(p2, p1), p1);
+        let q1w = sel256(aq, side(q2, q1), q1);
+
+        let out = if !has_strong {
+            [p3, p2, sel256(mf, p1w, p1), sel256(mf, p0w, p0), sel256(mf, q0w, q0), sel256(mf, q1w, q1), q2, q3]
+        } else {
+            let small = _mm256_cmpgt_epi16(_mm256_add_epi16(_mm256_srai_epi16::<2>(valpha), _mm256_set1_epi16(2)), _mm256_abs_epi16(_mm256_sub_epi16(p0, q0)));
+            let (sp, sq) = (_mm256_and_si256(ap, small), _mm256_and_si256(aq, small));
+            let (c2, c4) = (_mm256_set1_epi16(2), _mm256_set1_epi16(4));
+            let sh1 = |x: __m256i| _mm256_slli_epi16::<1>(x);
+            let p1_p0_q0 = _mm256_add_epi16(_mm256_add_epi16(p1, p0), q0);
+            let p2_p1_p0_q0 = _mm256_add_epi16(p2, p1_p0_q0);
+            let p0_q0_q1 = _mm256_add_epi16(_mm256_add_epi16(p0, q0), q1);
+            let p0_q0_q1_q2 = _mm256_add_epi16(p0_q0_q1, q2);
+            let p0a = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(p2_p1_p0_q0, p0_q0_q1), _mm256_add_epi16(p1, c4)));
+            let p0b = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(sh1(p1), p0), _mm256_add_epi16(q1, c2)));
+            let p0s = sel256(sp, p0a, p0b);
+            let p1s = sel256(sp, _mm256_srai_epi16::<2>(_mm256_add_epi16(p2_p1_p0_q0, c2)), p1);
+            let p2s = sel256(sp, _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(p2_p1_p0_q0, sh1(_mm256_add_epi16(p3, p2))), c4)), p2);
+            let q0a = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(p0_q0_q1_q2, p1_p0_q0), _mm256_add_epi16(q1, c4)));
+            let q0b = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(sh1(q1), q0), _mm256_add_epi16(p1, c2)));
+            let q0s = sel256(sq, q0a, q0b);
+            let q1s = sel256(sq, _mm256_srai_epi16::<2>(_mm256_add_epi16(p0_q0_q1_q2, c2)), q1);
+            let q2s = sel256(sq, _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(p0_q0_q1_q2, sh1(_mm256_add_epi16(q2, q3))), c4)), q2);
+            let pick = |w: __m256i, s: __m256i, orig: __m256i| sel256(mf, sel256(strong, s, w), orig);
+            [p3, pick(p2, p2s, p2), pick(p1w, p1s, p1), pick(p0w, p0s, p0), pick(q0w, q0s, q0), pick(q1w, q1s, q1), pick(q2, q2s, q2), q3]
+        };
+
+        if is_vert {
+            let at = |r: usize| pos + r * ys - 4;
+            if (mf_mask & 0xFFFF) != 0 {
+                let c_lo: [__m128i; 8] = std::array::from_fn(|k| _mm256_castsi256_si128(out[k]));
+                for (r, row) in transpose(c_lo).into_iter().enumerate() {
+                    st(buf, at(r), row);
+                }
+            }
+            if (mf_mask >> 16) != 0 {
+                let c_hi: [__m128i; 8] = std::array::from_fn(|k| _mm256_extracti128_si256::<1>(out[k]));
+                for (r, row) in transpose(c_hi).into_iter().enumerate() {
+                    st(buf, at(8 + r), row);
+                }
+            }
+        } else {
+            let at = |k: usize| pos + k * xs - 4 * xs;
+            let bp = buf.as_mut_ptr();
+            if has_strong {
+                for (k, &row) in out.iter().enumerate().take(7).skip(1) {
+                    _mm256_storeu_si256(bp.add(at(k)).cast(), row);
+                }
+            } else {
+                for (k, &row) in out.iter().enumerate().take(6).skip(2) {
+                    _mm256_storeu_si256(bp.add(at(k)).cast(), row);
+                }
+            }
         }
     }
 
@@ -171,6 +309,11 @@ mod simd {
     #[target_feature(enable = "sse2")]
     #[allow(clippy::too_many_arguments)]
     pub fn filter_edge(buf: &mut [u16], pos: usize, xs: usize, ys: usize, per_bs: usize, bs: &[u8; 4], alpha: i32, beta: i32, index_a: usize, chroma: bool, bd: u32) {
+        if !chroma && per_bs == 4 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked above; `per_bs == 4` means 16 luma lines.
+            unsafe { filter_luma16_avx2(buf, pos, xs, ys, bs, alpha, beta, index_a, bd) };
+            return;
+        }
         for g in 0..per_bs / 2 {
             // the strength and clipping threshold of each of this group's eight lines
             let (mut bsl, mut tcl) = ([0i16; 8], [0i16; 8]);
@@ -190,26 +333,36 @@ mod simd {
                 let at = |r: usize| pos + (g * 8 + r) * ys - 4;
                 let rows: [__m128i; 8] = std::array::from_fn(|r| ld(buf, at(r)));
                 let mut c = transpose(rows);
-                if chroma {
-                    let o = lanes.chroma([c[2], c[3], c[4], c[5]]);
-                    c[3] = o[1];
-                    c[4] = o[2];
+                let changed = if chroma {
+                    if let Some(o) = lanes.chroma([c[2], c[3], c[4], c[5]]) {
+                        c[3] = o[1];
+                        c[4] = o[2];
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some((o, _)) = lanes.luma(c) {
+                    c = o;
+                    true
                 } else {
-                    c = lanes.luma(c);
-                }
-                for (r, v) in transpose(c).into_iter().enumerate() {
-                    st(buf, at(r), v);
+                    false
+                };
+                if changed {
+                    for (r, v) in transpose(c).into_iter().enumerate() {
+                        st(buf, at(r), v);
+                    }
                 }
             } else {
                 // a horizontal edge: the lines are columns, one row of eight per sample position
                 let at = |k: usize| pos + k * xs + g * 8 - 4 * xs;
                 if chroma {
-                    let o = lanes.chroma([ld(buf, at(2)), ld(buf, at(3)), ld(buf, at(4)), ld(buf, at(5))]);
-                    st(buf, at(3), o[1]);
-                    st(buf, at(4), o[2]);
-                } else {
-                    let o = lanes.luma(std::array::from_fn(|k| ld(buf, at(k))));
-                    for (k, v) in o.into_iter().enumerate().take(7).skip(1) {
+                    if let Some(o) = lanes.chroma([ld(buf, at(2)), ld(buf, at(3)), ld(buf, at(4)), ld(buf, at(5))]) {
+                        st(buf, at(3), o[1]);
+                        st(buf, at(4), o[2]);
+                    }
+                } else if let Some((o, has_strong)) = lanes.luma(std::array::from_fn(|k| ld(buf, at(k)))) {
+                    let (lo, hi) = if has_strong { (1, 7) } else { (2, 6) };
+                    for (k, v) in o.into_iter().enumerate().take(hi).skip(lo) {
                         st(buf, at(k), v);
                     }
                 }
@@ -421,7 +574,19 @@ pub fn deblock_rows(pic: &mut Picture, bd: u32, rows: std::ops::Range<usize>) {
     let Picture { mb_w, cf, ch, planes, mbs, slices, .. } = pic;
     for mby in rows {
         for mbx in 0..*mb_w {
-            deblock_mb(planes, mbs, slices, (*mb_w, *cf, *ch), bd, mbx, mby);
+            deblock_mb(planes, 0, mbs, slices, (*mb_w, *cf, *ch), bd, mbx, mby);
+        }
+    }
+}
+
+/// Filters progressive macroblock rows `rows` directly in mutable plane tails that begin at
+/// macroblock row `row0` (never touching rows `< row0`).
+#[allow(clippy::too_many_arguments)]
+pub fn deblock_rows_on(planes: &mut [&mut [u16]; 3], row0: usize, mbs: &[MbInfo], slices: &[SliceParams], dims: (usize, u8, usize), bd: u32, rows: std::ops::Range<usize>) {
+    let mb_w = dims.0;
+    for mby in rows {
+        for mbx in 0..mb_w {
+            deblock_mb(planes, row0, mbs, slices, dims, bd, mbx, mby);
         }
     }
 }
@@ -438,6 +603,22 @@ trait Px {
 }
 
 impl Px for [u16] {
+    fn slice_mut(&mut self) -> Option<&mut [u16]> {
+        Some(self)
+    }
+
+    #[inline]
+    fn px(&self, i: usize) -> u16 {
+        self[i]
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, v: u16) {
+        self[i] = v;
+    }
+}
+
+impl Px for &mut [u16] {
     fn slice_mut(&mut self) -> Option<&mut [u16]> {
         Some(self)
     }
@@ -597,15 +778,17 @@ pub fn deblock_picture_par(pic: &mut Picture, bd: u32) {
             if mby > 0 {
                 wave.wait(mby - 1, (mbx + 2).min(w));
             }
-            deblock_mb(&mut planes, mbs, slices, dims, bd, mbx, mby);
+            deblock_mb(&mut planes, 0, mbs, slices, dims, bd, mbx, mby);
             wave.set(mby, mbx + 1);
         }
     });
 }
 
 /// Filters macroblock (`mbx`, `mby`) of a picture that is not MBAFF; `dims` is its width in
-/// macroblocks, chroma_format_idc and the height of a macroblock's chroma.
-fn deblock_mb<P: Px>(planes: &mut [P; 3], mbs: &[MbInfo], slices: &[SliceParams], (mb_w, cf, chh): (usize, u8, usize), bd: u32, mbx: usize, mby: usize) {
+/// macroblocks, chroma_format_idc and the height of a macroblock's chroma. `planes` starts at
+/// macroblock row `row0`.
+#[allow(clippy::too_many_arguments)]
+fn deblock_mb<P: Px>(planes: &mut [P; 3], row0: usize, mbs: &[MbInfo], slices: &[SliceParams], (mb_w, cf, chh): (usize, u8, usize), bd: u32, mbx: usize, mby: usize) {
     let w = mb_w;
     let ls = w * 16;
     let cs = w * 8;
@@ -652,7 +835,7 @@ fn deblock_mb<P: Px>(planes: &mut [P; 3], mbs: &[MbInfo], slices: &[SliceParams]
                 let ia = (qpav + sp.alpha_offset).clamp(0, 51) as usize;
                 let ib = (qpav + sp.beta_offset).clamp(0, 51) as usize;
                 let (alpha, beta) = ((ALPHA[ia] as i32) << (bd - 8), (BETA[ib] as i32) << (bd - 8));
-                let (x0, y0) = (mbx * 16, mby * 16);
+                let (x0, y0) = (mbx * 16, (mby - row0) * 16);
                 if dir == 0 {
                     filter_edge(&mut planes[pl], y0 * ls + x0 + e * 4, 1, ls, 4, &bs[dir][e], alpha, beta, ia, false, bd, (other.keep, m.keep));
                 } else {
@@ -679,7 +862,7 @@ fn deblock_mb<P: Px>(planes: &mut [P; 3], mbs: &[MbInfo], slices: &[SliceParams]
                 let ia = (qpav + sp.alpha_offset).clamp(0, 51) as usize;
                 let ib = (qpav + sp.beta_offset).clamp(0, 51) as usize;
                 let (alpha, beta) = ((ALPHA[ia] as i32) << (bd - 8), (BETA[ib] as i32) << (bd - 8));
-                let (x0, y0) = (mbx * 8, mby * chh);
+                let (x0, y0) = (mbx * 8, (mby - row0) * chh);
                 if dir == 0 {
                     filter_edge(&mut planes[1 + comp], y0 * cs + x0 + e * 2, 1, cs, chh / 4, &bs[dir][e], alpha, beta, ia, true, bd, (other.keep, m.keep));
                 } else if chh == 16 {

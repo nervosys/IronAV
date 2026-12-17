@@ -84,7 +84,7 @@ pub mod flac;
 pub mod h264;
 #[cfg(feature = "h264")]
 mod picture_workers;
-#[cfg(any(feature = "h264", feature = "filters"))]
+#[cfg(any(feature = "h264", feature = "filters", feature = "flac", feature = "vp9", feature = "av1"))]
 #[cfg_attr(not(feature = "h264"), allow(dead_code))]
 mod pool;
 #[cfg(feature = "hevc")]
@@ -139,7 +139,7 @@ mod options;
 mod pcm;
 #[cfg(feature = "filters")]
 mod pixconv;
-#[cfg(any(feature = "h264", feature = "hevc", test))]
+#[cfg(any(feature = "h264", feature = "hevc", feature = "vp9", feature = "av1", test))]
 mod plane_copy;
 mod rawvideo;
 #[cfg(feature = "resample")]
