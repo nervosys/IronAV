@@ -8,8 +8,8 @@ use crate::tap::TapFeeder;
 use crate::tools::Ctx;
 pub use ironav_analyze::Level;
 use ironav_analyze::{analyzer, level_of, Analyzer, AnalyzerInfo, Consumes, Input, LowRes, Observation, Settings, ANALYZERS};
-use ironav_core::{Decoder, Error, ErrorCode, Frame, MediaType, Packet, PixelFormat, Result, StreamInfo, StreamParams, VideoFrame};
-use ironav_formats::open_demuxer;
+use ironav_core::{Decoder, Demuxer, Error, ErrorCode, Frame, MediaType, Packet, PixelFormat, Result, StreamInfo, StreamParams, VideoFrame};
+use ironav_formats::open_demuxer_lazy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -105,6 +105,8 @@ struct Stream {
     decoder_name: Option<&'static str>,
     packet_analyzers: Vec<(&'static str, Box<dyn Analyzer>)>,
     frame_analyzers: Vec<(&'static str, Box<dyn Analyzer>)>,
+    /// Whether any attached frame analyzer reads `Input::Video::low` (built-in video analyzers).
+    needs_low_res: bool,
     /// Where the next audio frame starts, counted in samples, so rounding in timestamps cannot drift.
     audio_next: Option<f64>,
     last_video: Option<f64>,
@@ -127,7 +129,13 @@ impl Stream {
     fn names(&self) -> Vec<&'static str> {
         self.packet_analyzers.iter().chain(&self.frame_analyzers).map(|(n, _)| *n).collect()
     }
+    fn refresh_low_res(&mut self) {
+        self.needs_low_res = self.info.params.media_type() == MediaType::Video
+            && self.frame_analyzers.iter().any(|(n, _)| analyzer(n).is_some());
+    }
 }
+
+static EMPTY_LOW_RES: LowRes = LowRes { w: 0, h: 0, data: Vec::new() };
 
 /// The luma of `v` averaged over 4x4 blocks, in 8-bit levels.
 fn low_res(v: &VideoFrame) -> LowRes {
@@ -240,9 +248,13 @@ impl Reconfigure {
 impl Analysis {
     /// Analysis of `infos` (a file's streams, or a live source's) over `from..to` seconds. Sidecars
     /// start once there are streams; a `live` source drops what a slow one cannot take.
+    pub fn new(infos: &[StreamInfo], opts: &AnalyzeOptions, from: f64, to: f64, live: bool) -> Result<Analysis> {
+        Self::new_with(infos, opts, from, to, live, true)
+    }
+
     // The `!(x > 0.0)` checks reject NaN too, which a plain `<=` would let through.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    pub fn new(infos: &[StreamInfo], opts: &AnalyzeOptions, from: f64, to: f64, live: bool) -> Result<Analysis> {
+    pub(crate) fn new_with(infos: &[StreamInfo], opts: &AnalyzeOptions, from: f64, to: f64, live: bool, thumbnail_pictures: bool) -> Result<Analysis> {
         let level = Level::parse(&opts.level)
             .ok_or_else(|| Error::invalid_arg(format!("unknown level '{}'", opts.level)).alternatives(Level::ALL.iter().map(|l| l.name())))?;
         if !(opts.digest_seconds > 0.0) {
@@ -268,6 +280,8 @@ impl Analysis {
         let settings = Settings {
             thumbnail_seconds: opts.thumbnail_seconds.unwrap_or(Settings::default().thumbnail_seconds),
             thumbnail_width: opts.thumbnail_width.unwrap_or(Settings::default().thumbnail_width),
+            emit_raw: live || level >= Level::Raw,
+            thumbnail_pictures: live || thumbnail_pictures,
         };
         let wanted: Vec<usize> = if opts.streams.is_empty() {
             infos.iter().filter(|s| matches!(s.params.media_type(), MediaType::Audio | MediaType::Video)).map(|s| s.index).collect()
@@ -334,13 +348,14 @@ impl Analysis {
                     }
                 }
             }
-            streams.push(Some(Stream {
+            let mut st = Stream {
                 info: info.clone(),
                 label,
                 decoder,
                 decoder_name,
                 packet_analyzers: pa.iter().map(|a| (a.name, a.make(info, &settings))).collect(),
                 frame_analyzers,
+                needs_low_res: false,
                 audio_next: None,
                 last_video: None,
                 end: 0.0,
@@ -350,7 +365,9 @@ impl Analysis {
                 keyframes_only: opts.keyframes_only && media == MediaType::Video,
                 taps: Vec::new(),
                 clock: None,
-            }));
+            };
+            st.refresh_low_res();
+            streams.push(Some(st));
         }
         for car in pending {
             let media = crate::sidecar::media_name(car.media());
@@ -432,6 +449,7 @@ impl Analysis {
                 }
                 s.frame_analyzers.push((info.name, info.make(&s.info, &self.settings)));
             }
+            s.refresh_low_res();
             if s.frame_analyzers.is_empty() && s.taps.is_empty() && keyframe_stream != Some(i) && s.decoder.is_some() {
                 (s.decoder, s.decoder_name) = (None, None);
                 (s.audio_next, s.last_video) = (None, None);
@@ -693,7 +711,7 @@ impl Analysis {
         // can hold back behind its packets, or the packets themselves when nothing is decoded.
         let mut clock = (s.decoder.is_none() && inside).then_some(t);
         for f in frames {
-            if let Some(ft) = feed_frame(s, f, from, to, &mut self.out, &mut self.last_picture) {
+            if let Some(ft) = feed_frame(s, f, from, to, &mut self.out, &mut self.last_picture, self.live) {
                 clock = Some(clock.map_or(ft, |c: f64| c.max(ft)));
             }
         }
@@ -762,10 +780,9 @@ impl Analysis {
         let (from, to) = (self.from, self.to);
         for i in 0..self.streams.len() {
             let Some(s) = self.streams[i].as_mut() else { continue };
-            if let Some(dec) = s.decoder.as_mut() {
-                for f in dec.flush().unwrap_or_default() {
-                    feed_frame(s, f, from, to, &mut self.out, &mut self.last_picture);
-                }
+            let flushed = s.decoder.as_mut().map(|dec| dec.flush().unwrap_or_default()).unwrap_or_default();
+            for f in flushed {
+                feed_frame(s, f, from, to, &mut self.out, &mut self.last_picture, self.live);
             }
             for tap in s.taps.iter_mut() {
                 tap.flush(s.clock);
@@ -800,8 +817,9 @@ impl Analysis {
 }
 
 /// Shows `f` to the stream's frame analyzers; returns its time when it is inside `from..to`.
-/// The newest picture is kept in `last`.
-fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observation>, last: &mut Option<(f64, VideoFrame)>) -> Option<f64> {
+/// The newest picture is kept in `last` when `keep_last` is set (live snapshots); otherwise frames
+/// are recycled straight back into the stream's decoder so it can reuse their buffers.
+fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observation>, last: &mut Option<(f64, VideoFrame)>, keep_last: bool) -> Option<f64> {
     let tb = s.info.time_base.as_f64();
     match f {
         Frame::Audio(a) => {
@@ -813,6 +831,9 @@ fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observ
             let dur = a.frames() as f64 / a.sample_rate.max(1) as f64;
             s.audio_next = Some(t + dur);
             if t + dur <= from || t > to {
+                if let Some(dec) = s.decoder.as_mut() {
+                    dec.recycle(Frame::Audio(a));
+                }
                 return None;
             }
             s.end = s.end.max(t + dur);
@@ -823,6 +844,9 @@ fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observ
                 tap.audio(&a, t, s.clock);
                 true
             });
+            if let Some(dec) = s.decoder.as_mut() {
+                dec.recycle(Frame::Audio(a));
+            }
             Some(t)
         }
         Frame::Video(v) => {
@@ -841,18 +865,32 @@ fn feed_frame(s: &mut Stream, f: Frame, from: f64, to: f64, out: &mut Vec<Observ
             };
             s.last_video = Some(t);
             if t < from || t > to {
+                if let Some(dec) = s.decoder.as_mut() {
+                    dec.recycle(Frame::Video(v));
+                }
                 return None;
             }
             s.end = s.end.max(t + dt);
-            let low = low_res(&v);
-            for (_, an) in s.frame_analyzers.iter_mut() {
-                an.observe(&Input::Video { frame: &v, low: &low, t, dt }, out);
+            if !s.frame_analyzers.is_empty() {
+                let computed = s.needs_low_res.then(|| low_res(&v));
+                let low = computed.as_ref().unwrap_or(&EMPTY_LOW_RES);
+                for (_, an) in s.frame_analyzers.iter_mut() {
+                    an.observe(&Input::Video { frame: &v, low, t, dt }, out);
+                }
             }
             s.taps.retain_mut(|tap| tap.open() && {
                 tap.video(&v, t, s.clock);
                 true
             });
-            *last = Some((t, v));
+            if keep_last {
+                if let Some((_, old)) = last.replace((t, v)) {
+                    if let Some(dec) = s.decoder.as_mut() {
+                        dec.recycle(Frame::Video(old));
+                    }
+                }
+            } else if let Some(dec) = s.decoder.as_mut() {
+                dec.recycle(Frame::Video(v));
+            }
             Some(t)
         }
     }
@@ -915,15 +953,21 @@ impl Log<'_> {
 /// Analyze `job.input`. Every observation that passes the level is also handed to
 /// `on_observation` as it is made, so a caller can stream them.
 pub fn analyze(job: &AnalyzeJob, ctx: &Ctx, on_observation: &mut dyn FnMut(&Observation)) -> Result<Value> {
-    let t0 = Instant::now();
     crate::policy::check_read(&job.input)?;
+    let d = open_demuxer_lazy(Path::new(&job.input))?;
+    analyze_with_demuxer(d, job, ctx, on_observation)
+}
+
+/// [`analyze`] using a demuxer the caller already opened (avoids opening the container twice in `chunk`).
+pub(crate) fn analyze_with_demuxer(mut d: Box<dyn Demuxer>, job: &AnalyzeJob, ctx: &Ctx, on_observation: &mut dyn FnMut(&Observation)) -> Result<Value> {
+    let t0 = Instant::now();
     if let Some(dir) = &job.thumbnail_dir {
         crate::policy::check_write(dir)?;
     }
-    let mut d = open_demuxer(Path::new(&job.input))?;
     let infos = d.streams().to_vec();
     let from = job.from.unwrap_or(0.0).max(0.0);
-    let mut a = Analysis::new(&infos, &job.opts, from, job.to.unwrap_or(f64::INFINITY), false)?;
+    let need_thumbs = job.thumbnail_dir.is_some() || job.inline_thumbnails > 0;
+    let mut a = Analysis::new_with(&infos, &job.opts, from, job.to.unwrap_or(f64::INFINITY), false, need_thumbs)?;
     for i in 0..infos.len() {
         if !a.wants(i) {
             d.discard(i);

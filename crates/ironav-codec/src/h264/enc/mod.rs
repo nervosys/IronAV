@@ -688,8 +688,7 @@ impl H264Encoder {
     /// The picture's luma averaged over 4x4 blocks.
     fn low_res(&self, src: &Source) -> LowRes {
         let pw = self.mb_w * 16;
-        let y = &src.planes[0];
-        LowRes::new(self.mb_w * 4, self.mb_h * 4, |x, yy| y[yy * pw + x] as i32)
+        LowRes::of_u16_plane(&src.planes[0], pw, pw, self.mb_h * 16)
     }
 }
 

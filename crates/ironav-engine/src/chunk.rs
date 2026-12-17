@@ -8,13 +8,14 @@
 //! same fingerprint, the mode and its parameters and the chunk's index: the same file and arguments
 //! give the same ids on every run, and `ironav://chunks/{id}` reads the cached descriptor back.
 
-use crate::analyze::{analyze, AnalyzeJob};
+use crate::analyze::analyze_with_demuxer;
+use crate::analyze::AnalyzeJob;
 use crate::tools::Ctx;
-use ironav_core::{Decoder, Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
-use ironav_formats::open_demuxer;
+use ironav_core::{Demuxer, Error, ErrorCode, Frame, MediaType, Result, StreamInfo, VideoFrame};
+use ironav_formats::open_demuxer_lazy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,25 @@ pub(crate) fn hash_str(s: &str) -> u64 {
     h.0
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact JSON byte length of `v` without allocating a string.
+pub(crate) fn json_len(v: &Value) -> usize {
+    let mut w = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut w, v);
+    w.0
+}
+
 /// A name for the content of the file at `path`: its size and modification time and a hash of its
 /// first and last MiB, as 16 hex digits. The same file gives the same fingerprint on every run.
 pub fn fingerprint(path: &str) -> Result<String> {
@@ -74,7 +94,7 @@ pub fn fingerprint(path: &str) -> Result<String> {
     let mut h = Fnv::new();
     h.write(&size.to_le_bytes());
     h.write(&mtime.to_le_bytes());
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(size.min(SAMPLE) as usize);
     (&mut f).take(SAMPLE).read_to_end(&mut buf)?;
     h.write(&buf);
     if size > SAMPLE {
@@ -526,11 +546,10 @@ fn scene_bounds(start: f64, end: f64, cuts: &[f64], min: f64, max: f64) -> Resul
 }
 
 fn build_table(a: &ChunkArgs, spec: &Spec, fp: String, key: String, have: Have, ctx: &Ctx) -> Result<Table> {
-    let d = open_demuxer(Path::new(&a.input))?;
+    let d = open_demuxer_lazy(Path::new(&a.input))?;
     let infos: Vec<StreamInfo> = d.streams().to_vec();
     let has_video = infos.iter().any(|s| s.params.media_type() == MediaType::Video);
     let has_audio = infos.iter().any(|s| s.params.media_type() == MediaType::Audio);
-    drop(d);
     let mut warnings = Vec::new();
     if spec.mode == Mode::Scene && !has_video {
         return Err(Error::invalid_arg("scene mode needs a video stream").hint("this file has none; use mode 'time'"));
@@ -575,7 +594,7 @@ fn build_table(a: &ChunkArgs, spec: &Spec, fp: String, key: String, have: Have, 
         "sidecars": spec.sidecars,
     }))
     .map_err(|e| Error::invalid_arg(format!("invalid chunk arguments: {e}")))?;
-    let r = analyze(&job, ctx, &mut |_| {})?;
+    let r = analyze_with_demuxer(d, &job, ctx, &mut |_| {})?;
     if let Some(w) = r["warnings"].as_array() {
         warnings.extend(w.iter().filter_map(|w| w.as_str().map(str::to_string)));
     }
@@ -765,7 +784,7 @@ fn page(t: &Table, a: &ChunkArgs, mut flags: Flags, was_cached: bool) -> Result<
     let (pics, chunks) = loop {
         let mut pics = PageImages::default();
         let chunks = t.chunks[start..start + n].iter().map(|c| descriptor(t, c, flags, Some(&mut pics))).collect::<Vec<_>>();
-        let size = chunks.iter().map(|c| c.to_string().len()).sum::<usize>() + pics.chars;
+        let size = chunks.iter().map(json_len).sum::<usize>() + pics.chars;
         if budget.is_none_or(|b| size <= b) {
             break (pics, chunks);
         }
@@ -814,7 +833,7 @@ fn page(t: &Table, a: &ChunkArgs, mut flags: Flags, was_cached: bool) -> Result<
         r["warnings"] = json!(warnings);
     }
     if let Some(b) = a.budget_tokens {
-        let est = r["chunks"].to_string().len().div_ceil(4);
+        let est = json_len(&r["chunks"]).div_ceil(4);
         r["budget"] = json!({ "tokens": b, "estimated_tokens": est });
     }
     Ok(r)
@@ -928,7 +947,7 @@ pub fn chunk_media(args: &Value, ctx: &Ctx) -> Result<Value> {
         r["id"] = json!(id);
         r["uri"] = json!(format!("{URI_PREFIX}{id}"));
     }
-    let open = || open_demuxer(Path::new(&input));
+    let open = || open_demuxer_lazy(Path::new(&input));
     fetch(&open, &a, t, t_end, ctx, &mut r)?;
     Ok(r)
 }
@@ -987,20 +1006,124 @@ pub(crate) fn cancelled(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Gap above which [`grab_frames`] seeks to the next target rather than decoding forward.
+const SEEK_JUMP_SECONDS: f64 = 4.0;
+
 /// `n` pictures at the middles of `n` equal parts of `t..t_end`.
+/// Reuses one demuxer and one decoder, advancing forward across nearby targets and seeking only
+/// across larger gaps so an N-frame fetch never re-opens the container or re-decodes the same GOP.
 #[allow(clippy::too_many_arguments)]
 fn grab_frames(open: Opener, t: f64, t_end: f64, n: usize, max_side: u32, png: bool, hwaccel: &str, ctx: &Ctx) -> Result<Vec<Value>> {
-    let info = video_stream(open()?.as_ref())?;
+    let mut d = open()?;
+    let info = video_stream(d.as_ref())?;
     crate::policy::current().check_decode(&info)?;
-    let mut out = Vec::new();
-    for k in 0..n {
+    for s in d.streams().to_vec() {
+        if s.index != info.index {
+            d.discard(s.index);
+        }
+    }
+    let (mut dec, _) = ironav_player::open_video_decoder(&info, hwaccel)?;
+    let tb = info.time_base.as_f64();
+    let can_seek_jump = d.format_name() != "retained";
+    let targets: Vec<f64> = (0..n).map(|k| t + (k as f64 + 0.5) * (t_end - t) / n as f64).collect();
+    let mut seekable = d.seek(targets[0]).is_ok();
+    let mut fed = false;
+    let mut eof = false;
+    let mut prev: Option<(f64, VideoFrame)> = None;
+    let mut curr: Option<(f64, VideoFrame)> = None;
+    let mut pending: VecDeque<VideoFrame> = VecDeque::new();
+    let mut out = Vec::with_capacity(n);
+
+    for target in targets {
         cancelled(ctx)?;
-        let target = t + (k as f64 + 0.5) * (t_end - t) / n as f64;
-        let Some((at, pic)) = picture_at(open, &info, target, hwaccel, ctx)? else { continue };
+        let already_covered = curr.as_ref().is_some_and(|(ct, _)| *ct >= target);
+        if !already_covered {
+            let cur_t = curr.as_ref().or(prev.as_ref()).map(|(ft, _)| *ft);
+            let should_seek = seekable && can_seek_jump && !eof && cur_t.is_some_and(|ct| target - ct > SEEK_JUMP_SECONDS);
+            if should_seek {
+                if let Some((_, old)) = prev.take() {
+                    dec.recycle(Frame::Video(old));
+                }
+                if let Some((_, old)) = curr.take() {
+                    dec.recycle(Frame::Video(old));
+                }
+                while let Some(old) = pending.pop_front() {
+                    dec.recycle(Frame::Video(old));
+                }
+                if d.seek(target).is_ok() {
+                    if fed && !dec.reset() {
+                        dec = ironav_player::open_video_decoder(&info, hwaccel)?.0;
+                    }
+                    fed = false;
+                } else {
+                    seekable = false;
+                }
+            } else if let Some(c) = curr.take() {
+                if let Some((_, old)) = prev.replace(c) {
+                    dec.recycle(Frame::Video(old));
+                }
+            }
+
+            let mut packets = 0;
+            'seek_target: loop {
+                while let Some(v) = pending.pop_front() {
+                    let ft = v.pts as f64 * tb;
+                    if ft >= target {
+                        curr = Some((ft, v));
+                        break 'seek_target;
+                    }
+                    if let Some((_, old)) = prev.replace((ft, v)) {
+                        dec.recycle(Frame::Video(old));
+                    }
+                }
+                if eof || packets >= MAX_PACKETS_PER_PICTURE {
+                    break;
+                }
+                match d.read_packet()? {
+                    Some(p) => {
+                        if p.stream != info.index {
+                            continue;
+                        }
+                        packets += 1;
+                        if packets % 256 == 0 {
+                            cancelled(ctx)?;
+                        }
+                        fed = true;
+                        for f in dec.decode(&p).unwrap_or_default() {
+                            if let Frame::Video(v) = f {
+                                pending.push_back(v);
+                            }
+                        }
+                    }
+                    None => {
+                        eof = true;
+                        for f in dec.flush().unwrap_or_default() {
+                            if let Frame::Video(v) = f {
+                                pending.push_back(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let chosen = match (&prev, &curr) {
+            (Some((bt, bv)), Some((ct, cv))) => {
+                if target - *bt < *ct - target {
+                    Some((*bt, bv))
+                } else {
+                    Some((*ct, cv))
+                }
+            }
+            (None, Some((ct, cv))) => Some((*ct, cv)),
+            (Some((bt, bv)), None) => Some((*bt, bv)),
+            (None, None) => None,
+        };
+        let Some((at, pic)) = chosen else { continue };
         let (w, h, bytes) = if png {
-            ironav_player::png_frame(&pic, Some(max_side), Some(max_side))?
+            ironav_player::png_frame(pic, Some(max_side), Some(max_side))?
         } else {
-            jpeg_of(&pic, max_side)?
+            jpeg_of(pic, max_side)?
         };
         let key = if png { "png_base64" } else { "jpeg_base64" };
         let mut f = json!({ "t": round3(at), "target": round3(target), "width": w, "height": h });
@@ -1024,58 +1147,6 @@ pub(crate) fn jpeg_of(v: &VideoFrame, max_side: u32) -> Result<(u32, u32, Vec<u8
     }
     let jpeg = ironav_codec::jpeg::encode_jpeg(&pic, 80)?;
     Ok((pic.width, pic.height, jpeg))
-}
-
-/// The decoded picture shown at `target` (the nearer of the two around it), and its time.
-fn picture_at(open: Opener, info: &StreamInfo, target: f64, hwaccel: &str, ctx: &Ctx) -> Result<Option<(f64, VideoFrame)>> {
-    let mut d = open()?;
-    for s in d.streams().to_vec() {
-        if s.index != info.index {
-            d.discard(s.index);
-        }
-    }
-    // a file that cannot seek is read from the start
-    let _ = d.seek(target);
-    let (mut dec, _) = ironav_player::open_video_decoder_with(info, hwaccel, &ironav_codec::DecoderOptions { low_delay: true })?;
-    let tb = info.time_base.as_f64();
-    let mut before: Option<(f64, VideoFrame)> = None;
-    let mut packets = 0;
-    // the frames passed over go back to the decoder, whose later frames can reuse their buffers
-    let pick = |frames: Vec<Frame>, before: &mut Option<(f64, VideoFrame)>, dec: &mut dyn Decoder| -> Option<(f64, VideoFrame)> {
-        for f in frames {
-            let Frame::Video(v) = f else { continue };
-            let ft = v.pts as f64 * tb;
-            if ft >= target {
-                return Some(match before.take() {
-                    Some((bt, b)) if target - bt < ft - target => (bt, b),
-                    _ => (ft, v),
-                });
-            }
-            if let Some((_, passed)) = before.replace((ft, v)) {
-                dec.recycle(Frame::Video(passed));
-            }
-        }
-        None
-    };
-    while let Some(p) = d.read_packet()? {
-        if p.stream != info.index {
-            continue;
-        }
-        packets += 1;
-        if packets > MAX_PACKETS_PER_PICTURE {
-            break;
-        }
-        if packets % 256 == 0 {
-            cancelled(ctx)?;
-        }
-        // a decoder started mid-stream may miss references for a few pictures: keep going
-        let frames = dec.decode(&p).unwrap_or_default();
-        if let Some(found) = pick(frames, &mut before, dec.as_mut()) {
-            return Ok(Some(found));
-        }
-    }
-    let rest = dec.flush().unwrap_or_default();
-    Ok(pick(rest, &mut before, dec.as_mut()).or(before))
 }
 
 /// A WAV of `t..t_end` (at most `seconds` and `max_bytes` of it), mixed down to mono 16-bit.

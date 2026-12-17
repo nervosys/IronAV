@@ -1,6 +1,6 @@
 //! Audio analyzers: levels, loudness (EBU R128) and silence.
 
-use crate::{db_power, round, Analyzer, Input, Observation, Spans};
+use crate::{db_power, round, Analyzer, Input, Observation, Settings, Spans};
 use ironav_core::{StreamInfo, StreamParams};
 use serde_json::{json, Value};
 
@@ -112,20 +112,25 @@ fn lufs_value(energy: f64) -> Value {
     if energy > 0.0 { json!(round(lufs(energy), 2)) } else { Value::Null }
 }
 
-/// Mean of `v`.
-fn mean(v: &[f64]) -> f64 {
-    v.iter().sum::<f64>() / v.len().max(1) as f64
-}
+/// Linear energy corresponding to -70 LUFS: `10^((-70 + 0.691) / 10)`.
+const ABS_GATE_ENERGY: f64 = 1.172_465_304_286_246_2e-7;
 
-/// Gated loudness (BS.1770-4) of 400 ms block energies: an absolute gate at -70 LUFS, then a
-/// relative one `rel` LU below the loudness of what passed it. Returns the energies that pass both.
+/// Gated loudness (BS.1770-4) of block energies: an absolute gate at -70 LUFS, then a relative
+/// one `rel` LU below the loudness of what passed it. Returns the energies that pass both.
 fn gated(blocks: &[f64], rel: f64) -> Vec<f64> {
-    let abs: Vec<f64> = blocks.iter().copied().filter(|&e| e > 0.0 && lufs(e) > -70.0).collect();
-    if abs.is_empty() {
-        return abs;
+    let mut abs_sum = 0.0;
+    let mut abs_count = 0usize;
+    for &e in blocks {
+        if e > ABS_GATE_ENERGY {
+            abs_sum += e;
+            abs_count += 1;
+        }
     }
-    let gate = lufs(mean(&abs)) + rel;
-    abs.into_iter().filter(|&e| lufs(e) > gate).collect()
+    if abs_count == 0 {
+        return Vec::new();
+    }
+    let rel_thresh = (abs_sum / abs_count as f64) * 10f64.powf(rel / 10.0);
+    blocks.iter().copied().filter(|&e| e > ABS_GATE_ENERGY && e > rel_thresh).collect()
 }
 
 /// Loudness per EBU R128: 100 ms blocks of K-weighted, channel-weighted energy; momentary loudness
@@ -139,15 +144,26 @@ pub struct Loudness {
     block_len: usize,
     acc: f64,
     filled: usize,
-    /// Energies of the 100 ms blocks so far.
-    blocks: Vec<f64>,
-    momentary: Vec<f64>,
+    emit_raw: bool,
+    /// Circular buffer of the last 30 100 ms block energies.
+    ring: [f64; 30],
+    blocks_seen: usize,
+    last_momentary: f64,
+    max_momentary: f64,
+    /// Momentary block energies that passed the -70 LUFS absolute gate, and their sum.
+    abs_momentary: Vec<f64>,
+    abs_momentary_sum: f64,
     short_term: Vec<f64>,
     window_max_momentary: f64,
 }
 
 impl Loudness {
+    #[cfg(test)]
     pub fn new(s: &StreamInfo) -> Self {
+        Self::with_settings(s, &Settings::default())
+    }
+
+    pub fn with_settings(s: &StreamInfo, settings: &Settings) -> Self {
         let (rate, channels) = match s.params {
             StreamParams::Audio { sample_rate, channels } => (sample_rate.max(1), channels.max(1) as usize),
             _ => (48000, 2),
@@ -159,8 +175,13 @@ impl Loudness {
             block_len: 1,
             acc: 0.0,
             filled: 0,
-            blocks: Vec::new(),
-            momentary: Vec::new(),
+            emit_raw: settings.emit_raw,
+            ring: [0.0; 30],
+            blocks_seen: 0,
+            last_momentary: 0.0,
+            max_momentary: 0.0,
+            abs_momentary: Vec::new(),
+            abs_momentary_sum: 0.0,
             short_term: Vec::new(),
             window_max_momentary: 0.0,
         };
@@ -180,29 +201,50 @@ impl Loudness {
     }
 
     fn block_done(&mut self, t: f64, out: &mut Vec<Observation>) {
-        self.blocks.push(self.acc / self.block_len as f64);
+        self.ring[self.blocks_seen % 30] = self.acc / self.block_len as f64;
+        self.blocks_seen += 1;
         self.acc = 0.0;
         self.filled = 0;
-        let n = self.blocks.len();
+        let n = self.blocks_seen;
         if n >= 4 {
-            let m = mean(&self.blocks[n - 4..]);
-            self.momentary.push(m);
+            let mut sum4 = 0.0;
+            for k in (n - 4)..n {
+                sum4 += self.ring[k % 30];
+            }
+            let m = sum4 * 0.25;
+            self.last_momentary = m;
+            self.max_momentary = self.max_momentary.max(m);
             self.window_max_momentary = self.window_max_momentary.max(m);
+            if m > ABS_GATE_ENERGY {
+                self.abs_momentary.push(m);
+                self.abs_momentary_sum += m;
+            }
         }
         if n >= 30 {
-            self.short_term.push(mean(&self.blocks[n - 30..]));
+            self.short_term.push(self.ring.iter().sum::<f64>() / 30.0);
         }
-        if n.is_multiple_of(10) {
+        if self.emit_raw && n.is_multiple_of(10) {
             out.push(Observation::new("loudness", "loudness", t, json!({
-                "momentary_lufs": lufs_value(*self.momentary.last().unwrap_or(&0.0)),
+                "momentary_lufs": lufs_value(self.last_momentary),
                 "short_term_lufs": lufs_value(*self.short_term.last().unwrap_or(&0.0)),
             })));
         }
     }
 
     fn integrated(&self) -> Value {
-        let g = gated(&self.momentary, -10.0);
-        if g.is_empty() { Value::Null } else { json!(round(lufs(mean(&g)), 2)) }
+        if self.abs_momentary.is_empty() {
+            return Value::Null;
+        }
+        let rel_thresh = (self.abs_momentary_sum / self.abs_momentary.len() as f64) * 0.1;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for &e in &self.abs_momentary {
+            if e > rel_thresh {
+                sum += e;
+                count += 1;
+            }
+        }
+        if count == 0 { Value::Null } else { json!(round(lufs(sum / count as f64), 2)) }
     }
 
     fn range(&self) -> Value {
@@ -226,15 +268,49 @@ impl Analyzer for Loudness {
         }
         let ch = self.filters.len();
         let rate = frame.sample_rate.max(1) as f64;
-        for (i, samples) in frame.samples.chunks_exact(ch).enumerate() {
-            for (c, &x) in samples.iter().enumerate() {
-                let [a, b] = &mut self.filters[c];
-                let y = b.run(a.run(x));
-                self.acc += self.weights[c] * y * y;
+        let total_frames = frame.samples.len() / ch;
+        let mut pos = 0;
+        while pos < total_frames {
+            let take = (self.block_len - self.filled).min(total_frames - pos);
+            let slice = &frame.samples[pos * ch..(pos + take) * ch];
+            let mut acc = self.acc;
+            match ch {
+                1 => {
+                    let [mut a, mut b] = self.filters[0];
+                    let w = self.weights[0];
+                    for &x in slice {
+                        let y = b.run(a.run(x));
+                        acc += w * y * y;
+                    }
+                    self.filters[0] = [a, b];
+                }
+                2 => {
+                    let [mut a0, mut b0] = self.filters[0];
+                    let [mut a1, mut b1] = self.filters[1];
+                    let (w0, w1) = (self.weights[0], self.weights[1]);
+                    for s in slice.as_chunks::<2>().0 {
+                        let y0 = b0.run(a0.run(s[0]));
+                        let y1 = b1.run(a1.run(s[1]));
+                        acc += w0 * y0 * y0 + w1 * y1 * y1;
+                    }
+                    self.filters[0] = [a0, b0];
+                    self.filters[1] = [a1, b1];
+                }
+                _ => {
+                    for samples in slice.chunks_exact(ch) {
+                        for (c, &x) in samples.iter().enumerate() {
+                            let [a, b] = &mut self.filters[c];
+                            let y = b.run(a.run(x));
+                            acc += self.weights[c] * y * y;
+                        }
+                    }
+                }
             }
-            self.filled += 1;
+            self.acc = acc;
+            self.filled += take;
+            pos += take;
             if self.filled == self.block_len {
-                self.block_done(t + (i + 1) as f64 / rate, out);
+                self.block_done(t + pos as f64 / rate, out);
             }
         }
     }
@@ -253,13 +329,13 @@ impl Analyzer for Loudness {
         Some(json!({
             "integrated_lufs": self.integrated(),
             "range_lu": self.range(),
-            "momentary_max_lufs": lufs_value(self.momentary.iter().copied().fold(0.0, f64::max)),
+            "momentary_max_lufs": lufs_value(self.max_momentary),
         }))
     }
 }
 
-/// RMS below this, in dBFS, is silence.
-const SILENCE_DB: f64 = -50.0;
+/// Linear mean-square threshold matching -50 dBFS (`10^(-50/10)`).
+const SILENCE_ENERGY: f64 = 1e-5;
 /// Silence is measured over chunks this long.
 const SILENCE_CHUNK: f64 = 0.01;
 
@@ -283,14 +359,20 @@ impl Analyzer for Silence {
         let ch = frame.channels.max(1) as usize;
         let rate = frame.sample_rate.max(1) as f64;
         let chunk = ((rate * SILENCE_CHUNK) as usize).max(1);
-        for (i, samples) in frame.samples.chunks_exact(ch).enumerate() {
-            let at = t + i as f64 / rate;
-            let start = *self.chunk_start.get_or_insert(at);
-            self.sum_sq += samples.iter().map(|s| s * s).sum::<f64>() / ch as f64;
-            self.n += 1;
+        let total_frames = frame.samples.len() / ch;
+        let mut pos = 0;
+        let inv_ch = 1.0 / ch as f64;
+        while pos < total_frames {
+            let start = *self.chunk_start.get_or_insert(t + pos as f64 / rate);
+            let take = (chunk - self.n).min(total_frames - pos);
+            let slice = &frame.samples[pos * ch..(pos + take) * ch];
+            let sub_sq: f64 = slice.iter().map(|&s| s * s).sum();
+            self.sum_sq += sub_sq * inv_ch;
+            self.n += take;
+            pos += take;
             if self.n == chunk {
                 let ms = self.sum_sq / chunk as f64;
-                let silent = ms <= 0.0 || 10.0 * ms.log10() < SILENCE_DB;
+                let silent = ms < SILENCE_ENERGY;
                 let dt = chunk as f64 / rate;
                 self.spans.update(start, dt, silent, out);
                 self.last_end = start + dt;

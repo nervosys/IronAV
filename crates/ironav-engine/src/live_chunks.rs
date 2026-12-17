@@ -173,7 +173,7 @@ struct Thumb {
     exact: bool,
     width: u32,
     height: u32,
-    jpeg: Vec<u8>,
+    jpeg_base64: String,
 }
 
 pub(crate) struct Table {
@@ -564,9 +564,8 @@ impl Session {
                                 m.insert("exact".into(), json!(false));
                             }
                             m.insert("image".into(), json!(images.len()));
-                            let b64 = ironav_player::base64(&th.jpeg);
-                            chars += b64.len();
-                            images.push(json!({ "chunk": c.rec.id, "t": round3(th.t), "width": th.width, "height": th.height, "jpeg_base64": b64 }));
+                            chars += th.jpeg_base64.len();
+                            images.push(json!({ "chunk": c.rec.id, "t": round3(th.t), "width": th.width, "height": th.height, "jpeg_base64": th.jpeg_base64 }));
                             d.insert("thumbnail".into(), Value::Object(m));
                         }
                         Err(why) => {
@@ -576,7 +575,7 @@ impl Session {
                 }
                 chunks.push(Value::Object(d));
             }
-            let size = chunks.iter().map(|c| c.to_string().len()).sum::<usize>() + chars;
+            let size = chunks.iter().map(crate::chunk::json_len).sum::<usize>() + chars;
             if budget.is_none_or(|b| size <= b) {
                 break (images, chunks);
             }
@@ -625,7 +624,7 @@ impl Session {
             r["warnings"] = json!(warnings);
         }
         if let Some(b) = q.budget_tokens {
-            let est = r["chunks"].to_string().len().div_ceil(4);
+            let est = crate::chunk::json_len(&r["chunks"]).div_ceil(4);
             r["budget"] = json!({ "tokens": b, "estimated_tokens": est });
         }
         Ok(r)
@@ -658,17 +657,17 @@ impl Session {
             // a keyframe picture the session kept, when it is small enough
             let sh = lock(&self.shared);
             if let Some(k) = sh.keyframes.iter().find(|k| k.t >= c.t - EPS && k.t < c.t_end && k.width.max(k.height) <= width) {
-                return Ok(Arc::new(Thumb { t: k.t, exact: true, width: k.width, height: k.height, jpeg: k.jpeg.clone() }));
+                return Ok(Arc::new(Thumb { t: k.t, exact: true, width: k.width, height: k.height, jpeg_base64: ironav_player::base64(&k.jpeg) }));
             }
         }
         let (t, frame) = self.picture_at((c.t + c.t_end) / 2.0).map_err(|e| e.message)?;
         let (w, h, jpeg) = jpeg_of(&frame, width).map_err(|e| e.message)?;
-        Ok(Arc::new(Thumb { t, exact: t >= c.t - EPS && t < c.t_end, width: w, height: h, jpeg }))
+        Ok(Arc::new(Thumb { t, exact: t >= c.t - EPS && t < c.t_end, width: w, height: h, jpeg_base64: ironav_player::base64(&jpeg) }))
     }
 
     /// The retained packets a chunk's pictures, sound and clip are made from: each stream from its last
     /// keyframe at or before `t`, up to a second past `t_end` (a decoder may hold pictures back).
-    pub(crate) fn retained(&self, t: f64, t_end: f64) -> Result<(Vec<StreamInfo>, Vec<Packet>)> {
+    pub(crate) fn retained(&self, t: f64, t_end: f64) -> Result<(Arc<Vec<StreamInfo>>, Arc<Vec<Packet>>)> {
         let sh = lock(&self.shared);
         if sh.streams.is_empty() {
             return Err(Error::new(ErrorCode::NotFound, "nothing has been received yet"));
@@ -682,28 +681,31 @@ impl Session {
         if starts.is_empty() {
             return Err(self.not_retained(&sh, t));
         }
-        let picked = sh
+        let picked: Vec<Packet> = sh
             .ring
             .iter()
             .enumerate()
             .filter(|(i, k)| starts.get(&k.packet.packet.stream).is_some_and(|s| i >= s) && k.t < t_end + 1.0)
             .map(|(_, k)| k.packet.packet.clone())
             .collect();
-        Ok((sh.streams.clone(), picked))
+        Ok((Arc::new(sh.streams.clone()), Arc::new(picked)))
     }
 }
 
 /// The packets of a live session's retained media as a demuxer, for `chunk_media`.
 pub(crate) struct Retained {
-    streams: Vec<StreamInfo>,
-    packets: std::vec::IntoIter<Packet>,
+    streams: Arc<Vec<StreamInfo>>,
+    packets: Arc<Vec<Packet>>,
+    pos: usize,
+    discarded: Vec<bool>,
     start: f64,
 }
 
 impl Retained {
-    pub(crate) fn new(streams: Vec<StreamInfo>, packets: Vec<Packet>) -> Retained {
+    pub(crate) fn new(streams: Arc<Vec<StreamInfo>>, packets: Arc<Vec<Packet>>) -> Retained {
         let start = packets.first().map_or(0.0, |p| p.pts as f64 * streams.get(p.stream).map_or(0.0, |s| s.time_base.as_f64()));
-        Retained { streams, packets: packets.into_iter(), start }
+        let discarded = vec![false; streams.len()];
+        Retained { streams, packets, pos: 0, discarded, start }
     }
 }
 
@@ -714,8 +716,20 @@ impl Demuxer for Retained {
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
+    fn discard(&mut self, stream: usize) {
+        if let Some(d) = self.discarded.get_mut(stream) {
+            *d = true;
+        }
+    }
     fn read_packet(&mut self) -> Result<Option<Packet>> {
-        Ok(self.packets.next())
+        while let Some(p) = self.packets.get(self.pos) {
+            self.pos += 1;
+            if self.discarded.get(p.stream).copied().unwrap_or(false) {
+                continue;
+            }
+            return Ok(Some(p.clone()));
+        }
+        Ok(None)
     }
     /// The retained packets already begin at keyframes: there is nowhere to go but the start.
     fn seek(&mut self, _seconds: f64) -> Result<f64> {

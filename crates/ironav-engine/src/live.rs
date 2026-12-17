@@ -238,6 +238,7 @@ pub struct Session {
     pub source: SourceInfo,
     opened: SystemTime,
     retain: f64,
+    hwaccel: String,
     keyframe_jpegs: usize,
     keyframe_width: Option<u32>,
     shared: Mutex<Shared>,
@@ -406,6 +407,7 @@ pub fn open_with_taps(args: &OpenArgs, taps: Vec<TapConfig>) -> Result<(Arc<Sess
         source: info,
         opened: SystemTime::now(),
         retain: args.retain_seconds,
+        hwaccel: opts.hwaccel.clone(),
         keyframe_jpegs: args.keyframe_jpegs,
         keyframe_width: args.keyframe_width,
         shared: Mutex::new(Shared {
@@ -709,7 +711,7 @@ impl Session {
     pub fn query(&self, q: &Query) -> Value {
         let text = q.text.as_ref().map(|t| t.to_lowercase());
         let sh = lock(&self.shared);
-        let matches = |o: &&Observation| {
+        let matches = |o: &Observation| {
             (q.kinds.is_empty() || q.kinds.iter().any(|k| k == o.kind))
                 && q.analyzer.as_ref().is_none_or(|a| a == o.analyzer)
                 && q.stream.is_none_or(|s| o.stream == Some(s))
@@ -718,8 +720,27 @@ impl Session {
                 && text.as_ref().is_none_or(|t| o.data.to_string().to_lowercase().contains(t))
         };
         let max = q.max.clamp(1, 1000);
-        let total = sh.log.iter().filter(matches).count();
-        let found: Vec<&Observation> = if q.newest_first { sh.log.iter().rev().filter(matches).take(max).collect() } else { sh.log.iter().filter(matches).take(max).collect() };
+        let mut total = 0usize;
+        let mut found: Vec<&Observation> = Vec::new();
+        if q.newest_first {
+            for o in sh.log.iter().rev() {
+                if matches(o) {
+                    total += 1;
+                    if found.len() < max {
+                        found.push(o);
+                    }
+                }
+            }
+        } else {
+            for o in sh.log.iter() {
+                if matches(o) {
+                    total += 1;
+                    if found.len() < max {
+                        found.push(o);
+                    }
+                }
+            }
+        }
         json!({
             "session": self.id,
             "state": sh.state,
@@ -879,6 +900,7 @@ impl Session {
                     }
                     sh.streams = streams;
                     drop(sh);
+                    self.changed.notify_all();
                     analysis = Some(a);
                 }
                 let a = analysis.as_mut().unwrap();
@@ -1128,6 +1150,20 @@ impl Session {
         })
     }
 
+    /// Waits on the session's condition variable until it leaves [`State::Waiting`] or `timeout` elapses.
+    pub fn wait_while_waiting(&self, timeout: Duration) {
+        self.touch();
+        let deadline = Instant::now() + timeout;
+        let mut sh = lock(&self.shared);
+        while sh.state == State::Waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            sh = self.changed.wait_timeout(sh, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
     /// Observations after `after`, filtered, waiting up to `wait` for the first one.
     pub fn events(&self, after: u64, kinds: &[String], level: Level, max: usize, wait: Duration) -> Value {
         self.polling.fetch_add(1, Ordering::Relaxed);
@@ -1136,11 +1172,14 @@ impl Session {
         let deadline = Instant::now() + wait;
         let mut sh = lock(&self.shared);
         loop {
-            let matches = |o: &Observation| o.seq > after && o.level() <= level && (kinds.is_empty() || kinds.iter().any(|k| k == o.kind));
-            let found: Vec<&Observation> = sh.log.iter().filter(|o| matches(o)).take(max).collect();
+            let start = sh.log.partition_point(|o| o.seq <= after);
+            let matches = |o: &Observation| o.level() <= level && (kinds.is_empty() || kinds.iter().any(|k| k == o.kind));
+            let mut found: Vec<&Observation> = sh.log.iter().skip(start).filter(|o| matches(o)).take(max + 1).collect();
             let done = matches!(sh.state, State::Ended | State::Failed | State::Closed);
             let now = Instant::now();
             if !found.is_empty() || done || now >= deadline {
+                let more = found.len() > max;
+                found.truncate(max);
                 // the seq to ask after next time: past what was returned, or past everything
                 // looked at when nothing matched
                 let next = found.last().map(|o| o.seq).unwrap_or_else(|| sh.log.back().map_or(after, |o| o.seq.max(after)));
@@ -1151,7 +1190,7 @@ impl Session {
                     "events": found,
                     "next_after": next,
                     "missed": missed,
-                    "more": sh.log.iter().filter(|o| matches(o)).count() > max,
+                    "more": more,
                 });
             }
             sh = self.changed.wait_timeout(sh, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
@@ -1189,19 +1228,30 @@ impl Session {
         let (info, packets) = {
             let sh = lock(&self.shared);
             let vi = sh.streams.iter().position(|s| s.params.media_type() == ironav_core::MediaType::Video).ok_or_else(|| Error::new(ErrorCode::NotFound, "the source has no video stream"))?;
-            let ring: Vec<&Kept> = sh.ring.iter().filter(|k| k.packet.packet.stream == vi).collect();
-            let start = ring.iter().rposition(|k| k.packet.key && k.t <= at).ok_or_else(|| self.not_retained(&sh, at))?;
-            (sh.streams[vi].clone(), ring[start..].iter().map(|k| k.packet.packet.clone()).collect::<Vec<_>>())
+            let start = sh.ring.iter().rposition(|k| k.packet.packet.stream == vi && k.packet.key && k.t <= at).ok_or_else(|| self.not_retained(&sh, at))?;
+            let picked: Vec<_> = sh
+                .ring
+                .iter()
+                .skip(start)
+                .filter(|k| k.packet.packet.stream == vi)
+                .take_while(|k| k.t <= at + 1.0)
+                .map(|k| k.packet.packet.clone())
+                .collect();
+            (sh.streams[vi].clone(), picked)
         };
-        let (mut dec, _) = ironav_player::open_video_decoder(&info, "off")?;
+        let (mut dec, _) = ironav_player::open_video_decoder(&info, &self.hwaccel)?;
         let tb = info.time_base.as_f64();
         let mut best: Option<(f64, VideoFrame)> = None;
-        let take = |frames: Vec<ironav_core::Frame>, best: &mut Option<(f64, VideoFrame)>| {
+        let take = |frames: Vec<ironav_core::Frame>, best: &mut Option<(f64, VideoFrame)>, dec: &mut dyn ironav_core::Decoder| {
             for f in frames {
                 if let ironav_core::Frame::Video(v) = f {
                     let t = v.pts as f64 * tb;
                     if t <= at + 1e-6 && best.as_ref().is_none_or(|(bt, _)| t >= *bt) {
-                        *best = Some((t, v));
+                        if let Some((_, old)) = best.replace((t, v)) {
+                            dec.recycle(ironav_core::Frame::Video(old));
+                        }
+                    } else {
+                        dec.recycle(ironav_core::Frame::Video(v));
                     }
                 }
             }
@@ -1210,9 +1260,9 @@ impl Session {
             if p.pts as f64 * tb > at + 1.0 {
                 break;
             }
-            take(dec.decode(p)?, &mut best);
+            take(dec.decode(p)?, &mut best, dec.as_mut());
         }
-        take(dec.flush()?, &mut best);
+        take(dec.flush()?, &mut best, dec.as_mut());
         best.ok_or_else(|| Error::new(ErrorCode::NotFound, format!("no picture at {at} s could be decoded")))
     }
 

@@ -281,62 +281,71 @@ fn h_onvif_profiles(args: &Value) -> Result<Value> {
     Ok(untrusted_result(serde_json::to_value(dev)?))
 }
 
+fn capabilities_static() -> &'static Value {
+    static BASE: OnceLock<Value> = OnceLock::new();
+    BASE.get_or_init(|| {
+        json!({
+            "name": "IronAV",
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": Platform::current().name(),
+            "summary": "Audio/video conversion engine designed for AI agents: JSON in, JSON out, typed errors with recovery hints, a queryable ontology, and an MCP server.",
+            "how_to_use": [
+                "1. Call `ontology_search` / `ontology_describe` / `ontology_explain_conversion` to learn what exists and what is implemented vs planned.",
+                "2. Call `probe` on the input to see its streams.",
+                "3. Call `plan` with a job; it validates everything and shows exactly what `run` would do, without writing.",
+                "4. Call `run` with the same job. Output is atomic; existing files are never replaced unless overwrite is true.",
+                "On error, read error.code, error.hint and error.alternatives; they name valid values to retry with."
+            ],
+            "formats": FORMATS,
+            "codecs": implemented(),
+            "filters": FILTERS,
+            "hardware": {
+                "probes": Value::Null,
+                "linked_backends": linked_backends().iter().map(|b| b.name()).collect::<Vec<_>>(),
+                "providers": PROVIDERS.iter().map(|p| json!({ "backend": p.backend.name(), "direction": p.direction, "codecs": p.codecs.iter().map(|c| c.name()).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+                "note": "A backend is usable only if its driver is detected AND a native provider is linked into this build."
+            },
+            "tools": tools().iter().map(|t| json!({
+                "name": t.name,
+                "description": t.description,
+                "cli": t.cli,
+                "read_only": t.read_only,
+                "destructive": !t.read_only && t.destructive(),
+                "open_world": t.open_world(),
+            })).collect::<Vec<_>>(),
+            "analyzers": ironav_analyze::ANALYZERS.iter().map(|a| json!({ "name": a.name, "consumes": a.consumes, "description": a.description, "emits": a.emits })).collect::<Vec<_>>(),
+            "observation_kinds": ironav_analyze::KINDS,
+            "error_codes": ErrorCode::ALL,
+            "ontology": ontology().summary(),
+            "not_implemented": "Implemented: software decoders for H.264 (8 and 10 bit, 4:2:0, 4:2:2, 4:4:4 and monochrome, MBAFF frames), HEVC (Main, Main 10, 4:2:2, 4:4:4, 12-bit), VP8, VP9 (profiles 0-3, 8 to 12 bit), MPEG-4 Part 2 (Simple and Advanced Simple), JPEG (baseline, progressive, lossless), ProRes, DNxHD and DNxHR, DV (DV25, DV50 and DVCPRO HD), AAC-LC (plus HE-AAC v1 and v2), MP3, MP2, ALAC, Vorbis, Opus, FLAC and PCM; software encoders for H.264 (High profile: CABAC, the 8x8 transform, I, P and B frames, up to three references, 8-bit yuv420p or 10-bit yuv420p10le, even dimensions), HEVC (Main profile: intra and P pictures with merge, skip and SAO, B pictures as an option, 8-bit yuv420p with even dimensions), VP8 (key and inter frames), VP9 (key and inter frames, profile 0), MPEG-4 Part 2 (Simple profile: I and P pictures with half-sample motion, `--qp` as the quantiser 1-31 or `--vbitrate`, written to MP4 and Matroska), JPEG (baseline), ProRes (all six profiles: 4:2:2 at 10 bits for Proxy, LT, Standard and HQ; 4:4:4 at 10 or 12 bits for 4444 and 4444 XQ), AAC-LC (1 to 6 and 8 channels), MP3 (Layer III), MP2 (Layer II, mono or stereo, 32 to 384 kbit/s), ALAC, Vorbis (1 to 8 channels), Opus, FLAC and PCM. NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable); GPU decoding (NVDEC) is also available for them. AV1 is decoded on NVIDIA GPUs (NVDEC, preferred), and in software (key, intra-only and inter frames, superres included); it is encoded in software with key and inter frames (`--vcodec av1`, profile 0, 8-bit 4:2:0, `--qp` or `--vbitrate`). VP9 and AV1 can be copied between WebM, Matroska and MP4. Not implemented: MPEG-4 Part 2 encoding of B-pictures, quarter-sample motion, interlaced and Advanced Simple video (the software encoder writes Simple profile I and P pictures); MPEG audio Layer I. A video file and an audio file are combined into one output with extra_inputs."
+        })
+    })
+}
+
 fn h_capabilities(_: &Value) -> Result<Value> {
+    let mut out = capabilities_static().clone();
     let probes = probe_all();
     let pol = crate::policy::current();
-    Ok(json!({
-        "name": "IronAV",
-        "version": env!("CARGO_PKG_VERSION"),
-        "platform": Platform::current().name(),
-        "summary": "Audio/video conversion engine designed for AI agents: JSON in, JSON out, typed errors with recovery hints, a queryable ontology, and an MCP server.",
-        "how_to_use": [
-            "1. Call `ontology_search` / `ontology_describe` / `ontology_explain_conversion` to learn what exists and what is implemented vs planned.",
-            "2. Call `probe` on the input to see its streams.",
-            "3. Call `plan` with a job; it validates everything and shows exactly what `run` would do, without writing.",
-            "4. Call `run` with the same job. Output is atomic; existing files are never replaced unless overwrite is true.",
-            "On error, read error.code, error.hint and error.alternatives; they name valid values to retry with."
-        ],
-        "external_programs": {
-            "yt-dlp": ironav_live::exe::ytdlp().map(|p| p.display().to_string()).ok(),
-            "arecord": ironav_live::exe::locate("arecord").map(|p| p.display().to_string()),
-        },
-        "formats": FORMATS,
-        "codecs": implemented(),
-        "filters": FILTERS,
-        "hardware": {
-            "probes": probes,
-            "linked_backends": linked_backends().iter().map(|b| b.name()).collect::<Vec<_>>(),
-            "providers": PROVIDERS.iter().map(|p| json!({ "backend": p.backend.name(), "direction": p.direction, "codecs": p.codecs.iter().map(|c| c.name()).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-            "note": "A backend is usable only if its driver is detected AND a native provider is linked into this build."
-        },
-        "tools": tools().iter().map(|t| json!({
-            "name": t.name,
-            "description": t.description,
-            "cli": t.cli,
-            "read_only": t.read_only,
-            "destructive": !t.read_only && t.destructive(),
-            "open_world": t.open_world(),
-        })).collect::<Vec<_>>(),
-        "policy": {
-            "caller": crate::audit::caller(),
-            "read_only": pol.read_only,
-            "devices": pol.devices,
-            "cookies": pol.cookies,
-            "roots": pol.shown_roots(),
-            "audit_log": std::env::var(crate::audit::AUDIT_VAR).ok(),
-        },
-        "analyzers": ironav_analyze::ANALYZERS.iter().map(|a| json!({ "name": a.name, "consumes": a.consumes, "description": a.description, "emits": a.emits })).collect::<Vec<_>>(),
-        "sidecars": match crate::sidecar::configured() {
-            Ok(list) => json!(list.keys().collect::<Vec<_>>()),
-            Err(e) => json!({ "error": e.message }),
-        },
-        "observation_kinds": ironav_analyze::KINDS,
-        "error_codes": ErrorCode::ALL,
-        "fips": ironav_live::fips::enabled(),
-        "tls": ironav_live::fips::tls_summary(),
-        "ontology": ontology().summary(),
-        "not_implemented": "Implemented: software decoders for H.264 (8 and 10 bit, 4:2:0, 4:2:2, 4:4:4 and monochrome, MBAFF frames), HEVC (Main, Main 10, 4:2:2, 4:4:4, 12-bit), VP8, VP9 (profiles 0-3, 8 to 12 bit), MPEG-4 Part 2 (Simple and Advanced Simple), JPEG (baseline, progressive, lossless), ProRes, DNxHD and DNxHR, DV (DV25, DV50 and DVCPRO HD), AAC-LC (plus HE-AAC v1 and v2), MP3, MP2, ALAC, Vorbis, Opus, FLAC and PCM; software encoders for H.264 (High profile: CABAC, the 8x8 transform, I, P and B frames, up to three references, 8-bit yuv420p or 10-bit yuv420p10le, even dimensions), HEVC (Main profile: intra and P pictures with merge, skip and SAO, B pictures as an option, 8-bit yuv420p with even dimensions), VP8 (key and inter frames), VP9 (key and inter frames, profile 0), MPEG-4 Part 2 (Simple profile: I and P pictures with half-sample motion, `--qp` as the quantiser 1-31 or `--vbitrate`, written to MP4 and Matroska), JPEG (baseline), ProRes (all six profiles: 4:2:2 at 10 bits for Proxy, LT, Standard and HQ; 4:4:4 at 10 or 12 bits for 4444 and 4444 XQ), AAC-LC (1 to 6 and 8 channels), MP3 (Layer III), MP2 (Layer II, mono or stereo, 32 to 384 kbit/s), ALAC, Vorbis (1 to 8 channels), Opus, FLAC and PCM. NVIDIA GPUs encode H.264 and HEVC (NVENC, preferred when usable); GPU decoding (NVDEC) is also available for them. AV1 is decoded on NVIDIA GPUs (NVDEC, preferred), and in software (key, intra-only and inter frames, superres included); it is encoded in software with key and inter frames (`--vcodec av1`, profile 0, 8-bit 4:2:0, `--qp` or `--vbitrate`). VP9 and AV1 can be copied between WebM, Matroska and MP4. Not implemented: MPEG-4 Part 2 encoding of B-pictures, quarter-sample motion, interlaced and Advanced Simple video (the software encoder writes Simple profile I and P pictures); MPEG audio Layer I. A video file and an audio file are combined into one output with extra_inputs."
-    }))
+    out["external_programs"] = json!({
+        "yt-dlp": ironav_live::exe::ytdlp().map(|p| p.display().to_string()).ok(),
+        "arecord": if cfg!(target_os = "linux") { ironav_live::exe::locate("arecord").map(|p| p.display().to_string()) } else { None },
+    });
+    out["hardware"]["probes"] = json!(probes);
+    out["policy"] = json!({
+        "caller": crate::audit::caller(),
+        "read_only": pol.read_only,
+        "devices": pol.devices,
+        "cookies": pol.cookies,
+        "roots": pol.shown_roots(),
+        "audit_log": std::env::var(crate::audit::AUDIT_VAR).ok(),
+    });
+    out["sidecars"] = match crate::sidecar::configured() {
+        Ok(list) => json!(list.keys().collect::<Vec<_>>()),
+        Err(e) => json!({ "error": e.message }),
+    };
+    out["fips"] = json!(ironav_live::fips::enabled());
+    out["tls"] = json!(ironav_live::fips::tls_summary());
+    Ok(out)
 }
 
 fn h_probe(args: &Value) -> Result<Value> {
@@ -572,11 +581,7 @@ fn h_stream_open(args: &Value) -> Result<Value> {
         .map_err(|e| Error::invalid_arg(format!("invalid stream_open arguments: {e}")).hint("the schema is in `ironav tools` (tool 'stream_open')"))?;
     let s = crate::live::open(&a)?;
     // give a quick source a moment to show its streams
-    let _ = s.events(u64::MAX, &[], ironav_analyze::Level::Digest, 1, std::time::Duration::from_millis(0));
-    let t0 = std::time::Instant::now();
-    while t0.elapsed() < std::time::Duration::from_millis(1000) && s.status()["state"] == "waiting" {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    s.wait_while_waiting(std::time::Duration::from_millis(1000));
     Ok(s.status())
 }
 

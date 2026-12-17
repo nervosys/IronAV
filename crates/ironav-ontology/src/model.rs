@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -165,6 +165,12 @@ pub struct Relation {
 pub struct Ontology {
     pub(crate) entities: BTreeMap<String, Entity>,
     pub(crate) relations: Vec<Relation>,
+    /// Relation indices grouped by subject id, preserving insertion order.
+    pub(crate) outgoing: HashMap<String, Vec<usize>>,
+    /// Relation indices grouped by object id, preserving insertion order.
+    pub(crate) incoming: HashMap<String, Vec<usize>>,
+    /// Lowercased label/alias -> first matching entity id (in `BTreeMap` id order).
+    pub(crate) by_alias: HashMap<String, String>,
 }
 
 impl Ontology {
@@ -172,12 +178,31 @@ impl Ontology {
         Self::default()
     }
     pub fn add_entity(&mut self, e: Entity) {
-        self.entities.insert(e.id.clone(), e);
+        let id = e.id.clone();
+        let mut keys = Vec::with_capacity(1 + e.aliases.len());
+        keys.push(e.label.to_ascii_lowercase());
+        for a in &e.aliases {
+            keys.push(a.to_ascii_lowercase());
+        }
+        for k in keys {
+            self.by_alias
+                .entry(k)
+                .and_modify(|cur| {
+                    if id < *cur {
+                        *cur = id.clone();
+                    }
+                })
+                .or_insert_with(|| id.clone());
+        }
+        self.entities.insert(id, e);
     }
     pub fn add_relation(&mut self, subject: &str, predicate: Predicate, object: &str, note: Option<&str>) {
         debug_assert!(self.entities.contains_key(subject), "unknown subject {subject}");
         debug_assert!(self.entities.contains_key(object), "unknown object {object}");
+        let idx = self.relations.len();
         self.relations.push(Relation { subject: subject.into(), predicate, object: object.into(), note: note.map(Into::into) });
+        self.outgoing.entry(subject.into()).or_default().push(idx);
+        self.incoming.entry(object.into()).or_default().push(idx);
     }
     pub fn entities(&self) -> impl Iterator<Item = &Entity> {
         self.entities.values()

@@ -29,6 +29,7 @@ struct Region {
 }
 
 impl Region {
+    #[cfg(test)]
     fn indices(self, stride: usize) -> impl Iterator<Item = usize> {
         (self.y..self.y + self.height).flat_map(move |y| {
             let start = (y * stride + self.x) * 3;
@@ -51,7 +52,10 @@ struct Tubelet {
 }
 
 struct Candidate {
-    tubelet: Tubelet,
+    region: Region,
+    scale: usize,
+    /// Computed lazily once the tile's prediction error exceeds `max_mse`.
+    frames: Option<Vec<Picture>>,
     intrinsic_error: u64,
     score: u64,
 }
@@ -83,7 +87,7 @@ impl Encoder {
             return Vec::new();
         }
 
-        let mut flow = estimate_flow(&self.reference, &window[0]);
+        let flow = estimate_flow(&self.reference, &window[0]);
         let mut prediction = Vec::with_capacity(window.len());
         let mut previous = &self.reference;
         for _ in window {
@@ -105,22 +109,18 @@ impl Encoder {
                     if error == 0 {
                         continue;
                     }
-                    let frames: Vec<_> = window.iter().map(|p| thumbnail(p, region)).collect();
-                    let intrinsic_error = window
-                        .iter()
-                        .zip(&frames)
-                        .map(|(p, thumb)| {
-                            let expanded = expand(thumb, region);
-                            square_error(region.indices(width).map(|i| p.rgb[i]).zip(expanded.rgb))
-                        })
-                        .sum();
-                    let score = self.score(region, window.len(), error, intrinsic_error);
+                    let (frames, intrinsic_error, score) = if self.exceeds_mse(region, window.len(), error) {
+                        let frames: Vec<_> = window.iter().map(|p| thumbnail(p, region)).collect();
+                        let intrinsic_error = intrinsic_region_error(region, window, &frames);
+                        let score = error.saturating_sub(intrinsic_error);
+                        (Some(frames), intrinsic_error, score)
+                    } else {
+                        (None, 0, 0)
+                    };
                     candidates.push(Some(Candidate {
-                        tubelet: Tubelet {
-                            region,
-                            scale,
-                            frames,
-                        },
+                        region,
+                        scale,
+                        frames,
                         intrinsic_error,
                         score,
                     }));
@@ -130,7 +130,7 @@ impl Encoder {
                 break;
             }
         }
-        let mut selected = Vec::new();
+        let mut selected: Vec<(Tubelet, Option<Vec<Picture>>)> = Vec::new();
         while selected.len() < budget {
             let Some((index, _)) = candidates
                 .iter()
@@ -143,67 +143,109 @@ impl Encoder {
             else {
                 break;
             };
-            let tubelet = candidates[index].take().unwrap().tubelet;
-            for ((pred, original), thumb) in prediction.iter_mut().zip(window).zip(&tubelet.frames)
-            {
-                paste(pred, original, thumb, tubelet.region);
+            let cand = candidates[index].take().unwrap();
+            let frames = cand.frames.unwrap_or_else(|| window.iter().map(|p| thumbnail(p, cand.region)).collect());
+            let tubelet = Tubelet { region: cand.region, scale: cand.scale, frames };
+            let expanded = if tubelet.frames.first().is_some_and(|t| (t.width, t.height) != (tubelet.region.width, tubelet.region.height)) {
+                Some(tubelet.frames.iter().map(|t| expand(t, tubelet.region)).collect::<Vec<_>>())
+            } else {
+                None
+            };
+            for (i, ((pred, original), thumb)) in prediction.iter_mut().zip(window).zip(&tubelet.frames).enumerate() {
+                paste(pred, original, thumb, expanded.as_ref().map(|e| &e[i]), tubelet.region);
             }
             for c in candidates
                 .iter_mut()
                 .flatten()
-                .filter(|c| c.tubelet.region.overlaps(tubelet.region))
+                .filter(|c| c.region.overlaps(tubelet.region))
             {
-                let region = c.tubelet.region;
+                let region = c.region;
                 let error = window_error(region, window, &prediction);
-                c.score = self.score(region, window.len(), error, c.intrinsic_error);
+                if self.exceeds_mse(region, window.len(), error) {
+                    if c.frames.is_none() {
+                        let f: Vec<_> = window.iter().map(|p| thumbnail(p, region)).collect();
+                        c.intrinsic_error = intrinsic_region_error(region, window, &f);
+                        c.frames = Some(f);
+                    }
+                    c.score = error.saturating_sub(c.intrinsic_error);
+                } else {
+                    c.score = 0;
+                }
             }
-            selected.push(tubelet);
+            selected.push((tubelet, expanded));
         }
 
-        // Replay from the previous window's reconstruction. The selector reused one flow
-        // field, but replay re-estimates it after each frame's corrections to limit drift.
-        for (i, original) in window.iter().enumerate() {
-            if i != 0 {
-                flow = estimate_flow(&self.reference, original);
-            }
+        // Replay from the previous window's reconstruction. For i == 0, `prediction[0]` was warped
+        // with the same `flow` and patched by the exact same `selected` tubelets in order, so it is
+        // already the reconstructed frame 0; replay re-estimates flow from i == 1 onward.
+        self.reference = prediction.into_iter().next().unwrap();
+        for (i, original) in window.iter().enumerate().skip(1) {
+            let flow = estimate_flow(&self.reference, original);
             let mut reconstructed = warp(&self.reference, &flow);
-            for tubelet in &selected {
+            for (tubelet, expanded) in &selected {
                 paste(
                     &mut reconstructed,
                     original,
                     &tubelet.frames[i],
+                    expanded.as_ref().map(|e| &e[i]),
                     tubelet.region,
                 );
             }
             self.reference = reconstructed;
         }
-        selected
+        selected.into_iter().map(|(t, _)| t).collect()
     }
 
-    fn score(&self, r: Region, frames: usize, error: u64, intrinsic_error: u64) -> u64 {
+    fn exceeds_mse(&self, r: Region, frames: usize, error: u64) -> bool {
         let samples = r.width * r.height * 3 * frames;
-        if error as f64 <= self.max_mse * samples as f64 {
-            0
-        } else {
-            error.saturating_sub(intrinsic_error)
-        }
+        error as f64 > self.max_mse * samples as f64
     }
 }
 
-fn square_error(pairs: impl Iterator<Item = (u8, u8)>) -> u64 {
-    pairs
-        .map(|(a, b)| {
-            let diff = i32::from(a) - i32::from(b);
+fn slice_square_error(a: &[u8], b: &[u8]) -> u64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let diff = i32::from(x) - i32::from(y);
             (diff * diff) as u64
         })
         .sum()
 }
 
+fn intrinsic_region_error(region: Region, window: &[Picture], frames: &[Picture]) -> u64 {
+    let row_bytes = region.width * 3;
+    window
+        .iter()
+        .zip(frames)
+        .map(|(p, thumb)| {
+            if (thumb.width, thumb.height) == (region.width, region.height) {
+                return 0;
+            }
+            let expanded = expand(thumb, region);
+            let mut sum = 0u64;
+            for (dy, y) in (region.y..region.y + region.height).enumerate() {
+                let ps = (y * p.width + region.x) * 3;
+                let es = dy * row_bytes;
+                sum += slice_square_error(&p.rgb[ps..ps + row_bytes], &expanded.rgb[es..es + row_bytes]);
+            }
+            sum
+        })
+        .sum()
+}
+
 fn window_error(r: Region, window: &[Picture], prediction: &[Picture]) -> u64 {
+    let row_bytes = r.width * 3;
     window
         .iter()
         .zip(prediction)
-        .map(|(a, b)| square_error(r.indices(a.width).map(|i| (a.rgb[i], b.rgb[i]))))
+        .map(|(a, b)| {
+            let mut sum = 0u64;
+            for y in r.y..r.y + r.height {
+                let s = (y * a.width + r.x) * 3;
+                sum += slice_square_error(&a.rgb[s..s + row_bytes], &b.rgb[s..s + row_bytes]);
+            }
+            sum
+        })
         .sum()
 }
 
@@ -261,16 +303,20 @@ fn expand(p: &Picture, r: Region) -> Picture {
             })
             .collect::<Vec<_>>()
     };
-    let xs = axis(p.width, r.width);
+    let xs: Vec<_> = axis(p.width, r.width).into_iter().map(|(l, rt, wx)| (l * 3, rt * 3, wx)).collect();
     let ys = axis(p.height, r.height);
+    let stride = p.width * 3;
     let mut rgb = Vec::with_capacity(r.width * r.height * 3);
     for (lo, hi, wy) in ys {
+        let row_lo = &p.rgb[lo * stride..(lo + 1) * stride];
+        let row_hi = &p.rgb[hi * stride..(hi + 1) * stride];
+        let wy0 = 256 - wy;
         for &(left, right, wx) in &xs {
+            let wx0 = 256 - wx;
             for c in 0..3 {
-                let at = |x, y| u32::from(p.rgb[(y * p.width + x) * 3 + c]);
-                let a = at(left, lo) * (256 - wx) + at(right, lo) * wx;
-                let b = at(left, hi) * (256 - wx) + at(right, hi) * wx;
-                rgb.push(((a * (256 - wy) + b * wy + 32768) >> 16) as u8);
+                let a = u32::from(row_lo[left + c]) * wx0 + u32::from(row_lo[right + c]) * wx;
+                let b = u32::from(row_hi[left + c]) * wx0 + u32::from(row_hi[right + c]) * wx;
+                rgb.push(((a * wy0 + b * wy + 32768) >> 16) as u8);
             }
         }
     }
@@ -283,7 +329,7 @@ fn expand(p: &Picture, r: Region) -> Picture {
 
 /// Compare the expanded patch with the current prediction in blocks corresponding to
 /// thumbnail pixels. Keeping the closer block prevents overlapping patches adding error.
-fn paste(pred: &mut Picture, original: &Picture, thumb: &Picture, r: Region) {
+fn paste(pred: &mut Picture, original: &Picture, thumb: &Picture, cached: Option<&Picture>, r: Region) {
     if (thumb.width, thumb.height) == (r.width, r.height) {
         for (row, bytes) in (r.y..r.y + r.height).zip(thumb.rgb.chunks_exact(r.width * 3)) {
             let start = (row * pred.width + r.x) * 3;
@@ -291,37 +337,37 @@ fn paste(pred: &mut Picture, original: &Picture, thumb: &Picture, r: Region) {
         }
         return;
     }
-    let expanded = expand(thumb, r);
+    let owned;
+    let expanded = match cached {
+        Some(e) => e,
+        None => {
+            owned = expand(thumb, r);
+            &owned
+        }
+    };
+    let pred_stride = pred.width * 3;
+    let exp_stride = r.width * 3;
     for ty in 0..thumb.height {
         let y = ty * r.height / thumb.height;
         let height = (ty + 1) * r.height / thumb.height - y;
         for tx in 0..thumb.width {
             let x = tx * r.width / thumb.width;
             let width = (tx + 1) * r.width / thumb.width - x;
-            let src = Region {
-                x,
-                y,
-                width,
-                height,
-            };
-            let dst = Region {
-                x: r.x + x,
-                y: r.y + y,
-                width,
-                height,
-            };
-            let old = square_error(
-                dst.indices(pred.width)
-                    .map(|i| (pred.rgb[i], original.rgb[i])),
-            );
-            let new = square_error(
-                dst.indices(pred.width)
-                    .zip(src.indices(r.width))
-                    .map(|(i, j)| (original.rgb[i], expanded.rgb[j])),
-            );
+            let w3 = width * 3;
+            let mut old = 0u64;
+            let mut new = 0u64;
+            for dy in 0..height {
+                let ps = (r.y + y + dy) * pred_stride + (r.x + x) * 3;
+                let es = (y + dy) * exp_stride + x * 3;
+                let orig = &original.rgb[ps..ps + w3];
+                old += slice_square_error(&pred.rgb[ps..ps + w3], orig);
+                new += slice_square_error(orig, &expanded.rgb[es..es + w3]);
+            }
             if new < old {
-                for (i, j) in dst.indices(pred.width).zip(src.indices(r.width)) {
-                    pred.rgb[i] = expanded.rgb[j];
+                for dy in 0..height {
+                    let ps = (r.y + y + dy) * pred_stride + (r.x + x) * 3;
+                    let es = (y + dy) * exp_stride + x * 3;
+                    pred.rgb[ps..ps + w3].copy_from_slice(&expanded.rgb[es..es + w3]);
                 }
             }
         }
@@ -358,17 +404,28 @@ fn estimate_flow(reference: &Picture, current: &Picture) -> Vec<Motion> {
     let from = grayscale(reference);
     let to = grayscale(current);
     for (tile, vector) in flow.iter_mut().enumerate() {
-        let x = (tile % w.div_ceil(FLOW_TILE)) * FLOW_TILE;
-        let y = (tile / w.div_ceil(FLOW_TILE)) * FLOW_TILE;
+        let tiles_x = w.div_ceil(FLOW_TILE);
+        let x = (tile % tiles_x) * FLOW_TILE;
+        let y = (tile / tiles_x) * FLOW_TILE;
         let xs = x.saturating_sub(2)..(x + FLOW_TILE + 2).min(w);
         let ys = y.saturating_sub(2)..(y + FLOW_TILE + 2).min(h);
         let samples = xs.len().div_ceil(2) * ys.len().div_ceil(2);
         let sad = |m: Motion, ceiling: usize| {
             let mut error = 0;
+            let in_x = xs.start.checked_add_signed(m.dx).is_some()
+                && (xs.end - 1).checked_add_signed(m.dx).is_some_and(|e| e < w);
             for py in ys.clone().step_by(2) {
-                let ry = shifted(py, m.dy, h) * w;
-                for px in xs.clone().step_by(2) {
-                    error += usize::from(to[py * w + px].abs_diff(from[ry + shifted(px, m.dx, w)]));
+                let to_row = &to[py * w..];
+                let from_row = &from[shifted(py, m.dy, h) * w..];
+                if in_x {
+                    let dx = m.dx;
+                    for px in xs.clone().step_by(2) {
+                        error += usize::from(to_row[px].abs_diff(from_row[(px as isize + dx) as usize]));
+                    }
+                } else {
+                    for px in xs.clone().step_by(2) {
+                        error += usize::from(to_row[px].abs_diff(from_row[shifted(px, m.dx, w)]));
+                    }
                 }
                 if error >= ceiling {
                     break;
@@ -386,6 +443,9 @@ fn estimate_flow(reference: &Picture, current: &Picture) -> Vec<Motion> {
             let center = best;
             for dy in (-radius..=radius).step_by(step) {
                 for dx in (-radius..=radius).step_by(step) {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
                     let motion = Motion {
                         dx: center.dx + dx,
                         dy: center.dy + dy,
@@ -484,6 +544,7 @@ struct Stop {
 struct Capture<'a> {
     options: &'a Options,
     max_bytes: usize,
+    encode_base64: bool,
     encoder: Encoder,
     anchor: Value,
     tubelets: Vec<Value>,
@@ -495,8 +556,8 @@ struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    fn new(at: f64, picture: Picture, options: &'a Options, max_bytes: usize) -> Result<Self> {
-        let (anchor, encoded_bytes) = image(at, &picture)?;
+    fn new(at: f64, picture: Picture, options: &'a Options, max_bytes: usize, encode_base64: bool) -> Result<Self> {
+        let (anchor, encoded_bytes) = image(at, &picture, encode_base64)?;
         if encoded_bytes > max_bytes {
             return Err(
                 Error::invalid_arg("the CodecMem reference image exceeds max_bytes")
@@ -506,6 +567,7 @@ impl<'a> Capture<'a> {
         Ok(Self {
             options,
             max_bytes,
+            encode_base64,
             encoder: Encoder::new(picture, options.quality_db),
             anchor,
             tubelets: Vec::new(),
@@ -552,7 +614,7 @@ impl<'a> Capture<'a> {
             cancelled(ctx)?;
             let mut frames = Vec::new();
             for (pic, &t) in tubelet.frames.iter().zip(&self.times) {
-                let (frame, n) = image(t, pic)?;
+                let (frame, n) = image(t, pic, self.encode_base64)?;
                 encoded_bytes += n;
                 if encoded_bytes > self.max_bytes {
                     return Ok(Some(Stop {
@@ -601,11 +663,14 @@ impl<'a> Capture<'a> {
     }
 }
 
-fn image(at: f64, p: &Picture) -> Result<(Value, usize)> {
+fn image(at: f64, p: &Picture, encode_base64: bool) -> Result<(Value, usize)> {
     let (w, h) = (p.width as u32, p.height as u32);
     let png = ironav_player::to_png(w, h, &p.rgb)?;
-    let value =
-        json!({ "t": at, "width": w, "height": h, "png_base64": ironav_player::base64(&png) });
+    let value = if encode_base64 {
+        json!({ "t": at, "width": w, "height": h, "png_base64": ironav_player::base64(&png) })
+    } else {
+        json!({ "t": at, "width": w, "height": h })
+    };
     Ok((value, png.len()))
 }
 
@@ -643,6 +708,7 @@ pub(crate) fn capture(
     decoder.set_video_sampling(Some(sampling));
     let (color, hdr) = (demux.color_info(info.index), demux.hdr_metadata(info.index));
     ironav_player::request_rgb_output(decoder.as_mut(), max_side, color);
+    let encode_base64 = options.include_images || model.is_some();
     let mut captured: Option<Capture<'_>> = None;
     let mut stop = None;
     let mut packets = 0;
@@ -700,7 +766,7 @@ pub(crate) fn capture(
                 }
                 capture.pictures.is_empty()
             } else {
-                captured = Some(Capture::new(at, picture, options, max_bytes)?);
+                captured = Some(Capture::new(at, picture, options, max_bytes, encode_base64)?);
                 true
             };
             if complete {

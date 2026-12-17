@@ -68,11 +68,15 @@ pub struct Settings {
     pub thumbnail_seconds: f64,
     /// Thumbnails are scaled to at most this width.
     pub thumbnail_width: u32,
+    /// Emit raw-level observations (per-frame `change`, per-second `loudness`).
+    pub emit_raw: bool,
+    /// Scale and attach thumbnail pixels on `thumbnail` observations.
+    pub thumbnail_pictures: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { thumbnail_seconds: 10.0, thumbnail_width: 320 }
+        Settings { thumbnail_seconds: 10.0, thumbnail_width: 320, emit_raw: true, thumbnail_pictures: true }
     }
 }
 
@@ -111,7 +115,7 @@ pub const ANALYZERS: &[AnalyzerInfo] = &[
         consumes: Consumes::Audio,
         description: "EBU R128 / ITU-R BS.1770 loudness: momentary, short-term and integrated (LUFS) and loudness range (LU).",
         emits: &["loudness"],
-        make: |s, _| Box::new(audio::Loudness::new(s)),
+        make: |s, settings| Box::new(audio::Loudness::with_settings(s, settings)),
     },
     AnalyzerInfo {
         name: "silence",
@@ -132,7 +136,7 @@ pub const ANALYZERS: &[AnalyzerInfo] = &[
         consumes: Consumes::Video,
         description: "Scene cuts (the same measure the H.264 encoder uses to start an IDR picture) and how much the picture changes per window.",
         emits: &["scene_cut", "change"],
-        make: |_, _| Box::new(video::Scene::default()),
+        make: |_, settings| Box::new(video::Scene::new(settings)),
     },
     AnalyzerInfo {
         name: "black",

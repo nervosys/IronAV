@@ -3,13 +3,33 @@
 //! program was used.
 
 use ironav_core::{Error, ErrorCode, Result};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// The first file called `name` in a `PATH` directory (with `.exe` added on Windows).
+/// Results are cached per `(PATH, name)` so repeated discovery calls avoid re-scanning `PATH`.
 pub fn locate(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    static CACHE: OnceLock<Mutex<HashMap<(OsString, String), Option<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (path.clone(), name.to_string());
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
     let names: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() { vec![format!("{name}.exe"), name.to_string()] } else { vec![name.to_string()] };
-    std::env::split_paths(&path).filter(|d| d.is_absolute()).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+    let mut seen = HashSet::new();
+    let found = std::env::split_paths(&path)
+        .filter(|d| d.is_absolute() && seen.insert(d.clone()))
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| p.is_file());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(key, found.clone());
+    found
 }
 
 /// yt-dlp: the absolute path in `IRONAV_YTDLP` (a relative one is refused: it would depend on where

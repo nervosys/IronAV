@@ -82,6 +82,8 @@ pub struct SpeechFrames {
     lag_max: usize,
     /// The decimated band, the last 40 ms or more (as the pitch search needs), oldest first.
     history: Vec<f64>,
+    /// Reusable buffer for the band-passed frame samples.
+    band: Vec<f64>,
     floor: f64,
     /// The band levels of the loud frames among the last `SECOND` frames, oldest first; `None` for the others.
     last: VecDeque<Option<f64>>,
@@ -101,6 +103,7 @@ impl SpeechFrames {
             lag_min: ((decimated / PITCH_MAX).floor() as usize).max(1),
             lag_max: (decimated / PITCH_MIN).ceil() as usize,
             history: Vec::new(),
+            band: Vec::new(),
             floor: START_FLOOR,
             last: VecDeque::with_capacity(SECOND + 1),
         }
@@ -109,18 +112,36 @@ impl SpeechFrames {
     /// Whether one frame of mono samples (about 20 ms) sounds like speech.
     pub fn process(&mut self, x: &[f64]) -> bool {
         let n = x.len().max(1) as f64;
-        let band: Vec<f64> = x
-            .iter()
-            .map(|&v| {
-                let h = self.high.run(v);
-                self.low.as_mut().map_or(h, |l| l.run(h))
-            })
-            .collect();
+        self.band.clear();
+        self.band.reserve(x.len());
+        let mut high = self.high;
+        let mut low = self.low;
+        let mut raw_sq = 0.0;
+        let mut band_sq = 0.0;
+        let mut crossings = 0usize;
+        let mut prev_nonneg = false;
+        for (i, &v) in x.iter().enumerate() {
+            raw_sq += v * v;
+            let h = high.run(v);
+            let y = match &mut low {
+                Some(l) => l.run(h),
+                None => h,
+            };
+            band_sq += y * y;
+            let nonneg = y >= 0.0;
+            if i > 0 && nonneg != prev_nonneg {
+                crossings += 1;
+            }
+            prev_nonneg = nonneg;
+            self.band.push(y);
+        }
+        self.high = high;
+        self.low = low;
         // the band is never louder than the frame itself: after an abrupt stop the filter rings on,
         // and that ring must not count as a loud frame
-        let raw = 10.0 * (x.iter().map(|s| s * s).sum::<f64>() / n + 1e-12).log10();
-        let e = (10.0 * (band.iter().map(|s| s * s).sum::<f64>() / n + 1e-12).log10()).min(raw);
-        let zcr = band.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f64 / n;
+        let raw = 10.0 * (raw_sq / n + 1e-12).log10();
+        let e = (10.0 * (band_sq / n + 1e-12).log10()).min(raw);
+        let zcr = crossings as f64 / n;
         self.floor = if e < self.floor { e.max(LOWEST_FLOOR) } else { self.floor + FLOOR_RISE };
         let loud = e > self.floor + ABOVE_FLOOR && e > MIN_DB;
         self.last.push_back(loud.then_some(e));
@@ -128,12 +149,18 @@ impl SpeechFrames {
             self.last.pop_front();
         }
         // the history must be continuous, so it is kept whether or not the frame is judged
-        let w = self.push_history(&band);
-        let levels: Vec<f64> = self.last.iter().flatten().copied().collect();
-        let modulated = levels.len() >= MIN_LOUD && {
-            let m = levels.len() as f64;
-            let mean = levels.iter().sum::<f64>() / m;
-            (levels.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / m).sqrt() >= MIN_MODULATION
+        let w = self.push_history();
+        let mut count = 0usize;
+        let mut sum = 0.0;
+        for &l in self.last.iter().flatten() {
+            count += 1;
+            sum += l;
+        }
+        let modulated = count >= MIN_LOUD && {
+            let m = count as f64;
+            let mean = sum / m;
+            let var: f64 = self.last.iter().flatten().map(|&l| (l - mean).powi(2)).sum::<f64>() / m;
+            var.sqrt() >= MIN_MODULATION
         };
         if !(loud && modulated) {
             return false;
@@ -144,19 +171,22 @@ impl SpeechFrames {
 
     /// Decimates the band to the pitch rate into the history, and returns the decimated length
     /// of this frame.
-    fn push_history(&mut self, band: &[f64]) -> usize {
-        let k = self.block as f64;
-        let dec: Vec<f64> = band.chunks_exact(self.block).map(|c| c.iter().sum::<f64>() / k).collect();
-        self.history.extend_from_slice(&dec);
-        let keep = ((0.04 * self.decimated) as usize).max(dec.len() + self.lag_max);
+    fn push_history(&mut self) -> usize {
+        let inv_k = 1.0 / self.block as f64;
+        let dec_len = self.band.len() / self.block;
+        self.history.reserve(dec_len);
+        for c in self.band.chunks_exact(self.block) {
+            self.history.push(c.iter().sum::<f64>() * inv_k);
+        }
+        let keep = ((0.04 * self.decimated) as usize).max(dec_len + self.lag_max);
         if self.history.len() > keep {
             self.history.drain(..self.history.len() - keep);
         }
-        dec.len()
+        dec_len
     }
 
     /// The largest normalized autocorrelation of the last `w` decimated samples with their past at
-    /// a pitch lag.
+    /// a pitch lag (returning early once [`MIN_PERIODICITY`] is reached).
     fn periodicity(&self, w: usize) -> f64 {
         let n = self.history.len();
         if w == 0 || w > n {
@@ -164,16 +194,28 @@ impl SpeechFrames {
         }
         let a = &self.history[n - w..];
         let ea: f64 = a.iter().map(|v| v * v).sum();
+        if ea <= 0.0 {
+            return 0.0;
+        }
         let mut best = 0.0f64;
         for lag in self.lag_min..=self.lag_max {
             if lag + w > n {
                 break;
             }
             let b = &self.history[n - w - lag..n - lag];
-            let eb: f64 = b.iter().map(|v| v * v).sum();
-            if ea > 0.0 && eb > 0.0 {
-                let num: f64 = a.iter().zip(b).map(|(p, q)| p * q).sum();
-                best = best.max(num / (ea * eb).sqrt());
+            let (mut num, mut eb) = (0.0, 0.0);
+            for (&p, &q) in a.iter().zip(b) {
+                num += p * q;
+                eb += q * q;
+            }
+            if eb > 0.0 {
+                let r = num / (ea * eb).sqrt();
+                if r > best {
+                    best = r;
+                    if best >= MIN_PERIODICITY {
+                        break;
+                    }
+                }
             }
         }
         best
@@ -284,17 +326,30 @@ impl Analyzer for VoiceActivity {
         if self.acc.is_empty() {
             self.acc_t = *t;
         }
-        self.acc.extend(frame.samples.chunks(ch).map(|c| c.iter().sum::<f64>() / ch as f64));
+        let mut acc = std::mem::take(&mut self.acc);
+        match ch {
+            1 => acc.extend_from_slice(&frame.samples),
+            2 => {
+                acc.reserve(frame.samples.len() / 2);
+                for c in frame.samples.as_chunks::<2>().0 {
+                    acc.push(0.5 * (c[0] + c[1]));
+                }
+            }
+            _ => {
+                let inv_ch = 1.0 / ch as f64;
+                acc.extend(frame.samples.chunks(ch).map(|c| c.iter().sum::<f64>() * inv_ch));
+            }
+        }
         let len = ((self.rate as f64 * FRAME) as usize).max(1);
         let mut used = 0;
-        while self.acc.len() - used >= len {
-            let x = self.acc[used..used + len].to_vec();
+        while acc.len() - used >= len {
             let ft = self.acc_t;
-            self.frame(ft, &x, out);
+            self.frame(ft, &acc[used..used + len], out);
             used += len;
             self.acc_t += len as f64 / self.rate as f64;
         }
-        self.acc.drain(..used);
+        acc.drain(..used);
+        self.acc = acc;
     }
 
     fn digest(&mut self, seconds: f64) -> Option<Value> {

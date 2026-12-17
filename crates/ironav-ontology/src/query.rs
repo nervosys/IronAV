@@ -16,9 +16,7 @@ impl Ontology {
                 return Some(e);
             }
         }
-        self.entities
-            .values()
-            .find(|e| e.label.to_ascii_lowercase() == key || e.aliases.iter().any(|a| a.to_ascii_lowercase() == key))
+        self.by_alias.get(&key).and_then(|id| self.entities.get(id))
     }
 
     /// Ranked free-text search over ids, labels, aliases and descriptions.
@@ -80,8 +78,20 @@ impl Ontology {
     /// Everything known about one entity, including incoming and outgoing relations.
     pub fn describe(&self, name: &str) -> Result<Value> {
         let e = self.require(name)?;
-        let out: Vec<Value> = self.relations.iter().filter(|r| r.subject == e.id).map(|r| self.edge_json(r, true)).collect();
-        let inc: Vec<Value> = self.relations.iter().filter(|r| r.object == e.id).map(|r| self.edge_json(r, false)).collect();
+        let out: Vec<Value> = self
+            .outgoing
+            .get(&e.id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|&i| self.edge_json(&self.relations[i], true))
+            .collect();
+        let inc: Vec<Value> = self
+            .incoming
+            .get(&e.id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|&i| self.edge_json(&self.relations[i], false))
+            .collect();
         Ok(json!({ "entity": e, "outgoing": out, "incoming": inc }))
     }
 
@@ -105,15 +115,22 @@ impl Ontology {
         if !self.codec_flag(b, "software_encode") {
             blockers.push(format!("no software encoder for {} yet (status: planned)", b.id));
         }
+        let platform_id = format!("platform/{platform}");
         let hw = |codec: &Entity, dir: &str| -> Vec<Value> {
-            self.relations
+            self.incoming
+                .get(&codec.id)
+                .map_or(&[][..], Vec::as_slice)
                 .iter()
-                .filter(|r| r.predicate == Predicate::Accelerates && r.object == codec.id)
+                .map(|&i| &self.relations[i])
+                .filter(|r| r.predicate == Predicate::Accelerates)
                 .filter(|r| r.note.as_deref().is_some_and(|n| n.contains(dir)))
                 .filter(|r| {
-                    self.relations
+                    self.outgoing
+                        .get(&r.subject)
+                        .map_or(&[][..], Vec::as_slice)
                         .iter()
-                        .any(|p| p.predicate == Predicate::AvailableOn && p.subject == r.subject && p.object == format!("platform/{platform}"))
+                        .map(|&j| &self.relations[j])
+                        .any(|p| p.predicate == Predicate::AvailableOn && p.object == platform_id)
                 })
                 .map(|r| {
                     let linked = self.get(&r.subject).and_then(|h| h.properties.get("linked")).and_then(Value::as_bool).unwrap_or(false);
@@ -122,9 +139,12 @@ impl Ontology {
                 .collect()
         };
         let containers: Vec<&str> = self
-            .relations
+            .incoming
+            .get(&b.id)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(|r| r.predicate == Predicate::Carries && r.object == b.id)
+            .map(|&i| &self.relations[i])
+            .filter(|r| r.predicate == Predicate::Carries)
             .filter_map(|r| self.get(&r.subject))
             .filter(|c| c.status == Status::Implemented)
             .map(|c| c.id.as_str())
@@ -193,7 +213,8 @@ impl Ontology {
                 node.insert(format!("ironav:{k}"), v.clone());
             }
             let mut edges: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-            for r in self.relations.iter().filter(|r| r.subject == e.id) {
+            for &i in self.outgoing.get(&e.id).map_or(&[][..], Vec::as_slice) {
+                let r = &self.relations[i];
                 edges.entry(r.predicate.name()).or_default().push(json!({ "@id": iri(&r.object) }));
             }
             for (p, targets) in edges {

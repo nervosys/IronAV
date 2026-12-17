@@ -5,9 +5,9 @@ use crate::{round, Analyzer, Input, LowRes, Observation, Picture, Settings, Span
 use ironav_codec::change::{change_score, SCENE_CUT};
 use serde_json::{json, Value};
 
-#[derive(Default)]
 pub struct Scene {
     prev: Option<LowRes>,
+    emit_raw: bool,
     cuts: u64,
     all_cuts: u64,
     sum: f64,
@@ -15,12 +15,38 @@ pub struct Scene {
     n: u64,
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        Scene { prev: None, emit_raw: true, cuts: 0, all_cuts: 0, sum: 0.0, max: 0.0, n: 0 }
+    }
+}
+
+impl Scene {
+    pub fn new(s: &Settings) -> Self {
+        Scene { emit_raw: s.emit_raw, ..Self::default() }
+    }
+}
+
+fn copy_low(dst: &mut Option<LowRes>, src: &LowRes) {
+    match dst {
+        Some(p) => {
+            p.w = src.w;
+            p.h = src.h;
+            p.data.clear();
+            p.data.extend_from_slice(&src.data);
+        }
+        None => *dst = Some(src.clone()),
+    }
+}
+
 impl Analyzer for Scene {
     fn observe(&mut self, input: &Input, out: &mut Vec<Observation>) {
         let Input::Video { low, t, .. } = input else { return };
         if let Some(prev) = &self.prev {
             let score = change_score(prev, low);
-            out.push(Observation::new("change", "scene", *t, json!({ "score": round(score, 3) })));
+            if self.emit_raw {
+                out.push(Observation::new("change", "scene", *t, json!({ "score": round(score, 3) })));
+            }
             if score > SCENE_CUT {
                 self.cuts += 1;
                 out.push(Observation::new("scene_cut", "scene", *t, json!({ "score": round(score, 2) })));
@@ -29,7 +55,7 @@ impl Analyzer for Scene {
             self.max = self.max.max(score);
             self.n += 1;
         }
-        self.prev = Some((*low).clone());
+        copy_low(&mut self.prev, low);
     }
 
     fn digest(&mut self, _seconds: f64) -> Option<Value> {
@@ -103,7 +129,7 @@ impl Analyzer for Freeze {
         // a frozen picture has been frozen since the one before it was shown
         let (start, len) = if frozen && self.spans_idle() { (t - dt, 2.0 * dt) } else { (*t, *dt) };
         self.spans.update(start, len, frozen, out);
-        self.prev = Some((*low).clone());
+        copy_low(&mut self.prev, low);
         self.last_end = t + dt;
     }
 
@@ -139,8 +165,11 @@ pub fn dhash(low: &LowRes) -> u64 {
     };
     let mut h = 0u64;
     for cy in 0..8 {
+        let mut left = cell(0, cy);
         for cx in 0..8 {
-            h = h << 1 | (cell(cx, cy) > cell(cx + 1, cy)) as u64;
+            let right = cell(cx + 1, cy);
+            h = h << 1 | (left > right) as u64;
+            left = right;
         }
     }
     h
@@ -154,6 +183,7 @@ const THUMB_NEW_CONTENT: u32 = 16;
 pub struct Thumbnails {
     every: f64,
     width: u32,
+    pictures: bool,
     last: Option<(f64, u64)>,
     count: u64,
     window: u64,
@@ -161,19 +191,27 @@ pub struct Thumbnails {
 
 impl Thumbnails {
     pub fn new(s: &Settings) -> Self {
-        Thumbnails { every: s.thumbnail_seconds.max(THUMB_MIN_GAP), width: s.thumbnail_width.max(16), last: None, count: 0, window: 0 }
+        Thumbnails { every: s.thumbnail_seconds.max(THUMB_MIN_GAP), width: s.thumbnail_width.max(16), pictures: s.thumbnail_pictures, last: None, count: 0, window: 0 }
     }
 }
 
 impl Analyzer for Thumbnails {
     fn observe(&mut self, input: &Input, out: &mut Vec<Observation>) {
         let Input::Video { frame, low, t, .. } = input else { return };
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        if let Some((lt, _)) = self.last {
+            if t - lt < THUMB_MIN_GAP {
+                return;
+            }
+        }
         let hash = dhash(low);
         let due = match self.last {
             None => true,
-            Some((lt, lh)) => t - lt >= self.every || (t - lt >= THUMB_MIN_GAP && (hash ^ lh).count_ones() > THUMB_NEW_CONTENT),
+            Some((lt, lh)) => t - lt >= self.every || (hash ^ lh).count_ones() > THUMB_NEW_CONTENT,
         };
-        if !due || frame.width == 0 || frame.height == 0 {
+        if !due {
             return;
         }
         self.last = Some((*t, hash));
@@ -182,7 +220,9 @@ impl Analyzer for Thumbnails {
         let w = (self.width.min(frame.width) & !1).max(2);
         let h = ((frame.height as u64 * w as u64 / frame.width as u64) as u32 & !1).max(2);
         let mut o = Observation::new("thumbnail", "thumbnails", *t, json!({ "hash": format!("{hash:016x}"), "width": w, "height": h }));
-        o.picture = Some(Picture(ironav_codec::resize_frame(frame, w, h)));
+        if self.pictures {
+            o.picture = Some(Picture(ironav_codec::resize_frame(frame, w, h)));
+        }
         out.push(o);
     }
 
@@ -253,7 +293,7 @@ mod tests {
 
     #[test]
     fn thumbnails_follow_new_content_but_not_too_often() {
-        let s = Settings { thumbnail_seconds: 100.0, thumbnail_width: 32 };
+        let s = Settings { thumbnail_seconds: 100.0, thumbnail_width: 32, ..Settings::default() };
         // the picture changes at 1 s, too soon after the first thumbnail, so the next comes at
         // 2 s; it changes back at 3 s, too soon after that one
         let ramp = |rising: bool| {

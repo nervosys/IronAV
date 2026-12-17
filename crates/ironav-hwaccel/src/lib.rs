@@ -454,33 +454,38 @@ fn detect(backend: Backend) -> Option<String> {
     }
 }
 
-/// Probe every backend on the current platform. Cheap: a handful of `stat` calls.
+/// Probe every backend on the current platform, cached for the life of the process.
 pub fn probe_all() -> Vec<ProbeResult> {
-    let platform = Platform::current();
-    let linked = linked_backends();
-    BACKENDS
-        .iter()
-        .map(|info| {
-            let is_linked = linked.contains(&info.backend);
-            if !info.platforms.contains(&platform) {
-                return ProbeResult {
-                    backend: info.backend,
-                    state: ProbeState::NotApplicable,
-                    evidence: format!("{} is not offered on {}", info.name, platform.name()),
-                    linked: is_linked,
-                };
-            }
-            match detect(info.backend) {
-                Some(e) => ProbeResult { backend: info.backend, state: ProbeState::Detected, evidence: e, linked: is_linked },
-                None => ProbeResult {
-                    backend: info.backend,
-                    state: ProbeState::NotDetected,
-                    evidence: "driver library / device node not found".into(),
-                    linked: is_linked,
-                },
-            }
+    static CACHED: std::sync::OnceLock<Vec<ProbeResult>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let platform = Platform::current();
+            let linked = linked_backends();
+            BACKENDS
+                .iter()
+                .map(|info| {
+                    let is_linked = linked.contains(&info.backend);
+                    if !info.platforms.contains(&platform) {
+                        return ProbeResult {
+                            backend: info.backend,
+                            state: ProbeState::NotApplicable,
+                            evidence: format!("{} is not offered on {}", info.name, platform.name()),
+                            linked: is_linked,
+                        };
+                    }
+                    match detect(info.backend) {
+                        Some(e) => ProbeResult { backend: info.backend, state: ProbeState::Detected, evidence: e, linked: is_linked },
+                        None => ProbeResult {
+                            backend: info.backend,
+                            state: ProbeState::NotDetected,
+                            evidence: "driver library / device node not found".into(),
+                            linked: is_linked,
+                        },
+                    }
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 /// Order in which `auto` tries backends on each platform (dedicated encoders first).
