@@ -228,29 +228,29 @@ mod simd {
         let ap = _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(p2, p0)));
         let aq = _mm256_cmpgt_epi16(vbeta, _mm256_abs_epi16(_mm256_sub_epi16(q2, q0)));
         let strong = _mm256_cmpgt_epi16(vbs, _mm256_set1_epi16(3));
-        let has_strong = _mm256_movemask_epi8(_mm256_and_si256(mf, strong)) != 0;
-
-        // bS < 4 weak filter
-        let tc_w = _mm256_sub_epi16(_mm256_sub_epi16(vtc0, ap), aq);
-        let d = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(_mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)), _mm256_sub_epi16(p1, q1)), _mm256_set1_epi16(4)));
-        let d = _mm256_min_epi16(_mm256_max_epi16(d, _mm256_sub_epi16(zero, tc_w)), tc_w);
-        let p0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(p0, d), zero), vmaxv);
-        let q0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_sub_epi16(q0, d), zero), vmaxv);
-        let avg = _mm256_avg_epu16(p0, q0);
-        let ntc0 = _mm256_sub_epi16(zero, vtc0);
-        let side = |s2: __m256i, s1: __m256i| {
-            _mm256_add_epi16(
-                s1,
-                _mm256_min_epi16(
-                    _mm256_max_epi16(_mm256_srai_epi16::<1>(_mm256_sub_epi16(_mm256_add_epi16(s2, avg), _mm256_slli_epi16::<1>(s1))), ntc0),
-                    vtc0,
-                ),
-            )
-        };
-        let p1w = sel256(ap, side(p2, p1), p1);
-        let q1w = sel256(aq, side(q2, q1), q1);
+        let strong_mf = _mm256_movemask_epi8(_mm256_and_si256(mf, strong)) as u32;
+        let has_strong = strong_mf != 0;
+        let all_strong = strong_mf == mf_mask;
 
         let out = if !has_strong {
+            let tc_w = _mm256_sub_epi16(_mm256_sub_epi16(vtc0, ap), aq);
+            let d = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(_mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)), _mm256_sub_epi16(p1, q1)), _mm256_set1_epi16(4)));
+            let d = _mm256_min_epi16(_mm256_max_epi16(d, _mm256_sub_epi16(zero, tc_w)), tc_w);
+            let p0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(p0, d), zero), vmaxv);
+            let q0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_sub_epi16(q0, d), zero), vmaxv);
+            let avg = _mm256_avg_epu16(p0, q0);
+            let ntc0 = _mm256_sub_epi16(zero, vtc0);
+            let side = |s2: __m256i, s1: __m256i| {
+                _mm256_add_epi16(
+                    s1,
+                    _mm256_min_epi16(
+                        _mm256_max_epi16(_mm256_srai_epi16::<1>(_mm256_sub_epi16(_mm256_add_epi16(s2, avg), _mm256_slli_epi16::<1>(s1))), ntc0),
+                        vtc0,
+                    ),
+                )
+            };
+            let p1w = sel256(ap, side(p2, p1), p1);
+            let q1w = sel256(aq, side(q2, q1), q1);
             [p3, p2, sel256(mf, p1w, p1), sel256(mf, p0w, p0), sel256(mf, q0w, q0), sel256(mf, q1w, q1), q2, q3]
         } else {
             let small = _mm256_cmpgt_epi16(_mm256_add_epi16(_mm256_srai_epi16::<2>(valpha), _mm256_set1_epi16(2)), _mm256_abs_epi16(_mm256_sub_epi16(p0, q0)));
@@ -271,8 +271,30 @@ mod simd {
             let q0s = sel256(sq, q0a, q0b);
             let q1s = sel256(sq, _mm256_srai_epi16::<2>(_mm256_add_epi16(p0_q0_q1_q2, c2)), q1);
             let q2s = sel256(sq, _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(p0_q0_q1_q2, sh1(_mm256_add_epi16(q2, q3))), c4)), q2);
-            let pick = |w: __m256i, s: __m256i, orig: __m256i| sel256(mf, sel256(strong, s, w), orig);
-            [p3, pick(p2, p2s, p2), pick(p1w, p1s, p1), pick(p0w, p0s, p0), pick(q0w, q0s, q0), pick(q1w, q1s, q1), pick(q2, q2s, q2), q3]
+            if all_strong {
+                [p3, sel256(mf, p2s, p2), sel256(mf, p1s, p1), sel256(mf, p0s, p0), sel256(mf, q0s, q0), sel256(mf, q1s, q1), sel256(mf, q2s, q2), q3]
+            } else {
+                let tc_w = _mm256_sub_epi16(_mm256_sub_epi16(vtc0, ap), aq);
+                let d = _mm256_srai_epi16::<3>(_mm256_add_epi16(_mm256_add_epi16(_mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)), _mm256_sub_epi16(p1, q1)), _mm256_set1_epi16(4)));
+                let d = _mm256_min_epi16(_mm256_max_epi16(d, _mm256_sub_epi16(zero, tc_w)), tc_w);
+                let p0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(p0, d), zero), vmaxv);
+                let q0w = _mm256_min_epi16(_mm256_max_epi16(_mm256_sub_epi16(q0, d), zero), vmaxv);
+                let avg = _mm256_avg_epu16(p0, q0);
+                let ntc0 = _mm256_sub_epi16(zero, vtc0);
+                let side = |s2: __m256i, s1: __m256i| {
+                    _mm256_add_epi16(
+                        s1,
+                        _mm256_min_epi16(
+                            _mm256_max_epi16(_mm256_srai_epi16::<1>(_mm256_sub_epi16(_mm256_add_epi16(s2, avg), _mm256_slli_epi16::<1>(s1))), ntc0),
+                            vtc0,
+                        ),
+                    )
+                };
+                let p1w = sel256(ap, side(p2, p1), p1);
+                let q1w = sel256(aq, side(q2, q1), q1);
+                let pick = |w: __m256i, s: __m256i, orig: __m256i| sel256(mf, sel256(strong, s, w), orig);
+                [p3, pick(p2, p2s, p2), pick(p1w, p1s, p1), pick(p0w, p0s, p0), pick(q0w, q0s, q0), pick(q1w, q1s, q1), pick(q2, q2s, q2), q3]
+            }
         };
 
         if is_vert {
@@ -329,27 +351,53 @@ mod simd {
             }
             let lanes = Lanes { bs: ld16(&bsl), tc0: ld16(&tcl), alpha: _mm_set1_epi16(alpha as i16), beta: _mm_set1_epi16(beta as i16), maxv: _mm_set1_epi16(((1u32 << bd) - 1) as i16) };
             if xs == 1 {
-                // a vertical edge: the lines are rows, eight samples across the edge each
-                let at = |r: usize| pos + (g * 8 + r) * ys - 4;
-                let rows: [__m128i; 8] = std::array::from_fn(|r| ld(buf, at(r)));
-                let mut c = transpose(rows);
-                let changed = if chroma {
-                    if let Some(o) = lanes.chroma([c[2], c[3], c[4], c[5]]) {
-                        c[3] = o[1];
-                        c[4] = o[2];
-                        true
-                    } else {
-                        false
+                if chroma {
+                    // Vertical chroma edge: only 4 samples across (p1, p0, q0, q1) and 2 written (p0, q0).
+                    let at4 = |r: usize| pos + (g * 8 + r) * ys - 2;
+                    assert!(at4(7) + 4 <= buf.len());
+                    let bp = buf.as_mut_ptr();
+                    // SAFETY: `at4(7) + 4 <= buf.len()`, so all 8 64-bit loads and 32-bit stores stay in bounds.
+                    unsafe {
+                        let r0 = _mm_loadl_epi64(bp.add(at4(0)).cast());
+                        let r1 = _mm_loadl_epi64(bp.add(at4(1)).cast());
+                        let r2 = _mm_loadl_epi64(bp.add(at4(2)).cast());
+                        let r3 = _mm_loadl_epi64(bp.add(at4(3)).cast());
+                        let r4 = _mm_loadl_epi64(bp.add(at4(4)).cast());
+                        let r5 = _mm_loadl_epi64(bp.add(at4(5)).cast());
+                        let r6 = _mm_loadl_epi64(bp.add(at4(6)).cast());
+                        let r7 = _mm_loadl_epi64(bp.add(at4(7)).cast());
+                        let t0 = _mm_unpacklo_epi16(r0, r1);
+                        let t1 = _mm_unpacklo_epi16(r2, r3);
+                        let t2 = _mm_unpacklo_epi16(r4, r5);
+                        let t3 = _mm_unpacklo_epi16(r6, r7);
+                        let u0 = _mm_unpacklo_epi32(t0, t1);
+                        let u1 = _mm_unpackhi_epi32(t0, t1);
+                        let u2 = _mm_unpacklo_epi32(t2, t3);
+                        let u3 = _mm_unpackhi_epi32(t2, t3);
+                        let p1 = _mm_unpacklo_epi64(u0, u2);
+                        let p0 = _mm_unpackhi_epi64(u0, u2);
+                        let q0 = _mm_unpacklo_epi64(u1, u3);
+                        let q1 = _mm_unpackhi_epi64(u1, u3);
+                        if let Some(o) = lanes.chroma([p1, p0, q0, q1]) {
+                            let lo = _mm_unpacklo_epi16(o[1], o[2]);
+                            let hi = _mm_unpackhi_epi16(o[1], o[2]);
+                            let mut pairs = [0u32; 8];
+                            _mm_storeu_si128(pairs.as_mut_ptr().cast(), lo);
+                            _mm_storeu_si128(pairs.as_mut_ptr().add(4).cast(), hi);
+                            for (r, &pq) in pairs.iter().enumerate() {
+                                bp.add(pos + (g * 8 + r) * ys - 1).cast::<u32>().write_unaligned(pq);
+                            }
+                        }
                     }
-                } else if let Some((o, _)) = lanes.luma(c) {
-                    c = o;
-                    true
                 } else {
-                    false
-                };
-                if changed {
-                    for (r, v) in transpose(c).into_iter().enumerate() {
-                        st(buf, at(r), v);
+                    // a vertical luma edge: the lines are rows, eight samples across the edge each
+                    let at = |r: usize| pos + (g * 8 + r) * ys - 4;
+                    let rows: [__m128i; 8] = std::array::from_fn(|r| ld(buf, at(r)));
+                    let c = transpose(rows);
+                    if let Some((o, _)) = lanes.luma(c) {
+                        for (r, v) in transpose(o).into_iter().enumerate() {
+                            st(buf, at(r), v);
+                        }
                     }
                 }
             } else {
@@ -486,13 +534,9 @@ fn filter_line<P: Px + ?Sized>(pl: &mut P, q: usize, xs: usize, b: u8, tc0: i32,
 }
 
 /// Whether the transform block holding 4x4 block (bx, by) has non-zero coefficients.
+#[inline(always)]
 fn coded(m: &MbInfo, bx: usize, by: usize) -> bool {
-    if m.t8x8 {
-        let (x0, y0) = (bx & 2, by & 2);
-        (0..2).any(|dy| (0..2).any(|dx| m.nnz[(y0 + dy) * 4 + x0 + dx] > 0))
-    } else {
-        m.nnz[by * 4 + bx] > 0
-    }
+    (m.coded_mask & (1u16 << (by * 4 + bx))) != 0
 }
 
 /// Vectors a whole sample apart; `mvy` is the vertical limit in quarter samples (2 between field
@@ -533,18 +577,15 @@ fn motion_differs(p: &MbInfo, pb: (usize, usize), q: &MbInfo, qb: (usize, usize)
     }
 }
 
-/// Whether every 4x4 block of the macroblock has the same vectors and every 8x8 block the same
-/// references.
-fn uniform_motion(m: &MbInfo) -> bool {
-    (0..2).all(|l| m.ref_idx[l].iter().all(|&r| r == m.ref_idx[l][0]) && m.ref_id[l].iter().all(|&r| r == m.ref_id[l][0]) && m.mv[l].iter().all(|&v| v == m.mv[l][0]))
-}
-
 /// Boundary strength of each 4-sample segment along edge `e` of the macroblock `m`; `other` is the
 /// macroblock on the far side of a macroblock edge (and `m` itself for inner edges).
 fn strength(m: &MbInfo, other: &MbInfo, dir: usize, e: usize, mvy: i32) -> [u8; 4] {
     let mb_edge = e == 0;
     if m.kind != Kind::Inter || other.kind != Kind::Inter {
         return [if mb_edge { 4 } else { 3 }; 4];
+    }
+    if m.coded_mask == 0 && other.coded_mask == 0 && m.uniform_mv && other.uniform_mv {
+        return if mb_edge && motion_differs(other, (3, 0), m, (0, 0), mvy) { [1; 4] } else { [0; 4] };
     }
     let mut out = [0u8; 4];
     for (i, o) in out.iter_mut().enumerate() {
@@ -809,10 +850,15 @@ fn deblock_mb<P: Px>(planes: &mut [P; 3], row0: usize, mbs: &[MbInfo], slices: &
     // boundary strengths depend on the macroblocks only, so all planes and chroma share them
     let mut bs = [[[0u8; 4]; 4]; 2];
     // inner edges of an inter macroblock that moves as a whole and has no coefficients are not filtered
-    let still = m.kind == Kind::Inter && uniform_motion(m) && m.nnz[..16].iter().all(|&n| n == 0);
+    let still = m.kind == Kind::Inter && m.uniform_mv && m.coded_mask == 0;
+    let edge_ok = [left_ok, top_ok];
     for dir in 0..2 {
+        let skip_odd = m.t8x8 && !(dir == 1 && chh == 16 && !matches!(cf, 0 | 3));
         for e in 0..4usize {
-            if e > 0 && still {
+            if e == 0 && !edge_ok[dir] {
+                continue;
+            }
+            if e > 0 && (still || (skip_odd && (e & 1) == 1)) {
                 continue;
             }
             let other = if e == 0 { edge_mb[dir] } else { m };

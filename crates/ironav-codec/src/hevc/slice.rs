@@ -512,6 +512,10 @@ impl<'a> Dec<'a> {
     }
 
     fn update_qp(&mut self) {
+        if self.cu_qp_delta_val == 0 {
+            self.qp_y = self.qp_y_pred;
+            return;
+        }
         let off = 6 * (self.bd_y as i32 - 8);
         self.qp_y = ((self.qp_y_pred + self.cu_qp_delta_val + 52 + 2 * off) % (52 + off)) - off;
     }
@@ -1093,7 +1097,7 @@ impl<'a> Dec<'a> {
         } else {
             self.coef[..n * n].fill(0);
         }
-        let mut csbf = [[false; 8]; 8];
+        let mut csbf = 0u64;
         let mut greater1_ctx = 1usize;
         let (mut max_x, mut max_y) = (0usize, 0usize);
         let sign_hiding = self.pps.sign_data_hiding && !self.cu_bypass;
@@ -1108,8 +1112,8 @@ impl<'a> Dec<'a> {
         for i in (0..=last_sb).rev() {
             let (xs, ys) = (sb_scan[i].0 as usize, sb_scan[i].1 as usize);
             let mut infer_dc = false;
-            let right = xs + 1 < nsbw && csbf[ys][xs + 1];
-            let below = ys + 1 < nsbw && csbf[ys + 1][xs];
+            let right = xs + 1 < nsbw && ((csbf >> (ys * 8 + xs + 1)) & 1) != 0;
+            let below = ys + 1 < nsbw && ((csbf >> ((ys + 1) * 8 + xs)) & 1) != 0;
             let coded = if i < last_sb && i > 0 {
                 let inc = (right || below) as usize + if luma { 0 } else { 2 };
                 infer_dc = true;
@@ -1117,8 +1121,9 @@ impl<'a> Dec<'a> {
             } else {
                 true
             };
-            csbf[ys][xs] = coded;
-            if !coded {
+            if coded {
+                csbf |= 1u64 << (ys * 8 + xs);
+            } else {
                 continue;
             }
             let prev_csbf = right as usize | ((below as usize) << 1);

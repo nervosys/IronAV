@@ -102,7 +102,7 @@ pub struct SharedSpare {
     pub mbs: Vec<ColMb>,
 }
 
-const MAX_SPARE: usize = 36;
+const MAX_SPARE: usize = 48;
 
 /// Thread-safe buffer pool shared across the decoder and all in-flight `DecodedPic`s so buffers
 /// automatically return on `Drop` regardless of which thread drops the last `Arc<DecodedPic>`.
@@ -134,14 +134,22 @@ impl BufPool {
     }
 
     pub fn take_work_mbs(&self, nmb: usize) -> Vec<MbInfo> {
-        let mut w = self.work_mbs.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(mut m) = w.pop() {
-            if m.len() == nmb {
-                for x in &mut m {
-                    x.slice = 0;
+        let reused = {
+            let mut w = self.work_mbs.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut found = None;
+            while let Some(m) = w.pop() {
+                if m.len() == nmb {
+                    found = Some(m);
+                    break;
                 }
-                return m;
             }
+            found
+        };
+        if let Some(mut m) = reused {
+            for x in &mut m {
+                x.slice = 0;
+            }
+            return m;
         }
         vec![MbInfo::default(); nmb]
     }
@@ -154,17 +162,29 @@ impl BufPool {
     }
 
     pub fn take_work_planes(&self, lens: [usize; 3], grey: u16, cf: u8) -> [Vec<u16>; 3] {
-        let mut w = self.work_planes.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(mut p) = w.pop() {
-            if p.iter().zip(lens).all(|(v, n)| v.len() == n) {
-                if cf == 0 {
-                    p[1].fill(grey);
-                    p[2].fill(grey);
+        let reused = {
+            let mut w = self.work_planes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut found = None;
+            while let Some(p) = w.pop() {
+                if p.iter().zip(lens).all(|(v, n)| v.len() == n) {
+                    found = Some(p);
+                    break;
                 }
-                return p;
             }
+            found
+        };
+        if let Some(mut p) = reused {
+            if cf == 0 {
+                p[1].fill(grey);
+                p[2].fill(grey);
+            }
+            return p;
         }
-        [vec![0; lens[0]], vec![grey; lens[1]], vec![grey; lens[2]]]
+        if cf == 0 {
+            [vec![0; lens[0]], vec![grey; lens[1]], vec![grey; lens[2]]]
+        } else {
+            [vec![0; lens[0]], vec![0; lens[1]], vec![0; lens[2]]]
+        }
     }
 
     pub fn give_work_planes(&self, planes: [Vec<u16>; 3]) {
@@ -185,6 +205,7 @@ pub struct Published {
     /// Final macroblock rows. It only grows, and rows below it are never written again.
     done: AtomicUsize,
     waiters: AtomicUsize,
+    min_wait_row: AtomicUsize,
     lock: Mutex<()>,
     cv: Condvar,
     pool: Arc<BufPool>,
@@ -199,7 +220,11 @@ impl Published {
         let lens = [mb_w * mb_h * 256, mb_w * mb_h * cw * ch, mb_w * mb_h * cw * ch];
         let nmb = mb_w * mb_h;
         let SharedSpare { mut planes, mbs } = pool.take_shared(lens, nmb).unwrap_or_else(|| SharedSpare {
-            planes: [vec![0; lens[0]], vec![grey; lens[1]], vec![grey; lens[2]]],
+            planes: if cf == 0 {
+                [vec![0; lens[0]], vec![grey; lens[1]], vec![grey; lens[2]]]
+            } else {
+                [vec![0; lens[0]], vec![0; lens[1]], vec![0; lens[2]]]
+            },
             mbs: vec![ColMb::default(); nmb],
         });
         if cf == 0 {
@@ -217,6 +242,7 @@ impl Published {
             mb_h: mb_h_nz,
             done: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
+            min_wait_row: AtomicUsize::new(usize::MAX),
             lock: Mutex::new(()),
             cv: Condvar::new(),
             pool: pool.clone(),
@@ -237,6 +263,7 @@ impl Published {
             mb_h: mb_h_nz,
             done: AtomicUsize::new(mb_h_nz),
             waiters: AtomicUsize::new(0),
+            min_wait_row: AtomicUsize::new(usize::MAX),
             lock: Mutex::new(()),
             cv: Condvar::new(),
             pool: pool.clone(),
@@ -255,17 +282,38 @@ impl Published {
         if d >= rows {
             return d;
         }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            let d = self.done.load(Ordering::Acquire);
+            if d >= rows {
+                return d;
+            }
+        }
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let res = loop {
+            self.min_wait_row.fetch_min(rows, Ordering::SeqCst);
             let d = self.done.load(Ordering::SeqCst);
             if d >= rows {
                 break d;
             }
             g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         };
-        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
         res
+    }
+
+    /// Returns the final rows of all three planes assuming `known_done` rows were already observed
+    /// via a prior Acquire load (`planes_cached`).
+    #[inline(always)]
+    pub fn planes_cached(&self, rows: usize, cached_done: &mut usize) -> [&[u16]; 3] {
+        let rows = rows.min(self.mb_h);
+        if *cached_done < rows {
+            *cached_done = self.wait(rows);
+        }
+        let d = *cached_done;
+        // SAFETY: `cached_done` was obtained from a prior `wait` Acquire load of `done`.
+        [0, 1, 2].map(|pl| unsafe { self.planes[pl].prefix(self.plane_row_lengths[pl] * d) })
     }
 
     /// The final rows of a plane, at least its first `rows` macroblock rows: waits for them.
@@ -397,11 +445,48 @@ impl Publisher {
         self.publish_direct(&src.mbs, rows);
     }
 
+    /// Advances local published row cursor without packing `ColMb` or atomic signaling
+    /// (used for non-reference pictures that no other picture can reference).
+    #[inline(always)]
+    pub fn advance_non_ref(&mut self, rows: usize) {
+        let rows = rows.min(self.pic.data.mb_h);
+        if rows > self.n {
+            self.n = rows;
+        }
+    }
+
+    /// Packs `ColMb` for rows `from_row..to_row` (after local `advance_non_ref` packed output rows)
+    /// and publishes `to_row`.
+    pub fn publish_remaining_ref(&mut self, src_mbs: &[MbInfo], from_row: usize, to_row: usize) {
+        let p = &self.pic.data;
+        let to_row = to_row.min(p.mb_h);
+        if to_row > from_row {
+            let from = from_row * p.mb_w;
+            let to = to_row * p.mb_w;
+            // SAFETY: only this publisher writes, and no reader reads `>= from_row` until `mark(to_row)`.
+            let dst = unsafe { p.mbs.tail(from) };
+            for (d, m) in dst[..to - from].iter_mut().zip(&src_mbs[from..to]) {
+                *d = ColMb::from_mb(m);
+            }
+        }
+        self.n = to_row;
+        self.mark(to_row);
+    }
+
+    /// Marks the entire picture complete once (used after packing a non-reference picture).
+    #[inline(always)]
+    pub fn mark_complete(&mut self) {
+        let h = self.pic.data.mb_h;
+        self.n = h;
+        self.mark(h);
+    }
+
     fn mark(&self, rows: usize) {
         let p = &self.pic.data;
         p.done.store(rows, Ordering::SeqCst);
-        if p.waiters.load(Ordering::SeqCst) != 0 {
-            drop(p.lock.lock().unwrap_or_else(PoisonError::into_inner));
+        if p.waiters.load(Ordering::SeqCst) != 0 && (rows >= p.mb_h || rows >= p.min_wait_row.load(Ordering::SeqCst)) {
+            let _g = p.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            p.min_wait_row.store(usize::MAX, Ordering::SeqCst);
             p.cv.notify_all();
         }
     }

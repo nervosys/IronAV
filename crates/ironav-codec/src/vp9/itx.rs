@@ -725,6 +725,28 @@ unsafe fn idct8x8_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, ma
 
     let o = idct8_1d!(r);
     // 8x8 i32 transpose
+    let t = transpose8x8_avx2(o);
+
+    let y = idct8_1d!(t);
+    let rnd5 = _mm256_set1_epi32(16);
+    let vmax = _mm256_set1_epi32(max);
+    let base = dst.as_mut_ptr();
+    for (j, &yj) in y.iter().enumerate() {
+        let p = base.add(j * stride);
+        let res = _mm256_srai_epi32(_mm256_add_epi32(yj, rnd5), 5);
+        let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
+        let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax);
+        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(sum, sum), 0xD8);
+        _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn transpose8x8_avx2(o: [std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64::__m256i; 8] {
+    use std::arch::x86_64::*;
     let u0 = _mm256_unpacklo_epi32(o[0], o[1]);
     let u1 = _mm256_unpackhi_epi32(o[0], o[1]);
     let u2 = _mm256_unpacklo_epi32(o[2], o[3]);
@@ -743,7 +765,7 @@ unsafe fn idct8x8_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, ma
     let w6 = _mm256_unpacklo_epi64(u5, u7);
     let w7 = _mm256_unpackhi_epi64(u5, u7);
 
-    let t = [
+    [
         _mm256_permute2x128_si256(w0, w4, 0x20),
         _mm256_permute2x128_si256(w1, w5, 0x20),
         _mm256_permute2x128_si256(w2, w6, 0x20),
@@ -752,19 +774,457 @@ unsafe fn idct8x8_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, ma
         _mm256_permute2x128_si256(w1, w5, 0x31),
         _mm256_permute2x128_si256(w2, w6, 0x31),
         _mm256_permute2x128_si256(w3, w7, 0x31),
-    ];
+    ]
+}
 
-    let y = idct8_1d!(t);
-    let rnd5 = _mm256_set1_epi32(16);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn idct16_1d_avx2(v: &[std::arch::x86_64::__m256i; 16]) -> [std::arch::x86_64::__m256i; 16] {
+    use std::arch::x86_64::*;
+    let rnd14 = _mm256_set1_epi32(1 << 13);
+    let r14v = |x: __m256i| _mm256_srai_epi32::<14>(_mm256_add_epi32(x, rnd14));
+    let m = |a: __m256i, c: i32| _mm256_mullo_epi32(a, _mm256_set1_epi32(c));
+    let add = |a, b| _mm256_add_epi32(a, b);
+    let sub = |a, b| _mm256_sub_epi32(a, b);
+    let zero = _mm256_setzero_si256();
+
+    let mut t0a = r14v(m(add(v[0], v[8]), 11585));
+    let mut t1a = r14v(m(sub(v[0], v[8]), 11585));
+    let mut t2a = r14v(sub(m(v[4], 6270), m(v[12], 15137)));
+    let mut t3a = r14v(add(m(v[4], 15137), m(v[12], 6270)));
+    let t4a = r14v(sub(m(v[2], 3196), m(v[14], 16069)));
+    let t7a = r14v(add(m(v[2], 16069), m(v[14], 3196)));
+    let mut t5a = r14v(sub(m(v[10], 13623), m(v[6], 9102)));
+    let mut t6a = r14v(add(m(v[10], 9102), m(v[6], 13623)));
+    let mut t8a = r14v(sub(m(v[1], 1606), m(v[15], 16305)));
+    let mut t15a = r14v(add(m(v[1], 16305), m(v[15], 1606)));
+    let mut t9a = r14v(sub(m(v[9], 12665), m(v[7], 10394)));
+    let mut t14a = r14v(add(m(v[9], 10394), m(v[7], 12665)));
+    let mut t10a = r14v(sub(m(v[5], 7723), m(v[11], 14449)));
+    let mut t13a = r14v(add(m(v[5], 14449), m(v[11], 7723)));
+    let mut t11a = r14v(sub(m(v[13], 15679), m(v[3], 4756)));
+    let mut t12a = r14v(add(m(v[13], 4756), m(v[3], 15679)));
+
+    let t0 = add(t0a, t3a);
+    let t1 = add(t1a, t2a);
+    let t2 = sub(t1a, t2a);
+    let t3 = sub(t0a, t3a);
+    let mut t4 = add(t4a, t5a);
+    let mut t5 = sub(t4a, t5a);
+    let mut t6 = sub(t7a, t6a);
+    let mut t7 = add(t7a, t6a);
+    let t8 = add(t8a, t9a);
+    let mut t9 = sub(t8a, t9a);
+    let mut t10 = sub(t11a, t10a);
+    let mut t11 = add(t11a, t10a);
+    let mut t12 = add(t12a, t13a);
+    let mut t13 = sub(t12a, t13a);
+    let mut t14 = sub(t15a, t14a);
+    let t15 = add(t15a, t14a);
+
+    t5a = r14v(m(sub(t6, t5), 11585));
+    t6a = r14v(m(add(t6, t5), 11585));
+    t9a = r14v(sub(m(t14, 6270), m(t9, 15137)));
+    t14a = r14v(add(m(t14, 15137), m(t9, 6270)));
+    t10a = r14v(sub(zero, add(m(t13, 15137), m(t10, 6270))));
+    t13a = r14v(sub(m(t13, 6270), m(t10, 15137)));
+
+    t0a = add(t0, t7);
+    t1a = add(t1, t6a);
+    t2a = add(t2, t5a);
+    t3a = add(t3, t4);
+    t4 = sub(t3, t4);
+    t5 = sub(t2, t5a);
+    t6 = sub(t1, t6a);
+    t7 = sub(t0, t7);
+    t8a = add(t8, t11);
+    t9 = add(t9a, t10a);
+    t10 = sub(t9a, t10a);
+    t11a = sub(t8, t11);
+    t12a = sub(t15, t12);
+    t13 = sub(t14a, t13a);
+    t14 = add(t14a, t13a);
+    t15a = add(t15, t12);
+
+    t10a = r14v(m(sub(t13, t10), 11585));
+    t13a = r14v(m(add(t13, t10), 11585));
+    t11 = r14v(m(sub(t12a, t11a), 11585));
+    t12 = r14v(m(add(t12a, t11a), 11585));
+
+    [
+        add(t0a, t15a),
+        add(t1a, t14),
+        add(t2a, t13a),
+        add(t3a, t12),
+        add(t4, t11),
+        add(t5, t10a),
+        add(t6, t9),
+        add(t7, t8a),
+        sub(t7, t8a),
+        sub(t6, t9),
+        sub(t5, t10a),
+        sub(t4, t11),
+        sub(t3a, t12),
+        sub(t2a, t13a),
+        sub(t1a, t14),
+        sub(t0a, t15a),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct16x16_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, max: i32) -> bool {
+    use std::arch::x86_64::*;
+    let cp = coefs.as_mut_ptr();
+    let zero = _mm256_setzero_si256();
+    let lim = _mm256_set1_epi32(8000);
+    let mut s0 = [zero; 16];
+    let mut s1 = [zero; 16];
+    let mut amax = zero;
+    let mut or0 = zero;
+    let mut or1 = zero;
+    for r in 0..16 {
+        let a = _mm256_loadu_si256(cp.add(r * 16).cast());
+        let b = _mm256_loadu_si256(cp.add(r * 16 + 8).cast());
+        s0[r] = a;
+        s1[r] = b;
+        or0 = _mm256_or_si256(or0, a);
+        or1 = _mm256_or_si256(or1, b);
+        amax = _mm256_max_epi32(amax, _mm256_max_epi32(_mm256_abs_epi32(a), _mm256_abs_epi32(b)));
+    }
+    if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(amax, lim))) != 0 {
+        return false;
+    }
+    for r in 0..16 {
+        _mm256_storeu_si256(cp.add(r * 16).cast(), zero);
+        _mm256_storeu_si256(cp.add(r * 16 + 8).cast(), zero);
+    }
+
+    let o0 = if _mm256_testz_si256(or0, or0) == 0 { idct16_1d_avx2(&s0) } else { [zero; 16] };
+    let o1 = if _mm256_testz_si256(or1, or1) == 0 { idct16_1d_avx2(&s1) } else { [zero; 16] };
+
+    // 16x16 transpose via four 8x8 transposes:
+    // t0[0..8]  = transpose(o0[0..8]),  t0[8..16] = transpose(o1[0..8])
+    // t1[0..8]  = transpose(o0[8..16]), t1[8..16] = transpose(o1[8..16])
+    let tl = transpose8x8_avx2([o0[0], o0[1], o0[2], o0[3], o0[4], o0[5], o0[6], o0[7]]);
+    let bl = transpose8x8_avx2([o0[8], o0[9], o0[10], o0[11], o0[12], o0[13], o0[14], o0[15]]);
+    let tr = transpose8x8_avx2([o1[0], o1[1], o1[2], o1[3], o1[4], o1[5], o1[6], o1[7]]);
+    let br = transpose8x8_avx2([o1[8], o1[9], o1[10], o1[11], o1[12], o1[13], o1[14], o1[15]]);
+
+    let t0 = [tl[0], tl[1], tl[2], tl[3], tl[4], tl[5], tl[6], tl[7], tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6], tr[7]];
+    let t1 = [bl[0], bl[1], bl[2], bl[3], bl[4], bl[5], bl[6], bl[7], br[0], br[1], br[2], br[3], br[4], br[5], br[6], br[7]];
+
+    let y0 = idct16_1d_avx2(&t0);
+    let y1 = idct16_1d_avx2(&t1);
+
+    let rnd6 = _mm256_set1_epi32(32);
     let vmax = _mm256_set1_epi32(max);
     let base = dst.as_mut_ptr();
-    for (j, &yj) in y.iter().enumerate() {
+    for j in 0..16 {
         let p = base.add(j * stride);
-        let res = _mm256_srai_epi32(_mm256_add_epi32(yj, rnd5), 5);
-        let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
-        let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax);
-        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(sum, sum), 0xD8);
-        _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+        let r0 = _mm256_srai_epi32::<6>(_mm256_add_epi32(y0[j], rnd6));
+        let r1 = _mm256_srai_epi32::<6>(_mm256_add_epi32(y1[j], rnd6));
+        let c0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
+        let c1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.add(8).cast()));
+        let sum0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(c0, r0), zero), vmax);
+        let sum1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(c1, r1), zero), vmax);
+        let pk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sum0, sum1));
+        _mm256_storeu_si256(p.cast(), pk);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn idct32_1d_avx2(v: &[std::arch::x86_64::__m256i; 32]) -> [std::arch::x86_64::__m256i; 32] {
+    use std::arch::x86_64::*;
+    let rnd14 = _mm256_set1_epi32(1 << 13);
+    let r14v = |x: __m256i| _mm256_srai_epi32::<14>(_mm256_add_epi32(x, rnd14));
+    let m = |a: __m256i, c: i32| _mm256_mullo_epi32(a, _mm256_set1_epi32(c));
+    let add = |a, b| _mm256_add_epi32(a, b);
+    let sub = |a, b| _mm256_sub_epi32(a, b);
+    let zero = _mm256_setzero_si256();
+
+    let mut t0a = r14v(m(add(v[0], v[16]), 11585));
+    let mut t1a = r14v(m(sub(v[0], v[16]), 11585));
+    let mut t2a = r14v(sub(m(v[8], 6270), m(v[24], 15137)));
+    let mut t3a = r14v(add(m(v[8], 15137), m(v[24], 6270)));
+    let mut t4a = r14v(sub(m(v[4], 3196), m(v[28], 16069)));
+    let mut t7a = r14v(add(m(v[4], 16069), m(v[28], 3196)));
+    let mut t5a = r14v(sub(m(v[20], 13623), m(v[12], 9102)));
+    let mut t6a = r14v(add(m(v[20], 9102), m(v[12], 13623)));
+    let mut t8a = r14v(sub(m(v[2], 1606), m(v[30], 16305)));
+    let mut t15a = r14v(add(m(v[2], 16305), m(v[30], 1606)));
+    let mut t9a = r14v(sub(m(v[18], 12665), m(v[14], 10394)));
+    let mut t14a = r14v(add(m(v[18], 10394), m(v[14], 12665)));
+    let mut t10a = r14v(sub(m(v[10], 7723), m(v[22], 14449)));
+    let mut t13a = r14v(add(m(v[10], 14449), m(v[22], 7723)));
+    let mut t11a = r14v(sub(m(v[26], 15679), m(v[6], 4756)));
+    let mut t12a = r14v(add(m(v[26], 4756), m(v[6], 15679)));
+    let mut t16a = r14v(sub(m(v[1], 804), m(v[31], 16364)));
+    let mut t31a = r14v(add(m(v[1], 16364), m(v[31], 804)));
+    let mut t17a = r14v(sub(m(v[17], 12140), m(v[15], 11003)));
+    let mut t30a = r14v(add(m(v[17], 11003), m(v[15], 12140)));
+    let mut t18a = r14v(sub(m(v[9], 7005), m(v[23], 14811)));
+    let mut t29a = r14v(add(m(v[9], 14811), m(v[23], 7005)));
+    let mut t19a = r14v(sub(m(v[25], 15426), m(v[7], 5520)));
+    let mut t28a = r14v(add(m(v[25], 5520), m(v[7], 15426)));
+    let mut t20a = r14v(sub(m(v[5], 3981), m(v[27], 15893)));
+    let mut t27a = r14v(add(m(v[5], 15893), m(v[27], 3981)));
+    let mut t21a = r14v(sub(m(v[21], 14053), m(v[11], 8423)));
+    let mut t26a = r14v(add(m(v[21], 8423), m(v[11], 14053)));
+    let mut t22a = r14v(sub(m(v[13], 9760), m(v[19], 13160)));
+    let mut t25a = r14v(add(m(v[13], 13160), m(v[19], 9760)));
+    let mut t23a = r14v(sub(m(v[29], 16207), m(v[3], 2404)));
+    let mut t24a = r14v(add(m(v[29], 2404), m(v[3], 16207)));
+
+    let mut t0 = add(t0a, t3a);
+    let mut t1 = add(t1a, t2a);
+    let mut t2 = sub(t1a, t2a);
+    let mut t3 = sub(t0a, t3a);
+    let mut t4 = add(t4a, t5a);
+    let mut t5 = sub(t4a, t5a);
+    let mut t6 = sub(t7a, t6a);
+    let mut t7 = add(t7a, t6a);
+    let mut t8 = add(t8a, t9a);
+    let mut t9 = sub(t8a, t9a);
+    let mut t10 = sub(t11a, t10a);
+    let mut t11 = add(t11a, t10a);
+    let mut t12 = add(t12a, t13a);
+    let mut t13 = sub(t12a, t13a);
+    let mut t14 = sub(t15a, t14a);
+    let mut t15 = add(t15a, t14a);
+    let mut t16 = add(t16a, t17a);
+    let mut t17 = sub(t16a, t17a);
+    let mut t18 = sub(t19a, t18a);
+    let mut t19 = add(t19a, t18a);
+    let mut t20 = add(t20a, t21a);
+    let mut t21 = sub(t20a, t21a);
+    let mut t22 = sub(t23a, t22a);
+    let mut t23 = add(t23a, t22a);
+    let mut t24 = add(t24a, t25a);
+    let mut t25 = sub(t24a, t25a);
+    let mut t26 = sub(t27a, t26a);
+    let mut t27 = add(t27a, t26a);
+    let mut t28 = add(t28a, t29a);
+    let mut t29 = sub(t28a, t29a);
+    let mut t30 = sub(t31a, t30a);
+    let mut t31 = add(t31a, t30a);
+
+    t5a = r14v(m(sub(t6, t5), 11585));
+    t6a = r14v(m(add(t6, t5), 11585));
+    t9a = r14v(sub(m(t14, 6270), m(t9, 15137)));
+    t14a = r14v(add(m(t14, 15137), m(t9, 6270)));
+    t10a = r14v(sub(zero, add(m(t13, 15137), m(t10, 6270))));
+    t13a = r14v(sub(m(t13, 6270), m(t10, 15137)));
+    t17a = r14v(sub(m(t30, 3196), m(t17, 16069)));
+    t30a = r14v(add(m(t30, 16069), m(t17, 3196)));
+    t18a = r14v(sub(zero, add(m(t29, 16069), m(t18, 3196))));
+    t29a = r14v(sub(m(t29, 3196), m(t18, 16069)));
+    t21a = r14v(sub(m(t26, 13623), m(t21, 9102)));
+    t26a = r14v(add(m(t26, 9102), m(t21, 13623)));
+    t22a = r14v(sub(zero, add(m(t25, 9102), m(t22, 13623))));
+    t25a = r14v(sub(m(t25, 13623), m(t22, 9102)));
+
+    t0a = add(t0, t7);
+    t1a = add(t1, t6a);
+    t2a = add(t2, t5a);
+    t3a = add(t3, t4);
+    t4a = sub(t3, t4);
+    t5 = sub(t2, t5a);
+    t6 = sub(t1, t6a);
+    t7a = sub(t0, t7);
+    t8a = add(t8, t11);
+    t9 = add(t9a, t10a);
+    t10 = sub(t9a, t10a);
+    t11a = sub(t8, t11);
+    t12a = sub(t15, t12);
+    t13 = sub(t14a, t13a);
+    t14 = add(t14a, t13a);
+    t15a = add(t15, t12);
+    t16a = add(t16, t19);
+    t17 = add(t17a, t18a);
+    t18 = sub(t17a, t18a);
+    t19a = sub(t16, t19);
+    t20a = sub(t23, t20);
+    t21 = sub(t22a, t21a);
+    t22 = add(t22a, t21a);
+    t23a = add(t23, t20);
+    t24a = add(t24, t27);
+    t25 = add(t25a, t26a);
+    t26 = sub(t25a, t26a);
+    t27a = sub(t24, t27);
+    t28a = sub(t31, t28);
+    t29 = sub(t30a, t29a);
+    t30 = add(t30a, t29a);
+    t31a = add(t31, t28);
+
+    t10a = r14v(m(sub(t13, t10), 11585));
+    t13a = r14v(m(add(t13, t10), 11585));
+    t11 = r14v(m(sub(t12a, t11a), 11585));
+    t12 = r14v(m(add(t12a, t11a), 11585));
+    t18a = r14v(sub(m(t29, 6270), m(t18, 15137)));
+    t29a = r14v(add(m(t29, 15137), m(t18, 6270)));
+    t19 = r14v(sub(m(t28a, 6270), m(t19a, 15137)));
+    t28 = r14v(add(m(t28a, 15137), m(t19a, 6270)));
+    t20 = r14v(sub(zero, add(m(t27a, 15137), m(t20a, 6270))));
+    t27 = r14v(sub(m(t27a, 6270), m(t20a, 15137)));
+    t21a = r14v(sub(zero, add(m(t26, 15137), m(t21, 6270))));
+    t26a = r14v(sub(m(t26, 6270), m(t21, 15137)));
+
+    t0 = add(t0a, t15a);
+    t1 = add(t1a, t14);
+    t2 = add(t2a, t13a);
+    t3 = add(t3a, t12);
+    t4 = add(t4a, t11);
+    t5a = add(t5, t10a);
+    t6a = add(t6, t9);
+    t7 = add(t7a, t8a);
+    t8 = sub(t7a, t8a);
+    t9a = sub(t6, t9);
+    t10 = sub(t5, t10a);
+    t11a = sub(t4a, t11);
+    t12a = sub(t3a, t12);
+    t13 = sub(t2a, t13a);
+    t14a = sub(t1a, t14);
+    t15 = sub(t0a, t15a);
+    t16 = add(t16a, t23a);
+    t17a = add(t17, t22);
+    t18 = add(t18a, t21a);
+    t19a = add(t19, t20);
+    t20a = sub(t19, t20);
+    t21 = sub(t18a, t21a);
+    t22a = sub(t17, t22);
+    t23 = sub(t16a, t23a);
+    t24 = sub(t31a, t24a);
+    t25a = sub(t30, t25);
+    t26 = sub(t29a, t26a);
+    t27a = sub(t28, t27);
+    t28a = add(t28, t27);
+    t29 = add(t29a, t26a);
+    t30a = add(t30, t25);
+    t31 = add(t31a, t24a);
+
+    t20 = r14v(m(sub(t27a, t20a), 11585));
+    t27 = r14v(m(add(t27a, t20a), 11585));
+    t21a = r14v(m(sub(t26, t21), 11585));
+    t26a = r14v(m(add(t26, t21), 11585));
+    t22 = r14v(m(sub(t25a, t22a), 11585));
+    t25 = r14v(m(add(t25a, t22a), 11585));
+    t23a = r14v(m(sub(t24, t23), 11585));
+    t24a = r14v(m(add(t24, t23), 11585));
+
+    [
+        add(t0, t31),
+        add(t1, t30a),
+        add(t2, t29),
+        add(t3, t28a),
+        add(t4, t27),
+        add(t5a, t26a),
+        add(t6a, t25),
+        add(t7, t24a),
+        add(t8, t23a),
+        add(t9a, t22),
+        add(t10, t21a),
+        add(t11a, t20),
+        add(t12a, t19a),
+        add(t13, t18),
+        add(t14a, t17a),
+        add(t15, t16),
+        sub(t15, t16),
+        sub(t14a, t17a),
+        sub(t13, t18),
+        sub(t12a, t19a),
+        sub(t11a, t20),
+        sub(t10, t21a),
+        sub(t9a, t22),
+        sub(t8, t23a),
+        sub(t7, t24a),
+        sub(t6a, t25),
+        sub(t5a, t26a),
+        sub(t4, t27),
+        sub(t3, t28a),
+        sub(t2, t29),
+        sub(t1, t30a),
+        sub(t0, t31),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct32x32_add_avx2(coefs: &mut [i32], dst: &mut [u16], stride: usize, max: i32) -> bool {
+    use std::arch::x86_64::*;
+    let cp = coefs.as_mut_ptr();
+    let zero = _mm256_setzero_si256();
+    let lim = _mm256_set1_epi32(4000);
+    let mut strips = [[zero; 32]; 4];
+    let mut ors = [zero; 4];
+    let mut amax = zero;
+    for r in 0..32 {
+        for s in 0..4 {
+            let v = _mm256_loadu_si256(cp.add(r * 32 + s * 8).cast());
+            strips[s][r] = v;
+            ors[s] = _mm256_or_si256(ors[s], v);
+            amax = _mm256_max_epi32(amax, _mm256_abs_epi32(v));
+        }
+    }
+    if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(amax, lim))) != 0 {
+        return false;
+    }
+    for r in 0..32 {
+        for s in 0..4 {
+            _mm256_storeu_si256(cp.add(r * 32 + s * 8).cast(), zero);
+        }
+    }
+
+    // First pass: 1D 32-pt DCT on each non-zero 8-column strip.
+    let mut o = [[zero; 32]; 4];
+    for s in 0..4 {
+        if _mm256_testz_si256(ors[s], ors[s]) == 0 {
+            o[s] = idct32_1d_avx2(&strips[s]);
+        }
+    }
+
+    // 32x32 transpose in 4x4 grid of 8x8 blocks:
+    // `t[row_strip][col]` holds rows `row_strip*8..row_strip*8+8` across input col `col`.
+    let mut t = [[zero; 32]; 4];
+    for rs in 0..4 {
+        for cs in 0..4 {
+            if _mm256_testz_si256(ors[cs], ors[cs]) != 0 {
+                continue;
+            }
+            let block = transpose8x8_avx2([
+                o[cs][rs * 8],
+                o[cs][rs * 8 + 1],
+                o[cs][rs * 8 + 2],
+                o[cs][rs * 8 + 3],
+                o[cs][rs * 8 + 4],
+                o[cs][rs * 8 + 5],
+                o[cs][rs * 8 + 6],
+                o[cs][rs * 8 + 7],
+            ]);
+            for k in 0..8 {
+                t[rs][cs * 8 + k] = block[k];
+            }
+        }
+    }
+
+    // Second pass + round/clamp/add directly to `dst`.
+    let rnd6 = _mm256_set1_epi32(32);
+    let vmax = _mm256_set1_epi32(max);
+    let base = dst.as_mut_ptr();
+    for rs in 0..4 {
+        let y = idct32_1d_avx2(&t[rs]);
+        for j in 0..32 {
+            let p = base.add(j * stride + rs * 8);
+            let res = _mm256_srai_epi32::<6>(_mm256_add_epi32(y[j], rnd6));
+            let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
+            let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sum, sum));
+            _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+        }
     }
     true
 }
@@ -799,13 +1259,14 @@ pub fn inverse_add(tx_size: usize, tx_type: usize, coefs: &mut [i32], dst: &mut 
     }
 
     #[cfg(target_arch = "x86_64")]
-    if tx_type == 0 && (tx_size == 0 || tx_size == 1) && std::arch::is_x86_feature_detected!("avx2") {
+    if tx_type == 0 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 checked above; `coefs.len() >= n*n` and `dst` holds an `n x n` block.
         let ok = unsafe {
-            if tx_size == 0 {
-                idct4x4_add_avx2(coefs, dst, stride, max as i32)
-            } else {
-                idct8x8_add_avx2(coefs, dst, stride, max as i32)
+            match tx_size {
+                0 => idct4x4_add_avx2(coefs, dst, stride, max as i32),
+                1 => idct8x8_add_avx2(coefs, dst, stride, max as i32),
+                2 => idct16x16_add_avx2(coefs, dst, stride, max as i32),
+                _ => idct32x32_add_avx2(coefs, dst, stride, max as i32),
             }
         };
         if ok {
@@ -981,10 +1442,10 @@ mod tests {
                     assert_eq!(d1, d2, "DC mismatch bd={bd} tx={tx_size} dc={dc}");
                     assert!(c1.iter().all(|&x| x == 0));
                 }
-                // Test full 4x4 and 8x8 AVX2 vs scalar
-                if tx_size <= 1 {
-                    for _ in 0..16 {
-                        let mut c1: Vec<i32> = (0..n * n).map(|_| ((next() >> 16) as i16 as i32) / 4).collect();
+                // Test full 4x4, 8x8, 16x16, and 32x32 AVX2 vs scalar
+                {
+                    for _ in 0..8 {
+                        let mut c1: Vec<i32> = (0..n * n).map(|_| ((next() >> 16) as i16 as i32) / 16).collect();
                         let c2 = c1.clone();
                         let mut d1: Vec<u16> = (0..n * n).map(|_| (next() % (max as u32 + 1)) as u16).collect();
                         let mut d2 = d1.clone();

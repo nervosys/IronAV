@@ -46,6 +46,7 @@ fn av1_decode_throughput() {
         for (i, p) in packets.iter().enumerate() {
             frames.extend(d.decode(&Packet { stream: 0, pts: i as i64, duration: 1, data: p.to_vec() }).unwrap_or_else(|e| panic!("temporal unit {i}: {e}")));
         }
+        frames.extend(d.flush().unwrap_or_else(|e| panic!("flush: {e}")));
         best = best.min(t.elapsed().as_secs_f64());
     }
     eprintln!("{} pictures in {best:.3} s: {:.1} pictures/s", frames.len(), frames.len() as f64 / best);

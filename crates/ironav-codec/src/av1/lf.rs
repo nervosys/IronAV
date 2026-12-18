@@ -138,13 +138,19 @@ fn edge_raw(
     let lim = [limit << (bd - 8), (2 * (lvl + 2) + limit) << (bd - 8), (lvl >> 4) << (bd - 8)];
 
     #[cfg(target_arch = "x86_64")]
-    if bd <= 10 && pass == 1 && std::arch::is_x86_feature_detected!("sse4.1") {
-        // Horizontal edge: 4 adjacent columns are contiguous in every row -> zero transpose!
+    if bd <= 10 && std::arch::is_x86_feature_detected!("sse4.1") {
         let n: usize = if size == 4 { 2 } else if plane > 0 { 3 } else if size == 8 { 4 } else { 7 };
-        let base = (yp - row0) * stride + xp;
-        if base >= n * stride && base + (n - 1) * stride + 3 < len {
-            // SAFETY: SSE4.1 checked above; all reads/writes are within `[0, len)` and strictly inside columns `xp..xp+4`.
-            unsafe { filter4_horiz_sse41(ptr, base, stride, size, plane > 0, lim, bd) };
+        if pass == 1 {
+            // Horizontal edge: 4 adjacent columns are contiguous in every row -> zero transpose!
+            let base = (yp - row0) * stride + xp;
+            if base >= n * stride && base + (n - 1) * stride + 3 < len {
+                // SAFETY: SSE4.1 checked above; all reads/writes are within `[0, len)` and strictly inside columns `xp..xp+4`.
+                unsafe { filter4_horiz_sse41(ptr, base, stride, size, plane > 0, lim, bd) };
+                return;
+            }
+        } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
+            // SAFETY: SSE4.1 checked above; all 4 rows x `2*n` columns around `xp` are in-bounds within this band.
+            unsafe { filter4_vert_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim, bd) };
             return;
         }
     }
@@ -180,10 +186,11 @@ fn level(f: &FrameDec, row: usize, col: usize, plane: usize, pass: usize) -> i32
 }
 
 /// Filters 4 contiguous horizontal-edge positions in parallel using SSE4.1 `i16` (exact for `bd <= 10`).
+/// Returns the half-width of modified rows around `base` (`0` = unchanged, `2`, `3`, or `6`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn filter4_horiz_sse41(ptr: *mut u16, base: usize, stride: usize, size: usize, chroma: bool, lim: [i32; 3], bd: u32) {
+unsafe fn filter4_horiz_sse41(ptr: *mut u16, base: usize, stride: usize, size: usize, chroma: bool, lim: [i32; 3], bd: u32) -> usize {
     use std::arch::x86_64::*;
     #[inline(always)]
     unsafe fn ad(a: __m128i, b: __m128i) -> __m128i {
@@ -223,7 +230,7 @@ unsafe fn filter4_horiz_sse41(ptr: *mut u16, base: usize, stride: usize, size: u
     let mask_lo = _mm_cvtsi64_si128(-1i64);
     active = _mm_and_si128(active, mask_lo);
     if _mm_movemask_epi8(active) == 0 {
-        return;
+        return 0;
     }
 
     let vone = _mm_set1_epi16((1i32 << (bd - 8)) as i16);
@@ -376,6 +383,7 @@ unsafe fn filter4_horiz_sse41(ptr: *mut u16, base: usize, stride: usize, size: u
         }
     }
 
+    let mut wrad = 2usize;
     if flat2_any {
         _mm_storel_epi64(q0p.sub(6 * stride).cast(), out[2]);
         _mm_storel_epi64(q0p.sub(5 * stride).cast(), out[3]);
@@ -383,15 +391,96 @@ unsafe fn filter4_horiz_sse41(ptr: *mut u16, base: usize, stride: usize, size: u
         _mm_storel_epi64(q0p.add(3 * stride).cast(), out[11]);
         _mm_storel_epi64(q0p.add(4 * stride).cast(), out[12]);
         _mm_storel_epi64(q0p.add(5 * stride).cast(), out[13]);
+        wrad = 6;
     }
     if len >= 8 && _mm_movemask_epi8(flat_active) != 0 {
         _mm_storel_epi64(q0p.sub(3 * stride).cast(), out[5]);
         _mm_storel_epi64(q0p.add(2 * stride).cast(), out[10]);
+        wrad = wrad.max(3);
     }
     _mm_storel_epi64(q0p.sub(2 * stride).cast(), out[6]);
     _mm_storel_epi64(q0p.sub(stride).cast(), out[7]);
     _mm_storel_epi64(q0p.cast(), out[8]);
     _mm_storel_epi64(q0p.add(stride).cast(), out[9]);
+    wrad
+}
+
+/// Filters 4 consecutive vertical-edge rows using SSE4.1 via a 4x4 `u16` register transpose into a
+/// tiny stack buffer, delegating to `filter4_horiz_sse41` and writing back only modified columns.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter4_vert_sse41(ptr: *mut u16, base: usize, stride: usize, n: usize, size: usize, chroma: bool, lim: [i32; 3], bd: u32) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load_t4x4(src: *const u16, stride: usize, dst: *mut u16) {
+        let r0 = _mm_loadl_epi64(src.cast());
+        let r1 = _mm_loadl_epi64(src.add(stride).cast());
+        let r2 = _mm_loadl_epi64(src.add(2 * stride).cast());
+        let r3 = _mm_loadl_epi64(src.add(3 * stride).cast());
+        let t0 = _mm_unpacklo_epi16(r0, r1);
+        let t1 = _mm_unpacklo_epi16(r2, r3);
+        let c01 = _mm_unpacklo_epi32(t0, t1);
+        let c23 = _mm_unpackhi_epi32(t0, t1);
+        _mm_storeu_si128(dst.cast(), c01);
+        _mm_storeu_si128(dst.add(8).cast(), c23);
+    }
+
+    #[inline(always)]
+    unsafe fn store_t4x4(src: *const u16, dst: *mut u16, stride: usize) {
+        let c0 = _mm_loadl_epi64(src.cast());
+        let c1 = _mm_loadl_epi64(src.add(4).cast());
+        let c2 = _mm_loadl_epi64(src.add(8).cast());
+        let c3 = _mm_loadl_epi64(src.add(12).cast());
+        let t0 = _mm_unpacklo_epi16(c0, c1);
+        let t1 = _mm_unpacklo_epi16(c2, c3);
+        let r01 = _mm_unpacklo_epi32(t0, t1);
+        let r23 = _mm_unpackhi_epi32(t0, t1);
+        _mm_storel_epi64(dst.cast(), r01);
+        _mm_storel_epi64(dst.add(stride).cast(), _mm_srli_si128(r01, 8));
+        _mm_storel_epi64(dst.add(2 * stride).cast(), r23);
+        _mm_storel_epi64(dst.add(3 * stride).cast(), _mm_srli_si128(r23, 8));
+    }
+
+    let mut buf = [0u16; 16 * 4];
+    let bp = buf.as_mut_ptr();
+    let q0 = ptr.add(base);
+    match n {
+        2 => {
+            load_t4x4(q0.sub(2), stride, bp.add(6 * 4));
+        }
+        3 => {
+            load_t4x4(q0.sub(3), stride, bp.add(5 * 4));
+            load_t4x4(q0.sub(1), stride, bp.add(7 * 4));
+        }
+        4 => {
+            load_t4x4(q0.sub(4), stride, bp.add(4 * 4));
+            load_t4x4(q0, stride, bp.add(8 * 4));
+        }
+        _ => {
+            load_t4x4(q0.sub(7), stride, bp.add(4));
+            load_t4x4(q0.sub(3), stride, bp.add(5 * 4));
+            load_t4x4(q0.add(1), stride, bp.add(9 * 4));
+            load_t4x4(q0.add(3), stride, bp.add(11 * 4));
+        }
+    }
+    let wrad = filter4_horiz_sse41(bp, 8 * 4, 4, size, chroma, lim, bd);
+    match wrad {
+        0 => {}
+        2 => {
+            store_t4x4(bp.add(6 * 4), q0.sub(2), stride);
+        }
+        3 => {
+            store_t4x4(bp.add(5 * 4), q0.sub(3), stride);
+            store_t4x4(bp.add(7 * 4), q0.sub(1), stride);
+        }
+        _ => {
+            store_t4x4(bp.add(2 * 4), q0.sub(6), stride);
+            store_t4x4(bp.add(6 * 4), q0.sub(2), stride);
+            store_t4x4(bp.add(10 * 4), q0.add(2), stride);
+        }
+    }
 }
 
 /// sample_filtering across the edge just before (`x`, `y`); `lim` is limit, blimit and thresh.
@@ -578,7 +667,23 @@ mod tests {
                         #[cfg(target_arch = "x86_64")]
                         if bd <= 10 && std::arch::is_x86_feature_detected!("sse4.1") {
                             unsafe { filter4_horiz_sse41(c.as_mut_ptr(), 12 * stride + 8, stride, size, chroma, lim, bd) };
-                            assert_eq!(a, c, "sse41 mismatch bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            assert_eq!(a, c, "sse41 horiz mismatch bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            let mut va = vec![0u16; stride * 24];
+                            for v in &mut va {
+                                *v = match trial % 4 {
+                                    0 => (base_v as i32 + (next(3) as i32 - 1)).clamp(0, mask as i32) as u16,
+                                    1 => (base_v as i32 + (next(15) as i32 - 7)).clamp(0, mask as i32) as u16,
+                                    2 => (base_v as i32 + (next(63) as i32 - 31)).clamp(0, mask as i32) as u16,
+                                    _ => next(mask),
+                                };
+                            }
+                            let mut vc = va.clone();
+                            for i in 0..4 {
+                                ref_filter(&mut va, stride, 12, 8 + i, true, size, chroma, lim, bd);
+                            }
+                            let n: usize = if size == 4 { 2 } else if chroma { 3 } else if size == 8 { 4 } else { 7 };
+                            unsafe { filter4_vert_sse41(vc.as_mut_ptr(), 8 * stride + 12, stride, n, size, chroma, lim, bd) };
+                            assert_eq!(va, vc, "sse41 vert mismatch bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
                         }
                     }
                 }

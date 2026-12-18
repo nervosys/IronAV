@@ -10,19 +10,30 @@ use ironav_codec::vp9::Vp9Encoder;
 use ironav_codec::av1::enc::Av1Encoder;
 use ironav_codec::flac::{decode_batch_to_pcm_s16_le, FlacEncoder};
 use ironav_codec::{build_filter, new_encoder_with_opts, VideoOptions};
-use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, StreamParams};
+use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, StreamParams, VideoFrame};
 use ironav_hwaccel::{new_video_decoder, new_video_encoder, new_video_transcoder, Direction, HardwareTranscoder, RateControl};
 use ironav_formats::create_muxer_new;
 use serde::Serialize;
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::thread;
 use std::time::Instant;
 
 /// Bounded queue depth between stages: deep enough to hide I/O jitter, shallow enough to
 /// keep memory and added latency small.
 const QUEUE_DEPTH: usize = 64;
+/// Smaller in-flight depth for uncompressed raw video so every frame stays inside the decoder's
+/// plane recycle pool instead of allocating fresh multi-megabyte buffers.
+const RAW_VIDEO_QUEUE_DEPTH: usize = 12;
 const PROGRESS_EVERY: u64 = 256;
+
+/// Item handed from the processing thread to the muxer thread.
+enum OutItem {
+    Packet(Packet),
+    /// Uncompressed video frame written plane-by-plane directly to a raw muxer (e.g., Y4M)
+    /// and returned to `runtime`'s decoder via the recycle channel once written.
+    RawVideo { runtime: usize, frame: VideoFrame },
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {
@@ -84,23 +95,34 @@ struct Runtime {
     /// `tx3g` entry for `mov_text`) and the codec written. Cues are converted one at a time, with no
     /// decoder or encoder.
     text_from: Option<(CodecId, Vec<u8>, CodecId)>,
+    /// Write decoded `VideoFrame` planes directly to the muxer (skipping `RawVideoEncoder` copy).
+    direct_raw_video: bool,
     rep: StepReport,
 }
 
 impl Runtime {
-    fn through(&mut self, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<Packet>> {
-        self.through_from(0, frames, orders)
+    fn through(&mut self, ri: usize, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<OutItem>> {
+        self.through_from(ri, 0, frames, orders)
     }
 
-    /// Run `frames` through the filters from the `start`th on, then the encoder. `orders` says how the
-    /// decoder laid out each frame's fields (frames past its end are `Unknown`); a filter that keeps the
-    /// lines as they are passes the order on to what it returns.
-    fn through_from(&mut self, start: usize, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<Packet>> {
+    /// Run `frames` through the filters from the `start`th on, then the encoder (or wrap directly as
+    /// `OutItem::RawVideo` for zero-copy raw muxers). `orders` says how the decoder laid out each
+    /// frame's fields (frames past its end are `Unknown`); a filter that keeps the lines as they are
+    /// passes the order on to what it returns.
+    fn through_from(&mut self, ri: usize, start: usize, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<OutItem>> {
         if self.filters[start..].is_empty() {
             let mut out = Vec::with_capacity(frames.len());
             for fr in frames {
                 self.rep.frames += 1;
-                out.extend(self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)?);
+                if self.direct_raw_video {
+                    if let Frame::Video(v) = fr {
+                        out.push(OutItem::RawVideo { runtime: ri, frame: v });
+                        continue;
+                    }
+                }
+                for p in self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)? {
+                    out.push(OutItem::Packet(p));
+                }
                 if let Some(dec) = self.decoder.as_mut() {
                     dec.recycle(fr);
                 }
@@ -121,7 +143,15 @@ impl Runtime {
         let mut out = Vec::with_capacity(cur.len());
         for (fr, _) in cur {
             self.rep.frames += 1;
-            out.extend(self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)?);
+            if self.direct_raw_video {
+                if let Frame::Video(v) = fr {
+                    out.push(OutItem::RawVideo { runtime: ri, frame: v });
+                    continue;
+                }
+            }
+            for p in self.encoder.as_mut().expect("transcode steps have an encoder").encode(&fr)? {
+                out.push(OutItem::Packet(p));
+            }
             if let Some(dec) = self.decoder.as_mut() {
                 dec.recycle(fr);
             }
@@ -199,7 +229,9 @@ fn execute(
     on_progress: &mut dyn FnMut(&Progress),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Outcome> {
-    let (tx_out, rx_out) = sync_channel::<Packet>(QUEUE_DEPTH);
+    let raw_mux = mux.supports_raw_video();
+    let (tx_out, rx_out) = sync_channel::<OutItem>(if raw_mux { RAW_VIDEO_QUEUE_DEPTH } else { QUEUE_DEPTH });
+    let (tx_recycle, rx_recycle): (Sender<(usize, Frame)>, Receiver<(usize, Frame)>) = channel();
     let out_streams = &plan.output.streams;
 
     let mut runtimes: Vec<Runtime> = Vec::new();
@@ -377,6 +409,7 @@ fn execute(
             (None, None, Vec::new(), None, None)
         };
         by_input[st.input_file][st.input_stream] = Some(runtimes.len());
+        let direct_raw_video = raw_mux && st.action == Action::Transcode && dst.codec == CodecId::RawVideo && hw_transcoder.is_none();
         runtimes.push(Runtime {
             action: st.action,
             out_stream: st.output_stream,
@@ -386,6 +419,7 @@ fn execute(
             hw_transcoder,
             fast_audio,
             text_from,
+            direct_raw_video,
             rep: StepReport { input_stream: st.input_stream, hardware_encoder: hw_name, hardware_decoder: hw_dec_name, ..Default::default() },
         });
     }
@@ -419,13 +453,19 @@ fn execute(
         let bases: Vec<Vec<Rational>> = (0..rx_in.len()).map(|f| plan.input_at(f).streams.iter().map(|s| s.time_base).collect()).collect();
         let writer = s.spawn(move || -> Result<()> {
             mux.write_header(out_streams)?;
-            for p in rx_out {
-                mux.write_packet(&p)?;
+            for item in rx_out {
+                match item {
+                    OutItem::Packet(p) => mux.write_packet(&p)?,
+                    OutItem::RawVideo { runtime, frame } => {
+                        mux.write_raw_video(&frame)?;
+                        let _ = tx_recycle.send((runtime, Frame::Video(frame)));
+                    }
+                }
             }
             mux.finish()
         });
 
-        let processed = process(Merge::new(rx_in, bases), tx_out, &mut runtimes, &by_input, t0, on_progress, cancel);
+        let processed = process(Merge::new(rx_in, bases), tx_out, rx_recycle, &mut runtimes, &by_input, t0, on_progress, cancel);
 
         let writer = writer.join().map_err(|_| Error::new(ErrorCode::Internal, "writer thread panicked"));
         let readers: Vec<_> = readers.into_iter().map(|r| r.join().map_err(|_| Error::new(ErrorCode::Internal, "reader thread panicked"))).collect();
@@ -475,9 +515,11 @@ impl Merge {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process(
     mut merge: Merge,
-    tx: std::sync::mpsc::SyncSender<Packet>,
+    tx: SyncSender<OutItem>,
+    rx_recycle: Receiver<(usize, Frame)>,
     runtimes: &mut [Runtime],
     by_input: &[Vec<Option<usize>>],
     t0: Instant,
@@ -486,6 +528,16 @@ fn process(
 ) -> Result<(u64, u64)> {
     let (mut bytes_in, mut bytes_out, mut count) = (0u64, 0u64, 0u64);
 
+    macro_rules! drain_recycled {
+        () => {
+            while let Ok((idx, frame)) = rx_recycle.try_recv() {
+                if let Some(dec) = runtimes[idx].decoder.as_mut() {
+                    dec.recycle(frame);
+                }
+            }
+        };
+    }
+
     macro_rules! emit {
         ($rt:expr, $packets:expr) => {
             for mut q in $packets {
@@ -493,8 +545,35 @@ fn process(
                 $rt.rep.packets_out += 1;
                 $rt.rep.bytes_out += q.data.len() as u64;
                 bytes_out += q.data.len() as u64;
-                if tx.send(q).is_err() {
+                if tx.send(OutItem::Packet(q)).is_err() {
                     return Ok((bytes_in, bytes_out)); // writer failed; its error is reported instead
+                }
+            }
+        };
+    }
+
+    macro_rules! emit_items {
+        ($rt:expr, $items:expr) => {
+            for item in $items {
+                match item {
+                    OutItem::Packet(mut q) => {
+                        q.stream = $rt.out_stream;
+                        $rt.rep.packets_out += 1;
+                        $rt.rep.bytes_out += q.data.len() as u64;
+                        bytes_out += q.data.len() as u64;
+                        if tx.send(OutItem::Packet(q)).is_err() {
+                            return Ok((bytes_in, bytes_out));
+                        }
+                    }
+                    OutItem::RawVideo { runtime, frame } => {
+                        let len: usize = frame.planes.iter().map(Vec::len).sum();
+                        $rt.rep.packets_out += 1;
+                        $rt.rep.bytes_out += len as u64;
+                        bytes_out += len as u64;
+                        if tx.send(OutItem::RawVideo { runtime, frame }).is_err() {
+                            return Ok((bytes_in, bytes_out));
+                        }
+                    }
                 }
             }
         };
@@ -504,6 +583,7 @@ fn process(
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(Error::new(ErrorCode::Cancelled, "the job was cancelled; nothing was written"));
         }
+        drain_recycled!();
         bytes_in += p.data.len() as u64;
         let Some(&Some(ri)) = by_input[file].get(p.stream) else { continue };
         let rt = &mut runtimes[ri];
@@ -515,7 +595,7 @@ fn process(
                 rt.rep.packets_out += 1;
                 rt.rep.bytes_out += q.data.len() as u64;
                 bytes_out += q.data.len() as u64;
-                if tx.send(q).is_err() {
+                if tx.send(OutItem::Packet(q)).is_err() {
                     return Ok((bytes_in, bytes_out));
                 }
             }
@@ -553,8 +633,8 @@ fn process(
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
                 let frames = dec.decode(&p)?;
                 let orders = dec.field_orders();
-                let out = rt.through(frames, orders)?;
-                emit!(rt, out);
+                let out = rt.through(ri, frames, orders)?;
+                emit_items!(rt, out);
             }
         }
         count += 1;
@@ -563,7 +643,9 @@ fn process(
         }
     }
 
-    for rt in runtimes.iter_mut() {
+    for ri in 0..runtimes.len() {
+        drain_recycled!();
+        let rt = &mut runtimes[ri];
         if rt.action == Action::Transcode && rt.text_from.is_none() {
             if let Some(tr) = rt.hw_transcoder.as_mut() {
                 let (frames, out) = tr.flush()?;
@@ -591,14 +673,18 @@ fn process(
             let dec = rt.decoder.as_mut().expect("decoder");
             let frames = dec.flush()?;
             let orders = dec.field_orders();
-            let mut out = rt.through(frames, orders)?;
+            let mut out = rt.through(ri, frames, orders)?;
             // a filter with look-ahead hands over what it held back, for the filters after it
             for i in 0..rt.filters.len() {
                 let held = rt.filters[i].flush()?;
-                out.extend(rt.through_from(i + 1, held, Vec::new())?);
+                out.extend(rt.through_from(ri, i + 1, held, Vec::new())?);
             }
-            out.extend(rt.encoder.as_mut().expect("encoder").flush()?);
-            emit!(rt, out);
+            if !rt.direct_raw_video {
+                for p in rt.encoder.as_mut().expect("encoder").flush()? {
+                    out.push(OutItem::Packet(p));
+                }
+            }
+            emit_items!(rt, out);
         }
     }
     Ok((bytes_in, bytes_out))

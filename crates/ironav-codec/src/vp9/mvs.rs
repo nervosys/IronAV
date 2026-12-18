@@ -84,7 +84,7 @@ impl Dec {
                 direct!(self.b.mv[0][z]);
             }
             if row > 0 {
-                let m = &self.cur.mv[(row - 1) * sbc * 8 + col];
+                let m = self.cur_mv_get((row - 1) * sbc * 8 + col);
                 if m.r[0] == ref_ {
                     ret_mv!(self.above_mv[2 * col + (sbu & 1)][0]);
                 } else if m.r[1] == ref_ {
@@ -92,7 +92,7 @@ impl Dec {
                 }
             }
             if col > self.tile_col_start {
-                let m = &self.cur.mv[row * sbc * 8 + col - 1];
+                let m = self.cur_mv_get(row * sbc * 8 + col - 1);
                 if m.r[0] == ref_ {
                     ret_mv!(self.left_mv[2 * row7 + (sbu >> 1)][0]);
                 } else if m.r[1] == ref_ {
@@ -108,7 +108,7 @@ impl Dec {
             let c = p[i][0] as i32 + col as i32;
             let r = p[i][1] as i32 + row as i32;
             if c >= self.tile_col_start as i32 && c < self.cols as i32 && r >= 0 && r < self.rows as i32 {
-                let m = &self.cur.mv[r as usize * sbc * 8 + c as usize];
+                let m = self.cur_mv_get(r as usize * sbc * 8 + c as usize);
                 if m.r[0] == ref_ {
                     ret_mv!(m.mv[0]);
                 } else if m.r[1] == ref_ {
@@ -118,9 +118,17 @@ impl Dec {
             i += 1;
         }
 
-        let prev = if self.h.use_last_frame_mvs { self.prev.as_ref() } else { None };
-        if let Some(pv) = prev {
-            let m = &pv.mv[row * sbc * 8 + col];
+        let prev_mv = if self.h.use_last_frame_mvs {
+            self.prev.as_ref().map(|pv| {
+                let mut done = self.prev_mv_done.get();
+                let mvs = pv.mv_rows_cached(row + 1, &mut done);
+                self.prev_mv_done.set(done);
+                mvs[row * sbc * 8 + col]
+            })
+        } else {
+            None
+        };
+        if let Some(m) = prev_mv {
             if m.r[0] == ref_ {
                 ret_mv!(m.mv[0]);
             } else if m.r[1] == ref_ {
@@ -133,7 +141,7 @@ impl Dec {
             let c = p[i][0] as i32 + col as i32;
             let r = p[i][1] as i32 + row as i32;
             if c >= self.tile_col_start as i32 && c < self.cols as i32 && r >= 0 && r < self.rows as i32 {
-                let m = &self.cur.mv[r as usize * sbc * 8 + c as usize];
+                let m = self.cur_mv_get(r as usize * sbc * 8 + c as usize);
                 if m.r[0] != ref_ && m.r[0] >= 0 {
                     scaled!(m.mv[0], sbias[m.r[0] as usize] != sbias[ref_ as usize]);
                 }
@@ -143,8 +151,7 @@ impl Dec {
             }
         }
 
-        if let Some(pv) = prev {
-            let m = &pv.mv[row * sbc * 8 + col];
+        if let Some(m) = prev_mv {
             if m.r[0] != ref_ && m.r[0] >= 0 {
                 scaled!(m.mv[0], sbias[m.r[0] as usize] != sbias[ref_ as usize]);
             }
@@ -156,45 +163,63 @@ impl Dec {
         self.clamp_mv(Mv::default())
     }
 
-    fn read_mv_component(&mut self, idx: usize, hp: bool) -> i32 {
+    fn read_mv_component<const COUNT: bool>(&mut self, idx: usize, hp: bool) -> i32 {
         let sign = self.c.get(self.p.mv_comp[idx].sign);
         let class = self.c.tree(&MV_CLASS_TREE, &self.p.mv_comp[idx].classes);
-        self.counts.mv_comp[idx].sign[sign as usize] += 1;
-        self.counts.mv_comp[idx].classes[class] += 1;
+        if COUNT {
+            self.counts.mv_comp[idx].sign[sign as usize] += 1;
+            self.counts.mv_comp[idx].classes[class] += 1;
+        }
         let mut n: i32;
         if class != 0 {
             n = 0;
             for m in 0..class {
                 let bit = self.c.get(self.p.mv_comp[idx].bits[m]);
                 n |= (bit as i32) << m;
-                self.counts.mv_comp[idx].bits[m][bit as usize] += 1;
+                if COUNT {
+                    self.counts.mv_comp[idx].bits[m][bit as usize] += 1;
+                }
             }
             n <<= 3;
             let fp = self.c.tree(&MV_FP_TREE, &self.p.mv_comp[idx].fp);
             n |= (fp as i32) << 1;
-            self.counts.mv_comp[idx].fp[fp] += 1;
+            if COUNT {
+                self.counts.mv_comp[idx].fp[fp] += 1;
+            }
             if hp {
                 let bit = self.c.get(self.p.mv_comp[idx].hp);
-                self.counts.mv_comp[idx].hp[bit as usize] += 1;
+                if COUNT {
+                    self.counts.mv_comp[idx].hp[bit as usize] += 1;
+                }
                 n |= bit as i32;
             } else {
                 n |= 1;
-                self.counts.mv_comp[idx].hp[1] += 1;
+                if COUNT {
+                    self.counts.mv_comp[idx].hp[1] += 1;
+                }
             }
             n += 8 << class;
         } else {
             let c0 = self.c.get(self.p.mv_comp[idx].class0) as usize;
-            self.counts.mv_comp[idx].class0[c0] += 1;
+            if COUNT {
+                self.counts.mv_comp[idx].class0[c0] += 1;
+            }
             let fp = self.c.tree(&MV_FP_TREE, &self.p.mv_comp[idx].class0_fp[c0]);
-            self.counts.mv_comp[idx].class0_fp[c0][fp] += 1;
+            if COUNT {
+                self.counts.mv_comp[idx].class0_fp[c0][fp] += 1;
+            }
             n = ((c0 as i32) << 3) | ((fp as i32) << 1);
             if hp {
                 let bit = self.c.get(self.p.mv_comp[idx].class0_hp);
-                self.counts.mv_comp[idx].class0_hp[bit as usize] += 1;
+                if COUNT {
+                    self.counts.mv_comp[idx].class0_hp[bit as usize] += 1;
+                }
                 n |= bit as i32;
             } else {
                 n |= 1;
-                self.counts.mv_comp[idx].class0_hp[1] += 1;
+                if COUNT {
+                    self.counts.mv_comp[idx].class0_hp[1] += 1;
+                }
             }
         }
         if sign { -(n + 1) } else { n + 1 }
@@ -220,7 +245,7 @@ impl Dec {
     }
 
     /// Motion vector(s) of a block (or sub-block `sb`, or -1 for the whole block) coded as `mode`.
-    pub fn fill_mv(&mut self, mode: u8, sb: i32) -> [Mv; 2] {
+    pub fn fill_mv<const COUNT: bool>(&mut self, mode: u8, sb: i32) -> [Mv; 2] {
         let mut out = [Mv::default(); 2];
         if mode == ZEROMV {
             return out;
@@ -230,12 +255,14 @@ impl Dec {
             let (mut mv, hp) = self.base_mv(mode, k, sb);
             if mode == NEWMV {
                 let j = self.c.tree(&MV_JOINT_TREE, &self.p.mv_joint);
-                self.counts.mv_joint[j] += 1;
+                if COUNT {
+                    self.counts.mv_joint[j] += 1;
+                }
                 if j >= 2 {
-                    mv.y = mv.y.wrapping_add(self.read_mv_component(0, hp) as i16);
+                    mv.y = mv.y.wrapping_add(self.read_mv_component::<COUNT>(0, hp) as i16);
                 }
                 if j & 1 != 0 {
-                    mv.x = mv.x.wrapping_add(self.read_mv_component(1, hp) as i16);
+                    mv.x = mv.x.wrapping_add(self.read_mv_component::<COUNT>(1, hp) as i16);
                 }
             }
             out[k] = mv;

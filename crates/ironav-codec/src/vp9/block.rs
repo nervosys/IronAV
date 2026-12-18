@@ -16,7 +16,7 @@ const DECODE_ERR: &str = "corrupt VP9 block data";
 
 /// Reads the tokens of one transform block. Returns the number of coefficients coded (the eob).
 #[allow(clippy::too_many_arguments)]
-fn coeffs_b(
+fn coeffs_b<const COUNT: bool>(
     c: &mut Rac,
     coef: &mut [i32],
     cache: &mut [u8; 1024],
@@ -34,7 +34,9 @@ fn coeffs_b(
 ) -> usize {
     let mut tp = &p[0][nnz];
     let first_more = c.get(tp[0]);
-    eob[0][nnz][first_more as usize] += 1;
+    if COUNT {
+        eob[0][nnz][first_more as usize] += 1;
+    }
     if !first_more {
         return 0;
     }
@@ -46,7 +48,9 @@ fn coeffs_b(
     loop {
         if i > 0 {
             let more = c.get(tp[0]);
-            eob[band][nnz][more as usize] += 1;
+            if COUNT {
+                eob[band][nnz][more as usize] += 1;
+            }
             if !more {
                 break;
             }
@@ -55,7 +59,9 @@ fn coeffs_b(
             if c.get(tp[1]) {
                 break;
             }
-            cnt[band][nnz][0] += 1;
+            if COUNT {
+                cnt[band][nnz][0] += 1;
+            }
             band_left -= 1;
             if band_left == 0 {
                 band += 1;
@@ -73,11 +79,15 @@ fn coeffs_b(
         let rc = scan[i] as usize;
         let val: i32;
         if !c.get(tp[2]) {
-            cnt[band][nnz][1] += 1;
+            if COUNT {
+                cnt[band][nnz][1] += 1;
+            }
             val = 1;
             cache[rc] = 1;
         } else {
-            cnt[band][nnz][2] += 1;
+            if COUNT {
+                cnt[band][nnz][2] += 1;
+            }
             if !c.get(tp[3]) {
                 if !c.get(tp[4]) {
                     val = 2;
@@ -165,7 +175,7 @@ fn coeffs_b(
 }
 
 impl Dec {
-    pub fn decode_mode(&mut self) {
+    pub fn decode_mode<const COUNT: bool>(&mut self) {
         let (row, col) = (self.row, self.col);
         let row7 = row & 7;
         let bs = self.b.bs;
@@ -195,10 +205,11 @@ impl Dec {
             let mut pred = 8u8;
             if !self.h.errorres {
                 if let Some(m) = &self.segmap_ref {
+                    let seg = m.segmap_rows_cached(row + h4, &mut self.seg_mv_done);
                     for y in 0..h4 {
                         let base = (y + row) * 8 * self.sb_cols + col;
                         for x in 0..w4 {
-                            pred = pred.min(m[base + x]);
+                            pred = pred.min(seg[base + x]);
                         }
                     }
                 } else {
@@ -217,10 +228,12 @@ impl Dec {
         }
         self.b.seg_id = seg_id;
         if seg_en && (self.h.seg.update_map || keyintra) {
+            let sb_cols = self.sb_cols;
+            let (segmap, base_off) = self.cur_segmap_tail_mut();
             for y in 0..bh4 {
-                let o = (row + y) * 8 * self.sb_cols + col;
+                let o = (row + y) * 8 * sb_cols + col - base_off;
                 for x in 0..bw4 {
-                    self.cur.segmap[o + x] = seg_id as u8;
+                    segmap[o + x] = seg_id as u8;
                 }
             }
         }
@@ -230,7 +243,9 @@ impl Dec {
         if !self.b.skip {
             let c = (self.left_skip[row7] + self.above_skip[col]) as usize;
             let bit = self.c.get(self.p.skip[c]);
-            self.counts.skip[c][bit as usize] += 1;
+            if COUNT {
+                self.counts.skip[c][bit as usize] += 1;
+            }
             self.b.skip = bit;
         }
 
@@ -248,7 +263,9 @@ impl Dec {
                 c = if have_a { 2 * ai } else if have_l { 2 * li } else { 0 };
             }
             let bit = self.c.get(self.p.intra[c]);
-            self.counts.intra[c][bit as usize] += 1;
+            if COUNT {
+                self.counts.intra[c][bit as usize] += 1;
+            }
             self.b.intra = !bit;
         }
 
@@ -277,7 +294,9 @@ impl Dec {
                             t += self.c.get(self.p.tx32p[c][2]) as usize;
                         }
                     }
-                    self.counts.tx32p[c][t] += 1;
+                    if COUNT {
+                        self.counts.tx32p[c][t] += 1;
+                    }
                     self.b.tx = t;
                 }
                 2 => {
@@ -285,12 +304,16 @@ impl Dec {
                     if t != 0 {
                         t += self.c.get(self.p.tx16p[c][1]) as usize;
                     }
-                    self.counts.tx16p[c][t] += 1;
+                    if COUNT {
+                        self.counts.tx16p[c][t] += 1;
+                    }
                     self.b.tx = t;
                 }
                 1 => {
                     let t = self.c.get(self.p.tx8p[c]) as usize;
-                    self.counts.tx8p[c][t] += 1;
+                    if COUNT {
+                        self.counts.tx8p[c][t] += 1;
+                    }
                     self.b.tx = t;
                 }
                 _ => self.b.tx = 0,
@@ -351,22 +374,30 @@ impl Dec {
             self.b.comp = false;
             if bs > BS_8X8 {
                 let m0 = self.c.tree(&INTRAMODE_TREE, &self.p.y_mode[0]);
-                self.counts.y_mode[0][m0] += 1;
+                if COUNT {
+                    self.counts.y_mode[0][m0] += 1;
+                }
                 self.b.mode[0] = m0 as u8;
                 if bs != BS_8X4 {
                     let m1 = self.c.tree(&INTRAMODE_TREE, &self.p.y_mode[0]);
-                    self.counts.y_mode[0][m1] += 1;
+                    if COUNT {
+                        self.counts.y_mode[0][m1] += 1;
+                    }
                     self.b.mode[1] = m1 as u8;
                 } else {
                     self.b.mode[1] = self.b.mode[0];
                 }
                 if bs != BS_4X8 {
                     let m2 = self.c.tree(&INTRAMODE_TREE, &self.p.y_mode[0]);
-                    self.counts.y_mode[0][m2] += 1;
+                    if COUNT {
+                        self.counts.y_mode[0][m2] += 1;
+                    }
                     self.b.mode[2] = m2 as u8;
                     if bs != BS_8X4 {
                         let m3 = self.c.tree(&INTRAMODE_TREE, &self.p.y_mode[0]);
-                        self.counts.y_mode[0][m3] += 1;
+                        if COUNT {
+                            self.counts.y_mode[0][m3] += 1;
+                        }
                         self.b.mode[3] = m3 as u8;
                     } else {
                         self.b.mode[3] = self.b.mode[2];
@@ -379,12 +410,16 @@ impl Dec {
                 let sz = SIZE_GROUP[bs] as usize;
                 let m = self.c.tree(&INTRAMODE_TREE, &self.p.y_mode[sz]);
                 self.b.mode = [m as u8; 4];
-                self.counts.y_mode[sz][m] += 1;
+                if COUNT {
+                    self.counts.y_mode[sz][m] += 1;
+                }
             }
             let m3 = self.b.mode[3] as usize;
             let uv = self.c.tree(&INTRAMODE_TREE, &self.p.uv_mode[m3]);
             self.b.uvmode = uv as u8;
-            self.counts.uv_mode[m3][uv] += 1;
+            if COUNT {
+                self.counts.uv_mode[m3][uv] += 1;
+            }
         } else {
             let (ai, ac, ar) = (self.above_intra[col] != 0, self.above_comp[col] != 0, self.above_ref[col] as usize);
             let (li, lc, lr) = (self.left_intra[row7] != 0, self.left_comp[row7] != 0, self.left_ref[row7] as usize);
@@ -419,7 +454,9 @@ impl Dec {
                         1
                     };
                     let bit = self.c.get(self.p.comp[c]);
-                    self.counts.comp[c][bit as usize] += 1;
+                    if COUNT {
+                        self.counts.comp[c][bit as usize] += 1;
+                    }
                     self.b.comp = bit;
                 }
 
@@ -487,7 +524,9 @@ impl Dec {
                     };
                     let bit = self.c.get(self.p.comp_ref[c]);
                     self.b.refs[var_idx] = self.h.varcompref[bit as usize];
-                    self.counts.comp_ref[c][bit as usize] += 1;
+                    if COUNT {
+                        self.counts.comp_ref[c][bit as usize] += 1;
+                    }
                 } else {
                     let fc0 = fixcompref == 0;
                     let mut c: usize = if have_a && !ai {
@@ -522,7 +561,9 @@ impl Dec {
                         2
                     };
                     let bit = self.c.get(self.p.single_ref[c][0]);
-                    self.counts.single_ref[c][0][bit as usize] += 1;
+                    if COUNT {
+                        self.counts.single_ref[c][0][bit as usize] += 1;
+                    }
                     if !bit {
                         self.b.refs[0] = 0;
                     } else {
@@ -593,7 +634,9 @@ impl Dec {
                             2
                         };
                         let bit = self.c.get(self.p.single_ref[c][1]);
-                        self.counts.single_ref[c][1][bit as usize] += 1;
+                        if COUNT {
+                            self.counts.single_ref[c][1][bit as usize] += 1;
+                        }
                         self.b.refs[0] = 1 + bit as usize;
                     }
                 }
@@ -608,7 +651,9 @@ impl Dec {
                     let c = INTER_MODE_CTX_LUT[am(self, off)][self.left_mode[row7 + off] as usize] as usize;
                     let m = self.c.tree(&INTER_MODE_TREE, &self.p.mv_mode[c]) as u8;
                     self.b.mode = [m; 4];
-                    self.counts.mv_mode[c][(m - 10) as usize] += 1;
+                    if COUNT {
+                        self.counts.mv_mode[c][(m - 10) as usize] += 1;
+                    }
                 }
             }
 
@@ -627,7 +672,9 @@ impl Dec {
                     3
                 };
                 let fid = self.c.tree(&FILTER_TREE, &self.p.filter[c]);
-                self.counts.filter[c][fid] += 1;
+                if COUNT {
+                    self.counts.filter[c][fid] += 1;
+                }
                 filter_id = fid as u8;
                 self.b.filter = FILTER_LUT[fid];
             } else {
@@ -638,13 +685,17 @@ impl Dec {
                 let c = INTER_MODE_CTX_LUT[am(self, 0)][self.left_mode[row7] as usize] as usize;
                 let m0 = self.c.tree(&INTER_MODE_TREE, &self.p.mv_mode[c]) as u8;
                 self.b.mode[0] = m0;
-                self.counts.mv_mode[c][(m0 - 10) as usize] += 1;
-                self.b.mv[0] = self.fill_mv(m0, 0);
+                if COUNT {
+                    self.counts.mv_mode[c][(m0 - 10) as usize] += 1;
+                }
+                self.b.mv[0] = self.fill_mv::<COUNT>(m0, 0);
                 if bs != BS_8X4 {
                     let m1 = self.c.tree(&INTER_MODE_TREE, &self.p.mv_mode[c]) as u8;
                     self.b.mode[1] = m1;
-                    self.counts.mv_mode[c][(m1 - 10) as usize] += 1;
-                    self.b.mv[1] = self.fill_mv(m1, 1);
+                    if COUNT {
+                        self.counts.mv_mode[c][(m1 - 10) as usize] += 1;
+                    }
+                    self.b.mv[1] = self.fill_mv::<COUNT>(m1, 1);
                 } else {
                     self.b.mode[1] = m0;
                     self.b.mv[1] = self.b.mv[0];
@@ -652,13 +703,17 @@ impl Dec {
                 if bs != BS_4X8 {
                     let m2 = self.c.tree(&INTER_MODE_TREE, &self.p.mv_mode[c]) as u8;
                     self.b.mode[2] = m2;
-                    self.counts.mv_mode[c][(m2 - 10) as usize] += 1;
-                    self.b.mv[2] = self.fill_mv(m2, 2);
+                    if COUNT {
+                        self.counts.mv_mode[c][(m2 - 10) as usize] += 1;
+                    }
+                    self.b.mv[2] = self.fill_mv::<COUNT>(m2, 2);
                     if bs != BS_8X4 {
                         let m3 = self.c.tree(&INTER_MODE_TREE, &self.p.mv_mode[c]) as u8;
                         self.b.mode[3] = m3;
-                        self.counts.mv_mode[c][(m3 - 10) as usize] += 1;
-                        self.b.mv[3] = self.fill_mv(m3, 3);
+                        if COUNT {
+                            self.counts.mv_mode[c][(m3 - 10) as usize] += 1;
+                        }
+                        self.b.mv[3] = self.fill_mv::<COUNT>(m3, 3);
                     } else {
                         self.b.mode[3] = m2;
                         self.b.mv[3] = self.b.mv[2];
@@ -671,7 +726,7 @@ impl Dec {
                 }
             } else {
                 let m = self.b.mode[0];
-                self.b.mv[0] = self.fill_mv(m, -1);
+                self.b.mv[0] = self.fill_mv::<COUNT>(m, -1);
                 self.b.mv[1] = self.b.mv[0];
                 self.b.mv[2] = self.b.mv[0];
                 self.b.mv[3] = self.b.mv[0];
@@ -723,10 +778,12 @@ impl Dec {
             }
         }
 
+        let sb_cols = self.sb_cols;
+        let (mv_slice, base_off) = self.cur_mv_tail_mut();
         for y in 0..h4 {
-            let o = (row + y) * self.sb_cols * 8 + col;
+            let o = (row + y) * sb_cols * 8 + col - base_off;
             for x in 0..w4 {
-                let m = &mut self.cur.mv[o + x];
+                let m = &mut mv_slice[o + x];
                 if b.intra {
                     m.r = [-1, -1];
                 } else if b.comp {
@@ -741,7 +798,7 @@ impl Dec {
     }
 
     /// Reads the coefficients of the whole block. Returns whether any transform block had any.
-    pub fn decode_coeffs(&mut self) -> bool {
+    pub fn decode_coeffs<const COUNT: bool>(&mut self) -> bool {
         let (row, col) = (self.row, self.col);
         let b = self.b;
         let bs = b.bs;
@@ -758,11 +815,12 @@ impl Dec {
         let mut a = [0u8; 20];
         let mut l = [0u8; 20];
         let ly = (row & 7) * 2;
-        a[..16].copy_from_slice(&self.above_y_nnz[col * 2..col * 2 + 16]);
-        l[..16 - ly].copy_from_slice(&self.left_y_nnz[ly..16]);
-        self.y_tokens(tx, b.tx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[0], bpp, &mut total);
-        self.above_y_nnz[col * 2..col * 2 + 16].copy_from_slice(&a[..16]);
-        self.left_y_nnz[ly..16].copy_from_slice(&l[..16 - ly]);
+        let lh = h4.min(16 - ly);
+        a[..w4].copy_from_slice(&self.above_y_nnz[col * 2..col * 2 + w4]);
+        l[..lh].copy_from_slice(&self.left_y_nnz[ly..ly + lh]);
+        self.y_tokens::<COUNT>(tx, b.tx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[0], bpp, &mut total);
+        self.above_y_nnz[col * 2..col * 2 + w4].copy_from_slice(&a[..w4]);
+        self.left_y_nnz[ly..ly + lh].copy_from_slice(&l[..lh]);
 
         w4 >>= self.ss_h;
         end_x >>= self.ss_h;
@@ -770,20 +828,21 @@ impl Dec {
         end_y >>= self.ss_v;
         let ao = col << (1 - self.ss_h);
         let lo = (row & 7) << (1 - self.ss_v);
+        let clh = h4.min(16 - lo);
         for pl in 0..2 {
             let mut a = [0u8; 20];
             let mut l = [0u8; 20];
-            a[..16].copy_from_slice(&self.above_uv_nnz[pl][ao..ao + 16]);
-            l[..16 - lo].copy_from_slice(&self.left_uv_nnz[pl][lo..16]);
-            self.uv_tokens(pl, b.uvtx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[1], bpp, &mut total);
-            self.above_uv_nnz[pl][ao..ao + 16].copy_from_slice(&a[..16]);
-            self.left_uv_nnz[pl][lo..16].copy_from_slice(&l[..16 - lo]);
+            a[..w4].copy_from_slice(&self.above_uv_nnz[pl][ao..ao + w4]);
+            l[..clh].copy_from_slice(&self.left_uv_nnz[pl][lo..lo + clh]);
+            self.uv_tokens::<COUNT>(pl, b.uvtx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[1], bpp, &mut total);
+            self.above_uv_nnz[pl][ao..ao + w4].copy_from_slice(&a[..w4]);
+            self.left_uv_nnz[pl][lo..lo + clh].copy_from_slice(&l[..clh]);
         }
         total
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn y_tokens(&mut self, tx: usize, btx: usize, ref_: usize, end_x: usize, end_y: usize, w4: usize, h4: usize, a: &mut [u8; 20], l: &mut [u8; 20], qmul: [i32; 2], bpp: u32, total: &mut bool) {
+    fn y_tokens<const COUNT: bool>(&mut self, tx: usize, btx: usize, ref_: usize, end_x: usize, end_y: usize, w4: usize, h4: usize, a: &mut [u8; 20], l: &mut [u8; 20], qmul: [i32; 2], bpp: u32, total: &mut bool) {
         let b = self.b;
         let step = 1usize << btx;
         if btx > 0 {
@@ -798,7 +857,7 @@ impl Dec {
                 let mode_index = if btx == 0 && b.bs > BS_8X8 { n } else { 0 };
                 let txtp = INTRA_TXFM_TYPE[b.mode[mode_index] as usize] as usize;
                 let nnz = (a[x] + l[y]) as usize;
-                let ret = coeffs_b(
+                let ret = coeffs_b::<COUNT>(
                     &mut self.c,
                     &mut self.block[16 * n..],
                     &mut self.coef_cache,
@@ -830,7 +889,7 @@ impl Dec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn uv_tokens(&mut self, pl: usize, uvtx: usize, ref_: usize, end_x: usize, end_y: usize, w4: usize, h4: usize, a: &mut [u8; 20], l: &mut [u8; 20], qmul: [i32; 2], bpp: u32, total: &mut bool) {
+    fn uv_tokens<const COUNT: bool>(&mut self, pl: usize, uvtx: usize, ref_: usize, end_x: usize, end_y: usize, w4: usize, h4: usize, a: &mut [u8; 20], l: &mut [u8; 20], qmul: [i32; 2], bpp: u32, total: &mut bool) {
         let step = 1usize << uvtx;
         let sc = SCANS[uvtx][0];
         let nb = SCANS_NB[uvtx][0];
@@ -844,7 +903,7 @@ impl Dec {
             let mut x = 0;
             while x < end_x {
                 let nnz = (a[x] + l[y]) as usize;
-                let ret = coeffs_b(
+                let ret = coeffs_b::<COUNT>(
                     &mut self.c,
                     &mut self.uvblock[pl][16 * n..],
                     &mut self.coef_cache,
@@ -875,7 +934,7 @@ impl Dec {
         }
     }
 
-    pub fn decode_block(&mut self, row: usize, col: usize, bl: usize, bp: usize) -> Result<(), &'static str> {
+    pub fn decode_block<const COUNT: bool>(&mut self, row: usize, col: usize, bl: usize, bp: usize) -> Result<(), &'static str> {
         let bs = bl * 3 + bp;
         let w4 = BWH_TAB[1][bs][0] as usize;
         let h4 = BWH_TAB[1][bs][1] as usize;
@@ -889,11 +948,11 @@ impl Dec {
         self.b.bs = bs;
         self.b.bl = bl;
         self.b.bp = bp;
-        self.decode_mode();
+        self.decode_mode::<COUNT>();
         self.b.uvtx = self.b.tx - (((self.ss_h != 0 && w4 * 2 == (1 << self.b.tx)) || (self.ss_v != 0 && h4 * 2 == (1 << self.b.tx))) as usize);
 
         if !self.b.skip {
-            let has = self.decode_coeffs();
+            let has = self.decode_coeffs::<COUNT>();
             if !has && bs <= BS_8X8 && !self.b.intra {
                 self.b.skip = true;
                 splat(&mut self.above_skip, col, w4, 1);

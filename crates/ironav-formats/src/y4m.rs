@@ -181,6 +181,16 @@ impl Muxer for Y4mMuxer {
         self.out.write_all(&p.data)?;
         Ok(())
     }
+    fn supports_raw_video(&self) -> bool {
+        true
+    }
+    fn write_raw_video(&mut self, frame: &ironav_core::VideoFrame) -> Result<()> {
+        self.out.write_all(b"FRAME\n")?;
+        for plane in &frame.planes {
+            self.out.write_all(plane)?;
+        }
+        Ok(())
+    }
     fn finish(&mut self) -> Result<()> {
         self.out.flush()?;
         Ok(())

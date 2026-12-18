@@ -7,9 +7,27 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use super::dec::*;
 use super::lpf_dsp::{filter_edge, Samples};
 
-struct Luts {
+pub(super) struct Luts {
     lim: [u8; 64],
     mblim: [u8; 64],
+}
+
+impl Luts {
+    pub(super) fn new(sharpness: u8) -> Self {
+        let mut luts = Luts { lim: [0; 64], mblim: [0; 64] };
+        let sharp = sharpness as i32;
+        for i in 1..64i32 {
+            let mut limit = i;
+            if sharp > 0 {
+                limit >>= (sharp + 3) >> 2;
+                limit = limit.min(9 - sharp);
+            }
+            limit = limit.max(1);
+            luts.lim[i as usize] = limit as u8;
+            luts.mblim[i as usize] = (2 * (i + 2) + limit) as u8;
+        }
+        luts
+    }
 }
 
 /// A plane that several loop-filter threads write at once.
@@ -282,23 +300,50 @@ fn plane_rows(p: &mut Plane, luts: &Luts, row: usize, ss_h: usize, ss_v: usize, 
     }
 }
 
+/// Filters a single superblock row `sbr` directly on mutable plane tails beginning at `row0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loopfilter_sb_row_on(
+    tails: &mut [&mut [u16]; 3],
+    row0: [usize; 3],
+    strides: [usize; 3],
+    lflvl: &[Filt],
+    sb_cols: usize,
+    ss_h: usize,
+    ss_v: usize,
+    bpp: u32,
+    luts: &Luts,
+    sbr: usize,
+) {
+    let uvm = if ss_h | ss_v != 0 { 1 } else { 0 };
+    let [y, u, v] = tails;
+    let planes = [Shared::new(y), Shared::new(u), Shared::new(v)];
+    let row = sbr * 8;
+    let ly = row * 8 - row0[0];
+    let cy = ((row * 8) >> ss_v) - row0[1];
+    for sbc in 0..sb_cols {
+        let f = &lflvl[sbr * sb_cols + sbc];
+        let col = sbc * 8;
+        {
+            let mut p = Plane { buf: planes[0], ls: strides[0], bpp };
+            let dst = ly * strides[0] + col * 8;
+            plane_cols(&mut p, luts, col, 0, 0, &f.level, &f.mask[0][0], dst);
+            plane_rows(&mut p, luts, row, 0, 0, &f.level, &f.mask[0][1], dst);
+        }
+        for pl in 1..3 {
+            let mut p = Plane { buf: planes[pl], ls: strides[pl], bpp };
+            let dst = cy * strides[pl] + ((col * 8) >> ss_h);
+            plane_cols(&mut p, luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
+            plane_rows(&mut p, luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);
+        }
+    }
+}
+
 impl Dec {
     pub fn loopfilter(&mut self, sharpness: u8) {
         if self.h.lf_level == 0 {
             return;
         }
-        let mut luts = Luts { lim: [0; 64], mblim: [0; 64] };
-        let sharp = sharpness as i32;
-        for i in 1..64i32 {
-            let mut limit = i;
-            if sharp > 0 {
-                limit >>= (sharp + 3) >> 2;
-                limit = limit.min(9 - sharp);
-            }
-            limit = limit.max(1);
-            luts.lim[i as usize] = limit as u8;
-            luts.mblim[i as usize] = (2 * (i + 2) + limit) as u8;
-        }
+        let luts = Luts::new(sharpness);
         let (ss_h, ss_v) = (self.ss_h, self.ss_v);
         let bpp = self.bpp;
         let strides = self.cur.stride;

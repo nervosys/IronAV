@@ -43,41 +43,94 @@ pub fn predict_nxn(n: usize, mode: u8, e: &Edges, out: &mut [u16], bd: u32) {
         }
     };
     let ni = n as i32;
-    let shift = n.trailing_zeros();
-    for y in 0..ni {
-        for x in 0..ni {
-            let v = match mode {
-                V_PRED => t(x),
-                H_PRED => l(y),
-                DC_PRED => {
-                    let st: i32 = (0..ni).map(t).sum();
-                    let sl: i32 = (0..ni).map(l).sum();
-                    match (e.have_top, e.have_left) {
-                        (true, true) => (st + sl + ni) >> (shift + 1),
-                        (false, true) => (sl + ni / 2) >> shift,
-                        (true, false) => (st + ni / 2) >> shift,
-                        (false, false) => 1 << (bd - 1),
-                    }
+    match mode {
+        V_PRED => {
+            let mut row = [0u16; 8];
+            for x in 0..n {
+                row[x] = e.top[x] as u16;
+            }
+            for y in 0..n {
+                out[y * n..y * n + n].copy_from_slice(&row[..n]);
+            }
+        }
+        H_PRED => {
+            for y in 0..n {
+                out[y * n..y * n + n].fill(e.left[y] as u16);
+            }
+        }
+        DC_PRED => {
+            let shift = n.trailing_zeros();
+            let v = match (e.have_top, e.have_left) {
+                (true, true) => {
+                    let st: i32 = e.top[..n].iter().sum();
+                    let sl: i32 = e.left[..n].iter().sum();
+                    (st + sl + ni) >> (shift + 1)
                 }
-                DDL_PRED => {
-                    if x == ni - 1 && y == ni - 1 {
-                        (t(2 * ni - 2) + 3 * t(2 * ni - 1) + 2) >> 2
-                    } else {
-                        (t(x + y) + 2 * t(x + y + 1) + t(x + y + 2) + 2) >> 2
-                    }
+                (false, true) => {
+                    let sl: i32 = e.left[..n].iter().sum();
+                    (sl + (ni >> 1)) >> shift
                 }
-                DDR_PRED => {
-                    if x > y {
-                        (t(x - y - 2) + 2 * t(x - y - 1) + t(x - y) + 2) >> 2
-                    } else if x < y {
-                        (l(y - x - 2) + 2 * l(y - x - 1) + l(y - x) + 2) >> 2
-                    } else {
-                        (t(0) + 2 * e.topleft + l(0) + 2) >> 2
-                    }
+                (true, false) => {
+                    let st: i32 = e.top[..n].iter().sum();
+                    (st + (ni >> 1)) >> shift
                 }
-                VR_PRED => {
+                (false, false) => 1 << (bd - 1),
+            };
+            out[..n * n].fill(v as u16);
+        }
+        DDL_PRED => {
+            let mut diag = [0u16; 16];
+            for k in 0..2 * n - 2 {
+                diag[k] = ((e.top[k] + 2 * e.top[k + 1] + e.top[k + 2] + 2) >> 2) as u16;
+            }
+            diag[2 * n - 2] = ((e.top[2 * n - 2] + 3 * e.top[2 * n - 1] + 2) >> 2) as u16;
+            for y in 0..n {
+                out[y * n..y * n + n].copy_from_slice(&diag[y..y + n]);
+            }
+        }
+        DDR_PRED => {
+            let mut edge = [0i32; 17];
+            for j in 0..n {
+                edge[n - 1 - j] = e.left[j];
+            }
+            edge[n] = e.topleft;
+            for i in 0..n {
+                edge[n + 1 + i] = e.top[i];
+            }
+            let mut filt = [0u16; 15];
+            for k in 0..2 * n - 1 {
+                filt[k] = ((edge[k] + 2 * edge[k + 1] + edge[k + 2] + 2) >> 2) as u16;
+            }
+            for y in 0..n {
+                let start = n - 1 - y;
+                out[y * n..y * n + n].copy_from_slice(&filt[start..start + n]);
+            }
+        }
+        VL_PRED => {
+            let mut ev = [0u16; 15];
+            let mut od = [0u16; 14];
+            let m = n + (n >> 1);
+            for i in 0..m {
+                ev[i] = ((e.top[i] + e.top[i + 1] + 1) >> 1) as u16;
+            }
+            for i in 0..m {
+                od[i] = ((e.top[i] + 2 * e.top[i + 1] + e.top[i + 2] + 2) >> 2) as u16;
+            }
+            for y in 0..n {
+                let k = y >> 1;
+                if y & 1 == 0 {
+                    out[y * n..y * n + n].copy_from_slice(&ev[k..k + n]);
+                } else {
+                    out[y * n..y * n + n].copy_from_slice(&od[k..k + n]);
+                }
+            }
+        }
+        VR_PRED => {
+            for y in 0..ni {
+                let row = &mut out[(y * ni) as usize..((y + 1) * ni) as usize];
+                for x in 0..ni {
                     let z = 2 * x - y;
-                    if z >= 0 && z % 2 == 0 {
+                    let v = if z >= 0 && z & 1 == 0 {
                         (t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 1) >> 1
                     } else if z >= 0 {
                         (t(x - (y >> 1) - 2) + 2 * t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 2) >> 2
@@ -85,11 +138,17 @@ pub fn predict_nxn(n: usize, mode: u8, e: &Edges, out: &mut [u16], bd: u32) {
                         (l(0) + 2 * e.topleft + t(0) + 2) >> 2
                     } else {
                         (l(y - 2 * x - 1) + 2 * l(y - 2 * x - 2) + l(y - 2 * x - 3) + 2) >> 2
-                    }
+                    };
+                    row[x as usize] = v as u16;
                 }
-                HD_PRED => {
+            }
+        }
+        HD_PRED => {
+            for y in 0..ni {
+                let row = &mut out[(y * ni) as usize..((y + 1) * ni) as usize];
+                for x in 0..ni {
                     let z = 2 * y - x;
-                    if z >= 0 && z % 2 == 0 {
+                    let v = if z >= 0 && z & 1 == 0 {
                         (l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 1) >> 1
                     } else if z >= 0 {
                         (l(y - (x >> 1) - 2) + 2 * l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 2) >> 2
@@ -97,31 +156,30 @@ pub fn predict_nxn(n: usize, mode: u8, e: &Edges, out: &mut [u16], bd: u32) {
                         (l(0) + 2 * e.topleft + t(0) + 2) >> 2
                     } else {
                         (t(x - 2 * y - 1) + 2 * t(x - 2 * y - 2) + t(x - 2 * y - 3) + 2) >> 2
-                    }
+                    };
+                    row[x as usize] = v as u16;
                 }
-                VL_PRED => {
-                    if y % 2 == 0 {
-                        (t(x + (y >> 1)) + t(x + (y >> 1) + 1) + 1) >> 1
-                    } else {
-                        (t(x + (y >> 1)) + 2 * t(x + (y >> 1) + 1) + t(x + (y >> 1) + 2) + 2) >> 2
-                    }
-                }
-                _ => {
-                    // HU_PRED
+            }
+        }
+        _ => {
+            // HU_PRED
+            let edge = 2 * ni - 3;
+            for y in 0..ni {
+                let row = &mut out[(y * ni) as usize..((y + 1) * ni) as usize];
+                for x in 0..ni {
                     let z = x + 2 * y;
-                    let edge = 2 * ni - 3;
-                    if z > edge {
+                    let v = if z > edge {
                         l(ni - 1)
                     } else if z == edge {
                         (l(ni - 2) + 3 * l(ni - 1) + 2) >> 2
-                    } else if z % 2 == 0 {
+                    } else if z & 1 == 0 {
                         (l(y + (x >> 1)) + l(y + (x >> 1) + 1) + 1) >> 1
                     } else {
                         (l(y + (x >> 1)) + 2 * l(y + (x >> 1) + 1) + l(y + (x >> 1) + 2) + 2) >> 2
-                    }
+                    };
+                    row[x as usize] = v as u16;
                 }
-            };
-            out[(y * ni + x) as usize] = v as u16;
+            }
         }
     }
 }

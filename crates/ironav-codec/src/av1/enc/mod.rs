@@ -457,6 +457,7 @@ impl Av1Encoder {
             mvs: std::mem::take(&mut f.saved_mvs),
             seg_ids: Vec::new(),
             planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
+            pool: None,
         };
         let entry = (Arc::new(pic), state);
         if key {
@@ -667,7 +668,7 @@ mod tests {
     fn inter_frames_decode_to_the_encoders_reconstruction() {
         for &(w, h, nrefs, compound) in &[(96usize, 64usize, 1usize, false), (177, 99, 1, false), (96, 64, 3, false), (177, 99, 3, false), (96, 64, 3, true), (177, 99, 3, true)] {
             let mut enc = Av1Encoder::new(&params(w, h), Some(24), None).unwrap().with_keyint(4).with_refs(nrefs).with_compound(compound);
-            let mut dec = Av1Decoder::new(&[]);
+            let mut dec = Av1Decoder::low_delay(&[]);
             for t in 0..6 {
                 let src = picture_shifted(w, h, 2 * t);
                 let data = enc.encode_frame(&src).unwrap();
@@ -695,7 +696,7 @@ mod tests {
                 if restoration {
                     enc = enc.with_restoration();
                 }
-                let mut dec = Av1Decoder::new(&[]);
+                let mut dec = Av1Decoder::low_delay(&[]);
                 for t in 0..4 {
                     let src = picture_shifted(w, h, 2 * t);
                     let data = enc.encode_frame(&src).unwrap();

@@ -22,22 +22,27 @@ pub(crate) const NEXT: [[u8; 2]; 128] = {
     t
 };
 
-/// Bypass bins repeatedly double an offset and subtract the unchanged range when it fits.
-/// The `n` choices are the bits of the quotient of that extended offset by the range.
-/// The caller has a valid offset and at least `n` look-ahead bits, with `n` at most 23.
-#[inline]
-pub(crate) fn bypass_group(value: &mut u64, range: u32, lookahead: &mut u32, n: u32) -> u32 {
-    *lookahead -= n;
-    let prefix = (*value >> *lookahead) as u32;
-    let bins = prefix / range;
-    *value -= u64::from(bins * range) << *lookahead;
-    bins
-}
+/// Flat 256-entry LPS range table indexed by `((state & !1) << 1) | ((range >> 6) & 3)`.
+pub(crate) const LPS_FLAT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut p = 0;
+    while p < 64 {
+        let mut q = 0;
+        while q < 4 {
+            t[p * 4 + q] = LPS_RANGE[p][q];
+            q += 1;
+        }
+        p += 1;
+    }
+    t
+};
 
-/// The arithmetic decoder keeps the offset register scaled up by `k` bits: `value` holds the
-/// 9-bit offset of the standard followed by `k` look-ahead bits of the stream, so comparing with
-/// the range means comparing with `range << k`, and renormalising is just `k -= n`. Bytes are
-/// pulled in four at a time when fewer than 8 look-ahead bits are left.
+/// Left-aligned 64-bit CABAC arithmetic decoder: the 9-bit `codIOffset` sits at bits `62..=54`
+/// (with bit 63 as a 1-bit overflow guard for `bypass`), followed by `k` look-ahead bits below
+/// bit 54. Comparing against `range` uses the constant shift `<< 54`, and MPS/LPS decoding is
+/// branchless with unified `leading_zeros` renormalization.
+const SHIFT: u32 = 54;
+
 pub struct Cabac<'a> {
     d: &'a [u8],
     /// Index of the next byte to load into `value` (it may run past the end: zeros are read).
@@ -68,11 +73,12 @@ impl<'a> Cabac<'a> {
         self.value = 0;
         self.k = 0;
         self.refill();
-        // the first 9 bits are the offset; the rest of the 32 loaded are look-ahead
+        // Put the first 9 bits in bits 62..=54 (codIOffset) and leave 23 look-ahead bits below.
+        self.value <<= 9;
         self.k -= 9;
     }
 
-    /// Loads four more bytes below the bits held (zeros past the end of the data).
+    /// Loads four more bytes below the `9 + k` valid bits (requires `k <= 22`).
     #[inline(never)]
     fn refill(&mut self) {
         let w = match self.d.get(self.next..self.next + 4) {
@@ -86,7 +92,7 @@ impl<'a> Cabac<'a> {
             }
         };
         self.next += 4;
-        self.value = (self.value << 32) | w as u64;
+        self.value |= (w as u64) << (22 - self.k);
         self.k += 32;
     }
 
@@ -98,23 +104,18 @@ impl<'a> Cabac<'a> {
         debug_assert!(ctx < 1024);
         let slot = &mut self.state[ctx & 1023];
         let s = (*slot & 127) as usize;
-        let lps = LPS_RANGE[s >> 1][((self.range >> 6) & 3) as usize] as u32;
+        let lps = LPS_FLAT[((s & !1) << 1) | (((self.range >> 6) & 3) as usize)] as u32;
         let rmps = self.range - lps;
-        let scaled = (rmps as u64) << self.k;
-        if self.value < scaled {
-            *slot = NEXT[s][0];
-            let shift = u32::from(rmps < 256);
-            self.range = rmps << shift;
-            self.k -= shift;
-            (s & 1) as u32
-        } else {
-            self.value -= scaled;
-            *slot = NEXT[s][1];
-            let n = lps.leading_zeros() - 23;
-            self.range = lps << n;
-            self.k -= n;
-            ((s & 1) ^ 1) as u32
-        }
+        let scaled = (rmps as u64) << SHIFT;
+        let is_lps = u32::from(self.value >= scaled);
+        self.value -= scaled & 0u64.wrapping_sub(u64::from(is_lps));
+        *slot = NEXT[s][is_lps as usize];
+        let raw_range = if is_lps != 0 { lps } else { rmps };
+        let shift = raw_range.leading_zeros() - 23;
+        self.range = raw_range << shift;
+        self.value <<= shift;
+        self.k -= shift;
+        ((s as u32) & 1) ^ is_lps
     }
 
     #[inline(always)]
@@ -122,25 +123,35 @@ impl<'a> Cabac<'a> {
         if self.k < 8 {
             self.refill();
         }
+        self.value <<= 1;
         self.k -= 1;
-        let scaled = (self.range as u64) << self.k;
+        let scaled = (self.range as u64) << SHIFT;
         let bit = u32::from(self.value >= scaled);
         self.value -= scaled & 0u64.wrapping_sub(u64::from(bit));
         bit
     }
 
-    pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        if (6..=23).contains(&n) && (self.value >> self.k) < u64::from(self.range) {
-            if self.k < n {
+    #[inline(always)]
+    pub fn bypass_bits(&mut self, mut n: u32) -> u32 {
+        let mut out = 0u32;
+        let scaled = (self.range as u64) << SHIFT;
+        while n > 0 {
+            let chunk = n.min(22);
+            if self.k < chunk {
                 self.refill();
             }
-            return bypass_group(&mut self.value, self.range, &mut self.k, n);
+            let mut v = self.value;
+            for _ in 0..chunk {
+                v <<= 1;
+                let bit = u32::from(v >= scaled);
+                v -= scaled & 0u64.wrapping_sub(u64::from(bit));
+                out = (out << 1) | bit;
+            }
+            self.value = v;
+            self.k -= chunk;
+            n -= chunk;
         }
-        let mut value = 0;
-        for _ in 0..n {
-            value = (value << 1) | self.bypass();
-        }
-        value
+        out
     }
 
     pub fn terminate(&mut self) -> u32 {
@@ -148,14 +159,13 @@ impl<'a> Cabac<'a> {
             self.refill();
         }
         self.range -= 2;
-        if self.value >= (self.range as u64) << self.k {
+        if self.value >= (self.range as u64) << SHIFT {
             1
         } else {
-            if self.range < 256 {
-                let n = self.range.leading_zeros() - 23;
-                self.range <<= n;
-                self.k -= n;
-            }
+            let shift = u32::from(self.range < 256);
+            self.range <<= shift;
+            self.value <<= shift;
+            self.k -= shift;
             0
         }
     }

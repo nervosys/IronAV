@@ -91,16 +91,26 @@ struct SliceJob {
 pub(super) struct RowPub {
     out: Publisher,
     bd: u32,
+    is_ref: bool,
     decoded: usize,
     filtered: usize,
+    row_counts: Vec<u16>,
     out_planes: Option<Vec<Vec<u8>>>,
 }
 
 impl RowPub {
-    fn new(out: Publisher, bd: u32) -> Self {
-        let mut rp = RowPub { out, bd, decoded: 0, filtered: 0, out_planes: None };
+    fn new(out: Publisher, bd: u32, is_ref: bool) -> Self {
+        let mb_h = out.pic().mb_h;
+        let mut rp = RowPub { out, bd, is_ref, decoded: 0, filtered: 0, row_counts: vec![0; mb_h], out_planes: None };
         rp.prepare_output();
         rp
+    }
+
+    #[inline(always)]
+    pub(super) fn note_mb(&mut self, mby: usize) {
+        if let Some(c) = self.row_counts.get_mut(mby) {
+            *c += 1;
+        }
     }
 
     fn prepare_output(&mut self) {
@@ -193,8 +203,8 @@ impl RowPub {
     }
 
     pub(super) fn advance(&mut self, pic: &Picture) {
-        let w = pic.mb_w;
-        while self.decoded < pic.mb_h && pic.mbs[self.decoded * w..][..w].iter().all(|m| m.slice != 0) {
+        let w = pic.mb_w as u16;
+        while self.decoded < pic.mb_h && self.row_counts[self.decoded] == w {
             self.decoded += 1;
         }
         // Filter row r once row r + 1 is decoded (so intra prediction sees unfiltered row r);
@@ -205,7 +215,11 @@ impl RowPub {
             deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..self.decoded - 1);
             self.filtered = self.decoded - 1;
             let new_done = self.filtered - 1;
-            self.out.publish_direct(&pic.mbs, new_done);
+            if self.is_ref {
+                self.out.publish_direct(&pic.mbs, new_done);
+            } else {
+                self.out.advance_non_ref(new_done);
+            }
             self.pack_rows(row0, self.out.rows());
         }
     }
@@ -215,11 +229,23 @@ impl RowPub {
         let row0 = self.out.rows();
         let mut tails = self.out.plane_tails();
         deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..h);
-        // Publish final rows BEFORE packing the last rows so dependent frames wake immediately.
-        self.out.publish_direct(&pic.mbs, h);
-        self.pack_rows(row0, h);
-        if let Some(frame) = self.take_output_frame() {
-            *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+        if self.is_ref {
+            // Advance local cursor to pack final rows and store `frame` before signaling `is_complete`,
+            // eliminating any race with `emit_ready` while still keeping dependent-frame latency < 3 us.
+            self.out.advance_non_ref(h);
+            self.pack_rows(row0, h);
+            if let Some(frame) = self.take_output_frame() {
+                *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+            }
+            // Reset cursor to `row0` so `publish_direct` packs ColMb for `row0..h` and marks `h`.
+            self.out.publish_remaining_ref(&pic.mbs, row0, h);
+        } else {
+            self.out.advance_non_ref(h);
+            self.pack_rows(row0, h);
+            if let Some(frame) = self.take_output_frame() {
+                *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+            }
+            self.out.mark_complete();
         }
     }
 }
@@ -228,7 +254,7 @@ impl RowPub {
 /// thread, decodes slices, deblocks row-by-row, publishes rows as they finish, and packs output
 /// planes while L2-hot.
 #[allow(clippy::too_many_arguments)]
-fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: Vec<SliceJob>, poc: [i32; 2], out: Publisher, pool: Arc<BufPool>) -> Option<Error> {
+fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: Vec<SliceJob>, poc: [i32; 2], is_ref: bool, out: Publisher, pool: Arc<BufPool>) -> Option<Error> {
     let (mb_w, mb_h, cf, bd) = (sps.mb_width, sps.mb_height, sps.chroma_format_idc as u8, sps.bit_depth_luma);
     let mbs = pool.take_work_mbs(mb_w * mb_h);
     let mut err = None;
@@ -236,7 +262,7 @@ fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: 
     if !sps.mb_adaptive_frame_field {
         // Progressive zero-copy fast path: decode & deblock directly in `Published::planes`.
         let mut pic = Picture::metadata_only(mb_w, mb_h, cf, mbs);
-        let mut row_pub = RowPub::new(out, bd);
+        let mut row_pub = RowPub::new(out, bd, is_ref);
         for s in &slices {
             let hdr = &s.hdr;
             pic.slices.push(SliceParams { disable_deblocking: hdr.disable_deblocking, alpha_offset: hdr.alpha_offset, beta_offset: hdr.beta_offset, chroma_qp_offset: pps.chroma_qp_offset });
@@ -438,8 +464,9 @@ impl H264Decoder {
                 }
                 let published = Published::alloc(&self.bufs, mb_w, mb_h, cf, bd);
                 let (pic, out) = Publisher::new(decoded(published));
+                let is_ref = c.hdr.nal_ref_idc != 0;
                 let (sps, pps, scale, slices, poc, pool) = (c.sps.clone(), c.pps.clone(), c.scale.clone(), std::mem::take(&mut c.slices), c.poc, self.bufs.clone());
-                if let Err(e) = self.running.start(move || decode_picture(sps, pps, scale, slices, poc, out, pool)) {
+                if let Err(e) = self.running.start(move || decode_picture(sps, pps, scale, slices, poc, is_ref, out, pool)) {
                     self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an H.264 decoding thread: {e}")));
                 }
                 pic

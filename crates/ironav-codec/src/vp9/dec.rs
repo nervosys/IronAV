@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::header::*;
 use super::rac::Rac;
+use super::shared::{Publisher, SharedPic};
 
 pub const DC_PRED: u8 = 2;
 pub const NEARESTMV: u8 = 10;
@@ -253,11 +254,19 @@ pub struct Dec {
     pub coef: CoefProbs,
     pub counts: Box<Counts>,
     pub cur: Pic,
+    /// Optional frame-parallel publisher: when `Some`, decoding and row-following LPF write
+    /// directly into `SharedPic` tails instead of `self.cur`.
+    pub publ: Option<Publisher>,
+    pub cur_stride: [usize; 3],
     /// The three active references, by reference slot 0..2.
-    pub refs: [Option<Arc<Pic>>; 3],
+    pub refs: [Option<Arc<SharedPic>>; 3],
+    /// Cached published luma row counts per reference slot to skip repeated atomic loads.
+    pub ref_pix_done: [usize; 3],
     /// The previous frame's motion, when it can be used for candidates.
-    pub prev: Option<Arc<Pic>>,
-    pub segmap_ref: Option<Vec<u8>>,
+    pub prev: Option<Arc<SharedPic>>,
+    pub prev_mv_done: std::cell::Cell<usize>,
+    pub segmap_ref: Option<Arc<SharedPic>>,
+    pub seg_mv_done: usize,
     pub c: Rac,
     pub cols: usize,
     pub rows: usize,
@@ -324,6 +333,7 @@ impl Dec {
         let sb_cols = cols.div_ceil(8);
         let sb_rows = rows.div_ceil(8);
         let n = sb_cols * 8 + 16;
+        let cur_stride = cur.stride;
         Dec {
             bpp: h.bpp,
             h,
@@ -331,9 +341,14 @@ impl Dec {
             coef,
             counts: Box::default(),
             cur,
+            publ: None,
+            cur_stride,
             refs: [None, None, None],
+            ref_pix_done: [0; 3],
             prev: None,
+            prev_mv_done: std::cell::Cell::new(0),
             segmap_ref: None,
+            seg_mv_done: 0,
             c: Rac::new(&[0]).unwrap(),
             cols,
             rows,
@@ -378,6 +393,59 @@ impl Dec {
             coef_cache: [0; 1024],
             lflvl: vec![Filt::default(); sb_cols * sb_rows],
             pool: Vec::new(),
+        }
+    }
+
+    pub fn with_publisher(h: FrameHeader, p: Probs, coef: CoefProbs, publ: Publisher) -> Dec {
+        let cur_stride = publ.pic().stride;
+        let mut d = Dec::new(h, p, coef, Pic::empty());
+        d.publ = Some(publ);
+        d.cur_stride = cur_stride;
+        d
+    }
+
+    #[inline(always)]
+    pub fn cur_plane_ref(&self, pl: usize) -> (&[u16], usize) {
+        if let Some(p) = &self.publ {
+            p.plane_tail_ref(pl)
+        } else {
+            (&self.cur.planes[pl], 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_plane_mut(&mut self, pl: usize) -> (&mut [u16], usize) {
+        if let Some(p) = &mut self.publ {
+            p.plane_tail_mut(pl)
+        } else {
+            (&mut self.cur.planes[pl], 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_mv_get(&self, idx: usize) -> MvRef {
+        if let Some(p) = &self.publ {
+            p.mv_get(idx)
+        } else {
+            self.cur.mv[idx]
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_mv_tail_mut(&mut self) -> (&mut [MvRef], usize) {
+        if let Some(p) = &mut self.publ {
+            p.mv_tail_mut()
+        } else {
+            (&mut self.cur.mv, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_segmap_tail_mut(&mut self) -> (&mut [u8], usize) {
+        if let Some(p) = &mut self.publ {
+            p.segmap_tail_mut()
+        } else {
+            (&mut self.cur.segmap, 0)
         }
     }
 

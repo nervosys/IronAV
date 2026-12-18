@@ -69,13 +69,27 @@ impl<'a> SymbolDecoder<'a> {
 
     #[inline(always)]
     fn renormalize(&mut self) {
+        if self.range >= 0x8000 {
+            return;
+        }
         let bits = self.range.leading_zeros() - 16;
         self.range <<= bits;
-        let num_bits = (bits as i64).min(self.max_bits.max(0)) as u32;
-        let new_data = self.bits(num_bits);
-        let padded = new_data << (bits - num_bits);
-        self.value = padded ^ (((self.value + 1) << bits) - 1);
-        self.max_bits -= bits as i64;
+        if self.max_bits >= bits as i64 {
+            if self.avail < bits {
+                self.refill();
+            }
+            let new_data = (self.buf >> (64 - bits)) as u32;
+            self.buf <<= bits;
+            self.avail -= bits;
+            self.value = new_data ^ (((self.value + 1) << bits) - 1);
+            self.max_bits -= bits as i64;
+        } else {
+            let num_bits = self.max_bits.max(0) as u32;
+            let new_data = self.bits(num_bits);
+            let padded = new_data << (bits - num_bits);
+            self.value = padded ^ (((self.value + 1) << bits) - 1);
+            self.max_bits -= bits as i64;
+        }
     }
 
     /// read_symbol with a stored CDF of `icdf.len()` symbols, without adaptation.
@@ -93,6 +107,26 @@ impl<'a> SymbolDecoder<'a> {
             } else {
                 self.range = cur;
                 1
+            };
+            self.renormalize();
+            return sym;
+        }
+        if n == 3 {
+            let c0 = ((r8 * ((icdf[0] as u32) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * 2;
+            if self.value >= c0 {
+                self.range -= c0;
+                self.value -= c0;
+                self.renormalize();
+                return 0;
+            }
+            let c1 = ((r8 * ((icdf[1] as u32) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+            let sym = if self.value >= c1 {
+                self.range = c0 - c1;
+                self.value -= c1;
+                1
+            } else {
+                self.range = c1;
+                2
             };
             self.renormalize();
             return sym;
@@ -115,9 +149,164 @@ impl<'a> SymbolDecoder<'a> {
         sym as usize
     }
 
+    /// Fused SSE2 symbol decode + optional CDF update for 4-symbol CDFs (`coeff_base`, `coeff_br`,
+    /// `mv.fr`, `mv.joint`, etc.) when all entries are `< 32768`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn symbol4_sse2(&mut self, cdf: &mut [u16]) -> usize {
+        use std::arch::x86_64::*;
+        let v = _mm_loadl_epi64(cdf.as_ptr().cast());
+        let mask_lo3 = _mm_set_epi16(0, 0, 0, 0, 0, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16);
+        let icdf = _mm_and_si128(v, mask_lo3);
+        let r = _mm_set1_epi16((self.range & 0xFF00) as i16);
+        let prod = _mm_mulhi_epu16(_mm_add_epi16(icdf, icdf), r);
+        let cur = _mm_add_epi16(prod, _mm_set_epi16(0, 0, 0, 0, 0, 4, 8, 12));
+        let vval = _mm_set1_epi16(self.value as i16);
+        let cmp = _mm_cmpeq_epi16(_mm_subs_epu16(cur, vval), _mm_setzero_si128());
+        let sym = ((_mm_movemask_epi8(cmp) as u32).trailing_zeros() >> 1) as usize;
+        let mut c_arr = [0u16; 4];
+        _mm_storel_epi64(c_arr.as_mut_ptr().cast(), cur);
+        let cur_val = c_arr[sym] as u32;
+        let prev_val = if sym == 0 { self.range } else { c_arr[sym - 1] as u32 };
+        self.range = prev_val - cur_val;
+        self.value -= cur_val;
+        self.renormalize();
+        if self.adapt {
+            let count = cdf[3];
+            let rate = 5 + (count >> 4) as i32;
+            let vrate = _mm_cvtsi32_si128(rate);
+            let v32768 = _mm_set1_epi16(0x8000u16 as i16);
+            let umask = _mm_cmpgt_epi16(_mm_set1_epi16(sym as i16), _mm_set_epi16(7, 6, 5, 4, 3, 2, 1, 0));
+            let v_inc = _mm_add_epi16(v, _mm_srl_epi16(_mm_sub_epi16(v32768, v), vrate));
+            let v_dec = _mm_sub_epi16(v, _mm_srl_epi16(v, vrate));
+            let v_new = _mm_or_si128(_mm_and_si128(umask, v_inc), _mm_andnot_si128(umask, v_dec));
+            _mm_storel_epi64(cdf.as_mut_ptr().cast(), v_new);
+            cdf[3] = count + (count < 32) as u16;
+        }
+        sym
+    }
+
+    /// Fused SSE2 symbol decode + optional CDF update for 8-symbol CDFs (`compound_mode`,
+    /// `eob128`, `partition_w128`, `seg_tree`, etc.) when all entries are `< 32768`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn symbol8_sse2(&mut self, cdf: &mut [u16]) -> usize {
+        use std::arch::x86_64::*;
+        let v = _mm_loadu_si128(cdf.as_ptr().cast());
+        let mask_lo7 = _mm_set_epi16(0, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16);
+        let icdf = _mm_and_si128(v, mask_lo7);
+        let r = _mm_set1_epi16((self.range & 0xFF00) as i16);
+        let prod = _mm_mulhi_epu16(_mm_add_epi16(icdf, icdf), r);
+        let cur = _mm_add_epi16(prod, _mm_set_epi16(0, 4, 8, 12, 16, 20, 24, 28));
+        let vval = _mm_set1_epi16(self.value as i16);
+        let cmp = _mm_cmpeq_epi16(_mm_subs_epu16(cur, vval), _mm_setzero_si128());
+        let sym = ((_mm_movemask_epi8(cmp) as u32).trailing_zeros() >> 1) as usize;
+        let mut c_arr = [0u16; 8];
+        _mm_storeu_si128(c_arr.as_mut_ptr().cast(), cur);
+        let cur_val = c_arr[sym] as u32;
+        let prev_val = if sym == 0 { self.range } else { c_arr[sym - 1] as u32 };
+        self.range = prev_val - cur_val;
+        self.value -= cur_val;
+        self.renormalize();
+        if self.adapt {
+            let count = cdf[7];
+            let rate = 5 + (count >> 4) as i32;
+            let vrate = _mm_cvtsi32_si128(rate);
+            let v32768 = _mm_set1_epi16(0x8000u16 as i16);
+            let umask = _mm_cmpgt_epi16(_mm_set1_epi16(sym as i16), _mm_set_epi16(7, 6, 5, 4, 3, 2, 1, 0));
+            let v_inc = _mm_add_epi16(v, _mm_srl_epi16(_mm_sub_epi16(v32768, v), vrate));
+            let v_dec = _mm_sub_epi16(v, _mm_srl_epi16(v, vrate));
+            let v_new = _mm_or_si128(_mm_and_si128(umask, v_inc), _mm_andnot_si128(umask, v_dec));
+            _mm_storeu_si128(cdf.as_mut_ptr().cast(), v_new);
+            cdf[7] = count + (count < 32) as u16;
+        }
+        sym
+    }
+
+    /// Fused SSE2 symbol decode + optional CDF update for general `n in 5..=16` (`n != 8`) when
+    /// all CDF entries are `< 32768`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn symbol_n_sse2(&mut self, cdf: &mut [u16]) -> usize {
+        use std::arch::x86_64::*;
+        let n = cdf.len();
+        let m = n - 1;
+        let mut buf = [0u16; 16];
+        buf[..m].copy_from_slice(&cdf[..m]);
+        let v0 = _mm_loadu_si128(buf.as_ptr().cast());
+        let mask_ffc0 = _mm_set1_epi16(0xFFC0u16 as i16);
+        let r = _mm_set1_epi16((self.range & 0xFF00) as i16);
+        let vval = _mm_set1_epi16(self.value as i16);
+        let zero = _mm_setzero_si128();
+        let base_min = _mm_set_epi16(-28, -24, -20, -16, -12, -8, -4, 0);
+        let min0 = _mm_max_epi16(_mm_add_epi16(_mm_set1_epi16((4 * m) as i16), base_min), zero);
+        let prod0 = _mm_mulhi_epu16(_mm_add_epi16(_mm_and_si128(v0, mask_ffc0), _mm_and_si128(v0, mask_ffc0)), r);
+        let cur0 = _mm_add_epi16(prod0, min0);
+        let mut c_arr = [0u16; 16];
+        _mm_storeu_si128(c_arr.as_mut_ptr().cast(), cur0);
+        let m0 = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_subs_epu16(cur0, vval), zero)) as u32;
+        let sym = if m0 != 0 {
+            (m0.trailing_zeros() >> 1) as usize
+        } else {
+            let v1 = _mm_loadu_si128(buf.as_ptr().add(8).cast());
+            let min1 = _mm_max_epi16(_mm_add_epi16(_mm_set1_epi16((4 * (m as i32 - 8)) as i16), base_min), zero);
+            let prod1 = _mm_mulhi_epu16(_mm_add_epi16(_mm_and_si128(v1, mask_ffc0), _mm_and_si128(v1, mask_ffc0)), r);
+            let cur1 = _mm_add_epi16(prod1, min1);
+            _mm_storeu_si128(c_arr.as_mut_ptr().add(8).cast(), cur1);
+            let m1 = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_subs_epu16(cur1, vval), zero)) as u32;
+            8 + (m1.trailing_zeros() >> 1) as usize
+        };
+        let cur_val = c_arr[sym] as u32;
+        let prev_val = if sym == 0 { self.range } else { c_arr[sym - 1] as u32 };
+        self.range = prev_val - cur_val;
+        self.value -= cur_val;
+        self.renormalize();
+        if self.adapt {
+            let count = cdf[m];
+            let rate = 5 + (count >> 4) as i32;
+            let vrate = _mm_cvtsi32_si128(rate);
+            let v32768 = _mm_set1_epi16(0x8000u16 as i16);
+            let vsym = _mm_set1_epi16(sym as i16);
+            let u0 = _mm_cmpgt_epi16(vsym, _mm_set_epi16(7, 6, 5, 4, 3, 2, 1, 0));
+            let n0 = _mm_or_si128(
+                _mm_and_si128(u0, _mm_add_epi16(v0, _mm_srl_epi16(_mm_sub_epi16(v32768, v0), vrate))),
+                _mm_andnot_si128(u0, _mm_sub_epi16(v0, _mm_srl_epi16(v0, vrate))),
+            );
+            _mm_storeu_si128(buf.as_mut_ptr().cast(), n0);
+            if m > 8 {
+                let v1 = _mm_loadu_si128(buf.as_ptr().add(8).cast());
+                let u1 = _mm_cmpgt_epi16(vsym, _mm_set_epi16(15, 14, 13, 12, 11, 10, 9, 8));
+                let n1 = _mm_or_si128(
+                    _mm_and_si128(u1, _mm_add_epi16(v1, _mm_srl_epi16(_mm_sub_epi16(v32768, v1), vrate))),
+                    _mm_andnot_si128(u1, _mm_sub_epi16(v1, _mm_srl_epi16(v1, vrate))),
+                );
+                _mm_storeu_si128(buf.as_mut_ptr().add(8).cast(), n1);
+            }
+            cdf[..m].copy_from_slice(&buf[..m]);
+            cdf[m] = count + (count < 32) as u16;
+        }
+        sym
+    }
+
     /// read_symbol with adaptation of the CDF.
     #[inline]
     pub fn symbol(&mut self, cdf: &mut [u16]) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = cdf.len();
+            if n == 4 && (cdf[0] | cdf[1] | cdf[2]) < 0x8000 {
+                // SAFETY: SSE2 is baseline on x86_64; `cdf.len() == 4` and entries `< 32768`.
+                return unsafe { self.symbol4_sse2(cdf) };
+            }
+            if n == 8 && (cdf[0] | cdf[1] | cdf[2] | cdf[3] | cdf[4] | cdf[5] | cdf[6]) < 0x8000 {
+                // SAFETY: SSE2 is baseline on x86_64; `cdf.len() == 8` and entries `< 32768`.
+                return unsafe { self.symbol8_sse2(cdf) };
+            }
+            if (5..=16).contains(&n) && cdf[..n - 1].iter().all(|&v| v < 0x8000) {
+                // SAFETY: SSE2 is baseline on x86_64; `n <= 16` and entries `< 32768`.
+                return unsafe { self.symbol_n_sse2(cdf) };
+            }
+        }
         let sym = self.decode(cdf);
         if self.adapt {
             update_cdf(cdf, sym);
@@ -467,5 +656,59 @@ impl<const N: usize> Counted for [u16; N] {
 impl<T: Counted, const M: usize> Counted for [T; M] {
     fn clear_counts(&mut self) {
         self.iter_mut().for_each(Counted::clear_counts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_symbol(d: &mut SymbolDecoder, cdf: &mut [u16]) -> usize {
+        let sym = d.decode(cdf);
+        if d.adapt {
+            update_cdf(cdf, sym);
+        }
+        sym
+    }
+
+    #[test]
+    fn sse2_symbol_and_update_match_scalar() {
+        let mut state = 0x51A7_E91Bu32;
+        let mut next = || -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let bytes: Vec<u8> = (0..4096).map(|_| (next() >> 24) as u8).collect();
+        for &adapt in &[false, true] {
+            let mut a = SymbolDecoder::new(&bytes);
+            let mut b = SymbolDecoder::new(&bytes);
+            a.adapt = adapt;
+            b.adapt = adapt;
+            for n in 2..=16usize {
+                let mut cdf_a = vec![0u16; n];
+                let step = 32768 / n;
+                for k in 0..n - 1 {
+                    cdf_a[k] = (32768 - (k + 1) * step) as u16;
+                }
+                let mut cdf_b = cdf_a.clone();
+                for step_i in 0..64 {
+                    let sa = a.symbol(&mut cdf_a);
+                    let sb = ref_symbol(&mut b, &mut cdf_b);
+                    assert_eq!(sa, sb, "n={n} adapt={adapt} step={step_i}");
+                    assert_eq!(cdf_a, cdf_b, "cdf mismatch n={n} adapt={adapt} step={step_i}");
+                    assert_eq!((a.range, a.value, a.max_bits), (b.range, b.value, b.max_bits));
+                }
+            }
+            // Edge case: entry == 32768 and entry == 0, plus end-of-tile drain.
+            let short = &bytes[..5];
+            let mut sa = SymbolDecoder::new(short);
+            let mut sb = SymbolDecoder::new(short);
+            let mut c1 = [32768u16, 16384, 0, 0];
+            let mut c2 = c1;
+            for _ in 0..40 {
+                assert_eq!(sa.symbol(&mut c1), ref_symbol(&mut sb, &mut c2));
+                assert_eq!(c1, c2);
+            }
+        }
     }
 }

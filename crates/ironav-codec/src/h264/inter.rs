@@ -22,11 +22,16 @@ pub fn prefetch(p: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, 
     {
         let x0 = x.clamp(0, pw as i32 - 1) as usize;
         let x1 = (x + w as i32 - 1).clamp(0, pw as i32 - 1) as usize;
-        for r in 0..h {
+        let same_line = (x0 >> 5) == (x1 >> 5);
+        for r in (0..h).step_by(2) {
             let o = (y + r as i32).clamp(0, ph as i32 - 1) as usize * stride;
-            for xx in [x0, x1] {
-                if let Some(v) = p.get(o + xx) {
-                    // SAFETY: the address is that of a sample of `p`, and a prefetch changes nothing
+            if let Some(v) = p.get(o + x0) {
+                // SAFETY: the address is that of a sample of `p`, and a prefetch changes nothing
+                unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(v).cast()) };
+            }
+            if !same_line {
+                if let Some(v) = p.get(o + x1) {
+                    // SAFETY: as above
                     unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(v).cast()) };
                 }
             }
@@ -46,7 +51,7 @@ pub fn luma_mc_st(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
         unsafe { luma_mc_avx2(refp, stride, pw, ph, x, y, mx, my, w, h, out, os, maxv) };
         return;
     }
-    luma_mc_impl(refp, stride, pw, ph, x, y, mx, my, w, h, out, os, maxv)
+    luma_mc_impl::<false>(refp, stride, pw, ph, x, y, mx, my, w, h, out, os, maxv)
 }
 
 /// `luma_mc_impl` compiled for AVX2, so that its loops are vectorised with it.
@@ -54,7 +59,7 @@ pub fn luma_mc_st(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn luma_mc_avx2(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize, maxv: i32) {
-    luma_mc_impl(refp, stride, pw, ph, x, y, mx, my, w, h, out, os, maxv)
+    luma_mc_impl::<true>(refp, stride, pw, ph, x, y, mx, my, w, h, out, os, maxv)
 }
 
 /// One of the sample planes the quarter-sample positions are made from (8.4.2.2.1), as a row of a block.
@@ -77,15 +82,6 @@ enum Src {
 mod avx2 {
     use super::Src;
     use std::arch::x86_64::*;
-
-    /// 16 samples of `s` from `o`; panics when they are not all there.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    fn ld(s: &[u16], o: usize) -> __m256i {
-        let a: &[u16; 16] = s[o..o + 16].try_into().unwrap();
-        // SAFETY: `a` is 16 readable samples, and an unaligned load needs nothing more
-        unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
-    }
 
     /// Stores the first `out.len()` (at most 16) lanes of `v` in `out`. The usual block widths
     /// are single stores: a copy of a variable length would be a call to `memcpy` per row.
@@ -135,20 +131,6 @@ mod avx2 {
     fn round5(v: __m256i) -> __m256i {
         let s = _mm256_srai_epi16(_mm256_add_epi16(v, _mm256_set1_epi16(16)), 5);
         _mm256_min_epi16(_mm256_max_epi16(s, _mm256_setzero_si256()), _mm256_set1_epi16(255))
-    }
-
-    /// Clip1((j + 512) >> 10) of the sums of the 16-bit horizontal sums `b[r..r + 6]`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    fn centre(b: &[__m256i]) -> __m256i {
-        let lo = |x: __m256i| _mm256_cvtepi16_epi32(_mm256_castsi256_si128(x));
-        let hi = |x: __m256i| _mm256_cvtepi16_epi32(_mm256_extracti128_si256(x, 1));
-        let r = _mm256_set1_epi32(512);
-        let l = _mm256_srai_epi32(_mm256_add_epi32(tap6_32(lo(b[0]), lo(b[1]), lo(b[2]), lo(b[3]), lo(b[4]), lo(b[5])), r), 10);
-        let h = _mm256_srai_epi32(_mm256_add_epi32(tap6_32(hi(b[0]), hi(b[1]), hi(b[2]), hi(b[3]), hi(b[4]), hi(b[5])), r), 10);
-        // packs works within 128-bit halves: put the columns back in order
-        let p = _mm256_permute4x64_epi64(_mm256_packs_epi32(l, h), 0b11_01_10_00);
-        _mm256_min_epi16(_mm256_max_epi16(p, _mm256_setzero_si256()), _mm256_set1_epi16(255))
     }
 
     /// 10-bit AVX2 6-tap luma MC (8 columns at a time in 32-bit lanes, 2 passes when `w > 8`).
@@ -235,59 +217,325 @@ mod avx2 {
         }
     }
 
+    /// Stores the first `w` (at most 8) lanes of `v` into `dst`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn put8(dst: *mut u16, w: usize, v: __m128i) {
+        match w {
+            8 => _mm_storeu_si128(dst.cast(), v),
+            4 => _mm_storel_epi64(dst.cast(), v),
+            2 => dst.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v)),
+            n => {
+                let mut buf = [0u16; 8];
+                _mm_storeu_si128(buf.as_mut_ptr().cast(), v);
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+            }
+        }
+    }
+
+    /// a - 5 b + 20 c + 20 d - 5 e + f, in 16 bits (8 lanes).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn tap6_128(a: __m128i, b: __m128i, c: __m128i, d: __m128i, e: __m128i, f: __m128i) -> __m128i {
+        let outer = _mm_add_epi16(a, f);
+        let mid = _mm_mullo_epi16(_mm_add_epi16(c, d), _mm_set1_epi16(20));
+        let near = _mm_mullo_epi16(_mm_add_epi16(b, e), _mm_set1_epi16(5));
+        _mm_sub_epi16(_mm_add_epi16(outer, mid), near)
+    }
+
+    /// Clip1((v + 16) >> 5) for 8-bit samples (8 lanes).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn round5_128(v: __m128i) -> __m128i {
+        let s = _mm_srai_epi16(_mm_add_epi16(v, _mm_set1_epi16(16)), 5);
+        _mm_min_epi16(_mm_max_epi16(s, _mm_setzero_si128()), _mm_set1_epi16(255))
+    }
+
+    /// Clip1((j + 512) >> 10) for 8 columns of 16-bit horizontal sums.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn centre8(b0: __m128i, b1: __m128i, b2: __m128i, b3: __m128i, b4: __m128i, b5: __m128i) -> __m128i {
+        let s = tap6_32(
+            _mm256_cvtepi16_epi32(b0),
+            _mm256_cvtepi16_epi32(b1),
+            _mm256_cvtepi16_epi32(b2),
+            _mm256_cvtepi16_epi32(b3),
+            _mm256_cvtepi16_epi32(b4),
+            _mm256_cvtepi16_epi32(b5),
+        );
+        let q = _mm256_srai_epi32::<10>(_mm256_add_epi32(s, _mm256_set1_epi32(512)));
+        let p = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(q, q)));
+        _mm_min_epi16(_mm_max_epi16(p, _mm_setzero_si128()), _mm_set1_epi16(255))
+    }
+
+    /// Clip1((j + 512) >> 10) for 16 columns of 16-bit horizontal sums.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn centre16(b0: __m256i, b1: __m256i, b2: __m256i, b3: __m256i, b4: __m256i, b5: __m256i) -> __m256i {
+        let lo = |x: __m256i| _mm256_cvtepi16_epi32(_mm256_castsi256_si128(x));
+        let hi = |x: __m256i| _mm256_cvtepi16_epi32(_mm256_extracti128_si256(x, 1));
+        let r = _mm256_set1_epi32(512);
+        let l = _mm256_srai_epi32::<10>(_mm256_add_epi32(tap6_32(lo(b0), lo(b1), lo(b2), lo(b3), lo(b4), lo(b5)), r));
+        let h = _mm256_srai_epi32::<10>(_mm256_add_epi32(tap6_32(hi(b0), hi(b1), hi(b2), hi(b3), hi(b4), hi(b5)), r));
+        let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(l, h));
+        _mm256_min_epi16(_mm256_max_epi16(p, _mm256_setzero_si256()), _mm256_set1_epi16(255))
+    }
+
+    /// 8-wide 8-bit 6-tap luma MC for `w <= 8`, using 128-bit sliding windows (zero stack arrays).
+    ///
+    /// SAFETY: AVX2 must be available; `src` must hold 13 samples from `base + (h + 4) * stride`.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn luma8_w8(src: &[u16], stride: usize, base: usize, fx: usize, fy: usize, w: usize, h: usize, out: &mut [u16], os: usize) {
+        let sp = src.as_ptr().add(base);
+        let op = out.as_mut_ptr();
+        let ld = |r: usize, c: usize| -> __m128i { _mm_loadu_si128(sp.add(r * stride + c).cast()) };
+        let htap = |r: usize| -> __m128i { tap6_128(ld(r, 0), ld(r, 1), ld(r, 2), ld(r, 3), ld(r, 4), ld(r, 5)) };
+
+        if fy == 0 {
+            for r in 0..h {
+                let bh = round5_128(htap(r + 2));
+                let v = match fx {
+                    1 => _mm_avg_epu16(ld(r + 2, 2), bh),
+                    2 => bh,
+                    _ => _mm_avg_epu16(ld(r + 2, 3), bh),
+                };
+                put8(op.add(r * os), w, v);
+            }
+            return;
+        }
+        if fx == 0 {
+            let (mut r0, mut r1, mut r2, mut r3, mut r4) = (ld(0, 2), ld(1, 2), ld(2, 2), ld(3, 2), ld(4, 2));
+            for r in 0..h {
+                let r5 = ld(r + 5, 2);
+                let hv = round5_128(tap6_128(r0, r1, r2, r3, r4, r5));
+                let v = match fy {
+                    1 => _mm_avg_epu16(r2, hv),
+                    2 => hv,
+                    _ => _mm_avg_epu16(r3, hv),
+                };
+                put8(op.add(r * os), w, v);
+                r0 = r1;
+                r1 = r2;
+                r2 = r3;
+                r3 = r4;
+                r4 = r5;
+            }
+            return;
+        }
+        if fx != 2 && fy != 2 {
+            // (1,1), (3,1), (1,3), (3,3): Bh(ro) avg Hv(co), both in sliding registers.
+            let co = usize::from(fx == 3);
+            let ro = usize::from(fy == 3);
+            let col = 2 + co;
+            let (mut r0, mut r1, mut r2, mut r3, mut r4) = (ld(0, col), ld(1, col), ld(2, col), ld(3, col), ld(4, col));
+            for r in 0..h {
+                let r5 = ld(r + 5, col);
+                let hv = round5_128(tap6_128(r0, r1, r2, r3, r4, r5));
+                let bh = round5_128(htap(r + 2 + ro));
+                put8(op.add(r * os), w, _mm_avg_epu16(bh, hv));
+                r0 = r1;
+                r1 = r2;
+                r2 = r3;
+                r3 = r4;
+                r4 = r5;
+            }
+            return;
+        }
+        // Centre jj cases: (2,2), (2,1), (2,3), (1,2), (3,2).
+        let (mut b0, mut b1, mut b2, mut b3, mut b4) = (htap(0), htap(1), htap(2), htap(3), htap(4));
+        if fx == 2 {
+            for r in 0..h {
+                let b5 = htap(r + 5);
+                let jj = centre8(b0, b1, b2, b3, b4, b5);
+                let v = match fy {
+                    1 => _mm_avg_epu16(round5_128(b2), jj),
+                    2 => jj,
+                    _ => _mm_avg_epu16(round5_128(b3), jj),
+                };
+                put8(op.add(r * os), w, v);
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                b3 = b4;
+                b4 = b5;
+            }
+        } else {
+            let col = 2 + usize::from(fx == 3);
+            let (mut v0, mut v1, mut v2, mut v3, mut v4) = (ld(0, col), ld(1, col), ld(2, col), ld(3, col), ld(4, col));
+            for r in 0..h {
+                let b5 = htap(r + 5);
+                let v5 = ld(r + 5, col);
+                let jj = centre8(b0, b1, b2, b3, b4, b5);
+                let hv = round5_128(tap6_128(v0, v1, v2, v3, v4, v5));
+                put8(op.add(r * os), w, _mm_avg_epu16(hv, jj));
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                b3 = b4;
+                b4 = b5;
+                v0 = v1;
+                v1 = v2;
+                v2 = v3;
+                v3 = v4;
+                v4 = v5;
+            }
+        }
+    }
+
     /// Interpolates the quarter-sample position (`fx`, `fy`) (not 0, 0) of a `w` x `h` block (at
     /// most 16 x 16) from the window of (w + 5) x (h + 5) samples at `base` of `src`, whose rows are
-    /// `stride` apart, into `out`.
+    /// `stride` apart, into `out`, using 256-bit sliding windows (zero stack arrays).
     ///
     /// SAFETY: the CPU must support AVX2, and `src` must hold 21 samples from the start of the
     /// window's last row.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn luma8(src: &[u16], stride: usize, base: usize, fx: usize, fy: usize, w: usize, h: usize, out: &mut [u16], os: usize) {
-        let wrow = |r: usize, c: usize| base + r * stride + c;
-        let jj_case = (fx == 2 && fy != 0) || (fy == 2 && fx != 0);
-        let mut b1 = [_mm256_setzero_si256(); 21];
-        if fx != 0 {
-            let (rb, re) = if jj_case { (0, h + 5) } else { (2, h + 3) };
-            for (rr, b) in b1.iter_mut().enumerate().take(re).skip(rb) {
-                let o = wrow(rr, 0);
-                *b = tap6(ld(src, o), ld(src, o + 1), ld(src, o + 2), ld(src, o + 3), ld(src, o + 4), ld(src, o + 5));
+        let sp = src.as_ptr().add(base);
+        let ld = |r: usize, c: usize| -> __m256i { _mm256_loadu_si256(sp.add(r * stride + c).cast()) };
+        let htap = |r: usize| -> __m256i { tap6(ld(r, 0), ld(r, 1), ld(r, 2), ld(r, 3), ld(r, 4), ld(r, 5)) };
+
+        if fy == 0 {
+            for r in 0..h {
+                let bh = round5(htap(r + 2));
+                let v = match fx {
+                    1 => _mm256_avg_epu16(ld(r + 2, 2), bh),
+                    2 => bh,
+                    _ => _mm256_avg_epu16(ld(r + 2, 3), bh),
+                };
+                put(&mut out[r * os..r * os + w], v);
+            }
+            return;
+        }
+        if fx == 0 {
+            let (mut r0, mut r1, mut r2, mut r3, mut r4) = (ld(0, 2), ld(1, 2), ld(2, 2), ld(3, 2), ld(4, 2));
+            for r in 0..h {
+                let r5 = ld(r + 5, 2);
+                let hv = round5(tap6(r0, r1, r2, r3, r4, r5));
+                let v = match fy {
+                    1 => _mm256_avg_epu16(r2, hv),
+                    2 => hv,
+                    _ => _mm256_avg_epu16(r3, hv),
+                };
+                put(&mut out[r * os..r * os + w], v);
+                r0 = r1;
+                r1 = r2;
+                r2 = r3;
+                r3 = r4;
+                r4 = r5;
+            }
+            return;
+        }
+        if fx != 2 && fy != 2 {
+            let co = usize::from(fx == 3);
+            let ro = usize::from(fy == 3);
+            let col = 2 + co;
+            let (mut r0, mut r1, mut r2, mut r3, mut r4) = (ld(0, col), ld(1, col), ld(2, col), ld(3, col), ld(4, col));
+            for r in 0..h {
+                let r5 = ld(r + 5, col);
+                let hv = round5(tap6(r0, r1, r2, r3, r4, r5));
+                let bh = round5(htap(r + 2 + ro));
+                put(&mut out[r * os..r * os + w], _mm256_avg_epu16(bh, hv));
+                r0 = r1;
+                r1 = r2;
+                r2 = r3;
+                r3 = r4;
+                r4 = r5;
+            }
+            return;
+        }
+        let (mut b0, mut b1, mut b2, mut b3, mut b4) = (htap(0), htap(1), htap(2), htap(3), htap(4));
+        if fx == 2 {
+            for r in 0..h {
+                let b5 = htap(r + 5);
+                let jj = centre16(b0, b1, b2, b3, b4, b5);
+                let v = match fy {
+                    1 => _mm256_avg_epu16(round5(b2), jj),
+                    2 => jj,
+                    _ => _mm256_avg_epu16(round5(b3), jj),
+                };
+                put(&mut out[r * os..r * os + w], v);
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                b3 = b4;
+                b4 = b5;
+            }
+        } else {
+            let col = 2 + usize::from(fx == 3);
+            let (mut v0, mut v1, mut v2, mut v3, mut v4) = (ld(0, col), ld(1, col), ld(2, col), ld(3, col), ld(4, col));
+            for r in 0..h {
+                let b5 = htap(r + 5);
+                let v5 = ld(r + 5, col);
+                let jj = centre16(b0, b1, b2, b3, b4, b5);
+                let hv = round5(tap6(v0, v1, v2, v3, v4, v5));
+                put(&mut out[r * os..r * os + w], _mm256_avg_epu16(hv, jj));
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                b3 = b4;
+                b4 = b5;
+                v0 = v1;
+                v1 = v2;
+                v2 = v3;
+                v3 = v4;
+                v4 = v5;
             }
         }
-        let (a, b) = match (fx, fy) {
-            (1, 0) => (Src::G(0, 0), Some(Src::Bh(0))),
-            (2, 0) => (Src::Bh(0), None),
-            (3, 0) => (Src::G(0, 1), Some(Src::Bh(0))),
-            (0, 1) => (Src::G(0, 0), Some(Src::Hv(0))),
-            (0, 2) => (Src::Hv(0), None),
-            (0, 3) => (Src::G(1, 0), Some(Src::Hv(0))),
-            (1, 1) => (Src::Bh(0), Some(Src::Hv(0))),
-            (3, 1) => (Src::Bh(0), Some(Src::Hv(1))),
-            (1, 3) => (Src::Bh(1), Some(Src::Hv(0))),
-            (3, 3) => (Src::Bh(1), Some(Src::Hv(1))),
-            (2, 1) => (Src::Bh(0), Some(Src::Jj)),
-            (2, 3) => (Src::Bh(1), Some(Src::Jj)),
-            (1, 2) => (Src::Hv(0), Some(Src::Jj)),
-            (3, 2) => (Src::Hv(1), Some(Src::Jj)),
-            _ => (Src::Jj, None),
-        };
-        let fetch = |s: Src, r: usize| -> __m256i {
-            match s {
-                Src::G(ro, co) => ld(src, wrow(r + 2 + ro, 2 + co)),
-                Src::Bh(ro) => round5(b1[r + 2 + ro]),
-                Src::Hv(co) => {
-                    let o = |k: usize| wrow(r + k, 2 + co);
-                    round5(tap6(ld(src, o(0)), ld(src, o(1)), ld(src, o(2)), ld(src, o(3)), ld(src, o(4)), ld(src, o(5))))
-                }
-                Src::Jj => centre(&b1[r..r + 6]),
+    }
+
+    /// Eighth-sample bilinear interpolation of a `w` x `h` block (`w <= 8`), 8 lanes in 128-bit
+    /// SSE2/AVX2 with row reuse and 1D fast paths.
+    ///
+    /// SAFETY: AVX2 must be available; `src` must hold 9 samples from `base + h * stride`.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn bilinear_w8(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i32, src: &[u16], stride: usize, base: usize) {
+        let sp = src.as_ptr().add(base);
+        let op = out.as_mut_ptr();
+        let ld = |r: usize, c: usize| -> __m128i { _mm_loadu_si128(sp.add(r * stride + c).cast()) };
+        if fy == 0 {
+            let wa = _mm_set1_epi16((8 - fx) as i16);
+            let wb = _mm_set1_epi16(fx as i16);
+            let rnd = _mm_set1_epi16(4);
+            for r in 0..h {
+                let v = _mm_srli_epi16::<3>(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(ld(r, 0), wa), _mm_mullo_epi16(ld(r, 1), wb)), rnd));
+                put8(op.add(r * os), w, v);
             }
-        };
+            return;
+        }
+        if fx == 0 {
+            let wa = _mm_set1_epi16((8 - fy) as i16);
+            let wc = _mm_set1_epi16(fy as i16);
+            let rnd = _mm_set1_epi16(4);
+            let mut r0 = ld(0, 0);
+            for r in 0..h {
+                let r1 = ld(r + 1, 0);
+                let v = _mm_srli_epi16::<3>(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r0, wa), _mm_mullo_epi16(r1, wc)), rnd));
+                put8(op.add(r * os), w, v);
+                r0 = r1;
+            }
+            return;
+        }
+        let wa = _mm_set1_epi16(((8 - fx) * (8 - fy)) as i16);
+        let wb = _mm_set1_epi16((fx * (8 - fy)) as i16);
+        let wc = _mm_set1_epi16(((8 - fx) * fy) as i16);
+        let wd = _mm_set1_epi16((fx * fy) as i16);
+        let round = _mm_set1_epi16(32);
+        let mut r0a = ld(0, 0);
+        let mut r0b = ld(0, 1);
         for r in 0..h {
-            let mut v = fetch(a, r);
-            if let Some(b) = b {
-                v = _mm256_avg_epu16(v, fetch(b, r));
-            }
-            put(&mut out[r * os..r * os + w], v);
+            let r1a = ld(r + 1, 0);
+            let r1b = ld(r + 1, 1);
+            let mut v = _mm_mullo_epi16(r0a, wa);
+            v = _mm_add_epi16(v, _mm_mullo_epi16(r0b, wb));
+            v = _mm_add_epi16(v, _mm_mullo_epi16(r1a, wc));
+            v = _mm_add_epi16(v, _mm_mullo_epi16(r1b, wd));
+            v = _mm_srli_epi16::<6>(_mm_add_epi16(v, round));
+            put8(op.add(r * os), w, v);
+            r0a = r1a;
+            r0b = r1b;
         }
     }
 
@@ -299,18 +547,25 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn bilinear(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i32, src: &[u16], stride: usize, base: usize) {
+        let sp = src.as_ptr().add(base);
+        let ld = |r: usize, c: usize| -> __m256i { _mm256_loadu_si256(sp.add(r * stride + c).cast()) };
         let k = |v: i32| _mm256_set1_epi16(v as i16);
         let (wa, wb, wc, wd) = (k((8 - fx) * (8 - fy)), k(fx * (8 - fy)), k((8 - fx) * fy), k(fx * fy));
         let round = k(32);
+        let mut r0a = ld(0, 0);
+        let mut r0b = ld(0, 1);
         for r in 0..h {
-            let (o0, o1) = (base + r * stride, base + (r + 1) * stride);
+            let r1a = ld(r + 1, 0);
+            let r1b = ld(r + 1, 1);
             // the weights sum to 64, so with 10-bit samples the sum is below 2^16: no overflow
-            let mut v = _mm256_mullo_epi16(ld(src, o0), wa);
-            v = _mm256_add_epi16(v, _mm256_mullo_epi16(ld(src, o0 + 1), wb));
-            v = _mm256_add_epi16(v, _mm256_mullo_epi16(ld(src, o1), wc));
-            v = _mm256_add_epi16(v, _mm256_mullo_epi16(ld(src, o1 + 1), wd));
-            v = _mm256_srli_epi16(_mm256_add_epi16(v, round), 6);
+            let mut v = _mm256_mullo_epi16(r0a, wa);
+            v = _mm256_add_epi16(v, _mm256_mullo_epi16(r0b, wb));
+            v = _mm256_add_epi16(v, _mm256_mullo_epi16(r1a, wc));
+            v = _mm256_add_epi16(v, _mm256_mullo_epi16(r1b, wd));
+            v = _mm256_srli_epi16::<6>(_mm256_add_epi16(v, round));
             put(&mut out[r * os..r * os + w], v);
+            r0a = r1a;
+            r0b = r1b;
         }
     }
 }
@@ -345,7 +600,7 @@ fn hsum(row: &[u16], out: &mut [i32]) {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn luma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize, maxv: i32) {
+fn luma_mc_impl<const AVX2: bool>(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize, maxv: i32) {
     let (fx, fy) = ((mx & 3) as usize, (my & 3) as usize);
     let (x0, y0) = (x + (mx >> 2), y + (my >> 2));
     if fx == 0 && fy == 0 {
@@ -383,15 +638,22 @@ fn luma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i3
         (&win[..], ww, 0)
     };
     #[cfg(target_arch = "x86_64")]
-    if w <= 16 && h <= 16 && std::arch::is_x86_feature_detected!("avx2") {
-        if maxv == 255 && base + (wh - 1) * st + 21 <= src.len() {
-            // SAFETY: AVX2 is supported (checked above), and the window's last row has 21 samples
-            unsafe { avx2::luma8(src, st, base, fx, fy, w, h, out, os) };
-            return;
+    if AVX2 && w <= 16 && h <= 16 {
+        if maxv == 255 {
+            if w <= 8 && base + (wh - 1) * st + 13 <= src.len() {
+                // SAFETY: AVX2 is guaranteed by caller; the window's last row has 13 samples.
+                unsafe { avx2::luma8_w8(src, st, base, fx, fy, w, h, out, os) };
+                return;
+            }
+            if base + (wh - 1) * st + 21 <= src.len() {
+                // SAFETY: AVX2 is guaranteed by caller; the window's last row has 21 samples.
+                unsafe { avx2::luma8(src, st, base, fx, fy, w, h, out, os) };
+                return;
+            }
         }
         let need_cols = if w > 8 { 21 } else { 13 };
         if base + (wh - 1) * st + need_cols <= src.len() {
-            // SAFETY: AVX2 is supported and the window has at least `need_cols` samples on its last row.
+            // SAFETY: AVX2 is guaranteed by caller; the window has `need_cols` samples on its last row.
             unsafe { avx2::luma_hi(src, st, base, fx, fy, w, h, out, os, maxv) };
             return;
         }
@@ -480,7 +742,7 @@ pub fn chroma_mc_st(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y
         unsafe { chroma_mc_avx2(refp, stride, pw, ph, x, y, mx, my, w, h, out, os) };
         return;
     }
-    chroma_mc_impl(refp, stride, pw, ph, x, y, mx, my, w, h, out, os)
+    chroma_mc_impl::<false>(refp, stride, pw, ph, x, y, mx, my, w, h, out, os)
 }
 
 /// `chroma_mc_impl` compiled for AVX2, so that its loops are vectorised with it.
@@ -488,7 +750,7 @@ pub fn chroma_mc_st(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn chroma_mc_avx2(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize) {
-    chroma_mc_impl(refp, stride, pw, ph, x, y, mx, my, w, h, out, os)
+    chroma_mc_impl::<true>(refp, stride, pw, ph, x, y, mx, my, w, h, out, os)
 }
 
 /// Eighth-sample bilinear interpolation of a `w` x `h` block from the window of (w + 1) x (h + 1)
@@ -506,23 +768,29 @@ fn bilinear(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i32, sr
     }
 }
 
-/// `bilinear`, 16 samples at a time where AVX2 allows.
+/// `bilinear`, 8 or 16 samples at a time where AVX2 allows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn bilinear_fast(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i32, src: &[u16], st: usize, base: usize) {
+fn bilinear_fast<const AVX2: bool>(out: &mut [u16], os: usize, w: usize, h: usize, fx: i32, fy: i32, src: &[u16], st: usize, base: usize) {
     #[cfg(target_arch = "x86_64")]
-    if w <= 16 && base + h * st + 17 <= src.len() && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is supported (checked above), and the window's last row has 17 samples; the
-        // decoder has no samples of more than 10 bits, whose weighted sums fit 16 bits
-        unsafe { avx2::bilinear(out, os, w, h, fx, fy, src, st, base) };
-        return;
+    if AVX2 {
+        if w <= 8 && base + h * st + 9 <= src.len() {
+            // SAFETY: AVX2 is guaranteed by caller; the window's last row has 9 samples.
+            unsafe { avx2::bilinear_w8(out, os, w, h, fx, fy, src, st, base) };
+            return;
+        }
+        if w <= 16 && base + h * st + 17 <= src.len() {
+            // SAFETY: AVX2 is guaranteed by caller; the window's last row has 17 samples.
+            unsafe { avx2::bilinear(out, os, w, h, fx, fy, src, st, base) };
+            return;
+        }
     }
     bilinear(out, os, w, h, fx, fy, src, st, base)
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize) {
+fn chroma_mc_impl<const AVX2: bool>(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: i32, mx: i32, my: i32, w: usize, h: usize, out: &mut [u16], os: usize) {
     let (fx, fy) = (mx & 7, my & 7);
     let (x0, y0) = (x + (mx >> 3), y + (my >> 3));
     if fx == 0 && fy == 0 {
@@ -545,7 +813,7 @@ fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
     }
     // one sample past the block on each axis is read when the vector is fractional
     if x0 >= 0 && y0 >= 0 && (x0 as usize + w) < pw && (y0 as usize + h) < ph {
-        bilinear_fast(out, os, w, h, fx, fy, refp, stride, y0 as usize * stride + x0 as usize);
+        bilinear_fast::<AVX2>(out, os, w, h, fx, fy, refp, stride, y0 as usize * stride + x0 as usize);
     } else {
         let mut win = [0u16; 17 * 17];
         for r in 0..=h {
@@ -555,7 +823,7 @@ fn chroma_mc_impl(refp: &[u16], stride: usize, pw: usize, ph: usize, x: i32, y: 
                 win[r * 17 + c] = refp[yy * stride + xx];
             }
         }
-        bilinear_fast(out, os, w, h, fx, fy, &win, 17, 0);
+        bilinear_fast::<AVX2>(out, os, w, h, fx, fy, &win, 17, 0);
     }
 }
 

@@ -1,8 +1,11 @@
 //! The VP8/VP9 boolean (range) decoder.
 
+use std::sync::Arc;
+
 pub struct Rac {
-    buf: Vec<u8>,
+    buf: Arc<[u8]>,
     pos: usize,
+    end: usize,
     value: u64,
     count: i32,
     range: u32,
@@ -16,7 +19,15 @@ impl Rac {
         if buf.is_empty() {
             return None;
         }
-        let mut r = Rac { buf: buf.to_vec(), pos: 0, value: 0, count: -8, range: 255 };
+        Self::from_arc(Arc::from(buf), 0, buf.len())
+    }
+
+    /// Starts decoding `buf[start..end]` without copying tile bytes.
+    pub fn from_arc(buf: Arc<[u8]>, start: usize, end: usize) -> Option<Self> {
+        if start >= end || end > buf.len() {
+            return None;
+        }
+        let mut r = Rac { buf, pos: start, end, value: 0, count: -8, range: 255 };
         r.fill();
         Some(r)
     }
@@ -25,7 +36,7 @@ impl Rac {
     #[inline(never)]
     fn fill(&mut self) {
         let mut shift = 64 - 8 - (self.count + 8);
-        if self.pos + 8 <= self.buf.len() && shift >= 48 {
+        if self.pos + 8 <= self.end && shift >= 48 {
             let raw = u64::from_be_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
             if shift == 56 {
                 self.value |= raw;
@@ -39,7 +50,7 @@ impl Rac {
             return;
         }
         while shift >= 0 {
-            if self.pos >= self.buf.len() {
+            if self.pos >= self.end {
                 self.count += LOTS_OF_BITS;
                 break;
             }

@@ -62,15 +62,16 @@ impl Dec {
         let mode = MODE_CONV[mode as usize][have_left as usize][have_top as usize];
         let (needs_left, needs_top, needs_topleft, needs_topright) = edge_needs(mode);
         let n = 4usize << tx;
-        let plane = &self.cur.planes[pl];
-        let stride = self.cur.stride[pl];
+        let (plane, row0) = self.cur_plane_ref(pl);
+        let stride = self.cur_stride[pl];
+        let py_rel = py - row0;
         let base = 128u16 << (bpp - 8);
 
         if needs_top {
             let n_have = (((self.cols - self.col) << (1 - ss_h)) - x4) * 4;
             let need_tr = if tx == 0 && needs_topright && have_right { 4 } else { 0 };
             if have_top {
-                let o = (py - 1) * stride + px;
+                let o = (py_rel - 1) * stride + px;
                 if n <= n_have {
                     top[1..=n].copy_from_slice(&plane[o..o + n]);
                 } else {
@@ -86,11 +87,11 @@ impl Dec {
                 }
             }
             if needs_topleft {
-                top[0] = if have_left && have_top { plane[(py - 1) * stride + px - 1] } else if have_top { base + 1 } else { base - 1 };
+                top[0] = if have_left && have_top { plane[(py_rel - 1) * stride + px - 1] } else if have_top { base + 1 } else { base - 1 };
             }
             if tx == 0 && needs_topright {
                 if have_top && have_right && n + need_tr <= n_have {
-                    let o = (py - 1) * stride + px;
+                    let o = (py_rel - 1) * stride + px;
                     top[5..9].copy_from_slice(&plane[o + 4..o + 8]);
                 } else {
                     let v = top[4];
@@ -110,7 +111,7 @@ impl Dec {
                 let n_have = (((self.rows - self.row) << (1 - ss_v)) - y4) * 4;
                 let cnt = n.min(n_have);
                 for i in 0..cnt {
-                    left[i] = plane[(py + i) * stride + px - 1];
+                    left[i] = plane[(py_rel + i) * stride + px - 1];
                 }
                 let v = left[cnt - 1];
                 for l in &mut left[cnt..n] {
@@ -126,12 +127,13 @@ impl Dec {
     }
 
     fn add_residual(&mut self, pl: usize, tx: usize, txtp: usize, n: usize, eob: usize, px: usize, py: usize) {
-        let stride = self.cur.stride[pl];
-        let off = py * stride + px;
+        let stride = self.cur_stride[pl];
         let lossless = self.h.lossless;
         let bpp = self.bpp;
         let coefs = if pl == 0 { &mut self.block[16 * n..] } else { &mut self.uvblock[pl - 1][16 * n..] };
-        let dst = &mut self.cur.planes[pl][off..];
+        let (dst_plane, row0) = if let Some(p) = &mut self.publ { p.plane_tail_mut(pl) } else { (&mut self.cur.planes[pl][..], 0) };
+        let off = (py - row0) * stride + px;
+        let dst = &mut dst_plane[off..];
         if lossless {
             itx::iwht_add(coefs, dst, stride, eob, bpp);
         } else {
@@ -162,9 +164,10 @@ impl Dec {
                 let eob = if b.skip { 0 } else { self.eob[n] as usize };
                 let (px, py) = (col * 8 + x * 4, row * 8 + y * 4);
                 let mode = self.intra_edges(0, mode0, px, py, b.tx, x, y, w4, &mut top, &mut left);
-                let stride = self.cur.stride[0];
+                let stride = self.cur_stride[0];
                 let bpp = self.bpp;
-                intrapred::predict(mode, b.tx, &mut self.cur.planes[0][py * stride + px..], stride, &top, &left, bpp);
+                let (plane, row0) = self.cur_plane_mut(0);
+                intrapred::predict(mode, b.tx, &mut plane[(py - row0) * stride + px..], stride, &top, &left, bpp);
                 if eob > 0 {
                     self.add_residual(0, b.tx, txtp, n, eob, px, py);
                 }
@@ -189,9 +192,10 @@ impl Dec {
                     let px = ((col * 8) >> self.ss_h) + x * 4;
                     let py = ((row * 8) >> self.ss_v) + y * 4;
                     let mode = self.intra_edges(1 + p, b.uvmode, px, py, b.uvtx, x, y, w4, &mut top, &mut left);
-                    let stride = self.cur.stride[1 + p];
+                    let stride = self.cur_stride[1 + p];
                     let bpp = self.bpp;
-                    intrapred::predict(mode, b.uvtx, &mut self.cur.planes[1 + p][py * stride + px..], stride, &top, &left, bpp);
+                    let (plane, row0) = self.cur_plane_mut(1 + p);
+                    intrapred::predict(mode, b.uvtx, &mut plane[(py - row0) * stride + px..], stride, &top, &left, bpp);
                     if eob > 0 {
                         self.add_residual(1 + p, b.uvtx, 0, n, eob, px, py);
                     }
@@ -206,15 +210,19 @@ impl Dec {
     /// Motion compensated prediction of a bw x bh block at (x, y) of plane `pl`, with the motion
     /// vector given in 1/16 sample units of that plane. `w`/`h` are the reference plane's size.
     #[allow(clippy::too_many_arguments)]
-    fn mc_block(&mut self, pl: usize, r: &Pic, x: usize, y: usize, mvx: i32, mvy: i32, bw: usize, bh: usize, w: i32, h: i32, filt: usize, avg: bool) {
+    fn mc_block(&mut self, pl: usize, ref_slot: usize, x: usize, y: usize, mvx: i32, mvy: i32, bw: usize, bh: usize, w: i32, h: i32, filt: usize, avg: bool) {
         let fx = x as i32 * 16 + mvx;
         let fy = y as i32 * 16 + mvy;
         let (ix, iy) = (fx >> 4, fy >> 4);
         let (mx, my) = ((fx & 15) as usize, (fy & 15) as usize);
-        let src = &r.planes[pl];
+        let r = self.refs[ref_slot].as_deref().unwrap();
+        let last_row = (iy + bh as i32 + if my != 0 { 4 } else { 0 }).clamp(0, h - 1) as usize + 1;
+        let need_y = if pl == 0 { last_row } else { (last_row << self.ss_v).min(r.h) };
+        let src = r.plane_cached(pl, need_y, &mut self.ref_pix_done[ref_slot]);
         let ss = r.stride[pl];
-        let stride = self.cur.stride[pl];
-        let dst = &mut self.cur.planes[pl];
+        let stride = self.cur_stride[pl];
+        let (dst, row0) = if let Some(p) = &mut self.publ { p.plane_tail_mut(pl) } else { (&mut self.cur.planes[pl][..], 0) };
+        let y = y - row0;
 
         // Fast path for integer motion vectors: zero temporary buffers, direct row copy/average.
         if mx == 0 && my == 0 {
@@ -436,20 +444,26 @@ impl Dec {
         });
     }
 
-    pub(super) fn mc_l(&mut self, r: &Pic, avg: bool, x: usize, y: usize, mv: Mv, bw: usize, bh: usize) {
+    pub(super) fn mc_l(&mut self, ref_slot: usize, avg: bool, x: usize, y: usize, mv: Mv, bw: usize, bh: usize) {
         let f = self.b.filter as usize;
-        self.mc_block(0, r, x, y, mv.x as i32 * 2, mv.y as i32 * 2, bw, bh, r.w as i32, r.h as i32, f, avg);
+        let (w, h) = {
+            let r = self.refs[ref_slot].as_deref().unwrap();
+            (r.w as i32, r.h as i32)
+        };
+        self.mc_block(0, ref_slot, x, y, mv.x as i32 * 2, mv.y as i32 * 2, bw, bh, w, h, f, avg);
     }
 
-    fn mc_c(&mut self, r: &Pic, avg: bool, x: usize, y: usize, mv: Mv, bw: usize, bh: usize) {
+    fn mc_c(&mut self, ref_slot: usize, avg: bool, x: usize, y: usize, mv: Mv, bw: usize, bh: usize) {
         let f = self.b.filter as usize;
         let (sh, sv) = (self.ss_h, self.ss_v);
-        let w = ((r.w + sh) >> sh) as i32;
-        let h = ((r.h + sv) >> sv) as i32;
+        let (w, h) = {
+            let r = self.refs[ref_slot].as_deref().unwrap();
+            (((r.w + sh) >> sh) as i32, ((r.h + sv) >> sv) as i32)
+        };
         let mx = (mv.x as i32) << (1 - sh);
         let my = (mv.y as i32) << (1 - sv);
         for pl in 1..3 {
-            self.mc_block(pl, r, x, y, mx, my, bw, bh, w, h, f, avg);
+            self.mc_block(pl, ref_slot, x, y, mx, my, bw, bh, w, h, f, avg);
         }
     }
 
@@ -460,8 +474,7 @@ impl Dec {
         let (sh, sv) = (self.ss_h, self.ss_v);
         let nref = if b.comp { 2 } else { 1 };
         for k in 0..nref {
-            let r = self.refs[b.refs[k]].clone().unwrap();
-            let r = &*r;
+            let r = b.refs[k];
             let avg = k == 1;
             let mv = |i: usize| b.mv[i][k];
             let (lx, ly) = (col * 8, row * 8);

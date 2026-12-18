@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::inter_tables::*;
 use super::ipred::{predict_cfl, predict_intra, Edges, Plane};
-use super::itx::inverse_transform;
+use super::itx::inverse_transform_add;
 use super::lr;
 use super::mvpred::*;
 use super::obu::{seg_qidx, FrameHeader, SequenceHeader, TX_MODE_SELECT};
@@ -147,6 +147,111 @@ pub(crate) struct Block {
     pub local_valid: bool,
 }
 
+/// Thread-safe recycle pool for AV1 reference plane (`Vec<u16>`) and saved-MV buffers.
+/// Eliminates ~6-10 MB/frame of OS `VirtualAlloc`/`VirtualFree` + page-fault thrashing across
+/// frame-parallel worker threads.
+#[derive(Default)]
+pub(crate) struct Av1BufPool {
+    planes: std::sync::Mutex<Vec<Vec<u16>>>,
+    mvs: std::sync::Mutex<Vec<Vec<SavedMv>>>,
+}
+
+impl Av1BufPool {
+    pub(crate) fn take_plane(&self, w: usize, h: usize) -> Plane {
+        let need = w * h;
+        if need == 0 {
+            return Plane { data: Vec::new(), stride: w };
+        }
+        let reused = {
+            let mut pool = self.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = pool
+                .iter()
+                .position(|v| v.len() == need)
+                .or_else(|| pool.iter().position(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
+            idx.map(|i| pool.swap_remove(i))
+        };
+        let data = match reused {
+            Some(mut v) => {
+                v.resize(need, 0);
+                v.fill(0);
+                v
+            }
+            None => vec![0u16; need],
+        };
+        Plane { data, stride: w }
+    }
+
+    pub(crate) fn give_plane(&self, v: Vec<u16>) {
+        if v.is_empty() {
+            return;
+        }
+        let mut pool = self.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < 64 {
+            pool.push(v);
+        }
+    }
+
+    pub(crate) fn take_mvs(&self, need: usize) -> Vec<SavedMv> {
+        let init = SavedMv { rf: -1, mv: [0, 0] };
+        if need == 0 {
+            return Vec::new();
+        }
+        let reused = {
+            let mut pool = self.mvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = pool
+                .iter()
+                .position(|v| v.len() == need)
+                .or_else(|| pool.iter().position(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
+            idx.map(|i| pool.swap_remove(i))
+        };
+        match reused {
+            Some(mut v) => {
+                v.resize(need, init);
+                v.fill(init);
+                v
+            }
+            None => vec![init; need],
+        }
+    }
+
+    pub(crate) fn give_mvs(&self, v: Vec<SavedMv>) {
+        if v.is_empty() {
+            return;
+        }
+        let mut pool = self.mvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < 32 {
+            pool.push(v);
+        }
+    }
+}
+
+/// Reusable per-worker scratch buffers for `FrameDec` (~6.5 MB for 1080p) so persistent frame
+/// worker threads never hit OS alloc/free after frame 1.
+#[derive(Default)]
+pub(crate) struct FrameScratch {
+    mi: Vec<Mi>,
+    pal_colors: Vec<[u16; 16]>,
+    cdef_idx: Vec<i8>,
+    lf_tx: [Vec<u8>; 3],
+    delta_lf: Vec<[i8; 4]>,
+    above_lvl: [Vec<u8>; 3],
+    above_dc: [Vec<u8>; 3],
+    left_lvl: [Vec<u8>; 3],
+    left_dc: [Vec<u8>; 3],
+    above_seg_pred: Vec<u8>,
+    left_seg_pred: Vec<u8>,
+    decoded: [Vec<bool>; 3],
+    color_map: [Vec<u8>; 2],
+    quant: Vec<u32>,
+    dq: Vec<i32>,
+    res: Vec<i32>,
+    tx_types: Vec<u8>,
+    tpl: Vec<Tpl>,
+    pred: [Vec<i32>; 2],
+    tmp: Vec<i32>,
+    mask: Vec<u8>,
+}
+
 /// A decoded frame as a reference: its pictures and what later frames read of its motion.
 pub struct Picture {
     pub planes: [Plane; 3],
@@ -167,6 +272,19 @@ pub struct Picture {
     pub mvs: Vec<SavedMv>,
     /// SavedSegmentIds, one per 4x4.
     pub seg_ids: Vec<u8>,
+    /// Optional buffer pool to return planes and MV arrays to on drop.
+    pub(crate) pool: Option<Arc<Av1BufPool>>,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            for p in &mut self.planes {
+                pool.give_plane(std::mem::take(&mut p.data));
+            }
+            pool.give_mvs(std::mem::take(&mut self.mvs));
+        }
+    }
 }
 
 /// One tile's symbol decoder and CDFs.
@@ -377,6 +495,166 @@ impl FrameDec {
         let mut f = FrameDec::with_window(seq, h, win);
         f.tpl = Arc::new(vec![Tpl { mv: [INVALID_MV, 0], offset: 0 }; f.h.mi_rows.div_ceil(2) * f.h.mi_cols.div_ceil(2)]);
         f
+    }
+
+    /// Constructs a full-frame `FrameDec` reusing planes/MVs from `pool` and per-frame scratch
+    /// buffers from `sc`, avoiding OS heap allocation/deallocation on steady-state frames.
+    pub(crate) fn new_reused(seq: SequenceHeader, h: FrameHeader, pool: &Av1BufPool, sc: &mut FrameScratch) -> FrameDec {
+        #[inline]
+        fn reset_vec<T: Clone>(src: &mut Vec<T>, len: usize, val: T) -> Vec<T> {
+            let mut v = std::mem::take(src);
+            v.resize(len, val.clone());
+            v.fill(val);
+            v
+        }
+        let sb = if seq.use_128x128_superblock { 128 } else { 64 };
+        let ss = [seq.subsampling_x as usize, seq.subsampling_y as usize];
+        let (r1, c1) = (h.mi_rows, h.mi_cols);
+        let (aw, ah) = ((c1 * 4).div_ceil(sb) * sb, (r1 * 4).div_ceil(sb) * sb);
+        let num_planes = seq.num_planes();
+        let planes = [
+            pool.take_plane(aw, ah),
+            pool.take_plane(aw >> ss[0], ah >> ss[1]),
+            pool.take_plane(aw >> ss[0], ah >> ss[1]),
+        ];
+        let mi_n = c1 * r1;
+        let cdef_stride = c1.div_ceil(16);
+        let lf_stride = [aw / 4, (aw >> ss[0]) / 4, (aw >> ss[0]) / 4];
+        let lf_tx = [
+            reset_vec(&mut sc.lf_tx[0], lf_stride[0] * ah / 4, 0),
+            reset_vec(&mut sc.lf_tx[1], lf_stride[1] * (ah >> ss[1]) / 4, 0),
+            reset_vec(&mut sc.lf_tx[2], lf_stride[2] * (ah >> ss[1]) / 4, 0),
+        ];
+        let mvs_stride = c1.div_ceil(2);
+        let actx_len = aw / 4 + 32;
+        let lctx_len = ah / 4 + 32;
+        let lr_units: [lr::Units; 3] = std::array::from_fn(|p| {
+            if p >= num_planes || h.lr_type[p] == lr::RESTORE_NONE {
+                return lr::Units::default();
+            }
+            let (sx, sy) = if p == 0 { (0, 0) } else { (ss[0], ss[1]) };
+            let unit = h.lr_size[p] as usize;
+            let cols = lr::count_units(unit, (h.upscaled_width as usize + sx) >> sx);
+            let rows = lr::count_units(unit, (h.height as usize + sy) >> sy);
+            lr::Units { cols, rows, u: vec![lr::Unit::default(); cols * rows] }
+        });
+        let pal_colors = if h.allow_screen_content_tools {
+            reset_vec(&mut sc.pal_colors, mi_n, [0; 16])
+        } else {
+            Vec::new()
+        };
+        let delta_lf = if h.delta_lf_present {
+            reset_vec(&mut sc.delta_lf, mi_n, [0; 4])
+        } else {
+            Vec::new()
+        };
+        let tpl_len = r1.div_ceil(2) * c1.div_ceil(2);
+        let tpl = Arc::new(reset_vec(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }));
+        let saved_mvs = pool.take_mvs(r1.div_ceil(2) * mvs_stride);
+        FrameDec {
+            lr: lr_units,
+            ref_wiener: [[lr::WIENER_TAPS_MID; 2]; 3],
+            ref_sgr: [lr::SGRPROJ_XQD_MID; 3],
+            pal_colors,
+            cdef_idx: reset_vec(&mut sc.cdef_idx, cdef_stride * r1.div_ceil(16), -1),
+            cdef_stride,
+            delta_lf,
+            mi: reset_vec(&mut sc.mi, mi_n, Mi::default()),
+            mi_stride: c1,
+            org: [0, 0],
+            lf_tx,
+            lf_stride,
+            planes,
+            ss,
+            bd: seq.bit_depth,
+            num_planes,
+            sb4: sb / 4,
+            above_lvl: [
+                reset_vec(&mut sc.above_lvl[0], actx_len, 0),
+                reset_vec(&mut sc.above_lvl[1], actx_len, 0),
+                reset_vec(&mut sc.above_lvl[2], actx_len, 0),
+            ],
+            above_dc: [
+                reset_vec(&mut sc.above_dc[0], actx_len, 0),
+                reset_vec(&mut sc.above_dc[1], actx_len, 0),
+                reset_vec(&mut sc.above_dc[2], actx_len, 0),
+            ],
+            left_lvl: [
+                reset_vec(&mut sc.left_lvl[0], lctx_len, 0),
+                reset_vec(&mut sc.left_lvl[1], lctx_len, 0),
+                reset_vec(&mut sc.left_lvl[2], lctx_len, 0),
+            ],
+            left_dc: [
+                reset_vec(&mut sc.left_dc[0], lctx_len, 0),
+                reset_vec(&mut sc.left_dc[1], lctx_len, 0),
+                reset_vec(&mut sc.left_dc[2], lctx_len, 0),
+            ],
+            tile: [0; 4],
+            current_q: h.base_q_idx,
+            dlf: [0; 4],
+            read_deltas: false,
+            decoded: [
+                reset_vec(&mut sc.decoded[0], DEC_STRIDE * DEC_STRIDE, false),
+                reset_vec(&mut sc.decoded[1], DEC_STRIDE * DEC_STRIDE, false),
+                reset_vec(&mut sc.decoded[2], DEC_STRIDE * DEC_STRIDE, false),
+            ],
+            b: Block::default(),
+            color_map: [reset_vec(&mut sc.color_map[0], 64 * 64, 0), reset_vec(&mut sc.color_map[1], 64 * 64, 0)],
+            quant: reset_vec(&mut sc.quant, 1024, 0),
+            dq: reset_vec(&mut sc.dq, 1024, 0),
+            res: reset_vec(&mut sc.res, 4096, 0),
+            above_seg_pred: reset_vec(&mut sc.above_seg_pred, actx_len, 0),
+            left_seg_pred: reset_vec(&mut sc.left_seg_pred, lctx_len, 0),
+            refs: Default::default(),
+            prev_seg: None,
+            tpl,
+            tpl_stride: mvs_stride,
+            saved_mvs,
+            mvs_stride,
+            tx_types: reset_vec(&mut sc.tx_types, mi_n, 0),
+            gm_shear: std::array::from_fn(|i| super::inter::setup_shear(&h.gm_params[i])),
+            pred: [reset_vec(&mut sc.pred[0], 128 * 128, 0), reset_vec(&mut sc.pred[1], 128 * 128, 0)],
+            tmp: reset_vec(&mut sc.tmp, 128 * (128 * 2 + 16 + 8), 0),
+            mask: reset_vec(&mut sc.mask, 128 * 128, 0),
+            seq,
+            h,
+        }
+    }
+
+    /// Returns this `FrameDec`'s scratch buffers back into `sc` (and any unconsumed planes/MVs
+    /// into `pool`) so the worker thread can reuse them on its next frame without OS allocs.
+    pub(crate) fn recycle_into(mut self, pool: &Av1BufPool, sc: &mut FrameScratch) {
+        for p in &mut self.planes {
+            pool.give_plane(std::mem::take(&mut p.data));
+        }
+        pool.give_mvs(std::mem::take(&mut self.saved_mvs));
+        sc.mi = self.mi;
+        if !self.pal_colors.is_empty() {
+            sc.pal_colors = self.pal_colors;
+        }
+        sc.cdef_idx = self.cdef_idx;
+        sc.lf_tx = self.lf_tx;
+        if !self.delta_lf.is_empty() {
+            sc.delta_lf = self.delta_lf;
+        }
+        sc.above_lvl = self.above_lvl;
+        sc.above_dc = self.above_dc;
+        sc.left_lvl = self.left_lvl;
+        sc.left_dc = self.left_dc;
+        sc.above_seg_pred = self.above_seg_pred;
+        sc.left_seg_pred = self.left_seg_pred;
+        sc.decoded = self.decoded;
+        sc.color_map = self.color_map;
+        sc.quant = self.quant;
+        sc.dq = self.dq;
+        sc.res = self.res;
+        sc.tx_types = self.tx_types;
+        if let Ok(tpl) = Arc::try_unwrap(self.tpl) {
+            sc.tpl = tpl;
+        }
+        sc.pred = self.pred;
+        sc.tmp = self.tmp;
+        sc.mask = self.mask;
     }
 
     /// The frame-wide state its tile workers share.
@@ -1664,10 +1942,7 @@ impl FrameDec {
                 if eob == 1 && tx_type == 0 && !lossless {
                     super::itx::dc_only_add(self.dq[0], tx, self.bd, &mut p.data[off..], p.stride);
                 } else {
-                    inverse_transform(&self.dq, tx, tx_type, self.bd, lossless, &mut self.res);
-                    let (w, h) = (1usize << log2w, 1usize << log2h);
-                    let max = (1i32 << self.bd) - 1;
-                    super::itx::add_residual_block(&mut p.data[off..], p.stride, &self.res, w, h, max);
+                    inverse_transform_add(&self.dq, tx, tx_type, self.bd, lossless, &mut p.data[off..], p.stride, &mut self.res);
                 }
             }
         }

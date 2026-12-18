@@ -1,4 +1,4 @@
-use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Rational, Result, StreamInfo, StreamParams};
+use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Rational, Result, StreamInfo, StreamParams, VideoFrame};
 
 // All stage traits are `Send` so the engine can run each stage on its own thread and
 // move packets/frames between stages without copying.
@@ -44,6 +44,15 @@ pub trait Demuxer: Send {
 pub trait Muxer: Send {
     fn write_header(&mut self, streams: &[StreamInfo]) -> Result<()>;
     fn write_packet(&mut self, packet: &Packet) -> Result<()>;
+    /// Whether this muxer can write decoded raw video planes directly via [`Self::write_raw_video`],
+    /// bypassing intermediate packet concatenation and allocation.
+    fn supports_raw_video(&self) -> bool {
+        false
+    }
+    /// Write a decoded raw video frame's planes directly without packing them into a contiguous `Packet`.
+    fn write_raw_video(&mut self, _frame: &VideoFrame) -> Result<()> {
+        Err(Error::new(ErrorCode::Internal, "muxer does not support direct raw video writes"))
+    }
     fn finish(&mut self) -> Result<()>;
 }
 

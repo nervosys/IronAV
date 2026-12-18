@@ -39,11 +39,9 @@ pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: boo
     let n = 1usize << log2;
     debug_assert_eq!(p.len(), 4 * n + 1);
     debug_assert!(stride >= n);
-    let mut f = [0i32; 129];
-    for (d, &s) in f.iter_mut().zip(p) {
-        *d = s as i32;
-    }
     let len = 4 * n + 1;
+    let mut f = [0u16; 129];
+    f[..len].copy_from_slice(p);
     if filter && mode != 1 && n != 4 {
         let dist = (mode as i32 - 26).abs().min((mode as i32 - 10).abs());
         let thres = match n {
@@ -52,41 +50,49 @@ pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: boo
             _ => 0,
         };
         if dist > thres {
-            let (corner, bl, tr) = (f[2 * n], f[0], f[4 * n]);
-            if strong && n == 32 && (corner + tr - 2 * f[2 * n + n]).abs() < (1 << (bd - 5)) && (corner + bl - 2 * f[n]).abs() < (1 << (bd - 5)) {
-                // bi-linear interpolation between the corners
-                let mut g = [0i32; 129];
-                g[0] = bl;
-                g[2 * n] = corner;
-                g[4 * n] = tr;
+            let (corner, bl, tr) = (f[2 * n] as i32, f[0] as i32, f[4 * n] as i32);
+            if strong && n == 32 && (corner + tr - 2 * f[2 * n + n] as i32).abs() < (1 << (bd - 5)) && (corner + bl - 2 * f[n] as i32).abs() < (1 << (bd - 5)) {
+                let mut g = [0u16; 129];
+                g[0] = bl as u16;
+                g[2 * n] = corner as u16;
+                g[4 * n] = tr as u16;
                 for i in 1..64 {
-                    // left column, from the bottom: p[-1][63 - i]... indexed so that i counts up from the corner
                     let y = i as i32;
-                    g[2 * n - i] = ((64 - y) * corner + y * f[0] + 32) >> 6;
-                    g[2 * n + i] = ((64 - y) * corner + y * tr + 32) >> 6;
+                    g[2 * n - i] = (((64 - y) * corner + y * bl + 32) >> 6) as u16;
+                    g[2 * n + i] = (((64 - y) * corner + y * tr + 32) >> 6) as u16;
                 }
-                f = g;
+                f[..len].copy_from_slice(&g[..len]);
             } else {
-                let mut g = f;
+                let mut g = [0u16; 129];
+                g[0] = f[0];
+                g[len - 1] = f[len - 1];
                 for i in 1..len - 1 {
-                    g[i] = (f[i - 1] + 2 * f[i] + f[i + 1] + 2) >> 2;
+                    g[i] = ((f[i - 1] as i32 + 2 * f[i] as i32 + f[i + 1] as i32 + 2) >> 2) as u16;
                 }
-                f = g;
+                f[..len].copy_from_slice(&g[..len]);
             }
         }
     }
-    let left = |y: i32| f[(2 * n as i32 - 1 - y) as usize];
-    let top = |x: i32| f[(2 * n as i32 + 1 + x) as usize];
+    let left = |y: i32| f[(2 * n as i32 - 1 - y) as usize] as i32;
+    let top = |x: i32| f[(2 * n as i32 + 1 + x) as usize] as i32;
     let maxv = (1i32 << bd) - 1;
     let ni = n as i32;
     match mode {
         0 => {
+            let tn = top(ni);
+            let ln = left(ni);
+            #[cfg(target_arch = "x86_64")]
+            if bd <= 10 && n >= 8 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked; for bd <= 10 and n <= 32, max intermediate is 32 * 1023 + 16 < 32767 (fits i16).
+                unsafe {
+                    planar_avx2(&f[..len], n, log2, tn as i16, ln as i16, out, stride);
+                    return;
+                }
+            }
             for y in 0..n {
                 let row = &mut out[y * stride..y * stride + n];
                 let yi = y as i32;
                 let ly = left(yi);
-                let tn = top(ni);
-                let ln = left(ni);
                 for (x, dst) in row.iter_mut().enumerate() {
                     let xi = x as i32;
                     let v = ((ni - 1 - xi) * ly + (xi + 1) * tn + (ni - 1 - yi) * top(xi) + (yi + 1) * ln + ni) >> (log2 + 1);
@@ -113,32 +119,58 @@ pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: boo
                 }
             }
         }
+        26 => {
+            let top_slice = &f[2 * n + 1..3 * n + 1];
+            for y in 0..n {
+                out[y * stride..y * stride + n].copy_from_slice(top_slice);
+            }
+            if edges && n < 32 {
+                let t0 = top(0);
+                let corner = f[2 * n] as i32;
+                for y in 0..n {
+                    out[y * stride] = (t0 + ((left(y as i32) - corner) >> 1)).clamp(0, maxv) as u16;
+                }
+            }
+        }
+        10 => {
+            for y in 0..n {
+                out[y * stride..y * stride + n].fill(f[2 * n - 1 - y]);
+            }
+            if edges && n < 32 {
+                let l0 = left(0);
+                let corner = f[2 * n] as i32;
+                for x in 0..n {
+                    out[x] = (l0 + ((top(x as i32) - corner) >> 1)).clamp(0, maxv) as u16;
+                }
+            }
+        }
         _ => {
             let angle = ANGLE[mode as usize];
             let vertical = mode >= 18;
-            // main reference line indexed from -n..=2n, side line for the other direction
-            let mut r = [0i32; 3 * 64 + 2];
-            let o = 64usize; // r[o + k] is ref[k]
-            let (main, side): (&dyn Fn(i32) -> i32, &dyn Fn(i32) -> i32) = if vertical { (&top, &left) } else { (&left, &top) };
-            for k in 0..=ni {
-                r[o + k as usize] = if k == 0 { f[2 * n] } else { main(k - 1) };
-            }
-            if angle < 0 {
-                let last = (ni * angle) >> 5;
-                if last < -1 {
-                    let inv = INV_ANGLE[mode as usize - 11];
-                    for k in last..=-1 {
-                        // ref[k] = side[-1 + ((k * inv + 128) >> 8)]
-                        let idx = -1 + ((k * inv + 128) >> 8);
-                        r[(o as i32 + k) as usize] = if idx < 0 { f[2 * n] } else { side(idx) };
+            let mut r = [0u16; 3 * 64 + 2];
+            let o = 64usize;
+            if vertical {
+                r[o..o + n + 1].copy_from_slice(&f[2 * n..3 * n + 1]);
+                if angle < 0 {
+                    let last = (ni * angle) >> 5;
+                    if last < -1 {
+                        let inv = INV_ANGLE[mode as usize - 11];
+                        for k in last..=-1 {
+                            let idx = -1 + ((k * inv + 128) >> 8);
+                            r[(o as i32 + k) as usize] = if idx < 0 { f[2 * n] } else { f[(2 * n as i32 - 1 - idx) as usize] };
+                        }
+                    }
+                } else {
+                    r[o + n + 1..o + 2 * n + 1].copy_from_slice(&f[3 * n + 1..4 * n + 1]);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if bd <= 10 && n >= 8 && std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 checked; `r` holds valid reference samples for `base0..base0 + n + 1`.
+                    unsafe {
+                        angular_vert_avx2(&r, o, n, angle, out, stride);
+                        return;
                     }
                 }
-            } else {
-                for k in ni + 1..=2 * ni {
-                    r[o + k as usize] = main(k - 1);
-                }
-            }
-            if vertical {
                 for y in 0..n {
                     let idx = ((y as i32 + 1) * angle) >> 5;
                     let fact = ((y as i32 + 1) * angle) & 31;
@@ -147,15 +179,31 @@ pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: boo
                     if fact != 0 {
                         let c0 = 32 - fact;
                         for (x, dst) in row.iter_mut().enumerate() {
-                            *dst = ((c0 * r[base0 + x] + fact * r[base0 + x + 1] + 16) >> 5) as u16;
+                            *dst = ((c0 * r[base0 + x] as i32 + fact * r[base0 + x + 1] as i32 + 16) >> 5) as u16;
                         }
                     } else {
-                        for (x, dst) in row.iter_mut().enumerate() {
-                            *dst = r[base0 + x] as u16;
-                        }
+                        row.copy_from_slice(&r[base0..base0 + n]);
                     }
                 }
             } else {
+                r[o] = f[2 * n];
+                for k in 1..=n {
+                    r[o + k] = f[2 * n - k];
+                }
+                if angle < 0 {
+                    let last = (ni * angle) >> 5;
+                    if last < -1 {
+                        let inv = INV_ANGLE[mode as usize - 11];
+                        for k in last..=-1 {
+                            let idx = -1 + ((k * inv + 128) >> 8);
+                            r[(o as i32 + k) as usize] = if idx < 0 { f[2 * n] } else { f[(2 * n as i32 + 1 + idx) as usize] };
+                        }
+                    }
+                } else {
+                    for k in n + 1..=2 * n {
+                        r[o + k] = f[2 * n - k];
+                    }
+                }
                 for a in 0..n {
                     let idx = ((a as i32 + 1) * angle) >> 5;
                     let fact = ((a as i32 + 1) * angle) & 31;
@@ -163,26 +211,103 @@ pub fn predict_strided(p: &[u16], log2: u32, mode: u32, filter: bool, edges: boo
                     if fact != 0 {
                         let c0 = 32 - fact;
                         for b in 0..n {
-                            out[b * stride + a] = ((c0 * r[base0 + b] + fact * r[base0 + b + 1] + 16) >> 5) as u16;
+                            out[b * stride + a] = ((c0 * r[base0 + b] as i32 + fact * r[base0 + b + 1] as i32 + 16) >> 5) as u16;
                         }
                     } else {
                         for b in 0..n {
-                            out[b * stride + a] = r[base0 + b] as u16;
+                            out[b * stride + a] = r[base0 + b];
                         }
                     }
                 }
             }
-            if edges && n < 32 {
-                if mode == 26 {
-                    for y in 0..n {
-                        out[y * stride] = (top(0) + ((left(y as i32) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
-                    }
-                } else if mode == 10 {
-                    for x in 0..n {
-                        out[x] = (left(0) + ((top(x as i32) - f[2 * n]) >> 1)).clamp(0, maxv) as u16;
-                    }
-                }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn planar_avx2(f: &[u16], n: usize, log2: u32, tn: i16, ln: i16, out: &mut [u16], stride: usize) {
+    use std::arch::x86_64::*;
+    let top_ptr = f.as_ptr().add(2 * n + 1);
+    let left_base = f.as_ptr().add(2 * n - 1);
+    let dp = out.as_mut_ptr();
+    let vtn = _mm256_set1_epi16(tn);
+    let vln = _mm256_set1_epi16(ln);
+    let vni = _mm256_set1_epi16(n as i16);
+    let vsh = _mm_cvtsi32_si128(log2 as i32 + 1);
+    let ramp = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let ones = _mm256_set1_epi16(1);
+    let ni_m1 = _mm256_set1_epi16(n as i16 - 1);
+    for y in 0..n {
+        let ly = *left_base.sub(y) as i16;
+        let vly = _mm256_set1_epi16(ly);
+        let wy_t = _mm256_set1_epi16((n - 1 - y) as i16);
+        let wy_ln = _mm256_set1_epi16(((y as i16 + 1).wrapping_mul(ln)).wrapping_add(n as i16));
+        let dr = dp.add(y * stride);
+        let mut x = 0usize;
+        while x + 16 <= n {
+            let vx = _mm256_add_epi16(ramp, _mm256_set1_epi16(x as i16));
+            let wx_l = _mm256_sub_epi16(ni_m1, vx);
+            let wx_r = _mm256_add_epi16(vx, ones);
+            let vt = _mm256_loadu_si256(top_ptr.add(x) as *const __m256i);
+            let h = _mm256_add_epi16(_mm256_mullo_epi16(wx_l, vly), _mm256_mullo_epi16(wx_r, vtn));
+            let v = _mm256_add_epi16(_mm256_mullo_epi16(wy_t, vt), wy_ln);
+            let res = _mm256_srl_epi16(_mm256_add_epi16(h, v), vsh);
+            _mm256_storeu_si256(dr.add(x) as *mut __m256i, res);
+            x += 16;
+        }
+        if x + 8 <= n {
+            let vx = _mm_add_epi16(_mm256_castsi256_si128(ramp), _mm_set1_epi16(x as i16));
+            let wx_l = _mm_sub_epi16(_mm256_castsi256_si128(ni_m1), vx);
+            let wx_r = _mm_add_epi16(vx, _mm256_castsi256_si128(ones));
+            let vt = _mm_loadu_si128(top_ptr.add(x) as *const __m128i);
+            let h = _mm_add_epi16(_mm_mullo_epi16(wx_l, _mm256_castsi256_si128(vly)), _mm_mullo_epi16(wx_r, _mm256_castsi256_si128(vtn)));
+            let v = _mm_add_epi16(_mm_mullo_epi16(_mm256_castsi256_si128(wy_t), vt), _mm256_castsi256_si128(wy_ln));
+            let res = _mm_srl_epi16(_mm_add_epi16(h, v), vsh);
+            _mm_storeu_si128(dr.add(x) as *mut __m128i, res);
+        }
+    }
+    let _ = (vln, vni);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn angular_vert_avx2(r: &[u16; 3 * 64 + 2], o: usize, n: usize, angle: i32, out: &mut [u16], stride: usize) {
+    use std::arch::x86_64::*;
+    let rp = r.as_ptr();
+    let dp = out.as_mut_ptr();
+    let rnd256 = _mm256_set1_epi16(16);
+    let rnd128 = _mm_set1_epi16(16);
+    for y in 0..n {
+        let idx = ((y as i32 + 1) * angle) >> 5;
+        let fact = ((y as i32 + 1) * angle) & 31;
+        let base0 = (o as i32 + idx + 1) as usize;
+        let sr = rp.add(base0);
+        let dr = dp.add(y * stride);
+        if fact == 0 {
+            std::ptr::copy_nonoverlapping(sr, dr, n);
+            continue;
+        }
+        let c0 = 32 - fact;
+        let mut x = 0usize;
+        if n >= 16 {
+            let vc0 = _mm256_set1_epi16(c0 as i16);
+            let vc1 = _mm256_set1_epi16(fact as i16);
+            while x + 16 <= n {
+                let a = _mm256_loadu_si256(sr.add(x) as *const __m256i);
+                let b = _mm256_loadu_si256(sr.add(x + 1) as *const __m256i);
+                let s = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(a, vc0), _mm256_mullo_epi16(b, vc1)), rnd256);
+                _mm256_storeu_si256(dr.add(x) as *mut __m256i, _mm256_srli_epi16::<5>(s));
+                x += 16;
             }
+        }
+        if x + 8 <= n {
+            let vc0 = _mm_set1_epi16(c0 as i16);
+            let vc1 = _mm_set1_epi16(fact as i16);
+            let a = _mm_loadu_si128(sr.add(x) as *const __m128i);
+            let b = _mm_loadu_si128(sr.add(x + 1) as *const __m128i);
+            let s = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(a, vc0), _mm_mullo_epi16(b, vc1)), rnd128);
+            _mm_storeu_si128(dr.add(x) as *mut __m128i, _mm_srli_epi16::<5>(s));
         }
     }
 }

@@ -110,6 +110,7 @@ pub struct SharedFrame {
     /// in proportion; a value short of the height is a multiple of 4 and of the chroma row height.
     done: AtomicUsize,
     waiters: AtomicUsize,
+    min_wait_row: AtomicUsize,
     lock: Mutex<()>,
     cv: Condvar,
     /// The output frame, built by the thread that decoded the picture.
@@ -141,7 +142,17 @@ impl SharedFrame {
                 }
                 s
             }
-            None => Spare { planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]], mv: vec![MvField::default(); w16 * h16] },
+            None => {
+                if grey {
+                    Spare {
+                        planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]],
+                        mv: vec![MvField::default(); w16 * h16],
+                    }
+                } else {
+                    // Demand-zero pages so workers fault them in parallel instead of serially on the caller thread.
+                    Spare { planes: [vec![0u16; lens[0]], vec![0u16; lens[1]], vec![0u16; lens[2]]], mv: vec![MvField::default(); w16 * h16] }
+                }
+            }
         };
         let [a, b, c] = planes;
         SharedFrame {
@@ -161,6 +172,7 @@ impl SharedFrame {
             chroma_format: sps.chroma_format_idc,
             done: AtomicUsize::new(if grey { h } else { 0 }),
             waiters: AtomicUsize::new(0),
+            min_wait_row: AtomicUsize::new(usize::MAX),
             lock: Mutex::new(()),
             cv: Condvar::new(),
             output: Mutex::new(None),
@@ -180,16 +192,24 @@ impl SharedFrame {
         if d >= rows {
             return d;
         }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            let d = self.done.load(Ordering::Acquire);
+            if d >= rows {
+                return d;
+            }
+        }
         let mut g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let res = loop {
+            self.min_wait_row.fetch_min(rows, Ordering::SeqCst);
             let d = self.done.load(Ordering::SeqCst);
             if d >= rows {
                 break d;
             }
             g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         };
-        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
         res
     }
 
@@ -368,8 +388,9 @@ impl Publisher {
     fn mark(&self, rows: usize) {
         let p = &*self.pic;
         p.done.store(rows, Ordering::SeqCst);
-        if p.waiters.load(Ordering::SeqCst) != 0 {
-            drop(p.lock.lock().unwrap_or_else(PoisonError::into_inner));
+        if p.waiters.load(Ordering::SeqCst) != 0 && (rows >= p.height || rows >= p.min_wait_row.load(Ordering::SeqCst)) {
+            let _g = p.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            p.min_wait_row.store(usize::MAX, Ordering::SeqCst);
             p.cv.notify_all();
         }
     }

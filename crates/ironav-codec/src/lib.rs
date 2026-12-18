@@ -82,7 +82,7 @@ pub mod change;
 pub mod flac;
 #[cfg(feature = "h264")]
 pub mod h264;
-#[cfg(feature = "h264")]
+#[cfg(any(feature = "h264", feature = "hevc", feature = "vp9", feature = "av1"))]
 mod picture_workers;
 #[cfg(any(feature = "h264", feature = "filters", feature = "flac", feature = "vp9", feature = "av1"))]
 #[cfg_attr(not(feature = "h264"), allow(dead_code))]
@@ -529,6 +529,14 @@ pub fn new_decoder_with(s: &ironav_core::StreamInfo, o: &DecoderOptions) -> Resu
     #[cfg(feature = "hevc")]
     if o.low_delay && s.codec == CodecId::Hevc {
         return Ok(Box::new(hevc::HevcDecoder::low_delay()));
+    }
+    #[cfg(feature = "vp9")]
+    if o.low_delay && s.codec == CodecId::Vp9 {
+        return Ok(Box::new(vp9::Vp9Decoder::low_delay()));
+    }
+    #[cfg(feature = "av1")]
+    if o.low_delay && s.codec == CodecId::Av1 {
+        return Ok(Box::new(av1::Av1Decoder::low_delay(&s.extradata)));
     }
     new_decoder_for(s)
 }

@@ -17,6 +17,7 @@ use super::dec::*;
 use super::header::*;
 use super::intrapred;
 use super::itx;
+use super::shared::SharedPic;
 use super::tables::*;
 use crate::vp8::enc::boolenc::BoolEncoder;
 use ironav_core::{Encoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, StreamParams, VideoFrame};
@@ -190,8 +191,32 @@ impl Vp9Encoder {
         let mut hdr = self.header(false);
         let (probs, coef) = parse_compressed(comp, &mut hdr, &HeaderState::new()).map_err(bad)?;
         let mut d = Dec::new(hdr, probs, coef, Pic::new(self.width, self.height, true, true, 8, 0));
-        d.refs = [Some(last.clone()), Some(key.clone()), Some(key)];
-        d.prev = Some(last);
+        let last_s = SharedPic::from_pic(Pic {
+            w: last.w,
+            h: last.h,
+            ss_h: last.ss_h,
+            ss_v: last.ss_v,
+            bpp: last.bpp,
+            planes: last.planes.clone(),
+            stride: last.stride,
+            mv: last.mv.clone(),
+            segmap: last.segmap.clone(),
+            pts: last.pts,
+        });
+        let key_s = SharedPic::from_pic(Pic {
+            w: key.w,
+            h: key.h,
+            ss_h: key.ss_h,
+            ss_v: key.ss_v,
+            bpp: key.bpp,
+            planes: key.planes.clone(),
+            stride: key.stride,
+            mv: key.mv.clone(),
+            segmap: key.segmap.clone(),
+            pts: key.pts,
+        });
+        d.refs = [Some(last_s.clone()), Some(key_s.clone()), Some(key_s)];
+        d.prev = Some(last_s);
         d.above_mode.fill(NEARESTMV);
         Ok(d)
     }
@@ -1268,9 +1293,9 @@ fn mv_bits(mv: Mv, base: Mv) -> f64 {
 
 /// The SAD of the luma prediction of LAST at `mv` against the source, over the block `reg`. The prediction is
 /// left in the picture.
-fn mv_sad(d: &mut Dec, inp: &Input, r: &Pic, reg: (usize, usize, usize, usize), mv: Mv) -> u64 {
+fn mv_sad(d: &mut Dec, inp: &Input, reg: (usize, usize, usize, usize), mv: Mv) -> u64 {
     let (x, y, w, h) = reg;
-    d.mc_l(r, false, x, y, mv, w, h);
+    d.mc_l(0, false, x, y, mv, w, h);
     let s = d.cur.stride[0];
     let mut sad = 0u64;
     for j in 0..h {
@@ -1284,12 +1309,12 @@ fn mv_sad(d: &mut Dec, inp: &Input, r: &Pic, reg: (usize, usize, usize, usize), 
 /// A motion vector for the current block: the best of the starts and zero, refined by whole, half and
 /// quarter pixel steps. Vectors stay even, as high precision motion is not coded.
 fn search_mv(d: &mut Dec, inp: &Input, starts: [Mv; 2]) -> Mv {
-    let r = d.refs[0].clone().expect("the LAST reference");
+    debug_assert!(d.refs[0].is_some());
     let reg = region(d, d.b.bs);
     let mut best = Mv::default();
     let mut bc = u64::MAX;
     for s in starts.into_iter().chain([Mv::default()]) {
-        let c = mv_sad(d, inp, &r, reg, s);
+        let c = mv_sad(d, inp, reg, s);
         if c < bc {
             bc = c;
             best = s;
@@ -1302,7 +1327,7 @@ fn search_mv(d: &mut Dec, inp: &Input, starts: [Mv; 2]) -> Mv {
             let mut moved = false;
             for &(dx, dy) in pattern {
                 let m = Mv { x: (best.x as i32 + dx * step) as i16, y: (best.y as i32 + dy * step) as i16 };
-                let c = mv_sad(d, inp, &r, reg, m);
+                let c = mv_sad(d, inp, reg, m);
                 if c < bc {
                     bc = c;
                     best = m;
@@ -1645,7 +1670,7 @@ mod tests {
     /// the size of each packet.
     fn round_trip_keyint(w: usize, h: usize, n: usize, qp: u8, keyint: u64, large: bool) -> (Vec<Vec<u8>>, Vec<usize>) {
         let mut enc = Vp9Encoder::new(&params(w, h), Some(qp)).unwrap().with_keyint(keyint).with_large_tx(large);
-        let mut dec = Vp9Decoder::new();
+        let mut dec = Vp9Decoder::low_delay();
         let mut out = Vec::new();
         let mut sizes = Vec::new();
         for t in 0..n {

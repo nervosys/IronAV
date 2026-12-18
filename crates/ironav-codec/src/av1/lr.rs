@@ -70,7 +70,9 @@ pub fn count_units(unit: usize, size: usize) -> usize {
 /// Where the filter reads a sample from: the CDEF output inside the current stripe, and the
 /// deblocked frame (before CDEF) for at most two rows above and below it.
 struct Source<'a> {
-    cdef: &'a Plane,
+    cdef: &'a [u16],
+    cdef_stride: usize,
+    cdef_row0: usize,
     pre: &'a Plane,
     pw: isize,
     ph: isize,
@@ -79,16 +81,20 @@ struct Source<'a> {
     se: isize,
 }
 
-impl Source<'_> {
-    /// The plane and the row that get_source_sample (spec 7.17.6) reads for sample row `y`.
-    fn row_of(&self, y: isize) -> (&Plane, usize) {
+impl<'a> Source<'a> {
+    /// The row slice that get_source_sample (spec 7.17.6) reads for sample row `y`.
+    #[inline(always)]
+    fn row_slice(&self, y: isize) -> &'a [u16] {
         let y = y.clamp(0, self.ph - 1);
         if y < self.ss {
-            (self.pre, y.max(self.ss - 2) as usize)
+            let ry = y.max(self.ss - 2) as usize;
+            &self.pre.data[ry * self.pre.stride..]
         } else if y > self.se {
-            (self.pre, y.min(self.se + 2) as usize)
+            let ry = y.min(self.se + 2) as usize;
+            &self.pre.data[ry * self.pre.stride..]
         } else {
-            (self.cdef, y as usize)
+            let ry = y as usize - self.cdef_row0;
+            &self.cdef[ry * self.cdef_stride..]
         }
     }
 }
@@ -116,6 +122,16 @@ const SGR_X_BY_X: [i64; 256] = {
     t
 };
 
+const SGR_X_BY_X_I32: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut z = 0usize;
+    while z < 256 {
+        t[z] = SGR_X_BY_X[z] as i32;
+        z += 1;
+    }
+    t
+};
+
 #[derive(Default)]
 struct LrScratch {
     win: Vec<i32>,
@@ -126,6 +142,13 @@ struct LrScratch {
     b1: Vec<i64>,
     a2: Vec<i64>,
     b2: Vec<i64>,
+    sum32: Vec<u32>,
+    ssq32: Vec<u32>,
+    a1_32: Vec<i32>,
+    b1_32: Vec<i32>,
+    a2_32: Vec<i32>,
+    b2_32: Vec<i32>,
+    stripe_out: Vec<u16>,
 }
 
 /// The source samples of a rectangle with a margin of 3 on every side, row-major, `w + 6` wide.
@@ -136,8 +159,7 @@ fn fill_window(src: &Source, r: Rect, v: &mut Vec<i32>) {
     let last = src.pw - 1;
     let inside_x = r.x0 >= 3 && (r.x0 + r.w + 3) as isize <= src.pw;
     for (j, row) in v[..total].chunks_exact_mut(ww).enumerate() {
-        let (plane, y) = src.row_of((r.y0 + j) as isize - 3);
-        let line = &plane.data[y * plane.stride..];
+        let line = src.row_slice((r.y0 + j) as isize - 3);
         if inside_x {
             let s = &line[r.x0 - 3..r.x0 - 3 + ww];
             for (d, &p) in row.iter_mut().zip(s) {
@@ -392,20 +414,419 @@ fn fill_box_ab(sum: &[i64], ssq: &[i64], w1: usize, r: Rect, rad: usize, s: u32,
     }
 }
 
+/// Wrapping 32-bit summed-area tables of `win` and its squares. Because any 5x5 box sum of
+/// squares for `bd <= 12` is at most `25 * 4095^2 = 419M < 2^29`, wrapping `u32` box differences
+/// are mathematically identical to `i64` at half the cache footprint.
+#[cfg(target_arch = "x86_64")]
+fn build_integral_u32(win: &[i32], ww: usize, hh: usize, sum: &mut Vec<u32>, ssq: &mut Vec<u32>) -> usize {
+    let w1 = ww + 1;
+    let total = w1 * (hh + 1);
+    sum.resize(total, 0);
+    ssq.resize(total, 0);
+    sum[..w1].fill(0);
+    ssq[..w1].fill(0);
+    for y in 0..hh {
+        let (mut rs, mut rq) = (0u32, 0u32);
+        let prev = y * w1;
+        let cur = (y + 1) * w1;
+        sum[cur] = 0;
+        ssq[cur] = 0;
+        let wrow = &win[y * ww..y * ww + ww];
+        for x in 0..ww {
+            let p = wrow[x] as u32;
+            rs = rs.wrapping_add(p);
+            rq = rq.wrapping_add(p.wrapping_mul(p));
+            sum[cur + x + 1] = sum[prev + x + 1].wrapping_add(rs);
+            ssq[cur + x + 1] = ssq[prev + x + 1].wrapping_add(rq);
+        }
+    }
+    w1
+}
+
+/// AVX2 `fill_box_ab` in `i32` for `bd <= 10` (exact match with `i64` scalar).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_box_ab_avx2(
+    sum: &[u32],
+    ssq: &[u32],
+    w1: usize,
+    r: Rect,
+    rad: usize,
+    s: u32,
+    bd: u32,
+    a: &mut Vec<i32>,
+    b: &mut Vec<i32>,
+) {
+    use std::arch::x86_64::*;
+    let (aw, ah) = (r.w + 2, r.h + 2);
+    let total = aw * ah;
+    a.resize(total, 0);
+    b.resize(total, 0);
+    let d = 2 * rad + 1;
+    let n = (d * d) as i32;
+    let one_over_n = if rad == 1 { 455i32 } else { 164i32 };
+    let bsh = bd - 8;
+    let shift = 2 * bsh;
+    let ssq_rnd = (1i32 << shift) >> 1;
+    let sum_rnd = (1i32 << bsh) >> 1;
+    let s64 = s as i64;
+
+    let vn = _mm256_set1_epi32(n);
+    let von = _mm256_set1_epi32(one_over_n);
+    let vssq_rnd = _mm256_set1_epi32(ssq_rnd);
+    let vsum_rnd = _mm256_set1_epi32(sum_rnd);
+    let zero = _mm256_setzero_si256();
+    let vs64 = _mm256_set1_epi64x(s64);
+    let vrnd19 = _mm256_set1_epi64x(1 << 19);
+    let v255 = _mm256_set1_epi32(255);
+    let v256 = _mm256_set1_epi32(256);
+    let v2048 = _mm256_set1_epi32(1 << 11);
+
+    let sp = sum.as_ptr();
+    let qp = ssq.as_ptr();
+    let ap = a.as_mut_ptr();
+    let bp = b.as_mut_ptr();
+    let dx0 = 2 - rad;
+    let dx1 = 3 + rad;
+
+    for i in 0..ah {
+        let y = r.y0 as isize + i as isize - 1;
+        if rad == 2 && y.rem_euclid(2) == 0 {
+            continue;
+        }
+        let rtop = (i + 2 - rad) * w1;
+        let rbot = (i + 3 + rad) * w1;
+        let arow = ap.add(i * aw);
+        let brow = bp.add(i * aw);
+        let mut j = 0usize;
+        while j + 8 <= aw {
+            let x0 = j + dx0;
+            let x1 = j + dx1;
+            let sm = _mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_sub_epi32(_mm256_loadu_si256(sp.add(rbot + x1).cast()), _mm256_loadu_si256(sp.add(rtop + x1).cast())),
+                    _mm256_loadu_si256(sp.add(rbot + x0).cast()),
+                ),
+                _mm256_loadu_si256(sp.add(rtop + x0).cast()),
+            );
+            let sq = _mm256_add_epi32(
+                _mm256_sub_epi32(
+                    _mm256_sub_epi32(_mm256_loadu_si256(qp.add(rbot + x1).cast()), _mm256_loadu_si256(qp.add(rtop + x1).cast())),
+                    _mm256_loadu_si256(qp.add(rbot + x0).cast()),
+                ),
+                _mm256_loadu_si256(qp.add(rtop + x0).cast()),
+            );
+            let (scaled_ssq, scaled_sum) = if bsh == 0 {
+                (sq, sm)
+            } else {
+                (_mm256_srai_epi32(_mm256_add_epi32(sq, vssq_rnd), 4), _mm256_srai_epi32(_mm256_add_epi32(sm, vsum_rnd), 2))
+            };
+            let vp = _mm256_max_epi32(
+                _mm256_sub_epi32(_mm256_mullo_epi32(scaled_ssq, vn), _mm256_mullo_epi32(scaled_sum, scaled_sum)),
+                zero,
+            );
+            let z_even = _mm256_srli_epi64(_mm256_add_epi64(_mm256_mul_epu32(vp, vs64), vrnd19), 20);
+            let z_odd = _mm256_srli_epi64(_mm256_add_epi64(_mm256_mul_epu32(_mm256_srli_epi64(vp, 32), vs64), vrnd19), 20);
+            let vz = _mm256_min_epi32(_mm256_or_si256(z_even, _mm256_slli_epi64(z_odd, 32)), v255);
+            let mut zbuf = [0i32; 8];
+            _mm256_storeu_si256(zbuf.as_mut_ptr().cast(), vz);
+            let av_arr = [
+                SGR_X_BY_X_I32[zbuf[0] as usize],
+                SGR_X_BY_X_I32[zbuf[1] as usize],
+                SGR_X_BY_X_I32[zbuf[2] as usize],
+                SGR_X_BY_X_I32[zbuf[3] as usize],
+                SGR_X_BY_X_I32[zbuf[4] as usize],
+                SGR_X_BY_X_I32[zbuf[5] as usize],
+                SGR_X_BY_X_I32[zbuf[6] as usize],
+                SGR_X_BY_X_I32[zbuf[7] as usize],
+            ];
+            let vav = _mm256_loadu_si256(av_arr.as_ptr().cast());
+            let vbv = _mm256_srai_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(v256, vav), sm), von), v2048),
+                12,
+            );
+            _mm256_storeu_si256(arow.add(j).cast(), vav);
+            _mm256_storeu_si256(brow.add(j).cast(), vbv);
+            j += 8;
+        }
+        while j < aw {
+            let x0 = j + dx0;
+            let x1 = j + dx1;
+            let sm = (*sp.add(rbot + x1)).wrapping_sub(*sp.add(rtop + x1)).wrapping_sub(*sp.add(rbot + x0)).wrapping_add(*sp.add(rtop + x0)) as i32;
+            let sq = (*qp.add(rbot + x1)).wrapping_sub(*qp.add(rtop + x1)).wrapping_sub(*qp.add(rbot + x0)).wrapping_add(*qp.add(rtop + x0)) as i32;
+            let scaled_ssq = (sq + ssq_rnd) >> shift;
+            let scaled_sum = (sm + sum_rnd) >> bsh;
+            let p = (scaled_ssq * n - scaled_sum * scaled_sum).max(0) as i64;
+            let z = ((p * s64 + (1 << 19)) >> 20).min(255) as usize;
+            let av = SGR_X_BY_X_I32[z];
+            let bv = ((256 - av) * sm * one_over_n + (1 << 11)) >> 12;
+            *arow.add(j) = av;
+            *brow.add(j) = bv;
+            j += 1;
+        }
+    }
+}
+
+/// AVX2 self-guided combine pass in `i32` for `bd <= 10` (exact match with `i64` scalar).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn self_guided_combine_avx2(
+    win: &[i32],
+    a1: &[i32],
+    b1: &[i32],
+    a2: &[i32],
+    b2: &[i32],
+    r: Rect,
+    r0: usize,
+    r1: usize,
+    xq0: i32,
+    xq1: i32,
+    maxv: i32,
+    out: &mut Band,
+) {
+    use std::arch::x86_64::*;
+    let aw = r.w + 2;
+    let ww = r.w + 6;
+    let wp = win.as_ptr();
+    let a1p = a1.as_ptr();
+    let b1p = b1.as_ptr();
+    let a2p = a2.as_ptr();
+    let b2p = b2.as_ptr();
+    let dp = out.data.as_mut_ptr();
+    let ostride = out.stride;
+
+    let vxq0 = _mm256_set1_epi32(xq0);
+    let vxq1 = _mm256_set1_epi32(xq1);
+    let v128 = _mm256_set1_epi32(128);
+    let v256 = _mm256_set1_epi32(256);
+    let v1024 = _mm256_set1_epi32(1024);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+
+    #[inline(always)]
+    unsafe fn load8(p: *const i32) -> __m256i {
+        _mm256_loadu_si256(p.cast())
+    }
+    #[inline(always)]
+    unsafe fn mul5(x: __m256i) -> __m256i {
+        _mm256_add_epi32(_mm256_slli_epi32(x, 2), x)
+    }
+    #[inline(always)]
+    unsafe fn mul6(x: __m256i) -> __m256i {
+        _mm256_add_epi32(_mm256_slli_epi32(x, 2), _mm256_slli_epi32(x, 1))
+    }
+    #[inline(always)]
+    unsafe fn mul3(x: __m256i) -> __m256i {
+        _mm256_add_epi32(_mm256_slli_epi32(x, 1), x)
+    }
+
+    for j in 0..r.h {
+        let yabs = r.y0 + j;
+        let even = yabs.is_multiple_of(2);
+        let wr = wp.add((j + 3) * ww + 3);
+        let dr = dp.add((yabs - out.row0) * ostride + r.x0);
+        let up_base = j * aw + 1;
+        let ui_base = (j + 1) * aw + 1;
+        let dn_base = (j + 2) * aw + 1;
+
+        let mut c = 0usize;
+        if r0 != 0 && r1 != 0 {
+            if even {
+                while c + 8 <= r.w {
+                    let vp = load8(wr.add(c));
+                    let vur = _mm256_slli_epi32(vp, 4);
+                    let (up, ui, dn) = (up_base + c, ui_base + c, dn_base + c);
+                    let a2_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a2p.add(up - 1)), load8(a2p.add(up + 1))),
+                        _mm256_add_epi32(load8(a2p.add(dn - 1)), load8(a2p.add(dn + 1))),
+                    );
+                    let a2_ud = _mm256_add_epi32(load8(a2p.add(up)), load8(a2p.add(dn)));
+                    let ac2 = _mm256_add_epi32(mul5(a2_diag), mul6(a2_ud));
+                    let b2_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b2p.add(up - 1)), load8(b2p.add(up + 1))),
+                        _mm256_add_epi32(load8(b2p.add(dn - 1)), load8(b2p.add(dn + 1))),
+                    );
+                    let b2_ud = _mm256_add_epi32(load8(b2p.add(up)), load8(b2p.add(dn)));
+                    let bc2 = _mm256_add_epi32(mul5(b2_diag), mul6(b2_ud));
+                    let f0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac2, vp), bc2), v256), 9);
+
+                    let a1_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a1p.add(up - 1)), load8(a1p.add(up + 1))),
+                        _mm256_add_epi32(load8(a1p.add(dn - 1)), load8(a1p.add(dn + 1))),
+                    );
+                    let a1_cross = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a1p.add(up)), load8(a1p.add(dn))),
+                        _mm256_add_epi32(_mm256_add_epi32(load8(a1p.add(ui - 1)), load8(a1p.add(ui + 1))), load8(a1p.add(ui))),
+                    );
+                    let ac1 = _mm256_add_epi32(mul3(a1_diag), _mm256_slli_epi32(a1_cross, 2));
+                    let b1_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b1p.add(up - 1)), load8(b1p.add(up + 1))),
+                        _mm256_add_epi32(load8(b1p.add(dn - 1)), load8(b1p.add(dn + 1))),
+                    );
+                    let b1_cross = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b1p.add(up)), load8(b1p.add(dn))),
+                        _mm256_add_epi32(_mm256_add_epi32(load8(b1p.add(ui - 1)), load8(b1p.add(ui + 1))), load8(b1p.add(ui))),
+                    );
+                    let bc1 = _mm256_add_epi32(mul3(b1_diag), _mm256_slli_epi32(b1_cross, 2));
+                    let f1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac1, vp), bc1), v256), 9);
+
+                    let v = _mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_slli_epi32(vp, 11), _mm256_mullo_epi32(vxq0, _mm256_sub_epi32(f0, vur))),
+                        _mm256_mullo_epi32(vxq1, _mm256_sub_epi32(f1, vur)),
+                    );
+                    let res = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(v, v1024), 11), zero), vmax);
+                    let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res, res), 0xD8);
+                    _mm_storeu_si128(dr.add(c).cast(), _mm256_castsi256_si128(packed));
+                    c += 8;
+                }
+            } else {
+                while c + 8 <= r.w {
+                    let vp = load8(wr.add(c));
+                    let vur = _mm256_slli_epi32(vp, 4);
+                    let (up, ui, dn) = (up_base + c, ui_base + c, dn_base + c);
+                    let ac2 = _mm256_add_epi32(mul5(_mm256_add_epi32(load8(a2p.add(ui - 1)), load8(a2p.add(ui + 1)))), mul6(load8(a2p.add(ui))));
+                    let bc2 = _mm256_add_epi32(mul5(_mm256_add_epi32(load8(b2p.add(ui - 1)), load8(b2p.add(ui + 1)))), mul6(load8(b2p.add(ui))));
+                    let f0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac2, vp), bc2), v128), 8);
+
+                    let a1_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a1p.add(up - 1)), load8(a1p.add(up + 1))),
+                        _mm256_add_epi32(load8(a1p.add(dn - 1)), load8(a1p.add(dn + 1))),
+                    );
+                    let a1_cross = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a1p.add(up)), load8(a1p.add(dn))),
+                        _mm256_add_epi32(_mm256_add_epi32(load8(a1p.add(ui - 1)), load8(a1p.add(ui + 1))), load8(a1p.add(ui))),
+                    );
+                    let ac1 = _mm256_add_epi32(mul3(a1_diag), _mm256_slli_epi32(a1_cross, 2));
+                    let b1_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b1p.add(up - 1)), load8(b1p.add(up + 1))),
+                        _mm256_add_epi32(load8(b1p.add(dn - 1)), load8(b1p.add(dn + 1))),
+                    );
+                    let b1_cross = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b1p.add(up)), load8(b1p.add(dn))),
+                        _mm256_add_epi32(_mm256_add_epi32(load8(b1p.add(ui - 1)), load8(b1p.add(ui + 1))), load8(b1p.add(ui))),
+                    );
+                    let bc1 = _mm256_add_epi32(mul3(b1_diag), _mm256_slli_epi32(b1_cross, 2));
+                    let f1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac1, vp), bc1), v256), 9);
+
+                    let v = _mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_slli_epi32(vp, 11), _mm256_mullo_epi32(vxq0, _mm256_sub_epi32(f0, vur))),
+                        _mm256_mullo_epi32(vxq1, _mm256_sub_epi32(f1, vur)),
+                    );
+                    let res = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(v, v1024), 11), zero), vmax);
+                    let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res, res), 0xD8);
+                    _mm_storeu_si128(dr.add(c).cast(), _mm256_castsi256_si128(packed));
+                    c += 8;
+                }
+            }
+        } else if r0 != 0 {
+            if even {
+                while c + 8 <= r.w {
+                    let vp = load8(wr.add(c));
+                    let vur = _mm256_slli_epi32(vp, 4);
+                    let (up, dn) = (up_base + c, dn_base + c);
+                    let a2_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(a2p.add(up - 1)), load8(a2p.add(up + 1))),
+                        _mm256_add_epi32(load8(a2p.add(dn - 1)), load8(a2p.add(dn + 1))),
+                    );
+                    let a2_ud = _mm256_add_epi32(load8(a2p.add(up)), load8(a2p.add(dn)));
+                    let ac2 = _mm256_add_epi32(mul5(a2_diag), mul6(a2_ud));
+                    let b2_diag = _mm256_add_epi32(
+                        _mm256_add_epi32(load8(b2p.add(up - 1)), load8(b2p.add(up + 1))),
+                        _mm256_add_epi32(load8(b2p.add(dn - 1)), load8(b2p.add(dn + 1))),
+                    );
+                    let b2_ud = _mm256_add_epi32(load8(b2p.add(up)), load8(b2p.add(dn)));
+                    let bc2 = _mm256_add_epi32(mul5(b2_diag), mul6(b2_ud));
+                    let f0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac2, vp), bc2), v256), 9);
+                    let v = _mm256_add_epi32(_mm256_slli_epi32(vp, 11), _mm256_mullo_epi32(vxq0, _mm256_sub_epi32(f0, vur)));
+                    let res = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(v, v1024), 11), zero), vmax);
+                    let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res, res), 0xD8);
+                    _mm_storeu_si128(dr.add(c).cast(), _mm256_castsi256_si128(packed));
+                    c += 8;
+                }
+            } else {
+                while c + 8 <= r.w {
+                    let vp = load8(wr.add(c));
+                    let vur = _mm256_slli_epi32(vp, 4);
+                    let ui = ui_base + c;
+                    let ac2 = _mm256_add_epi32(mul5(_mm256_add_epi32(load8(a2p.add(ui - 1)), load8(a2p.add(ui + 1)))), mul6(load8(a2p.add(ui))));
+                    let bc2 = _mm256_add_epi32(mul5(_mm256_add_epi32(load8(b2p.add(ui - 1)), load8(b2p.add(ui + 1)))), mul6(load8(b2p.add(ui))));
+                    let f0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac2, vp), bc2), v128), 8);
+                    let v = _mm256_add_epi32(_mm256_slli_epi32(vp, 11), _mm256_mullo_epi32(vxq0, _mm256_sub_epi32(f0, vur)));
+                    let res = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(v, v1024), 11), zero), vmax);
+                    let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res, res), 0xD8);
+                    _mm_storeu_si128(dr.add(c).cast(), _mm256_castsi256_si128(packed));
+                    c += 8;
+                }
+            }
+        } else if r1 != 0 {
+            while c + 8 <= r.w {
+                let vp = load8(wr.add(c));
+                let vur = _mm256_slli_epi32(vp, 4);
+                let (up, ui, dn) = (up_base + c, ui_base + c, dn_base + c);
+                let a1_diag = _mm256_add_epi32(
+                    _mm256_add_epi32(load8(a1p.add(up - 1)), load8(a1p.add(up + 1))),
+                    _mm256_add_epi32(load8(a1p.add(dn - 1)), load8(a1p.add(dn + 1))),
+                );
+                let a1_cross = _mm256_add_epi32(
+                    _mm256_add_epi32(load8(a1p.add(up)), load8(a1p.add(dn))),
+                    _mm256_add_epi32(_mm256_add_epi32(load8(a1p.add(ui - 1)), load8(a1p.add(ui + 1))), load8(a1p.add(ui))),
+                );
+                let ac1 = _mm256_add_epi32(mul3(a1_diag), _mm256_slli_epi32(a1_cross, 2));
+                let b1_diag = _mm256_add_epi32(
+                    _mm256_add_epi32(load8(b1p.add(up - 1)), load8(b1p.add(up + 1))),
+                    _mm256_add_epi32(load8(b1p.add(dn - 1)), load8(b1p.add(dn + 1))),
+                );
+                let b1_cross = _mm256_add_epi32(
+                    _mm256_add_epi32(load8(b1p.add(up)), load8(b1p.add(dn))),
+                    _mm256_add_epi32(_mm256_add_epi32(load8(b1p.add(ui - 1)), load8(b1p.add(ui + 1))), load8(b1p.add(ui))),
+                );
+                let bc1 = _mm256_add_epi32(mul3(b1_diag), _mm256_slli_epi32(b1_cross, 2));
+                let f1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ac1, vp), bc1), v256), 9);
+                let v = _mm256_add_epi32(_mm256_slli_epi32(vp, 11), _mm256_mullo_epi32(vxq1, _mm256_sub_epi32(f1, vur)));
+                let res = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(v, v1024), 11), zero), vmax);
+                let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res, res), 0xD8);
+                _mm_storeu_si128(dr.add(c).cast(), _mm256_castsi256_si128(packed));
+                c += 8;
+            }
+        }
+        // Scalar tail for remaining < 8 pixels.
+        while c < r.w {
+            let p = *wr.add(c);
+            let ur = p << 4;
+            let (up, ui, dn) = (up_base + c, ui_base + c, dn_base + c);
+            let mut v = p << 11;
+            if r0 != 0 {
+                let f0 = if even {
+                    let ac2 = 5 * (*a2p.add(up - 1) + *a2p.add(up + 1) + *a2p.add(dn - 1) + *a2p.add(dn + 1)) + 6 * (*a2p.add(up) + *a2p.add(dn));
+                    let bc2 = 5 * (*b2p.add(up - 1) + *b2p.add(up + 1) + *b2p.add(dn - 1) + *b2p.add(dn + 1)) + 6 * (*b2p.add(up) + *b2p.add(dn));
+                    (ac2 * p + bc2 + (1 << 8)) >> 9
+                } else {
+                    let ac2 = 5 * (*a2p.add(ui - 1) + *a2p.add(ui + 1)) + 6 * *a2p.add(ui);
+                    let bc2 = 5 * (*b2p.add(ui - 1) + *b2p.add(ui + 1)) + 6 * *b2p.add(ui);
+                    (ac2 * p + bc2 + (1 << 7)) >> 8
+                };
+                v += xq0 * (f0 - ur);
+            }
+            if r1 != 0 {
+                let ac1 = 3 * (*a1p.add(up - 1) + *a1p.add(up + 1) + *a1p.add(dn - 1) + *a1p.add(dn + 1))
+                    + 4 * (*a1p.add(up) + *a1p.add(dn) + *a1p.add(ui - 1) + *a1p.add(ui + 1) + *a1p.add(ui));
+                let bc1 = 3 * (*b1p.add(up - 1) + *b1p.add(up + 1) + *b1p.add(dn - 1) + *b1p.add(dn + 1))
+                    + 4 * (*b1p.add(up) + *b1p.add(dn) + *b1p.add(ui - 1) + *b1p.add(ui + 1) + *b1p.add(ui));
+                let f1 = (ac1 * p + bc1 + (1 << 8)) >> 9;
+                v += xq1 * (f1 - ur);
+            }
+            *dr.add(c) = ((v + (1 << 10)) >> 11).clamp(0, maxv) as u16;
+            c += 1;
+        }
+    }
+}
+
 /// The self-guided filter (spec 7.17.3) of one rectangle, with the weights of its unit.
 fn self_guided(sc: &mut LrScratch, r: Rect, u: &Unit, bd: u32, out: &mut Band) {
     let set = SGR_PARAMS[u.set];
     let (r0, s0, r1, s1) = (set[0] as usize, set[1], set[2] as usize, set[3]);
-    let aw = r.w + 2;
-    let ww = r.w + 6;
-    let w1 = build_integral(&sc.win, ww, r.h + 6, &mut sc.sum, &mut sc.ssq);
-    if r1 != 0 {
-        fill_box_ab(&sc.sum, &sc.ssq, w1, r, 1, s1, bd, &mut sc.a1, &mut sc.b1);
-    }
-    if r0 != 0 {
-        fill_box_ab(&sc.sum, &sc.ssq, w1, r, 2, s0, bd, &mut sc.a2, &mut sc.b2);
-    }
-    // Weights of the two filtered outputs (xq0 for the radius-2 one, xq1 for the radius-1 one).
     let (xq0, xq1) = if r0 == 0 {
         (0i64, (1 << 7) - u.xqd[1] as i64)
     } else if r1 == 0 {
@@ -413,6 +834,30 @@ fn self_guided(sc: &mut LrScratch, r: Rect, u: &Unit, bd: u32, out: &mut Band) {
     } else {
         (u.xqd[0] as i64, (1 << 7) - u.xqd[0] as i64 - u.xqd[1] as i64)
     };
+    let ww = r.w + 6;
+    #[cfg(target_arch = "x86_64")]
+    if bd <= 10 && r.w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        let w1 = build_integral_u32(&sc.win, ww, r.h + 6, &mut sc.sum32, &mut sc.ssq32);
+        // SAFETY: AVX2 checked above; `bd <= 10` ensures all intermediate values fit `i32`.
+        unsafe {
+            if r1 != 0 {
+                fill_box_ab_avx2(&sc.sum32, &sc.ssq32, w1, r, 1, s1, bd, &mut sc.a1_32, &mut sc.b1_32);
+            }
+            if r0 != 0 {
+                fill_box_ab_avx2(&sc.sum32, &sc.ssq32, w1, r, 2, s0, bd, &mut sc.a2_32, &mut sc.b2_32);
+            }
+            self_guided_combine_avx2(&sc.win, &sc.a1_32, &sc.b1_32, &sc.a2_32, &sc.b2_32, r, r0, r1, xq0 as i32, xq1 as i32, (1i32 << bd) - 1, out);
+        }
+        return;
+    }
+    let aw = r.w + 2;
+    let w1 = build_integral(&sc.win, ww, r.h + 6, &mut sc.sum, &mut sc.ssq);
+    if r1 != 0 {
+        fill_box_ab(&sc.sum, &sc.ssq, w1, r, 1, s1, bd, &mut sc.a1, &mut sc.b1);
+    }
+    if r0 != 0 {
+        fill_box_ab(&sc.sum, &sc.ssq, w1, r, 2, s0, bd, &mut sc.a2, &mut sc.b2);
+    }
     let maxv = (1i64 << bd) - 1;
     let win = &sc.win;
     let a1 = &sc.a1;
@@ -501,14 +946,16 @@ fn self_guided(sc: &mut LrScratch, r: Rect, u: &Unit, bd: u32, out: &mut Band) {
 }
 
 /// Applies loop restoration to the planes of `f` (which hold the CDEF output); `pre` holds the
-/// deblocked planes from before CDEF, which the stripe boundaries read. Each 64-row stripe of a
-/// plane reads the input and writes its own rows of the output, so the stripes run in parallel.
+/// deblocked planes from before CDEF, which the stripe boundaries read. Because each 64-row stripe
+/// reads `cdef` exclusively within its own disjoint rows `[y0..=y1]` (and `pre` outside them),
+/// stripes restore in-place via a small L2-resident thread-local stripe buffer with zero full-frame
+/// plane clones, both single-threaded and multi-threaded.
 pub fn loop_restore(f: &mut FrameDec, pre: &[Plane; 3], threads: usize) {
-    let mut out = f.planes.clone();
+    let mut planes = std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]);
     {
         let f: &FrameDec = f;
         let mut jobs = Vec::new();
-        for (plane, pl) in out.iter_mut().enumerate().take(f.num_planes) {
+        for (plane, pl) in planes.iter_mut().enumerate().take(f.num_planes) {
             if f.h.lr_type[plane] == RESTORE_NONE {
                 continue;
             }
@@ -529,53 +976,88 @@ pub fn loop_restore(f: &mut FrameDec, pre: &[Plane; 3], threads: usize) {
                 jobs.push((plane, m, Band { data: head, stride, row0: y0 }));
             }
         }
-        for_each_par(jobs, threads, |(plane, m, mut band)| lr_stripe(f, pre, plane, m, &mut band));
+        for_each_par(jobs, threads, |(plane, m, mut band)| lr_stripe_inplace(f, pre, plane, m, &mut band));
     }
-    f.planes = out;
+    f.planes = planes;
 }
 
-/// The restoration of stripe `m` of one plane, written to `out` (the rows of the stripe).
-fn lr_stripe(f: &FrameDec, pre: &[Plane; 3], plane: usize, m: usize, out: &mut Band) {
+/// Restores stripe `m` of one plane in place: reads `band` (CDEF rows `y0..=y1`) and `pre`
+/// (above/below boundary rows), writes restored units into a thread-local stripe buffer, then
+/// copies restored unit rectangles back into `band`.
+fn lr_stripe_inplace(f: &FrameDec, pre: &[Plane; 3], plane: usize, m: usize, band: &mut Band) {
     let bd = f.bd;
     let (sx, sy) = if plane == 0 { (0, 0) } else { (f.ss[0], f.ss[1]) };
     let pw = (f.h.upscaled_width as usize + sx) >> sx;
     let ph = (f.h.height as usize + sy) >> sy;
     let unit = f.h.lr_size[plane] as usize;
     let lr = &f.lr[plane];
-    let mut src = Source { cdef: &f.planes[plane], pre: &pre[plane], pw: pw as isize, ph: ph as isize, ss: 0, se: 0 };
     // StripeStartY is 64 luma rows (offset by 8) per stripe; the first stripe starts above the frame.
     let ss = (64 * m as isize - 8) >> sy;
-    src.ss = ss;
-    src.se = ss + (64 >> sy) as isize - 1;
+    let se = ss + (64 >> sy) as isize - 1;
     let y0 = ss.max(0) as usize;
-    let y1 = (src.se.min(ph as isize - 1)) as usize;
+    let y1 = (se.min(ph as isize - 1)) as usize;
     // Stripes never straddle a unit row (unit rows are offset by 8 luma rows too).
     let ur = (lr.rows - 1).min((y0 + (8 >> sy)) / unit);
+    if (0..lr.cols).all(|uc| lr.u[ur * lr.cols + uc].typ == RESTORE_NONE) {
+        return;
+    }
+    let sh = y1 + 1 - y0;
+    let stride = band.stride;
     std::thread_local! {
         static SCRATCH: std::cell::RefCell<LrScratch> = std::cell::RefCell::new(LrScratch::default());
     }
     SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
+        let need = sh * stride;
+        if sc.stripe_out.len() < need {
+            sc.stripe_out.resize(need, 0);
+        }
+        let mut stripe_out = std::mem::take(&mut sc.stripe_out);
+        {
+            let src = Source {
+                cdef: band.data,
+                cdef_stride: stride,
+                cdef_row0: y0,
+                pre: &pre[plane],
+                pw: pw as isize,
+                ph: ph as isize,
+                ss,
+                se,
+            };
+            let mut out = Band { data: &mut stripe_out[..need], stride, row0: y0 };
+            for uc in 0..lr.cols {
+                let x0 = uc * unit;
+                let x1 = if uc + 1 == lr.cols { pw } else { (uc + 1) * unit };
+                if x0 >= x1 {
+                    continue;
+                }
+                let u = lr.u[ur * lr.cols + uc];
+                if u.typ == RESTORE_NONE {
+                    continue;
+                }
+                let r = Rect { x0, y0, w: x1 - x0, h: sh };
+                fill_window(&src, r, &mut sc.win);
+                match u.typ {
+                    RESTORE_WIENER => {
+                        let LrScratch { win, mid, .. } = &mut *sc;
+                        wiener(win, mid, r, &u.wiener, bd, &mut out);
+                    }
+                    _ => self_guided(&mut sc, r, &u, bd, &mut out),
+                }
+            }
+        }
         for uc in 0..lr.cols {
             let x0 = uc * unit;
             let x1 = if uc + 1 == lr.cols { pw } else { (uc + 1) * unit };
-            if x0 >= x1 {
+            if x0 >= x1 || lr.u[ur * lr.cols + uc].typ == RESTORE_NONE {
                 continue;
             }
-            let u = lr.u[ur * lr.cols + uc];
-            if u.typ == RESTORE_NONE {
-                continue;
-            }
-            let r = Rect { x0, y0, w: x1 - x0, h: y1 + 1 - y0 };
-            fill_window(&src, r, &mut sc.win);
-            match u.typ {
-                RESTORE_WIENER => {
-                    let LrScratch { win, mid, .. } = &mut *sc;
-                    wiener(win, mid, r, &u.wiener, bd, out);
-                }
-                _ => self_guided(&mut sc, r, &u, bd, out),
+            for j in 0..sh {
+                let off = j * stride + x0;
+                band.data[off..off + (x1 - x0)].copy_from_slice(&stripe_out[off..off + (x1 - x0)]);
             }
         }
+        sc.stripe_out = stripe_out;
     });
 }
 
@@ -628,6 +1110,90 @@ mod simd_tests {
                     }
                 }
                 assert_eq!(a, b, "bd={bd} w={w} h={h}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_guided_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 0xCAFE_BABEu32;
+        let mut next = |mask: u32| -> i32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 16) & mask) as i32
+        };
+        for &bd in &[8u32, 10] {
+            let mask = (1u32 << bd) - 1;
+            for set in 0..16 {
+                for &(w, h, y0) in &[(13usize, 9usize, 0usize), (16, 12, 1), (25, 17, 2)] {
+                    let r = Rect { x0: 4, y0, w, h };
+                    let ww = w + 6;
+                    let win: Vec<i32> = (0..ww * (h + 6)).map(|_| next(mask)).collect();
+                    let u = Unit { typ: RESTORE_SGRPROJ, wiener: [[0; 3]; 2], set, xqd: [-32, 47] };
+                    let stride = 40usize;
+                    let mut a = vec![0u16; stride * (y0 + h + 4)];
+                    let mut b = vec![0u16; stride * (y0 + h + 4)];
+                    let mut sc_avx = LrScratch { win: win.clone(), ..LrScratch::default() };
+                    let mut band_a = Band { data: &mut a, stride, row0: 0 };
+                    self_guided(&mut sc_avx, r, &u, bd, &mut band_a);
+
+                    // Pure scalar i64 path
+                    let mut sc_ref = LrScratch { win, ..LrScratch::default() };
+                    let s = SGR_PARAMS[set];
+                    let (r0, s0, r1, s1) = (s[0] as usize, s[1], s[2] as usize, s[3]);
+                    let w1 = build_integral(&sc_ref.win, ww, h + 6, &mut sc_ref.sum, &mut sc_ref.ssq);
+                    if r1 != 0 {
+                        fill_box_ab(&sc_ref.sum, &sc_ref.ssq, w1, r, 1, s1, bd, &mut sc_ref.a1, &mut sc_ref.b1);
+                    }
+                    if r0 != 0 {
+                        fill_box_ab(&sc_ref.sum, &sc_ref.ssq, w1, r, 2, s0, bd, &mut sc_ref.a2, &mut sc_ref.b2);
+                    }
+                    let (xq0, xq1) = if r0 == 0 {
+                        (0i64, (1 << 7) - u.xqd[1] as i64)
+                    } else if r1 == 0 {
+                        (u.xqd[0] as i64, 0)
+                    } else {
+                        (u.xqd[0] as i64, (1 << 7) - u.xqd[0] as i64 - u.xqd[1] as i64)
+                    };
+                    let maxv = (1i64 << bd) - 1;
+                    let aw = w + 2;
+                    for j in 0..h {
+                        let yabs = y0 + j;
+                        let even = yabs.is_multiple_of(2);
+                        for c in 0..w {
+                            let p = sc_ref.win[(j + 3) * ww + 3 + c] as i64;
+                            let ur = p << 4;
+                            let up = j * aw + 1 + c;
+                            let ui = (j + 1) * aw + 1 + c;
+                            let dn = (j + 2) * aw + 1 + c;
+                            let mut v = p << 11;
+                            if r0 != 0 {
+                                let f0 = if even {
+                                    let ac2 = 5 * (sc_ref.a2[up - 1] + sc_ref.a2[up + 1] + sc_ref.a2[dn - 1] + sc_ref.a2[dn + 1]) + 6 * (sc_ref.a2[up] + sc_ref.a2[dn]);
+                                    let bc2 = 5 * (sc_ref.b2[up - 1] + sc_ref.b2[up + 1] + sc_ref.b2[dn - 1] + sc_ref.b2[dn + 1]) + 6 * (sc_ref.b2[up] + sc_ref.b2[dn]);
+                                    (ac2 * p + bc2 + (1 << 8)) >> 9
+                                } else {
+                                    let ac2 = 5 * (sc_ref.a2[ui - 1] + sc_ref.a2[ui + 1]) + 6 * sc_ref.a2[ui];
+                                    let bc2 = 5 * (sc_ref.b2[ui - 1] + sc_ref.b2[ui + 1]) + 6 * sc_ref.b2[ui];
+                                    (ac2 * p + bc2 + (1 << 7)) >> 8
+                                };
+                                v += xq0 * (f0 - ur);
+                            }
+                            if r1 != 0 {
+                                let ac1 = 3 * (sc_ref.a1[up - 1] + sc_ref.a1[up + 1] + sc_ref.a1[dn - 1] + sc_ref.a1[dn + 1])
+                                    + 4 * (sc_ref.a1[up] + sc_ref.a1[dn] + sc_ref.a1[ui - 1] + sc_ref.a1[ui + 1] + sc_ref.a1[ui]);
+                                let bc1 = 3 * (sc_ref.b1[up - 1] + sc_ref.b1[up + 1] + sc_ref.b1[dn - 1] + sc_ref.b1[dn + 1])
+                                    + 4 * (sc_ref.b1[up] + sc_ref.b1[dn] + sc_ref.b1[ui - 1] + sc_ref.b1[ui + 1] + sc_ref.b1[ui]);
+                                let f1 = (ac1 * p + bc1 + (1 << 8)) >> 9;
+                                v += xq1 * (f1 - ur);
+                            }
+                            b[yabs * stride + r.x0 + c] = ((v + (1 << 10)) >> 11).clamp(0, maxv) as u16;
+                        }
+                    }
+                    assert_eq!(a, b, "bd={bd} set={set} w={w} h={h} y0={y0}");
+                }
             }
         }
     }

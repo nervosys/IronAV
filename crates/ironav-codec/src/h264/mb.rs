@@ -66,6 +66,11 @@ pub struct MbInfo {
     /// A field macroblock of an MBAFF frame: its samples are every other row of its pair, its
     /// vectors are in field units and its reference indices name fields.
     pub field: bool,
+    /// Bitmask of 4x4 luma blocks whose transform block has non-zero coefficients (pre-expanded
+    /// across 8x8 quadrants when `t8x8`), cached for fast deblocking strength calculation.
+    pub coded_mask: u16,
+    /// Whether all 8x8 references and 4x4 MVs are identical across this inter macroblock.
+    pub uniform_mv: bool,
 }
 
 impl Default for MbInfo {
@@ -89,6 +94,52 @@ impl Default for MbInfo {
             direct8: 0,
             mvd: [[[0; 2]; 16]; 2],
             field: false,
+            coded_mask: 0,
+            uniform_mv: false,
+        }
+    }
+}
+
+impl MbInfo {
+    /// Populates `coded_mask` and `uniform_mv` for fast loop-filter boundary strength calculation.
+    #[inline]
+    pub fn finalize_deblock_flags(&mut self) {
+        if self.kind != Kind::Inter {
+            return;
+        }
+        let mut cm = 0u16;
+        if self.cbp & 15 != 0 {
+            if self.t8x8 {
+                const QUAD: [u16; 4] = [0x0033, 0x00CC, 0x3300, 0xCC00];
+                for (i8, &qmask) in QUAD.iter().enumerate() {
+                    if self.cbp & (1 << i8) == 0 {
+                        continue;
+                    }
+                    let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
+                    let nz = self.nnz[by0 * 4 + bx0]
+                        | self.nnz[by0 * 4 + bx0 + 1]
+                        | self.nnz[(by0 + 1) * 4 + bx0]
+                        | self.nnz[(by0 + 1) * 4 + bx0 + 1];
+                    if nz != 0 {
+                        cm |= qmask;
+                    }
+                }
+            } else {
+                for k in 0..16usize {
+                    if self.nnz[k] != 0 {
+                        cm |= 1u16 << k;
+                    }
+                }
+            }
+        }
+        self.coded_mask = cm;
+        if !self.uniform_mv {
+            self.uniform_mv = (0..2).all(|l| {
+                let r0 = self.ref_idx[l][0];
+                let id0 = self.ref_id[l][0];
+                let mv0 = self.mv[l][0];
+                self.ref_idx[l] == [r0; 4] && self.ref_id[l] == [id0; 4] && self.mv[l].iter().all(|&v| v == mv0)
+            });
         }
     }
 }
@@ -332,6 +383,8 @@ pub struct SliceDec<'a> {
     mcc: [[[u16; 256]; 2]; 2],
     /// Reusable macroblock residual coefficient scratch (avoids 4.35 KB stack zeroing per MB).
     res: Res,
+    /// Cached published row count per `(list, ref_idx)` to skip repeated `Acquire` loads in `mc_block`.
+    ref_done_rows: [[usize; 32]; 2],
     /// Optional row publisher receiving progressive samples directly in `Published::planes`.
     row_pub: Option<&'a mut super::RowPub>,
 }
@@ -449,6 +502,7 @@ impl<'a> SliceDec<'a> {
             mcl: [[0; 256]; 2],
             mcc: [[[0; 256]; 2]; 2],
             res: Res::new(),
+            ref_done_rows: [[0; 32]; 2],
             row_pub,
         };
         d.rs = [d.pic.mb_w * 16, d.pic.mb_w * d.pic.cw];
@@ -578,11 +632,16 @@ impl<'a> SliceDec<'a> {
     fn finish_mb(&mut self) {
         self.cur.qp = if self.cur.kind == Kind::IPcm { 0 } else { self.qp as i8 };
         self.cur.keep = self.cur.kind == Kind::IPcm || self.bypass();
+        self.cur.finalize_deblock_flags();
         let i = self.idx();
+        let was_empty = self.pic.mbs[i].slice == 0;
         self.pic.mbs[i] = self.cur;
-        let row_done = self.mbx == self.pic.mb_w - 1 && (!self.mbaff || self.mby & 1 == 1);
-        if row_done {
-            if let Some(rp) = self.row_pub.as_mut() {
+        if let Some(rp) = self.row_pub.as_mut() {
+            if was_empty {
+                rp.note_mb(self.mby);
+            }
+            let row_done = self.mbx == self.pic.mb_w - 1 && (!self.mbaff || self.mby & 1 == 1);
+            if row_done {
                 rp.advance(&*self.pic);
             }
         }
@@ -1636,6 +1695,7 @@ impl<'a> SliceDec<'a> {
             let mv = if a.is_none() || b.is_none() || still(a) || still(b) { [0, 0] } else { self.pred_mv(0, 0, 0, 4, 0, 0) };
             self.set_ref(0, 0, 0, 4, 4, 0);
             self.set_motion(0, 0, 0, 4, 4, mv);
+            self.cur.uniform_mv = true;
             self.resolve_refs()?;
             return self.mc_block(0, 0, 4, 4);
         }
@@ -1848,11 +1908,30 @@ impl<'a> SliceDec<'a> {
             let dqp = self.read_qp_delta()?;
             self.qp = (self.qp + dqp + 52 + 2 * self.qp_off).rem_euclid(52 + self.qp_off) - self.qp_off;
             self.last_dqp = dqp != 0;
-            self.read_residual(cbp, false)?;
-            self.mc_mb()?;
-            return self.add_inter_residual();
+            self.mc_mb_parts(mv_parts.list(), direct_mask)?;
+            if self.bypass() {
+                self.read_residual(cbp, false)?;
+                return self.add_inter_residual();
+            }
+            return self.read_and_add_inter_residual(cbp);
         }
         self.last_dqp = false;
+        self.mc_mb_parts(mv_parts.list(), direct_mask)
+    }
+
+    /// Motion-compensated prediction using exact decoded partition rectangles when possible,
+    /// avoiding splitting 16x8, 8x16, 8x4, and 4x8 partitions into smaller blocks.
+    fn mc_mb_parts(&mut self, parts: &[MvPart], direct_mask: u8) -> Result<()> {
+        if direct_mask == 0 {
+            if parts.len() == 1 {
+                self.cur.uniform_mv = true;
+                return self.mc_block(0, 0, 4, 4);
+            }
+            for &(bx, by, w, h, _, _, _) in parts {
+                self.mc_block(bx, by, w, h)?;
+            }
+            return Ok(());
+        }
         self.mc_mb()
     }
 
@@ -1932,15 +2011,20 @@ impl<'a> SliceDec<'a> {
             let rows = if fm { (2 * last + par) / 16 + 2 } else { last / 16 + 1 };
             // a field is every other row of its frame, from the first or the second
             let (st, cst, lo, co) = (pw << fm as u32, cpw << fm as u32, par * pw, par * cpw);
-            let [y_plane, u_plane, v_plane] = entry.pic.data.planes(rows);
+            let [y_plane, u_plane, v_plane] = if fi < 32 {
+                entry.pic.data.planes_cached(rows, &mut self.ref_done_rows[l][fi])
+            } else {
+                entry.pic.data.planes(rows)
+            };
             let pl0 = &y_plane[lo..];
             let chroma_planes = [u_plane, v_plane];
-            // a whole macroblock: fetch what the next one is likely to read, else this block's samples
-            let ahead = if bw == 16 && bh == 16 { 16 } else { 0 };
-            inter::prefetch(pl0, st, pw, ph, x + (mv[0] as i32 >> 2) - 2 + ahead, y + (mv[1] as i32 >> 2) - 2, bw + 5, bh + 5);
-            if !c444 && self.pic.cf != 0 {
-                for plane in chroma_planes {
-                    inter::prefetch(&plane[co..], cst, cpw, cph, x / 2 + (mv[0] as i32 >> 3) + ahead / 2, cy + (mv[1] as i32 >> 3), cw + 1, ch + 1);
+            // Only prefetch one macroblock ahead for 16x16 blocks; skip self-prefetch for small partitions.
+            if bw == 16 && bh == 16 {
+                inter::prefetch(pl0, st, pw, ph, x + (mv[0] as i32 >> 2) - 2 + 16, y + (mv[1] as i32 >> 2) - 2, bw + 5, bh + 5);
+                if !c444 && self.pic.cf != 0 {
+                    for plane in chroma_planes {
+                        inter::prefetch(&plane[co..], cst, cpw, cph, x / 2 + (mv[0] as i32 >> 3) + 8, cy + (mv[1] as i32 >> 3), cw + 1, ch + 1);
+                    }
                 }
             }
             let maxv = self.maxv;
@@ -2083,6 +2167,268 @@ impl<'a> SliceDec<'a> {
             for row in 0..ch {
                 let d = org1 + (cby + row) * rsc + cbx;
                 inter::copy_row(&mut dst[d..d + cw], &src[row * cw..row * cw + cw]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes inter residual and applies dequant + IDCT directly onto the already-predicted
+    /// macroblock samples in `self.pic` / `RowPub`, bypassing the 4.35 KB `self.res` staging buffer.
+    fn read_and_add_inter_residual(&mut self, cbp: u32) -> Result<()> {
+        let is_cabac = matches!(self.rd, Reader::Cabac(_));
+        let t8 = self.cur.t8x8;
+        let maxv = self.maxv;
+        let (x0, y0) = (self.mbx * 16, self.mby * 16);
+
+        for c in 0..self.ncomp() {
+            let qp = self.comp_qp(c);
+            let ls = self.stride(c);
+            let vb = self.vb[(c > 0) as usize];
+            let qm6 = (qp % 6) as usize;
+            let qd6 = qp / 6;
+            for i8 in 0..4usize {
+                if cbp & (1 << i8) == 0 {
+                    continue;
+                }
+                let (bx0, by0) = ((i8 & 1) * 2, (i8 >> 1) * 2);
+                if t8 {
+                    let off = vb.wrapping_add((y0 + (i8 >> 1) * 8) * ls + x0 + (i8 & 1) * 8);
+                    let lsv = &self.scale.l8[2 * c + 1][qm6];
+                    if is_cabac {
+                        let mut lv = [0i32; 64];
+                        let (n, sig_mask) = self.cabac_block_sig(c, bx0, by0, 64, BlockKind::Luma8x8, &mut lv)?;
+                        let nnz_val = n.min(255) as u8;
+                        let base = c * 16;
+                        self.cur.nnz[base + by0 * 4 + bx0] = nnz_val;
+                        self.cur.nnz[base + by0 * 4 + bx0 + 1] = nnz_val;
+                        self.cur.nnz[base + (by0 + 1) * 4 + bx0] = nnz_val;
+                        self.cur.nnz[base + (by0 + 1) * 4 + bx0 + 1] = nnz_val;
+                        if n == 0 {
+                            continue;
+                        }
+                        if sig_mask == 1 {
+                            let v = lv[0];
+                            let dc = if qp >= 36 { v.wrapping_mul(lsv[0]) << (qd6 - 6) } else { (v.wrapping_mul(lsv[0]) + (1 << (5 - qd6))) >> (6 - qd6) };
+                            if dc != 0 {
+                                let dst = self.plane_mut(c);
+                                idct8_dc_add(dc, &mut dst[off..], ls, maxv);
+                            }
+                            continue;
+                        }
+                        let mut co = [0i32; 64];
+                        let mut non_zero = false;
+                        let scan8 = self.scan8;
+                        let mut m = sig_mask;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let p = scan8[k] as usize;
+                            let v = lv[k];
+                            let scaled = if qp >= 36 { v.wrapping_mul(lsv[p]) << (qd6 - 6) } else { (v.wrapping_mul(lsv[p]) + (1 << (5 - qd6))) >> (6 - qd6) };
+                            co[p] = scaled;
+                            non_zero |= scaled != 0;
+                        }
+                        if non_zero {
+                            let dst = self.plane_mut(c);
+                            idct8_add(&co, &mut dst[off..], ls, maxv);
+                        }
+                    } else {
+                        let mut co = [0i32; 64];
+                        let mut total_n = 0usize;
+                        let mut non_zero = false;
+                        let scan8 = self.scan8;
+                        for j in 0..4usize {
+                            let (bx, by) = (bx0 + (j & 1), by0 + (j >> 1));
+                            let mut lv = [0i32; 16];
+                            let n = self.block(c, bx, by, 16, &mut lv, BlockKind::Luma4x4)?;
+                            self.cur.nnz[c * 16 + by * 4 + bx] = n as u8;
+                            total_n += n;
+                            if n > 0 {
+                                for (k, &v) in lv.iter().enumerate() {
+                                    if v != 0 {
+                                        let p = scan8[4 * k + j] as usize;
+                                        let scaled = if qp >= 36 { v.wrapping_mul(lsv[p]) << (qd6 - 6) } else { (v.wrapping_mul(lsv[p]) + (1 << (5 - qd6))) >> (6 - qd6) };
+                                        co[p] = scaled;
+                                        non_zero |= scaled != 0;
+                                    }
+                                }
+                            }
+                        }
+                        if total_n > 0 && non_zero {
+                            if total_n == 1 && co[0] != 0 {
+                                let dst = self.plane_mut(c);
+                                idct8_dc_add(co[0], &mut dst[off..], ls, maxv);
+                            } else {
+                                let dst = self.plane_mut(c);
+                                idct8_add(&co, &mut dst[off..], ls, maxv);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let lsv = &self.scale.l4[3 + c][qm6];
+                for i4 in 0..4usize {
+                    let (bx, by) = (bx0 + (i4 & 1), by0 + (i4 >> 1));
+                    let mut lv = [0i32; 16];
+                    let (n, sig_mask) = if is_cabac {
+                        self.cabac_block_sig(c, bx, by, 16, BlockKind::Luma4x4, &mut lv)?
+                    } else {
+                        let n = self.block(c, bx, by, 16, &mut lv, BlockKind::Luma4x4)?;
+                        (n, 0u64)
+                    };
+                    self.cur.nnz[c * 16 + by * 4 + bx] = n as u8;
+                    if n == 0 {
+                        continue;
+                    }
+                    let off = vb.wrapping_add((y0 + by * 4) * ls + x0 + bx * 4);
+                    if (is_cabac && sig_mask == 1) || (!is_cabac && n == 1 && lv[0] != 0) {
+                        let v = lv[0];
+                        let dc = if qp >= 24 { v.wrapping_mul(lsv[0]) << (qd6 - 4) } else { (v.wrapping_mul(lsv[0]) + (1 << (3 - qd6))) >> (4 - qd6) };
+                        if dc != 0 {
+                            let dst = self.plane_mut(c);
+                            idct4_dc_add(dc, &mut dst[off..], ls, maxv);
+                        }
+                        continue;
+                    }
+                    let mut co = [0i32; 16];
+                    let mut non_zero = false;
+                    let scan4 = self.scan4;
+                    if is_cabac {
+                        let mut m = sig_mask;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let p = scan4[k] as usize;
+                            let v = lv[k];
+                            let scaled = if qp >= 24 { v.wrapping_mul(lsv[p]) << (qd6 - 4) } else { (v.wrapping_mul(lsv[p]) + (1 << (3 - qd6))) >> (4 - qd6) };
+                            co[p] = scaled;
+                            non_zero |= scaled != 0;
+                        }
+                    } else {
+                        for (k, &v) in lv.iter().enumerate() {
+                            if v != 0 {
+                                let p = scan4[k] as usize;
+                                let scaled = if qp >= 24 { v.wrapping_mul(lsv[p]) << (qd6 - 4) } else { (v.wrapping_mul(lsv[p]) + (1 << (3 - qd6))) >> (4 - qd6) };
+                                co[p] = scaled;
+                                non_zero |= scaled != 0;
+                            }
+                        }
+                    }
+                    if non_zero {
+                        let dst = self.plane_mut(c);
+                        idct4_add(&co, &mut dst[off..], ls, maxv);
+                    }
+                }
+            }
+        }
+
+        let chroma = if matches!(self.pic.cf, 1 | 2) { cbp >> 4 } else { 0 };
+        if chroma == 0 {
+            return Ok(());
+        }
+        let chh = self.pic.ch;
+        let nblk = chh / 2;
+        let (cs, vb) = (self.rs[1], self.vb[1]);
+        let (cx0, cy0) = (self.mbx * 8, self.mby * chh);
+        let mut dc = [[0i32; 8]; 2];
+        for comp in 0..2usize {
+            let mut lv = [0i32; 16];
+            let n = self.block(comp + 1, 0, 0, nblk, &mut lv, BlockKind::ChromaDc)?;
+            if n > 0 {
+                self.cur.cbf_dc |= 2 << comp;
+                let list = 4 + comp;
+                let qpc = chroma_qp(self.qp, self.pps.chroma_qp_offset[comp], self.bd) + self.qp_off;
+                if chh == 8 {
+                    let f = [lv[0] + lv[1] + lv[2] + lv[3], lv[0] - lv[1] + lv[2] - lv[3], lv[0] + lv[1] - lv[2] - lv[3], lv[0] - lv[1] - lv[2] + lv[3]];
+                    let lsd = self.scale.l4[list][(qpc % 6) as usize][0];
+                    for k in 0..4 {
+                        dc[comp][k] = (f[k].wrapping_mul(lsd) << (qpc / 6)) >> 5;
+                    }
+                } else {
+                    let m = [[lv[0], lv[2]], [lv[1], lv[5]], [lv[3], lv[6]], [lv[4], lv[7]]];
+                    const A: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
+                    let qdc = qpc + 3;
+                    let lsd = self.scale.l4[list][(qdc % 6) as usize][0];
+                    for r in 0..4 {
+                        let (mut t0, mut t1) = (0i32, 0i32);
+                        for k in 0..4 {
+                            t0 += A[r][k] * m[k][0];
+                            t1 += A[r][k] * m[k][1];
+                        }
+                        for (j, f) in [t0 + t1, t0 - t1].into_iter().enumerate() {
+                            dc[comp][2 * r + j] = if qdc >= 36 { f.wrapping_mul(lsd) << (qdc / 6 - 6) } else { (f.wrapping_mul(lsd) + (1 << (5 - qdc / 6))) >> (6 - qdc / 6) };
+                        }
+                    }
+                }
+            }
+        }
+        if chroma == 2 {
+            for comp in 0..2usize {
+                let plane = 1 + comp;
+                let list = 4 + comp;
+                let qpc = chroma_qp(self.qp, self.pps.chroma_qp_offset[comp], self.bd) + self.qp_off;
+                let lsv = &self.scale.l4[list][(qpc % 6) as usize];
+                let qd6 = qpc / 6;
+                for blk in 0..nblk {
+                    let (bx, by) = (blk & 1, blk >> 1);
+                    let mut lv = [0i32; 16];
+                    let (n, sig_mask) = if is_cabac {
+                        self.cabac_block_sig(plane, bx, by, 15, BlockKind::ChromaAc, &mut lv)?
+                    } else {
+                        let n = self.block(plane, bx, by, 15, &mut lv, BlockKind::ChromaAc)?;
+                        (n, 0u64)
+                    };
+                    self.cur.nnz[16 + 8 * comp + by * 2 + bx] = n as u8;
+                    let off = vb.wrapping_add((cy0 + by * 4) * cs + cx0 + bx * 4);
+                    if n == 0 {
+                        if dc[comp][blk] != 0 {
+                            let dst = self.plane_mut(plane);
+                            idct4_dc_add(dc[comp][blk], &mut dst[off..], cs, maxv);
+                        }
+                        continue;
+                    }
+                    let mut cf = [0i32; 16];
+                    cf[0] = dc[comp][blk];
+                    let mut non_zero = cf[0] != 0;
+                    let scan4 = self.scan4;
+                    if is_cabac {
+                        let mut m = sig_mask;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let p = scan4[k + 1] as usize;
+                            let v = lv[k];
+                            let scaled = if qpc >= 24 { v.wrapping_mul(lsv[p]) << (qd6 - 4) } else { (v.wrapping_mul(lsv[p]) + (1 << (3 - qd6))) >> (4 - qd6) };
+                            cf[p] = scaled;
+                            non_zero |= scaled != 0;
+                        }
+                    } else {
+                        for (k, &v) in lv.iter().enumerate().take(15) {
+                            if v != 0 {
+                                let p = scan4[k + 1] as usize;
+                                let scaled = if qpc >= 24 { v.wrapping_mul(lsv[p]) << (qd6 - 4) } else { (v.wrapping_mul(lsv[p]) + (1 << (3 - qd6))) >> (4 - qd6) };
+                                cf[p] = scaled;
+                                non_zero |= scaled != 0;
+                            }
+                        }
+                    }
+                    if non_zero {
+                        let dst = self.plane_mut(plane);
+                        idct4_add(&cf, &mut dst[off..], cs, maxv);
+                    }
+                }
+            }
+        } else {
+            for comp in 0..2usize {
+                let plane = 1 + comp;
+                for blk in 0..nblk {
+                    if dc[comp][blk] != 0 {
+                        let (bx, by) = (blk & 1, blk >> 1);
+                        let off = vb.wrapping_add((cy0 + by * 4) * cs + cx0 + bx * 4);
+                        let dst = self.plane_mut(plane);
+                        idct4_dc_add(dc[comp][blk], &mut dst[off..], cs, maxv);
+                    }
+                }
             }
         }
         Ok(())
@@ -2452,6 +2798,11 @@ impl<'a> SliceDec<'a> {
     // ---- CABAC residual ----------------------------------------------------------------------------
 
     fn cabac_block(&mut self, comp: usize, bx: usize, by: usize, max: usize, kind: BlockKind, out: &mut [i32]) -> Result<usize> {
+        Ok(self.cabac_block_sig(comp, bx, by, max, kind, out)?.0)
+    }
+
+    /// Decodes a CABAC residual block into caller-zeroed `out`, returning `(nnz, sig_mask)`.
+    fn cabac_block_sig(&mut self, comp: usize, bx: usize, by: usize, max: usize, kind: BlockKind, out: &mut [i32]) -> Result<(usize, u64)> {
         let cc = comp.min(2);
         let cat = match kind {
             BlockKind::LumaDc => [0, 6, 10][cc],
@@ -2510,38 +2861,58 @@ impl<'a> SliceDec<'a> {
                 _ => 1020,
             };
             if c.decision(base + a as usize + 2 * b as usize) == 0 {
-                return Ok(0);
+                return Ok((0, 0));
             }
         }
-        out.fill(0);
+        let ch_shift = usize::from(self.pic.ch == 16);
         let Reader::Cabac(c) = &mut self.rd else { unreachable!() };
         let mut sig = 0u64;
         let sig_base = SIG_OFF[fo][cat] as usize;
         let last_base = LAST_OFF[fo][cat] as usize;
         let last_idx = max - 1;
         let mut i = 0;
-        while i < last_idx {
-            let (sctx, lctx) = if is8 {
-                (sig_base + SIG_OFF_8X8[fo][i] as usize, last_base + LAST_OFF_8X8[i] as usize)
-            } else {
-                let inc = if cat == 3 { (i / (self.pic.ch / 8)).min(2) } else { i };
-                (sig_base + inc, last_base + inc)
-            };
-            if c.decision(sctx) == 1 {
-                sig |= 1 << i;
-                if c.decision(lctx) == 1 {
-                    break;
+        if is8 {
+            let sig_off = &SIG_OFF_8X8[fo];
+            while i < last_idx {
+                if c.decision(sig_base + sig_off[i] as usize) == 1 {
+                    sig |= 1 << i;
+                    if c.decision(last_base + LAST_OFF_8X8[i] as usize) == 1 {
+                        break;
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+        } else if cat == 3 {
+            while i < last_idx {
+                let inc = (i >> ch_shift).min(2);
+                if c.decision(sig_base + inc) == 1 {
+                    sig |= 1 << i;
+                    if c.decision(last_base + inc) == 1 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            while i < last_idx {
+                if c.decision(sig_base + i) == 1 {
+                    sig |= 1 << i;
+                    if c.decision(last_base + i) == 1 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
         }
         if i == last_idx {
             // reaching the last position means that coefficient is significant
             sig |= 1 << last_idx;
         }
+        let sig_mask = sig;
         let n = sig.count_ones() as usize;
         let (mut eq1, mut gt1) = (0usize, 0usize);
         let base = ABS_OFF[cat] as usize;
+        let max_gt1 = 4 - (cat == 3) as usize;
         // Levels arrive in reverse scan order. Remove the highest remaining position each time.
         while sig != 0 {
             let pos = (u64::BITS - 1 - sig.leading_zeros()) as usize;
@@ -2552,7 +2923,7 @@ impl<'a> SliceDec<'a> {
                 abs = 1;
                 eq1 += 1;
             } else {
-                let incn = 5 + gt1.min(4 - (cat == 3) as usize);
+                let incn = 5 + gt1.min(max_gt1);
                 let mut prefix = 1;
                 while prefix < 14 && c.decision(base + incn) == 1 {
                     prefix += 1;
@@ -2575,7 +2946,7 @@ impl<'a> SliceDec<'a> {
             let neg = c.bypass() == 1;
             out[pos] = if neg { -abs } else { abs };
         }
-        Ok(n)
+        Ok((n, sig_mask))
     }
 
     // ---- reconstruction ----------------------------------------------------------------------------
@@ -2874,16 +3245,31 @@ impl<'a> SliceDec<'a> {
                     predict_nxn(8, mode, &e, &mut pred, self.bd);
                     let (x, y) = (mbx * 16 + bx * 4, mby * 16 + by * 4);
                     let off = vb.wrapping_add(y * ls + x);
-                    let any_nz = (0..4usize).any(|j| self.cur.nnz[c * 16 + (by + (j >> 1)) * 4 + bx + (j & 1)] != 0);
-                    if !any_nz {
+                    let mut nz_count = 0u32;
+                    for j in 0..4usize {
+                        nz_count = nz_count.saturating_add(self.cur.nnz[c * 16 + (by + (j >> 1)) * 4 + bx + (j & 1)] as u32);
+                    }
+                    if nz_count == 0 {
                         let dst = self.plane_mut(c);
                         for r in 0..8 {
                             dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
                         }
                         continue;
                     }
-                    let mut co = [0i32; 64];
                     let lsv = &self.scale.l8[2 * c][(qp % 6) as usize];
+                    let dc_lv = self.res.luma[c][i8 * 64];
+                    if nz_count <= 4 && dc_lv != 0 && self.res.luma[c][i8 * 64 + 1..i8 * 64 + 64].iter().all(|&v| v == 0) {
+                        let dc = if qp >= 36 { dc_lv.wrapping_mul(lsv[0]) << (qp / 6 - 6) } else { (dc_lv.wrapping_mul(lsv[0]) + (1 << (5 - qp / 6))) >> (6 - qp / 6) };
+                        let dst = self.plane_mut(c);
+                        for r in 0..8 {
+                            dst[vb.wrapping_add((y + r) * ls + x)..vb.wrapping_add((y + r) * ls + x + 8)].copy_from_slice(&pred[r * 8..r * 8 + 8]);
+                        }
+                        if dc != 0 {
+                            idct8_dc_add(dc, &mut dst[off..], ls, maxv);
+                        }
+                        continue;
+                    }
+                    let mut co = [0i32; 64];
                     let mut non_zero = false;
                     for k in 0..64 {
                         let v = self.res.luma[c][i8 * 64 + k];

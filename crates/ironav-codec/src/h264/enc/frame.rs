@@ -2335,6 +2335,7 @@ impl<'a> FrameCoder<'a> {
         }
         info.bdirect = bdirect;
         info.direct8 = if bdirect { 15 } else if b && code.part == 3 { (0..4).filter(|&k| code.bdir[k] == 0).fold(0, |m, k| m | 1 << k) } else { 0 };
+        info.finalize_deblock_flags();
         self.pic.mbs[idx] = info;
     }
 }

@@ -337,7 +337,8 @@ impl FrameDec {
         let w4 = b.bw4.min(16).min(self.h.mi_cols - b.col);
         let h4 = b.bh4.min(16).min(self.h.mi_rows - b.row);
         let n4 = w4.min(h4);
-        let mut neighbours = Vec::with_capacity(8);
+        let mut neighbours = [Mi::default(); 32];
+        let mut n_nb = 0usize;
         for pass in 0..2 {
             let mut idx = 0;
             while idx < n4 {
@@ -346,15 +347,17 @@ impl FrameDec {
                     break;
                 }
                 let m = *self.mi_at(r as usize, c as usize);
-                neighbours.push(m);
+                neighbours[n_nb] = m;
+                n_nb += 1;
                 idx += if pass == 0 { NUM_4X4_W[m.size as usize] } else { NUM_4X4_H[m.size as usize] } as usize;
             }
         }
+        let neighbours = &neighbours[..n_nb];
         if rf[1] > 0 {
             let mut id = [[[0; 2]; 2]; 2];
             let mut diff = [[[0; 2]; 2]; 2];
             let (mut nid, mut ndiff) = ([0usize; 2], [0usize; 2]);
-            for m in &neighbours {
+            for m in neighbours {
                 for l in 0..2 {
                     let can = m.ref_frame[l];
                     for k in 0..2 {
@@ -394,7 +397,7 @@ impl FrameDec {
                 }
             }
         } else {
-            for m in &neighbours {
+            for m in neighbours {
                 if st.num >= 2 {
                     break;
                 }

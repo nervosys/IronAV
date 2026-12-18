@@ -1319,6 +1319,7 @@ fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usiz
     let cur_slice = m.ctb_slice_addr[rs];
     let cur_across = m.slices[m.ctb_slice_idx[rs] as usize].loop_filter_across_slices;
     let mut avail = [[false; 3]; 3];
+    let simple_avail = m.slices.len() == 1 && (pps.loop_filter_across_tiles || !pps.tiles);
     for (j, row) in avail.iter_mut().enumerate() {
         for (i, a) in row.iter_mut().enumerate() {
             let (nx, ny) = (rx as isize + i as isize - 1, ry as isize + j as isize - 1);
@@ -1327,6 +1328,10 @@ fn sao_ctb(m: &SaoMeta, sps: &Sps, pps: &Pps, geo: &Geometry, c: usize, rx: usiz
             }
             // a CTB cut short by the picture edge has no neighbour to its right or below
             if (i == 2 && x1 != x0 + cw_ctb) || (j == 2 && y1 != y0 + ch_ctb) {
+                continue;
+            }
+            if simple_avail {
+                *a = true;
                 continue;
             }
             let nrs = ny as usize * sps.ctb_w + nx as usize;
