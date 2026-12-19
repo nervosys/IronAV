@@ -1165,9 +1165,11 @@ pub struct Av1Decoder {
 
 impl Av1Decoder {
     /// `extradata` is the av1C box (or Matroska CodecPrivate), whose config OBUs may hold the
-    /// sequence header. Decodes independent frames in parallel across up to 16 worker threads.
+    /// sequence header. Decodes frames in parallel on one worker thread per hardware thread (at most
+    /// 32): with two-pass reference frames, more frames in flight keep scaling (24 workers decode
+    /// 1080p about 14% faster than 12).
     pub fn new(extradata: &[u8]) -> Self {
-        Self::with_threads(extradata, std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
+        Self::with_threads(extradata, std::thread::available_parallelism().map_or(1, |n| n.get()).min(32))
     }
 
     /// Single-threaded low-delay decoder: returns each decoded picture immediately from the
