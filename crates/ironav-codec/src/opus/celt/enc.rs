@@ -312,7 +312,6 @@ impl Celt {
         let mut log_e = [[0f32; MAX_BANDS]; 2];
         for c in 0..channels {
             let mut coeffs = std::mem::take(&mut self.block[c].coeffs);
-            coeffs.fill(0.0);
             if transient {
                 self.forward_short(sig[c], short, &mut coeffs[..n]);
             } else {
@@ -387,11 +386,15 @@ impl Celt {
                 let old = block.energy[i].max(-9.0);
                 let f = x - alpha * old - prev[c];
                 let mut qi = (0.5 + f).floor() as i32;
-                let decay_bound = block.energy[i].max(-28.0) - max_decay;
-                if qi < 0 && x < decay_bound {
-                    qi += (decay_bound - x) as i32;
-                    if qi > 0 {
-                        qi = 0;
+                // Only apply inter-frame decay bound on predicted frames; intra frames reset
+                // energy prediction cleanly so 50-frame GOPs are completely independent.
+                if !intra {
+                    let decay_bound = block.energy[i].max(-28.0) - max_decay;
+                    if qi < 0 && x < decay_bound {
+                        qi += (decay_bound - x) as i32;
+                        if qi > 0 {
+                            qi = 0;
+                        }
                     }
                 }
                 let tell = rc.tell();

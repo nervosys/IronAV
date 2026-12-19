@@ -13,6 +13,17 @@ pub struct Rac {
 
 const LOTS_OF_BITS: i32 = 0x4000_0000;
 
+/// Renormalization left-shift count for `range` in `1..=255` (`7 - floor(log2(range))`).
+const NORM_SHIFT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut r = 1usize;
+    while r < 256 {
+        t[r] = (r as u32).leading_zeros() as u8 - 24;
+        r += 1;
+    }
+    t
+};
+
 impl Rac {
     /// Starts decoding `buf`; the caller reads the marker bit.
     pub fn new(buf: &[u8]) -> Option<Self> {
@@ -75,7 +86,7 @@ impl Rac {
         } else {
             self.range = split;
         }
-        let shift = self.range.leading_zeros() - 24;
+        let shift = NORM_SHIFT[(self.range & 255) as usize] as u32;
         self.range <<= shift;
         self.value <<= shift;
         self.count -= shift as i32;
@@ -96,7 +107,8 @@ impl Rac {
         } else {
             self.range = split;
         }
-        let shift = self.range.leading_zeros() - 24;
+        // `self.range` was in `128..=255`, so `split` and `range - split` are in `64..=128`: shift is strictly 0 or 1.
+        let shift = u32::from(self.range < 128);
         self.range <<= shift;
         self.value <<= shift;
         self.count -= shift as i32;

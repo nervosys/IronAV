@@ -42,7 +42,7 @@ fn unsupported(msg: &str) -> Error {
 }
 
 /// Pictures decoded at once by default, at most.
-const MAX_THREADS: usize = 16;
+const MAX_THREADS: usize = 12;
 
 /// A reference picture of a slice's list.
 #[derive(Clone)]
@@ -66,6 +66,7 @@ struct DpbEntry {
 }
 
 /// Where a picture's finished rows go.
+#[allow(clippy::large_enum_variant)]
 enum Out {
     /// The loop filters follow the decoding row by row.
     Follow(RowFilter),
@@ -102,7 +103,7 @@ impl Work {
         };
         let mut pic = CurPic::reusing_with_planes(&self.sps, pts, self.poc, self.pool.take_work(), need_planes);
         if let Out::Follow(row) = &mut self.out {
-            row.reuse_snap(std::mem::take(&mut pic.frame.snap));
+            row.reuse_snap(std::mem::take(&mut pic.frame.snap), std::mem::take(&mut pic.frame.snap8));
             row.prepare_output();
         }
         self.pic = Some(pic);
@@ -138,18 +139,28 @@ impl Work {
         let mut pic = pic.expect("prepare picture before finishing it");
         match out {
             Out::Follow(mut rf) => {
-                rf.finish(&pic, &sps, &pps, &geo);
+                rf.finish(&mut pic, &sps, &pps, &geo);
                 // the output frame too, here rather than on the caller's thread
                 if let Some(frame) = rf.take_output_frame() {
                     rf.out().pic().set_output(frame);
                 }
-                pic.frame.snap = rf.into_snap();
+                let (snap, snap8) = rf.into_snap();
+                pic.frame.snap = snap;
+                pic.frame.snap8 = snap8;
             }
             Out::Whole(mut publ) => {
                 pic.grey_missing(&sps);
                 filter::run(&mut pic, &sps, &pps, &geo);
-                for (t, p) in publ.tails().into_iter().zip(&pic.frame.planes) {
-                    t.copy_from_slice(p);
+                if publ.pic().is_u8() {
+                    for (t, p) in publ.tails8().into_iter().zip(&pic.frame.planes) {
+                        for (d, &s) in t.iter_mut().zip(p) {
+                            *d = s as u8;
+                        }
+                    }
+                } else {
+                    for (t, p) in publ.tails().into_iter().zip(&pic.frame.planes) {
+                        t.copy_from_slice(p);
+                    }
                 }
                 publ.advance(sps.height, &pic.frame.mv, pic.mv_row_mask, &pic.pred_mode, pic.w4);
                 publ.pic().set_output(output(publ.pic()));
@@ -177,13 +188,18 @@ fn run_picture(mut work: Work, slices: Vec<SliceJob>) -> Option<Error> {
 /// The output frame of a finished picture: the conformance window of its samples as bytes (little-endian
 /// 16-bit words above 8 bits).
 fn output(f: &SharedFrame) -> VideoFrame {
-    use crate::plane_copy::copy_u16_window;
+    use crate::plane_copy::{copy_u16_window, copy_u8_window};
 
     let [cl, cr, ct, cb] = f.crop;
     let (w, h) = (f.width - cl - cr, f.height - ct - cb);
     let wide = f.bit_depth > 8;
-    let copy = |src: &[u16], stride: usize, at: (usize, usize), (w, h): (usize, usize)| {
-        copy_u16_window(f.plane_pool().take((w * h) << usize::from(wide)), src, stride, at, (w, h), wide)
+    let is_u8 = f.is_u8();
+    let copy_plane = |pl: usize, stride: usize, at: (usize, usize), (pw, ph): (usize, usize)| {
+        if is_u8 {
+            copy_u8_window(f.plane_pool().take(pw * ph), f.full_plane8(pl), stride, at, (pw, ph))
+        } else {
+            copy_u16_window(f.plane_pool().take((pw * ph) << usize::from(wide)), f.full_plane(pl), stride, at, (pw, ph), wide)
+        }
     };
     let (sx, sy) = match f.chroma_format {
         1 => (1, 1),
@@ -192,7 +208,7 @@ fn output(f: &SharedFrame) -> VideoFrame {
     };
     let gray = f.chroma_format == 0 && !wide;
     let mut planes = Vec::with_capacity(3);
-    planes.push(copy(f.full_plane(0), f.width, (cl, ct), (w, h)));
+    planes.push(copy_plane(0, f.width, (cl, ct), (w, h)));
     if f.chroma_format == 0 {
         if !gray {
             // monochrome deeper than 8 bits goes out as 4:2:0 with flat chroma
@@ -205,7 +221,7 @@ fn output(f: &SharedFrame) -> VideoFrame {
     } else {
         let (cw, ch) = (w >> sx, h >> sy);
         for pl in 1..3 {
-            planes.push(copy(f.full_plane(pl), f.cwidth, (cl >> sx, ct >> sy), (cw, ch)));
+            planes.push(copy_plane(pl, f.cwidth, (cl >> sx, ct >> sy), (cw, ch)));
         }
     }
     let layout = match f.chroma_format {

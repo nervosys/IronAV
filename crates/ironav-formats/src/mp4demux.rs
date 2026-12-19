@@ -249,10 +249,23 @@ pub struct Mp4Demuxer<R: Read + Seek + Send> {
     chapters: Vec<ironav_core::Chapter>,
     attachments: Vec<ironav_core::Attachment>,
     unsupported: Vec<String>,
+    /// Reusable large-packet buffers returned via `Demuxer::recycle_packet`.
+    pkt_pool: Vec<Vec<u8>>,
 }
 
 impl<R: Read + Seek + Send> Mp4Demuxer<R> {
-    pub fn open(mut r: R) -> Result<Self> {
+    pub fn open(r: R) -> Result<Self> {
+        Self::open_inner(r, false)
+    }
+
+    /// Lightweight metadata-only open for `probe`: avoids expanding and sorting the full sample
+    /// table for non-fragmented files, while returning identical stream metadata, durations,
+    /// frame rates, colour/HDR info, and first-frame codec sniffing.
+    pub fn probe(r: R) -> Result<Self> {
+        Self::open_inner(r, true)
+    }
+
+    fn open_inner(mut r: R, probe_only: bool) -> Result<Self> {
         let len = r.seek(SeekFrom::End(0))?;
         let mut at = 0u64;
         let mut moov = None;
@@ -289,7 +302,11 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                 r.seek(SeekFrom::Start(at + hdr))?;
                 let mut body = vec![0u8; (total - hdr) as usize];
                 r.read_exact(&mut body)?;
+                let is_frag = probe_only && child(&body, b"mvex")?.is_some();
                 moov = Some(body);
+                if probe_only && !is_frag && moofs.is_empty() {
+                    break;
+                }
             }
             if &h[4..8] == b"moof" {
                 if total - hdr > MAX_MOOV {
@@ -317,7 +334,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                 continue;
             }
             let before = samples.len();
-            if let Some(t) = parse_trak(body, tracks.len(), &mut samples, movie_ts)? {
+            if let Some(t) = parse_trak(body, tracks.len(), &mut samples, movie_ts, probe_only)? {
                 let tkhd = need(body, b"tkhd", "trak")?;
                 ids.push(if tkhd.first() == Some(&1) { be32(tkhd, 20)? } else { be32(tkhd, 12)? });
                 tracks.push(t);
@@ -402,6 +419,9 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
         if tracks.is_empty() {
             return Err(Error::new(ErrorCode::UnsupportedCodec, "the MP4 has no audio or video track IronAV recognises"));
         }
+        if probe_only {
+            samples.clear();
+        }
         Ok(Self::from_parts(r, if quicktime { "mov" } else { "mp4" }, tracks, samples))
     }
 
@@ -413,7 +433,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
         samples.sort_by(|a, b| (a.dts as f64 * scale[a.stream as usize]).total_cmp(&(b.dts as f64 * scale[b.stream as usize])));
         let n = tracks.len();
         let streams = tracks.iter().map(|t| t.stream.clone()).collect();
-        Self { name, r, pos: u64::MAX, streams, tracks, samples, next: 0, discarded: vec![false; n], seen: vec![0; n], chapters: Vec::new(), attachments: Vec::new(), unsupported: Vec::new() }
+        Self { name, r, pos: u64::MAX, streams, tracks, samples, next: 0, discarded: vec![false; n], seen: vec![0; n], chapters: Vec::new(), attachments: Vec::new(), unsupported: Vec::new(), pkt_pool: Vec::new() }
     }
 
     /// Adds what a container holds besides its streams: chapters, attachments, and a description of each track left out.
@@ -520,7 +540,7 @@ fn parse_moof(moof: &[u8], moof_start: u64, ids: &[u32], defaults: &[[u32; 3]], 
 /// bytes); 2^27 is a month of 48 kHz AAC packets or 50 days of 30 fps video.
 const MAX_TRACK_SAMPLES: usize = 1 << 27;
 
-fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u32) -> Result<Option<TrackInfo>> {
+fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u32, probe_only: bool) -> Result<Option<TrackInfo>> {
     let mdia = need(trak, b"mdia", "trak")?;
     let mdhd = need(mdia, b"mdhd", "mdia")?;
     let timescale = if mdhd.first() == Some(&1) { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
@@ -565,118 +585,179 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     }
     let size_of = |i: usize| -> u32 { if fixed != 0 { fixed } else { u32::from_be_bytes(size_rows[i * 4..i * 4 + 4].try_into().unwrap()) } };
 
-    let mut offsets: Vec<u64> = Vec::new();
-    if let Some(co64) = child(stbl, b"co64")? {
-        let (n, rows) = table(co64, 8)?;
-        for i in 0..n {
-            offsets.push(u64::from_be_bytes(rows[i * 8..i * 8 + 8].try_into().unwrap()));
-        }
-    } else {
-        let stco = need(stbl, b"stco", "stbl")?;
-        let (n, rows) = table(stco, 4)?;
-        for i in 0..n {
-            offsets.push(be32(rows, i * 4)? as u64);
-        }
-    }
-    let stsc = need(stbl, b"stsc", "stbl")?;
-    let (n_stsc, rows) = table(stsc, 12)?;
-    let runs: Vec<(u32, u32)> = (0..n_stsc).map(|i| Ok((be32(rows, i * 12)?, be32(rows, i * 12 + 4)?))).collect::<Result<_>>()?;
-    let sync: Option<Vec<u32>> = match child(stbl, b"stss")? {
-        Some(s) => {
-            let (n, rows) = table(s, 4)?;
-            Some((0..n).map(|i| be32(rows, i * 4)).collect::<Result<_>>()?)
-        }
-        None => None,
-    };
-    let ctts: Vec<(u32, i32)> = match child(stbl, b"ctts")? {
-        Some(c) => {
-            let (n, rows) = table(c, 8)?;
-            (0..n).map(|i| Ok((be32(rows, i * 8)?, be32(rows, i * 8 + 4)? as i32))).collect::<Result<_>>()?
-        }
-        None => Vec::new(),
-    };
-
-    // Expand: chunk layout gives offsets, stts gives times, ctts gives composition offsets.
     let first = samples.len();
-    let mut dts = 0i64;
-    let mut di = deltas.iter().copied();
-    let mut cur_delta = di.next();
-    let mut ci = ctts.iter().copied();
-    let mut cur_cts = ci.next();
-    let mut sample_no = 0usize;
-    let mut stss_pos = 0usize;
-    if grouped {
-        if deltas.iter().map(|&(n, _)| n as u64).sum::<u64>() < count as u64 {
-            return Err(corrupt("stts covers fewer samples than stsz"));
-        }
-        for (chunk, &chunk_off) in offsets.iter().enumerate() {
-            let per_chunk = runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1);
-            let mut left = (per_chunk as usize).min(count - sample_no);
-            let mut off = chunk_off;
-            while left > 0 {
-                if samples.len() - first >= MAX_TRACK_SAMPLES {
-                    return Err(corrupt("a track has more packets than IronAV indexes"));
-                }
-                let k = left.min(1024);
-                let size = u32::try_from(fixed as u64 * k as u64).map_err(|_| corrupt("a sample is too large"))?;
-                samples.push(Sample { stream: index as u16, sync: true, offset: off, size, dts, cts_offset: 0, duration: k as u32 });
-                off += size as u64;
-                dts += k as i64;
-                sample_no += k;
-                left -= k;
+    let (n, total_dur, last_dur) = if probe_only {
+        let mut total_dur = 0i64;
+        let mut last_dur = None;
+        if grouped {
+            if deltas.iter().map(|&(c, _)| c as u64).sum::<u64>() < count as u64 {
+                return Err(corrupt("stts covers fewer samples than stsz"));
             }
-            if sample_no >= count {
-                break;
+            total_dur = count as i64;
+            if count > 0 {
+                last_dur = Some(((count - 1) % 1024 + 1) as u32);
+            }
+        } else {
+            let mut rem = count;
+            for &(c, d) in &deltas {
+                if rem == 0 {
+                    break;
+                }
+                let take = (c as usize).min(rem);
+                if take > 0 {
+                    total_dur += take as i64 * d as i64;
+                    last_dur = Some(d);
+                    rem -= take;
+                }
+            }
+            if rem > 0 {
+                return Err(corrupt("stts covers fewer samples than stsz"));
             }
         }
-    }
-    for (chunk, &chunk_off) in offsets.iter().enumerate().filter(|_| !grouped) {
-        let per_chunk = runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1);
-        let mut off = chunk_off;
-        for _ in 0..per_chunk {
-            if sample_no >= count {
-                break;
+        // Record only the first sample's offset and size for codecs whose header is sniffed from sample 0.
+        if count > 0 {
+            let first_off = if let Some(co64) = child(stbl, b"co64")? {
+                let (nc, rows) = table(co64, 8)?;
+                if nc > 0 { Some(u64::from_be_bytes(rows[0..8].try_into().unwrap())) } else { None }
+            } else {
+                let stco = need(stbl, b"stco", "stbl")?;
+                let (nc, rows) = table(stco, 4)?;
+                if nc > 0 { Some(be32(rows, 0)? as u64) } else { None }
+            };
+            if let Some(off) = first_off {
+                samples.push(Sample { stream: index as u16, sync: true, offset: off, size: size_of(0), dts: 0, cts_offset: 0, duration: last_dur.unwrap_or(0) });
             }
-            let size = size_of(sample_no);
-            let dur = loop {
-                match cur_delta {
-                    Some((0, _)) => cur_delta = di.next(),
-                    Some((n, d)) => {
-                        cur_delta = Some((n - 1, d));
-                        break d;
-                    }
-                    None => return Err(corrupt("stts covers fewer samples than stsz")),
-                }
-            };
-            let cts_offset = loop {
-                match cur_cts {
-                    Some((0, _)) => cur_cts = ci.next(),
-                    Some((n, o)) => {
-                        cur_cts = Some((n - 1, o));
-                        break o;
-                    }
-                    None => break 0,
-                }
-            };
-            let is_sync = match &sync {
-                None => true,
-                Some(list) => {
-                    while stss_pos < list.len() && (list[stss_pos] as usize) < sample_no + 1 {
-                        stss_pos += 1;
-                    }
-                    list.get(stss_pos).is_some_and(|&s| s as usize == sample_no + 1)
-                }
-            };
-            samples.push(Sample { stream: index as u16, sync: is_sync, offset: off, size, dts, cts_offset, duration: dur });
-            off += size as u64;
-            dts += dur as i64;
-            sample_no += 1;
         }
-    }
-    if sample_no != count {
-        return Err(corrupt("the chunk table covers fewer samples than stsz lists"));
-    }
-    let n = (samples.len() - first) as i64;
+        (count as i64, total_dur, last_dur)
+    } else {
+        let mut offsets: Vec<u64> = Vec::new();
+        if let Some(co64) = child(stbl, b"co64")? {
+            let (n, rows) = table(co64, 8)?;
+            offsets.reserve(n);
+            for i in 0..n {
+                offsets.push(u64::from_be_bytes(rows[i * 8..i * 8 + 8].try_into().unwrap()));
+            }
+        } else {
+            let stco = need(stbl, b"stco", "stbl")?;
+            let (n, rows) = table(stco, 4)?;
+            offsets.reserve(n);
+            for i in 0..n {
+                offsets.push(be32(rows, i * 4)? as u64);
+            }
+        }
+        let stsc = need(stbl, b"stsc", "stbl")?;
+        let (n_stsc, rows) = table(stsc, 12)?;
+        let runs: Vec<(u32, u32)> = (0..n_stsc).map(|i| Ok((be32(rows, i * 12)?, be32(rows, i * 12 + 4)?))).collect::<Result<_>>()?;
+        let runs_monotonic = runs.windows(2).all(|w| w[0].0 <= w[1].0);
+        let sync: Option<Vec<u32>> = match child(stbl, b"stss")? {
+            Some(s) => {
+                let (n, rows) = table(s, 4)?;
+                Some((0..n).map(|i| be32(rows, i * 4)).collect::<Result<_>>()?)
+            }
+            None => None,
+        };
+        let ctts: Vec<(u32, i32)> = match child(stbl, b"ctts")? {
+            Some(c) => {
+                let (n, rows) = table(c, 8)?;
+                (0..n).map(|i| Ok((be32(rows, i * 8)?, be32(rows, i * 8 + 4)? as i32))).collect::<Result<_>>()?
+            }
+            None => Vec::new(),
+        };
+
+        // Expand: chunk layout gives offsets, stts gives times, ctts gives composition offsets.
+        let mut dts = 0i64;
+        let mut di = deltas.iter().copied();
+        let mut cur_delta = di.next();
+        let mut ci = ctts.iter().copied();
+        let mut cur_cts = ci.next();
+        let mut sample_no = 0usize;
+        let mut stss_pos = 0usize;
+        let mut run_idx = 0usize;
+        let per_chunk_at = |chunk: usize, run_idx: &mut usize| -> u32 {
+            if runs_monotonic {
+                while *run_idx + 1 < runs.len() && (runs[*run_idx + 1].0 as usize) <= chunk + 1 {
+                    *run_idx += 1;
+                }
+                runs.get(*run_idx).filter(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1)
+            } else {
+                runs.iter().rev().find(|r| r.0 as usize <= chunk + 1).map_or(0, |r| r.1)
+            }
+        };
+        if grouped {
+            if deltas.iter().map(|&(n, _)| n as u64).sum::<u64>() < count as u64 {
+                return Err(corrupt("stts covers fewer samples than stsz"));
+            }
+            for (chunk, &chunk_off) in offsets.iter().enumerate() {
+                let per_chunk = per_chunk_at(chunk, &mut run_idx);
+                let mut left = (per_chunk as usize).min(count - sample_no);
+                let mut off = chunk_off;
+                while left > 0 {
+                    if samples.len() - first >= MAX_TRACK_SAMPLES {
+                        return Err(corrupt("a track has more packets than IronAV indexes"));
+                    }
+                    let k = left.min(1024);
+                    let size = u32::try_from(fixed as u64 * k as u64).map_err(|_| corrupt("a sample is too large"))?;
+                    samples.push(Sample { stream: index as u16, sync: true, offset: off, size, dts, cts_offset: 0, duration: k as u32 });
+                    off += size as u64;
+                    dts += k as i64;
+                    sample_no += k;
+                    left -= k;
+                }
+                if sample_no >= count {
+                    break;
+                }
+            }
+        } else {
+            samples.reserve(count);
+            for (chunk, &chunk_off) in offsets.iter().enumerate() {
+                let per_chunk = per_chunk_at(chunk, &mut run_idx);
+                let mut off = chunk_off;
+                for _ in 0..per_chunk {
+                    if sample_no >= count {
+                        break;
+                    }
+                    let size = size_of(sample_no);
+                    let dur = loop {
+                        match cur_delta {
+                            Some((0, _)) => cur_delta = di.next(),
+                            Some((n, d)) => {
+                                cur_delta = Some((n - 1, d));
+                                break d;
+                            }
+                            None => return Err(corrupt("stts covers fewer samples than stsz")),
+                        }
+                    };
+                    let cts_offset = loop {
+                        match cur_cts {
+                            Some((0, _)) => cur_cts = ci.next(),
+                            Some((n, o)) => {
+                                cur_cts = Some((n - 1, o));
+                                break o;
+                            }
+                            None => break 0,
+                        }
+                    };
+                    let is_sync = match &sync {
+                        None => true,
+                        Some(list) => {
+                            while stss_pos < list.len() && (list[stss_pos] as usize) < sample_no + 1 {
+                                stss_pos += 1;
+                            }
+                            list.get(stss_pos).is_some_and(|&s| s as usize == sample_no + 1)
+                        }
+                    };
+                    samples.push(Sample { stream: index as u16, sync: is_sync, offset: off, size, dts, cts_offset, duration: dur });
+                    off += size as u64;
+                    dts += dur as i64;
+                    sample_no += 1;
+                }
+            }
+        }
+        if sample_no != count {
+            return Err(corrupt("the chunk table covers fewer samples than stsz lists"));
+        }
+        ((samples.len() - first) as i64, dts, samples[first..].last().map(|s| s.duration))
+    };
 
     let time_base = Rational::new(1, timescale as i64);
     let mut extradata = Vec::new();
@@ -745,7 +826,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
             }
             _ => Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 },
         };
-        let total: i64 = samples[first..].iter().map(|s| s.duration as i64).sum();
+        let total = total_dur;
         let frame_rate = if total > 0 {
             let (num, den) = (n * timescale as i64, total);
             let g = gcd(num, den);
@@ -890,7 +971,7 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
         let params = StreamParams::Audio { sample_rate: rate, channels };
         (codec, params, bits, Config { prefix: Vec::new(), nal_length: 0, bits: 8, chroma: 1 }, false)
     };
-    let mut duration: i64 = samples[first..].iter().map(|s| s.duration as i64).sum();
+    let mut duration: i64 = total_dur;
     let (lead_in, span) = edit_lead_in(trak, timescale, movie_ts)?;
     // an audio edit that starts late also ends where its segment does: the samples after it are not shown
     if let (Some(span), true, StreamParams::Audio { .. }) = (span, lead_in > 0, &params) {
@@ -901,10 +982,14 @@ fn parse_trak(trak: &[u8], index: usize, samples: &mut Vec<Sample>, movie_ts: u3
     // scale counts the track's samples exactly, so a segment rounded to the millisecond cuts nothing.
     if let (Some(span), 0, StreamParams::Audio { .. }) = (span, lead_in, &params) {
         let exact = movie_ts.is_multiple_of(timescale);
-        if let (true, Some(last)) = (exact, samples[first..].last_mut()) {
+        if let (true, Some(ld)) = (exact, last_dur) {
             let cut = duration - span;
-            if cut > 0 && cut < last.duration as i64 {
-                last.duration -= cut as u32;
+            if cut > 0 && cut < ld as i64 {
+                if !probe_only {
+                    if let Some(last) = samples[first..].last_mut() {
+                        last.duration -= cut as u32;
+                    }
+                }
                 duration = span;
             }
         }
@@ -1218,6 +1303,14 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
         }
     }
 
+    fn recycle_packet(&mut self, buf: Vec<u8>) {
+        // Keep `buf` initialized at its previous length so `buf.resize(want, 0)` avoids zeroing
+        // hundreds of kilobytes per frame before `read_exact` immediately overwrites every byte.
+        if buf.capacity() >= 64 * 1024 && self.pkt_pool.len() < 4 {
+            self.pkt_pool.push(buf);
+        }
+    }
+
     fn chapters(&self) -> Vec<ironav_core::Chapter> {
         self.chapters.clone()
     }
@@ -1275,7 +1368,13 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
                 let here = if prev != u64::MAX { prev } else { self.r.stream_position()? };
                 self.r.seek_relative(s.offset as i64 - here as i64)?;
             }
-            let mut raw = vec![0u8; s.size as usize];
+            let want = s.size as usize;
+            let mut raw = if let Some(mut buf) = self.pkt_pool.pop() {
+                buf.resize(want, 0);
+                buf
+            } else {
+                vec![0u8; want]
+            };
             self.r.read_exact(&mut raw).map_err(|_| corrupt("a sample lies beyond the end of the file (truncated file?)"))?;
             self.pos = s.offset + s.size as u64;
 

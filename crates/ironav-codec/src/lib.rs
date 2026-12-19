@@ -82,9 +82,9 @@ pub mod change;
 pub mod flac;
 #[cfg(feature = "h264")]
 pub mod h264;
-#[cfg(any(feature = "h264", feature = "hevc", feature = "vp9", feature = "av1"))]
+#[cfg(any(feature = "h264", feature = "hevc", feature = "vp9", feature = "av1", feature = "prores", feature = "dnxhd"))]
 mod picture_workers;
-#[cfg(any(feature = "h264", feature = "filters", feature = "flac", feature = "vp9", feature = "av1"))]
+#[cfg(any(feature = "h264", feature = "filters", feature = "flac", feature = "vp9", feature = "av1", feature = "prores", feature = "dnxhd", feature = "opus", feature = "resample"))]
 #[cfg_attr(not(feature = "h264"), allow(dead_code))]
 mod pool;
 #[cfg(feature = "hevc")]
@@ -537,6 +537,14 @@ pub fn new_decoder_with(s: &ironav_core::StreamInfo, o: &DecoderOptions) -> Resu
     #[cfg(feature = "av1")]
     if o.low_delay && s.codec == CodecId::Av1 {
         return Ok(Box::new(av1::Av1Decoder::low_delay(&s.extradata)));
+    }
+    #[cfg(feature = "prores")]
+    if o.low_delay && s.codec == CodecId::ProRes {
+        return Ok(Box::new(prores::ProResDecoder::low_delay()));
+    }
+    #[cfg(feature = "dnxhd")]
+    if o.low_delay && s.codec == CodecId::Dnxhd {
+        return Ok(Box::new(dnxhd::DnxhdDecoder::low_delay()));
     }
     new_decoder_for(s)
 }

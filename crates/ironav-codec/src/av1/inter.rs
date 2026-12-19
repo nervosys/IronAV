@@ -6,10 +6,33 @@ use std::sync::OnceLock;
 
 use super::block::*;
 use super::inter_tables::*;
-use super::ipred::{predict_intra, Edges, Plane};
+use super::ipred::{predict_intra, predict_intra_u8, Edges, Plane, Plane8};
 use super::mvpred::*;
 use super::obu::{rel_dist, GM_TRANSLATION};
 use super::tables::*;
+
+/// Half of each `SUBPEL_FILTERS` tap as `i8` (`h_k = t_k / 2`). Every non-zero-phase tap across all
+/// 6 AV1 subpel filter tables is strictly even and in `[-24, +126]`, so `h_k in [-12, +63]` and
+/// `sum(u8 * h_k) in [-7140, +23460]` fits in signed `i16` without overflow under `vpmaddubsw`!
+const HALF_SUBPEL_I8: [[[i8; 8]; 16]; 6] = {
+    let mut out = [[[0i8; 8]; 16]; 6];
+    let mut f = 0;
+    while f < 6 {
+        let mut p = 1;
+        while p < 16 {
+            let mut k = 0;
+            while k < 8 {
+                let t = SUBPEL_FILTERS[f][p][k];
+                assert!(t % 2 == 0, "AV1 subpel tap must be even");
+                out[f][p][k] = (t / 2) as i8;
+                k += 1;
+            }
+            p += 1;
+        }
+        f += 1;
+    }
+    out
+};
 
 #[inline]
 fn round2(x: i32, n: u32) -> i32 {
@@ -204,7 +227,11 @@ impl FrameDec {
                 };
                 let (lw, lh) = (MI_W_LOG2[psz] as u32 + 2, MI_H_LOG2[psz] as u32 + 2);
                 let ef = self.seq.enable_intra_edge_filter;
-                predict_intra(&mut self.planes[plane], base_x - x0, base_y - y0, lw, lh, mode, 0, None, &e, false, ef, self.bd);
+                if self.use_u8 {
+                    predict_intra_u8(&mut self.planes8[plane], base_x - x0, base_y - y0, lw, lh, mode, 0, None, &e, false, ef);
+                } else {
+                    predict_intra(&mut self.planes[plane], base_x - x0, base_y - y0, lw, lh, mode, 0, None, &e, false, ef, self.bd);
+                }
             }
             let (mut cr, mut cc) = ((row >> ssy) << ssy, (col >> ssx) << ssx);
             let (mut pw, mut ph) = ((4usize << MI_W_LOG2[bs]) >> ssx, (4usize << MI_H_LOG2[bs]) >> ssy);
@@ -215,7 +242,618 @@ impl FrameDec {
             }
             for (ri, y) in (0..n4h * 4).step_by(ph).enumerate() {
                 for (ci, x) in (0..n4w * 4).step_by(pw).enumerate() {
-                    self.predict_inter(plane, base_x + x, base_y + y, pw, ph, cr + ri, cc + ci);
+                    if self.use_u8 {
+                        self.predict_inter_u8(plane, base_x + x, base_y + y, pw, ph, cr + ri, cc + ci);
+                    } else {
+                        self.predict_inter(plane, base_x + x, base_y + y, pw, ph, cr + ri, cc + ci);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for `refp` to have finalized up to plane row `max_row` (inclusive) and returns the
+    /// number of finalized plane rows available for zero-aliasing prefix access.
+    #[inline(always)]
+    fn wait_ref_y(&mut self, rf: usize, refp: &Picture, plane: usize, max_row: usize) -> usize {
+        let ssy = if plane == 0 { 0 } else { self.ss[1] };
+        let need_y = ((max_row + 1) << ssy).min(refp.height);
+        let mut done = self.ref_done_y[rf];
+        if need_y > done {
+            done = refp.wait_y(need_y);
+            self.ref_done_y[rf] = done;
+        }
+        if done >= refp.height {
+            refp.planes8[plane].rows()
+        } else {
+            done >> ssy
+        }
+    }
+
+    /// Native 8-bit inter prediction into `self.planes8[plane]`: direct uni-pred (copy, 1D H, 1D V,
+    /// and 2D) bypasses `pred16` completely; compound modes use compact `i16` `pred16`.
+    #[allow(clippy::too_many_arguments)]
+    fn predict_inter_u8(&mut self, plane: usize, x: usize, y: usize, w: usize, h: usize, cr: usize, cc: usize) {
+        let m = *self.mi_at(cr, cc);
+        let compound = m.ref_frame[1] > 0;
+        let mode = self.b.y_mode;
+        let (x0, y0) = self.pix_org(plane);
+        let (dx, dy) = (x - x0, y - y0);
+        let ii = self.b.interintra;
+        let intrabc = m.is_inter() && m.ref_frame[0] == 0;
+        let has_avx2 = self.has_avx2;
+
+        // Direct uni-pred fast path (copy, 1D H, 1D V, 2D) straight into `self.planes8[plane]`!
+        if !compound && !ii && !intrabc && self.b.motion_mode != MOTION_LOCALWARP {
+            let rf = m.ref_frame[0] as usize;
+            let is_global_warp = (mode == GLOBALMV || mode == GLOBAL_GLOBALMV) && self.h.gm_type[rf] > GM_TRANSLATION && !self.is_scaled(rf as i8);
+            if !is_global_warp {
+                if let Some(refp_ptr) = self.refs[rf].as_deref().map(|r| r as *const Picture) {
+                    // SAFETY: `self.refs[rf]` is an immutable `Arc<Picture>` kept alive in `self.refs`.
+                    let refp = unsafe { &*refp_ptr };
+                    if refp.is_u8() {
+                        let (ssx, ssy) = self.sub_of(plane);
+                        let unscaled = if refp.width == self.h.width as usize && refp.height == self.h.height as usize {
+                            true
+                        } else {
+                            let (fw, fh) = (self.h.width as i64, self.h.height as i64);
+                            let x_scale = (((refp.width as i64) << 14) + fw / 2) / fw;
+                            let y_scale = (((refp.height as i64) << 14) + fh / 2) / fh;
+                            x_scale == 1 << 14 && y_scale == 1 << 14
+                        };
+                        if unscaled {
+                            let last_x = ((refp.width + ssx) >> ssx) as i32 - 1;
+                            let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+                            let mv0 = m.mv(0);
+                            let px = x as i32 * 16 + ((2 * mv0[1]) >> ssx);
+                            let py = y as i32 * 16 + ((2 * mv0[0]) >> ssy);
+                            let (ix, iy) = (px >> 4, py >> 4);
+                            let (hx, hy) = ((px & 15) as usize, (py & 15) as usize);
+                            let max_row = (iy + h as i32 - 1 + if hy == 0 { 0 } else { 4 }).clamp(0, last_y) as usize;
+                            let ready_rows = self.wait_ref_y(rf, refp, plane, max_row);
+                            // SAFETY: `wait_ref_y` synchronized all rows `<= max_row < ready_rows`.
+                            let rdata = unsafe { refp.planes8[plane].prefix(ready_rows) };
+                            let rstride = refp.planes8[plane].stride;
+                            let dstride = self.planes8[plane].stride;
+                            let dst = &mut self.planes8[plane].data[dy * dstride + dx..];
+                            let tmp = &mut self.tmp;
+                            av1_unscaled_u8_to_u8(
+                                rdata,
+                                rstride,
+                                last_x,
+                                last_y,
+                                dst,
+                                dstride,
+                                tmp,
+                                ix,
+                                iy,
+                                hx,
+                                hy,
+                                w,
+                                h,
+                                m.interp(),
+                                has_avx2,
+                            );
+                            if self.b.motion_mode == MOTION_OBMC {
+                                self.obmc_u8(plane, w, h);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (r0, r1) = self.rounding(compound);
+        for l in 0..1 + compound as usize {
+            if intrabc {
+                debug_assert_eq!(self.org, [0, 0], "intra block copy in a tile worker");
+                let cur = std::mem::replace(&mut self.planes8[plane], Plane8::new(0, 0));
+                let (w_, h_) = (self.h.upscaled_width as usize, self.h.height as usize);
+                self.block_inter_u8_slice(&cur.data, cur.stride, (w_, h_), l, plane, x, y, w, h, m.mv(l), m.interp(), r1);
+                self.planes8[plane] = cur;
+                continue;
+            }
+            let rf = m.ref_frame[l] as usize;
+            let Some(refp_ptr) = self.refs[rf].as_deref().map(|r| r as *const Picture) else { continue };
+            let warp = if w < 8 || h < 8 || self.h.force_integer_mv {
+                None
+            } else if self.b.motion_mode == MOTION_LOCALWARP && self.b.local_valid {
+                setup_shear(&self.b.local_warp).map(|s| (self.b.local_warp, s))
+            } else if (mode == GLOBALMV || mode == GLOBAL_GLOBALMV) && self.h.gm_type[rf] > GM_TRANSLATION && !self.is_scaled(rf as i8) {
+                self.gm_shear[rf].map(|s| (self.h.gm_params[rf], s))
+            } else {
+                None
+            };
+            // SAFETY: `self.refs[rf]` is an immutable `Arc<Picture>` kept alive in `self.refs`.
+            let refp = unsafe { &*refp_ptr };
+            match warp {
+                Some((p, s)) => self.block_warp_u8(rf, refp, l, plane, x, y, w, h, &p, &s, r0, r1),
+                None => self.block_inter_u8(rf, refp, l, plane, x, y, w, h, m.mv(l), m.interp(), r0, r1),
+            }
+        }
+
+        let (ssx, ssy) = self.sub_of(plane);
+        let bs = self.b.size;
+        let bw = 4usize << MI_W_LOG2[bs];
+        let ct = self.b.compound_type;
+        let post = if compound { 14 - r0 - r1 } else { 0 };
+        let (fw, bw_) = if compound && ct == COMPOUND_DISTANCE { self.dist_weights(&m) } else { (0, 0) };
+        if ct == COMPOUND_WEDGE && plane == 0 && (compound || ii) {
+            wedge_mask(bs, self.b.wedge_sign, self.b.wedge_index, &mut self.mask);
+        } else if ct == COMPOUND_DIFFWTD && plane == 0 && compound {
+            let inv = self.b.mask_type == 1;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w * h >= 16 {
+                // SAFETY: AVX2 checked once per frame; slices have length `>= w * h`.
+                unsafe { av1_diffwtd_mask_i16_avx2(&self.pred16[0], &self.pred16[1], &mut self.mask, w * h, post, inv) };
+            } else {
+                for i in 0..w * h {
+                    let d = round2((self.pred16[0][i] as i32 - self.pred16[1][i] as i32).abs(), post);
+                    let v = (38 + d / 16).clamp(0, 64) as u8;
+                    self.mask[i] = if inv { 64 - v } else { v };
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..w * h {
+                let d = round2((self.pred16[0][i] as i32 - self.pred16[1][i] as i32).abs(), post);
+                let v = (38 + d / 16).clamp(0, 64) as u8;
+                self.mask[i] = if inv { 64 - v } else { v };
+            }
+        } else if ct == COMPOUND_INTRA && ii {
+            let scale = 128 / w.max(h);
+            let mode = self.b.ii_mode;
+            for i in 0..h {
+                for j in 0..w {
+                    self.mask[i * w + j] = match mode {
+                        1 => II_WEIGHTS_1D[i * scale],
+                        2 => II_WEIGHTS_1D[j * scale],
+                        3 => II_WEIGHTS_1D[i.min(j) * scale],
+                        _ => 32,
+                    };
+                }
+            }
+        }
+
+        let (p0, p1) = (&self.pred16[0], &self.pred16[1]);
+        let dst = &mut self.planes8[plane];
+        let stride = dst.stride;
+        if !compound && !ii {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 8 {
+                // SAFETY: AVX2 checked once per frame.
+                unsafe { av1_store_clamp_i16_u8_avx2(p0, &mut dst.data[dy * stride + dx..], stride, w, h) };
+            } else {
+                for i in 0..h {
+                    let d = &mut dst.data[(dy + i) * stride + dx..][..w];
+                    for (o, &v) in d.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
+                        *o = v.clamp(0, 255) as u8;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..h {
+                let d = &mut dst.data[(dy + i) * stride + dx..][..w];
+                for (o, &v) in d.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
+                    *o = v.clamp(0, 255) as u8;
+                }
+            }
+        } else if compound && ct == COMPOUND_AVERAGE {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame.
+                unsafe { av1_compound_avg_i16_u8_avx2(p0, p1, &mut dst.data[dy * stride + dx..], stride, w, h, 1 + post) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(dy + i) * stride + dx + j] = round2(p0[k] as i32 + p1[k] as i32, 1 + post).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..h {
+                for j in 0..w {
+                    let k = i * w + j;
+                    dst.data[(dy + i) * stride + dx + j] = round2(p0[k] as i32 + p1[k] as i32, 1 + post).clamp(0, 255) as u8;
+                }
+            }
+        } else if compound && ct == COMPOUND_DISTANCE {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame.
+                unsafe { av1_compound_dist_i16_u8_avx2(p0, p1, &mut dst.data[dy * stride + dx..], stride, w, h, fw, bw_, 4 + post) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(dy + i) * stride + dx + j] = round2(fw * p0[k] as i32 + bw_ * p1[k] as i32, 4 + post).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..h {
+                for j in 0..w {
+                    let k = i * w + j;
+                    dst.data[(dy + i) * stride + dx + j] = round2(fw * p0[k] as i32 + bw_ * p1[k] as i32, 4 + post).clamp(0, 255) as u8;
+                }
+            }
+        } else {
+            let full = (ssx == 0 && ssy == 0) || (ii && !self.b.wedge_ii);
+            let ms = if ii && !self.b.wedge_ii { w } else { bw };
+            let mk = &self.mask;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && !ii && full && w >= 8 {
+                // SAFETY: AVX2 checked once per frame.
+                unsafe { av1_mask_blend_full_i16_u8_avx2(p0, p1, mk, ms, &mut dst.data[dy * stride + dx..], stride, w, h, 6 + post) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let mv = if full {
+                            mk[i * ms + j] as i32
+                        } else if ssy == 0 {
+                            round2(mk[i * ms + 2 * j] as i32 + mk[i * ms + 2 * j + 1] as i32, 1)
+                        } else if ssx == 0 {
+                            round2(mk[2 * i * ms + j] as i32 + mk[(2 * i + 1) * ms + j] as i32, 1)
+                        } else {
+                            let (a, b) = (2 * i * ms + 2 * j, (2 * i + 1) * ms + 2 * j);
+                            round2(mk[a] as i32 + mk[a + 1] as i32 + mk[b] as i32 + mk[b + 1] as i32, 2)
+                        };
+                        let k = i * w + j;
+                        let o = &mut dst.data[(dy + i) * stride + dx + j];
+                        *o = if ii {
+                            round2(mv * *o as i32 + (64 - mv) * (p0[k] as i32).clamp(0, 255), 6) as u8
+                        } else {
+                            round2(mv * p0[k] as i32 + (64 - mv) * p1[k] as i32, 6 + post).clamp(0, 255) as u8
+                        };
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..h {
+                for j in 0..w {
+                    let mv = if full {
+                        mk[i * ms + j] as i32
+                    } else if ssy == 0 {
+                        round2(mk[i * ms + 2 * j] as i32 + mk[i * ms + 2 * j + 1] as i32, 1)
+                    } else if ssx == 0 {
+                        round2(mk[2 * i * ms + j] as i32 + mk[(2 * i + 1) * ms + j] as i32, 1)
+                    } else {
+                        let (a, b) = (2 * i * ms + 2 * j, (2 * i + 1) * ms + 2 * j);
+                        round2(mk[a] as i32 + mk[a + 1] as i32 + mk[b] as i32 + mk[b + 1] as i32, 2)
+                    };
+                    let k = i * w + j;
+                    let o = &mut dst.data[(dy + i) * stride + dx + j];
+                    *o = if ii {
+                        round2(mv * *o as i32 + (64 - mv) * (p0[k] as i32).clamp(0, 255), 6) as u8
+                    } else {
+                        round2(mv * p0[k] as i32 + (64 - mv) * p1[k] as i32, 6 + post).clamp(0, 255) as u8
+                    };
+                }
+            }
+        }
+        if self.b.motion_mode == MOTION_OBMC {
+            self.obmc_u8(plane, w, h);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_inter_u8(&mut self, rf: usize, refp: &Picture, l: usize, plane: usize, x: usize, y: usize, w: usize, h: usize, mv: Mv, filt: [u8; 2], r0: u32, r1: u32) {
+        if !refp.is_u8() {
+            // Mixed 8-bit superres reference -> decode from `refp.planes` (`u16`) into `pred16[l]`.
+            let (ssx, ssy) = self.sub_of(plane);
+            let rp = &refp.planes[plane];
+            let last_x = ((refp.width + ssx) >> ssx) as i32 - 1;
+            let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+            let (fw, fh) = (self.h.width as i64, self.h.height as i64);
+            let x_scale = (((refp.width as i64) << 14) + fw / 2) / fw;
+            let y_scale = (((refp.height as i64) << 14) + fh / 2) / fh;
+            let fx = &SUBPEL_FILTERS[filter_idx(filt[1], w)];
+            let fy = &SUBPEL_FILTERS[filter_idx(filt[0], h)];
+            let ox = ((x as i64) << 4) + ((2 * mv[1]) >> ssx) as i64 + 8;
+            let oy = ((y as i64) << 4) + ((2 * mv[0]) >> ssy) as i64 + 8;
+            let sx = round2s(ox * x_scale - (8 << 14), 8) + 32;
+            let sy = round2s(oy * y_scale - (8 << 14), 8) + 32;
+            let (xs, ys) = (round2s(x_scale, 4), round2s(y_scale, 4));
+            let ih = ((((h - 1) as i64 * ys + 1023) >> 10) + 8) as usize;
+            let (tmp, out) = (&mut self.tmp, &mut self.pred16[l]);
+            for r in 0..ih {
+                let yy = ((sy >> 10) as i32 + r as i32 - 3).clamp(0, last_y) as usize;
+                let src = &rp.data[yy * rp.stride..];
+                for c in 0..w {
+                    let p = sx + xs * c as i64;
+                    let f = &fx[((p >> 6) & 15) as usize];
+                    let base = (p >> 10) as i32 - 3;
+                    let s: i32 = (0..8).map(|k| f[k] as i32 * src[(base + k as i32).clamp(0, last_x) as usize] as i32).sum();
+                    tmp[r * w + c] = round2(s, r0) as i16;
+                }
+            }
+            for r in 0..h {
+                let p = (sy & 1023) + ys * r as i64;
+                let f = &fy[((p >> 6) & 15) as usize];
+                let base = (p >> 10) as usize;
+                for c in 0..w {
+                    let s: i32 = (0..8).map(|k| f[k] as i32 * tmp[(base + k) * w + c] as i32).sum();
+                    out[r * w + c] = round2(s, r1) as i16;
+                }
+            }
+            return;
+        }
+        let (_ssx, ssy) = self.sub_of(plane);
+        let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+        let max_row = if refp.width == self.h.width as usize && refp.height == self.h.height as usize {
+            let py = y as i32 * 16 + ((2 * mv[0]) >> ssy);
+            let iy = py >> 4;
+            (iy + h as i32 - 1 + if (py & 15) == 0 { 0 } else { 4 }).clamp(0, last_y) as usize
+        } else {
+            let (fw, fh) = (self.h.width as i64, self.h.height as i64);
+            let x_scale = (((refp.width as i64) << 14) + fw / 2) / fw;
+            let y_scale = (((refp.height as i64) << 14) + fh / 2) / fh;
+            if x_scale == 1 << 14 && y_scale == 1 << 14 {
+                let py = y as i32 * 16 + ((2 * mv[0]) >> ssy);
+                let iy = py >> 4;
+                (iy + h as i32 - 1 + if (py & 15) == 0 { 0 } else { 4 }).clamp(0, last_y) as usize
+            } else {
+                let oy = ((y as i64) << 4) + ((2 * mv[0]) >> ssy) as i64 + 8;
+                let sy = round2s(oy * y_scale - (8 << 14), 8) + 32;
+                let ys = round2s(y_scale, 4);
+                let ih = ((((h - 1) as i64 * ys + 1023) >> 10) + 8) as usize;
+                ((sy >> 10) as i32 + ih as i32 - 4).clamp(0, last_y) as usize
+            }
+        };
+        let ready_rows = self.wait_ref_y(rf, refp, plane, max_row);
+        // SAFETY: `wait_ref_y` synchronized all rows `<= max_row < ready_rows`.
+        let rdata = unsafe { refp.planes8[plane].prefix(ready_rows) };
+        let rstride = refp.planes8[plane].stride;
+        self.block_inter_u8_slice(rdata, rstride, (refp.width, refp.height), l, plane, x, y, w, h, mv, filt, r1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_inter_u8_slice(&mut self, rdata: &[u8], rstride: usize, (ref_w, ref_h): (usize, usize), l: usize, plane: usize, x: usize, y: usize, w: usize, h: usize, mv: Mv, filt: [u8; 2], r1: u32) {
+        let (ssx, ssy) = self.sub_of(plane);
+        let last_x = ((ref_w + ssx) >> ssx) as i32 - 1;
+        let last_y = ((ref_h + ssy) >> ssy) as i32 - 1;
+        let has_avx2 = self.has_avx2;
+        let (tmp, out) = (&mut self.tmp, &mut self.pred16[l]);
+        if ref_w == self.h.width as usize && ref_h == self.h.height as usize {
+            let px = x as i32 * 16 + ((2 * mv[1]) >> ssx);
+            let py = y as i32 * 16 + ((2 * mv[0]) >> ssy);
+            let (ix, iy) = (px >> 4, py >> 4);
+            let (hx, hy) = ((px & 15) as usize, (py & 15) as usize);
+            av1_unscaled_u8_to_i16(rdata, rstride, last_x, last_y, out, tmp, ix, iy, hx, hy, w, h, filt, r1, has_avx2);
+            return;
+        }
+        let (fw, fh) = (self.h.width as i64, self.h.height as i64);
+        let x_scale = (((ref_w as i64) << 14) + fw / 2) / fw;
+        let y_scale = (((ref_h as i64) << 14) + fh / 2) / fh;
+        if x_scale == 1 << 14 && y_scale == 1 << 14 {
+            let px = x as i32 * 16 + ((2 * mv[1]) >> ssx);
+            let py = y as i32 * 16 + ((2 * mv[0]) >> ssy);
+            let (ix, iy) = (px >> 4, py >> 4);
+            let (hx, hy) = ((px & 15) as usize, (py & 15) as usize);
+            av1_unscaled_u8_to_i16(rdata, rstride, last_x, last_y, out, tmp, ix, iy, hx, hy, w, h, filt, r1, has_avx2);
+            return;
+        }
+        let fx = &SUBPEL_FILTERS[filter_idx(filt[1], w)];
+        let fy = &SUBPEL_FILTERS[filter_idx(filt[0], h)];
+        let ox = ((x as i64) << 4) + ((2 * mv[1]) >> ssx) as i64 + 8;
+        let oy = ((y as i64) << 4) + ((2 * mv[0]) >> ssy) as i64 + 8;
+        let sx = round2s(ox * x_scale - (8 << 14), 8) + 32;
+        let sy = round2s(oy * y_scale - (8 << 14), 8) + 32;
+        let (xs, ys) = (round2s(x_scale, 4), round2s(y_scale, 4));
+        let ih = ((((h - 1) as i64 * ys + 1023) >> 10) + 8) as usize;
+        for r in 0..ih {
+            let yy = ((sy >> 10) as i32 + r as i32 - 3).clamp(0, last_y) as usize;
+            let src = &rdata[yy * rstride..];
+            for c in 0..w {
+                let p = sx + xs * c as i64;
+                let f = &fx[((p >> 6) & 15) as usize];
+                let base = (p >> 10) as i32 - 3;
+                let s: i32 = (0..8).map(|k| f[k] as i32 * src[(base + k as i32).clamp(0, last_x) as usize] as i32).sum();
+                tmp[r * w + c] = round2(s, 3) as i16;
+            }
+        }
+        for r in 0..h {
+            let p = (sy & 1023) + ys * r as i64;
+            let f = &fy[((p >> 6) & 15) as usize];
+            let base = (p >> 10) as usize;
+            for c in 0..w {
+                let s: i32 = (0..8).map(|k| f[k] as i32 * tmp[(base + k) * w + c] as i32).sum();
+                out[r * w + c] = round2(s, r1) as i16;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_warp_u8(&mut self, rf: usize, refp: &Picture, l: usize, plane: usize, x: usize, y: usize, w: usize, h: usize, p: &[i32; 6], s: &[i32; 4], r0: u32, r1: u32) {
+        let (ssx, ssy) = self.sub_of(plane);
+        let last_x = ((refp.width + ssx) >> ssx) as i32 - 1;
+        let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+        let [alpha, beta, gamma, delta] = *s;
+        if !refp.is_u8() {
+            let rp = &refp.planes[plane];
+            let out = &mut self.pred16[l];
+            let mut tmp = [0i32; 15 * 8];
+            for i8 in 0..h.div_ceil(8) {
+                for j8 in 0..w.div_ceil(8) {
+                    let src_x = ((x + j8 * 8 + 4) << ssx) as i64;
+                    let src_y = ((y + i8 * 8 + 4) << ssy) as i64;
+                    let dst_x = p[2] as i64 * src_x + p[3] as i64 * src_y + p[0] as i64;
+                    let dst_y = p[4] as i64 * src_x + p[5] as i64 * src_y + p[1] as i64;
+                    let (x4, y4) = (dst_x >> ssx, dst_y >> ssy);
+                    let (ix4, iy4) = ((x4 >> 16) as i32, (y4 >> 16) as i32);
+                    let sx4 = (((x4 & 0xffff) as i32) - 4 * alpha - 4 * beta) & !63;
+                    let sy4 = (((y4 & 0xffff) as i32) - 4 * gamma - 4 * delta) & !63;
+                    for k in -7i32..8 {
+                        let iy = (iy4 + k).clamp(0, last_y) as usize;
+                        let src = &rp.data[iy * rp.stride..];
+                        let mut sx = sx4 + beta * (k + 4);
+                        for li in -4i32..4 {
+                            let f = &WARPED_FILTERS[(((sx + 512) >> 10) + 64) as usize];
+                            let ix = ix4 + li - 3;
+                            let v: i32 = (0..8).map(|m| f[m] as i32 * src[(ix + m as i32).clamp(0, last_x) as usize] as i32).sum();
+                            tmp[((k + 7) * 8 + li + 4) as usize] = round2(v, r0);
+                            sx += alpha;
+                        }
+                    }
+                    for k in -4i32..4.min(h as i32 - i8 as i32 * 8 - 4) {
+                        let mut sy = sy4 + delta * (k + 4);
+                        for li in -4i32..4.min(w as i32 - j8 as i32 * 8 - 4) {
+                            let f = &WARPED_FILTERS[(((sy + 512) >> 10) + 64) as usize];
+                            let v: i32 = (0..8).map(|m| f[m] as i32 * tmp[((k + m as i32 + 4) * 8 + li + 4) as usize]).sum();
+                            out[(i8 * 8 + (k + 4) as usize) * w + j8 * 8 + (li + 4) as usize] = round2(v, r1) as i16;
+                            sy += gamma;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // Compute max required row across the 8x8 warp subblocks once.
+        let mut max_row = 0usize;
+        for i8 in 0..h.div_ceil(8) {
+            for j8 in 0..w.div_ceil(8) {
+                let src_x = ((x + j8 * 8 + 4) << ssx) as i64;
+                let src_y = ((y + i8 * 8 + 4) << ssy) as i64;
+                let dst_y = p[4] as i64 * src_x + p[5] as i64 * src_y + p[1] as i64;
+                let iy4 = ((dst_y >> ssy) >> 16) as i32;
+                max_row = max_row.max((iy4 + 7).clamp(0, last_y) as usize);
+            }
+        }
+        let ready_rows = self.wait_ref_y(rf, refp, plane, max_row);
+        // SAFETY: `wait_ref_y` synchronized all rows `<= max_row < ready_rows`.
+        let rdata = unsafe { refp.planes8[plane].prefix(ready_rows) };
+        let rstride = refp.planes8[plane].stride;
+        let out = &mut self.pred16[l];
+        let mut tmp = [0i16; 15 * 8];
+        for i8 in 0..h.div_ceil(8) {
+            for j8 in 0..w.div_ceil(8) {
+                let src_x = ((x + j8 * 8 + 4) << ssx) as i64;
+                let src_y = ((y + i8 * 8 + 4) << ssy) as i64;
+                let dst_x = p[2] as i64 * src_x + p[3] as i64 * src_y + p[0] as i64;
+                let dst_y = p[4] as i64 * src_x + p[5] as i64 * src_y + p[1] as i64;
+                let (x4, y4) = (dst_x >> ssx, dst_y >> ssy);
+                let (ix4, iy4) = ((x4 >> 16) as i32, (y4 >> 16) as i32);
+                let sx4 = (((x4 & 0xffff) as i32) - 4 * alpha - 4 * beta) & !63;
+                let sy4 = (((y4 & 0xffff) as i32) - 4 * gamma - 4 * delta) & !63;
+                let inside_x = ix4 - 7 >= 0 && ix4 + 7 <= last_x;
+                for k in -7i32..8 {
+                    let iy = (iy4 + k).clamp(0, last_y) as usize;
+                    let src = &rdata[iy * rstride..];
+                    let mut sx = sx4 + beta * (k + 4);
+                    let tbase = (k + 7) as usize * 8;
+                    if inside_x {
+                        for li in -4i32..4 {
+                            let f = &WARPED_FILTERS[(((sx + 512) >> 10) + 64) as usize];
+                            let ix = (ix4 + li - 3) as usize;
+                            let v = f[0] as i32 * src[ix] as i32
+                                + f[1] as i32 * src[ix + 1] as i32
+                                + f[2] as i32 * src[ix + 2] as i32
+                                + f[3] as i32 * src[ix + 3] as i32
+                                + f[4] as i32 * src[ix + 4] as i32
+                                + f[5] as i32 * src[ix + 5] as i32
+                                + f[6] as i32 * src[ix + 6] as i32
+                                + f[7] as i32 * src[ix + 7] as i32;
+                            tmp[tbase + (li + 4) as usize] = round2(v, r0) as i16;
+                            sx += alpha;
+                        }
+                    } else {
+                        for li in -4i32..4 {
+                            let f = &WARPED_FILTERS[(((sx + 512) >> 10) + 64) as usize];
+                            let ix = ix4 + li - 3;
+                            let v: i32 = (0..8).map(|m| f[m] as i32 * src[(ix + m as i32).clamp(0, last_x) as usize] as i32).sum();
+                            tmp[tbase + (li + 4) as usize] = round2(v, r0) as i16;
+                            sx += alpha;
+                        }
+                    }
+                }
+                let k_end = 4.min(h as i32 - i8 as i32 * 8 - 4);
+                let l_end = 4.min(w as i32 - j8 as i32 * 8 - 4);
+                for k in -4i32..k_end {
+                    let mut sy = sy4 + delta * (k + 4);
+                    let orow = (i8 * 8 + (k + 4) as usize) * w + j8 * 8;
+                    for li in -4i32..l_end {
+                        let f = &WARPED_FILTERS[(((sy + 512) >> 10) + 64) as usize];
+                        let col = (li + 4) as usize;
+                        let r0_idx = (k + 4) as usize;
+                        let v = f[0] as i32 * tmp[r0_idx * 8 + col] as i32
+                            + f[1] as i32 * tmp[(r0_idx + 1) * 8 + col] as i32
+                            + f[2] as i32 * tmp[(r0_idx + 2) * 8 + col] as i32
+                            + f[3] as i32 * tmp[(r0_idx + 3) * 8 + col] as i32
+                            + f[4] as i32 * tmp[(r0_idx + 4) * 8 + col] as i32
+                            + f[5] as i32 * tmp[(r0_idx + 5) * 8 + col] as i32
+                            + f[6] as i32 * tmp[(r0_idx + 6) * 8 + col] as i32
+                            + f[7] as i32 * tmp[(r0_idx + 7) * 8 + col] as i32;
+                        out[orow + col] = round2(v, r1) as i16;
+                        sy += gamma;
+                    }
+                }
+            }
+        }
+    }
+
+    fn obmc_u8(&mut self, plane: usize, w: usize, h: usize) {
+        let (ssx, ssy) = self.sub_of(plane);
+        let (row, col, bs) = (self.b.row, self.b.col, self.b.size);
+        if self.b.avail_u && plane_block(bs, ssx, ssy) >= BLOCK_8X8 {
+            let limit = (MI_W_LOG2[bs] as usize).min(4);
+            let (mut n, mut x4) = (0, col);
+            while n < limit && x4 < self.h.mi_cols.min(col + self.b.bw4) {
+                let cm = *self.mi_at(row - 1, x4 | 1);
+                let step = (NUM_4X4_W[cm.size() as usize] as usize).clamp(2, 16);
+                if cm.ref_frame[0] > 0 {
+                    n += 1;
+                    let (pw, ph) = (w.min((step * 4) >> ssx), (h >> 1).min(32 >> ssy));
+                    self.predict_overlap_u8(plane, &cm, x4, row, pw, ph, false);
+                }
+                x4 += step;
+            }
+        }
+        if self.b.avail_l {
+            let limit = (MI_H_LOG2[bs] as usize).min(4);
+            let (mut n, mut y4) = (0, row);
+            while n < limit && y4 < self.h.mi_rows.min(row + self.b.bh4) {
+                let cm = *self.mi_at(y4 | 1, col - 1);
+                let step = (NUM_4X4_H[cm.size() as usize] as usize).clamp(2, 16);
+                if cm.ref_frame[0] > 0 {
+                    n += 1;
+                    let (pw, ph) = ((w >> 1).min(32 >> ssx), h.min((step * 4) >> ssy));
+                    self.predict_overlap_u8(plane, &cm, col, y4, pw, ph, true);
+                }
+                y4 += step;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn predict_overlap_u8(&mut self, plane: usize, cm: &Mi, x4: usize, y4: usize, pw: usize, ph: usize, left: bool) {
+        let (ssx, ssy) = self.sub_of(plane);
+        let (px, py) = ((x4 * 4) >> ssx, (y4 * 4) >> ssy);
+        let rf = cm.ref_frame[0] as usize;
+        let Some(refp_ptr) = self.refs[rf].as_deref().map(|r| r as *const Picture) else { return };
+        let (r0, r1) = self.rounding(false);
+        // SAFETY: `self.refs[rf]` is immutable during `block_inter_u8`.
+        let refp = unsafe { &*refp_ptr };
+        self.block_inter_u8(rf, refp, 0, plane, px, py, pw, ph, cm.mv(0), cm.interp(), r0, r1);
+        let mask = obmc_mask(if left { pw } else { ph });
+        let (x0, y0) = self.pix_org(plane);
+        let (px, py) = (px - x0, py - y0);
+        let dst = &mut self.planes8[plane];
+        for i in 0..ph {
+            let drow = &mut dst.data[(py + i) * dst.stride + px..];
+            let prow = &self.pred16[0][i * pw..];
+            if left {
+                for j in 0..pw {
+                    let o = (prow[j] as i32).clamp(0, 255);
+                    let m = mask[j] as i32;
+                    drow[j] = round2(m * drow[j] as i32 + (64 - m) * o, 6) as u8;
+                }
+            } else {
+                let m = mask[i] as i32;
+                let im = 64 - m;
+                for j in 0..pw {
+                    let o = (prow[j] as i32).clamp(0, 255);
+                    drow[j] = round2(m * drow[j] as i32 + im * o, 6) as u8;
                 }
             }
         }
@@ -239,21 +877,76 @@ impl FrameDec {
         let compound = m.ref_frame[1] > 0;
         let (r0, r1) = self.rounding(compound);
         let mode = self.b.y_mode;
+        let (x0, y0) = self.pix_org(plane);
+        let (dx, dy) = (x - x0, y - y0);
+        let ii = self.b.interintra;
+        let intrabc = m.is_inter() && m.ref_frame[0] == 0;
+        let has_avx2 = self.has_avx2;
+
+        // Direct integer-MV uni-pred fast path: copy directly from reference plane to destination,
+        // skipping `pred[0]` (64 KB) + clamp + store completely!
+        if !compound && !ii && !intrabc && self.b.motion_mode != MOTION_LOCALWARP {
+            let rf = m.ref_frame[0] as usize;
+            let is_global_warp = (mode == GLOBALMV || mode == GLOBAL_GLOBALMV) && self.h.gm_type[rf] > GM_TRANSLATION && !self.is_scaled(rf as i8);
+            if !is_global_warp {
+                if let Some(refp) = self.refs[rf].as_deref() {
+                    if !refp.is_u8() {
+                        let (ssx, ssy) = self.sub_of(plane);
+                        let (fw, fh) = (self.h.width as i64, self.h.height as i64);
+                        let x_scale = (((refp.width as i64) << 14) + fw / 2) / fw;
+                        let y_scale = (((refp.height as i64) << 14) + fh / 2) / fh;
+                        if x_scale == 1 << 14 && y_scale == 1 << 14 {
+                            let mv0 = m.mv(0);
+                            let px = x as i32 * 16 + ((2 * mv0[1]) >> ssx);
+                            let py = y as i32 * 16 + ((2 * mv0[0]) >> ssy);
+                            if (px & 15) == 0 && (py & 15) == 0 && 14 == r0 + r1 {
+                                let (ix, iy) = (px >> 4, py >> 4);
+                                let last_x = ((refp.width + ssx) >> ssx) as i32 - 1;
+                                let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+                                let rp = &refp.planes[plane];
+                                let dst = &mut self.planes[plane];
+                                let dstride = dst.stride;
+                                if ix >= 0 && iy >= 0 && ix + w as i32 - 1 <= last_x && iy + h as i32 - 1 <= last_y {
+                                    let (ux, uy) = (ix as usize, iy as usize);
+                                    for r in 0..h {
+                                        let srow = &rp.data[(uy + r) * rp.stride + ux..(uy + r) * rp.stride + ux + w];
+                                        dst.data[(dy + r) * dstride + dx..(dy + r) * dstride + dx + w].copy_from_slice(srow);
+                                    }
+                                } else {
+                                    for r in 0..h {
+                                        let yy = (iy + r as i32).clamp(0, last_y) as usize;
+                                        let srow = &rp.data[yy * rp.stride..];
+                                        let drow = &mut dst.data[(dy + r) * dstride + dx..(dy + r) * dstride + dx + w];
+                                        for c in 0..w {
+                                            drow[c] = srow[(ix + c as i32).clamp(0, last_x) as usize];
+                                        }
+                                    }
+                                }
+                                if self.b.motion_mode == MOTION_OBMC {
+                                    self.obmc(plane, w, h);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // intra block copy (RefFrame INTRA_FRAME of an inter block): the current frame, which the
         // frame's filters never touch, so it is predicted from the plane being decoded
-        let intrabc = m.is_inter && m.ref_frame[0] == 0;
         for l in 0..1 + compound as usize {
             if intrabc {
                 // frames with intra block copy decode their tiles into the frame itself
                 debug_assert_eq!(self.org, [0, 0], "intra block copy in a tile worker");
                 let cur = std::mem::replace(&mut self.planes[plane], Plane::new(0, 0));
                 let (w_, h_) = (self.h.upscaled_width as usize, self.h.height as usize);
-                self.block_inter(&cur, (w_, h_), l, plane, x, y, w, h, m.mv[l], m.interp, r0, r1);
+                self.block_inter(&cur, (w_, h_), l, plane, x, y, w, h, m.mv(l), m.interp(), r0, r1);
                 self.planes[plane] = cur;
                 continue;
             }
             let rf = m.ref_frame[l] as usize;
-            let Some(refp) = self.refs[rf].clone() else { continue };
+            let Some(refp_ptr) = self.refs[rf].as_deref().map(|r| r as *const Picture) else { continue };
             let warp = if w < 8 || h < 8 || self.h.force_integer_mv {
                 None
             } else if self.b.motion_mode == MOTION_LOCALWARP && self.b.local_valid {
@@ -263,16 +956,26 @@ impl FrameDec {
             } else {
                 None
             };
-            match warp {
-                Some((p, s)) => self.block_warp(&refp, l, plane, x, y, w, h, &p, &s, r0, r1),
-                None => self.block_inter(&refp.planes[plane], (refp.width, refp.height), l, plane, x, y, w, h, m.mv[l], m.interp, r0, r1),
+            // SAFETY: `self.refs[rf]` is an immutable `Arc<Picture>` that is never mutated or dropped during `block_warp`/`block_inter`.
+            let refp = unsafe { &*refp_ptr };
+            if refp.is_u8() {
+                // Rare mixed case: superres 8-bit frame referencing a non-superres `u8` picture.
+                let wide = refp.to_u16_planes();
+                match warp {
+                    Some((p, s)) => self.block_warp_plane(&wide[plane], (refp.width, refp.height), l, plane, x, y, w, h, &p, &s, r0, r1),
+                    None => self.block_inter(&wide[plane], (refp.width, refp.height), l, plane, x, y, w, h, m.mv(l), m.interp(), r0, r1),
+                }
+            } else {
+                match warp {
+                    Some((p, s)) => self.block_warp(refp, l, plane, x, y, w, h, &p, &s, r0, r1),
+                    None => self.block_inter(&refp.planes[plane], (refp.width, refp.height), l, plane, x, y, w, h, m.mv(l), m.interp(), r0, r1),
+                }
             }
         }
         let (ssx, ssy) = self.sub_of(plane);
         let bs = self.b.size;
         let bw = 4usize << MI_W_LOG2[bs];
         let ct = self.b.compound_type;
-        let ii = self.b.interintra;
         let post = if compound { 14 - r0 - r1 } else { 0 };
         let max = (1i32 << self.bd) - 1;
         let (fw, bw_) = if compound && ct == COMPOUND_DISTANCE { self.dist_weights(&m) } else { (0, 0) };
@@ -281,6 +984,18 @@ impl FrameDec {
         } else if ct == COMPOUND_DIFFWTD && plane == 0 && compound {
             let sh = self.bd - 8 + post;
             let inv = self.b.mask_type == 1;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w * h >= 8 {
+                // SAFETY: AVX2 checked once per frame; slices have length `>= w * h`.
+                unsafe { av1_diffwtd_mask_avx2(&self.pred[0], &self.pred[1], &mut self.mask, w * h, sh, inv) };
+            } else {
+                for i in 0..w * h {
+                    let d = round2((self.pred[0][i] - self.pred[1][i]).abs(), sh);
+                    let v = (38 + d / 16).clamp(0, 64) as u8;
+                    self.mask[i] = if inv { 64 - v } else { v };
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for i in 0..w * h {
                 let d = round2((self.pred[0][i] - self.pred[1][i]).abs(), sh);
                 let v = (38 + d / 16).clamp(0, 64) as u8;
@@ -301,11 +1016,23 @@ impl FrameDec {
             }
         }
         let (p0, p1) = (&self.pred[0], &self.pred[1]);
-        let (x0, y0) = self.pix_org(plane);
-        let (x, y) = (x - x0, y - y0);
+        let (x, y) = (dx, dy);
         let dst = &mut self.planes[plane];
         let stride = dst.stride;
         if !compound && !ii {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame; bounds guaranteed by frame allocation.
+                unsafe { av1_store_clamp_avx2(p0, &mut dst.data[y * stride + x..], stride, w, h, max) };
+            } else {
+                for i in 0..h {
+                    let d = &mut dst.data[(y + i) * stride + x..][..w];
+                    for (o, &v) in d.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
+                        *o = v.clamp(0, max) as u16;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for i in 0..h {
                 let d = &mut dst.data[(y + i) * stride + x..][..w];
                 for (o, &v) in d.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
@@ -313,6 +1040,19 @@ impl FrameDec {
                 }
             }
         } else if compound && ct == COMPOUND_AVERAGE {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame; bounds guaranteed.
+                unsafe { av1_compound_avg_avx2(p0, p1, &mut dst.data[y * stride + x..], stride, w, h, 1 + post, max) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(y + i) * stride + x + j] = round2(p0[k] + p1[k], 1 + post).clamp(0, max) as u16;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for i in 0..h {
                 for j in 0..w {
                     let k = i * w + j;
@@ -320,6 +1060,19 @@ impl FrameDec {
                 }
             }
         } else if compound && ct == COMPOUND_DISTANCE {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame; bounds guaranteed.
+                unsafe { av1_compound_dist_avx2(p0, p1, &mut dst.data[y * stride + x..], stride, w, h, fw, bw_, 4 + post, max) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(y + i) * stride + x + j] = round2(fw * p0[k] + bw_ * p1[k], 4 + post).clamp(0, max) as u16;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for i in 0..h {
                 for j in 0..w {
                     let k = i * w + j;
@@ -331,6 +1084,34 @@ impl FrameDec {
             let full = (ssx == 0 && ssy == 0) || (ii && !self.b.wedge_ii);
             let ms = if ii && !self.b.wedge_ii { w } else { bw };
             let mk = &self.mask;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && !ii && full && w >= 8 {
+                // SAFETY: AVX2 checked once per frame; full-res compound mask blend.
+                unsafe { av1_mask_blend_full_avx2(p0, p1, mk, ms, &mut dst.data[y * stride + x..], stride, w, h, 6 + post, max) };
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let mv = if full {
+                            mk[i * ms + j] as i32
+                        } else if ssy == 0 {
+                            round2(mk[i * ms + 2 * j] as i32 + mk[i * ms + 2 * j + 1] as i32, 1)
+                        } else if ssx == 0 {
+                            round2(mk[2 * i * ms + j] as i32 + mk[(2 * i + 1) * ms + j] as i32, 1)
+                        } else {
+                            let (a, b) = (2 * i * ms + 2 * j, (2 * i + 1) * ms + 2 * j);
+                            round2(mk[a] as i32 + mk[a + 1] as i32 + mk[b] as i32 + mk[b + 1] as i32, 2)
+                        };
+                        let k = i * w + j;
+                        let o = &mut dst.data[(y + i) * stride + x + j];
+                        *o = if ii {
+                            round2(mv * *o as i32 + (64 - mv) * p0[k].clamp(0, max), 6) as u16
+                        } else {
+                            round2(mv * p0[k] + (64 - mv) * p1[k], 6 + post).clamp(0, max) as u16
+                        };
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for i in 0..h {
                 for j in 0..w {
                     let mv = if full {
@@ -388,6 +1169,7 @@ impl FrameDec {
         let y_scale = (((ref_h as i64) << 14) + fh / 2) / fh;
         let fx = &SUBPEL_FILTERS[filter_idx(filt[1], w)];
         let fy = &SUBPEL_FILTERS[filter_idx(filt[0], h)];
+        let has_avx2 = self.has_avx2;
         let (tmp, out) = (&mut self.tmp, &mut self.pred[l]);
         if x_scale == 1 << 14 && y_scale == 1 << 14 {
             let px = x as i32 * 16 + ((2 * mv[1]) >> ssx);
@@ -403,8 +1185,8 @@ impl FrameDec {
                 if inside_cp {
                     let (ux, uy) = (ix as usize, iy as usize);
                     #[cfg(target_arch = "x86_64")]
-                    if w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-                        // SAFETY: AVX2 checked above; `inside_cp` guarantees bounds in `rp.data`.
+                    if w >= 8 && has_avx2 {
+                        // SAFETY: AVX2 checked once per frame; `inside_cp` guarantees bounds in `rp.data`.
                         unsafe { av1_copy_shift_avx2(&rp.data[uy * rp.stride + ux..], rp.stride, out, w, h, sh) };
                         return;
                     }
@@ -430,10 +1212,7 @@ impl FrameDec {
 
             let inside = ix - 3 >= 0 && ix + w as i32 + 4 <= last_x;
             let (r_start, r_end) = if vcopy { (3, h + 3) } else { (0, h + 7) };
-            #[cfg(target_arch = "x86_64")]
-            let use_avx2 = w >= 4 && std::arch::is_x86_feature_detected!("avx2");
-            #[cfg(not(target_arch = "x86_64"))]
-            let use_avx2 = false;
+            let use_avx2 = w >= 4 && has_avx2;
 
             let mut line_u16 = [0u16; 128 + 7];
             for r in r_start..r_end {
@@ -450,13 +1229,19 @@ impl FrameDec {
                 let t = &mut tmp[r * w..(r + 1) * w];
                 if hcopy {
                     let sh = 7 - r0;
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 && w >= 8 {
+                        // SAFETY: AVX2 checked once per frame; `s_u16.len() >= w + 3` and `t.len() == w`.
+                        unsafe { av1_hcopy_row_avx2(&s_u16[3..w + 3], t, sh) };
+                        continue;
+                    }
                     for (o, &v) in t.iter_mut().zip(&s_u16[3..w + 3]) {
-                        *o = (v as i32) << sh;
+                        *o = ((v as i32) << sh) as i16;
                     }
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     if use_avx2 {
-                        // SAFETY: AVX2 checked above; `s_u16.len() >= w + 7` and `t.len() == w`.
+                        // SAFETY: AVX2 checked once per frame; `s_u16.len() >= w + 7` and `t.len() == w`.
                         unsafe { av1_horiz_row_avx2(s_u16, t, hf, r0) };
                         continue;
                     }
@@ -469,31 +1254,37 @@ impl FrameDec {
                             + hf[5] as i32 * s_u16[c + 5] as i32
                             + hf[6] as i32 * s_u16[c + 6] as i32
                             + hf[7] as i32 * s_u16[c + 7] as i32;
-                        *o = round2(s, r0);
+                        *o = round2(s, r0) as i16;
                     }
                 }
             }
             if vcopy {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 && w * h >= 8 {
+                    // SAFETY: AVX2 checked once per frame; slices have length `w * h`.
+                    unsafe { av1_vcopy_avx2(&tmp[3 * w..(h + 3) * w], &mut out[..w * h], r1) };
+                    return;
+                }
                 for (o, &v) in out[..w * h].iter_mut().zip(&tmp[3 * w..(h + 3) * w]) {
-                    *o = round2(v << 7, r1);
+                    *o = round2((v as i32) << 7, r1);
                 }
             } else {
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
-                    // SAFETY: AVX2 checked above; `tmp` has `(h + 7) * w` and `out` has `h * w`.
+                    // SAFETY: AVX2 checked once per frame; `tmp` has `(h + 7) * w` and `out` has `h * w`.
                     unsafe { av1_vert_block_avx2(tmp, out, w, h, vf, r1) };
                     return;
                 }
                 for r in 0..h {
                     for c in 0..w {
-                        let s = vf[0] as i32 * tmp[r * w + c]
-                            + vf[1] as i32 * tmp[(r + 1) * w + c]
-                            + vf[2] as i32 * tmp[(r + 2) * w + c]
-                            + vf[3] as i32 * tmp[(r + 3) * w + c]
-                            + vf[4] as i32 * tmp[(r + 4) * w + c]
-                            + vf[5] as i32 * tmp[(r + 5) * w + c]
-                            + vf[6] as i32 * tmp[(r + 6) * w + c]
-                            + vf[7] as i32 * tmp[(r + 7) * w + c];
+                        let s = vf[0] as i32 * tmp[r * w + c] as i32
+                            + vf[1] as i32 * tmp[(r + 1) * w + c] as i32
+                            + vf[2] as i32 * tmp[(r + 2) * w + c] as i32
+                            + vf[3] as i32 * tmp[(r + 3) * w + c] as i32
+                            + vf[4] as i32 * tmp[(r + 4) * w + c] as i32
+                            + vf[5] as i32 * tmp[(r + 5) * w + c] as i32
+                            + vf[6] as i32 * tmp[(r + 6) * w + c] as i32
+                            + vf[7] as i32 * tmp[(r + 7) * w + c] as i32;
                         out[r * w + c] = round2(s, r1);
                     }
                 }
@@ -514,7 +1305,7 @@ impl FrameDec {
                 let f = &fx[((p >> 6) & 15) as usize];
                 let base = (p >> 10) as i32 - 3;
                 let s: i32 = (0..8).map(|k| f[k] as i32 * src[(base + k as i32).clamp(0, last_x) as usize] as i32).sum();
-                tmp[r * w + c] = round2(s, r0);
+                tmp[r * w + c] = round2(s, r0) as i16;
             }
         }
         for r in 0..h {
@@ -522,7 +1313,7 @@ impl FrameDec {
             let f = &fy[((p >> 6) & 15) as usize];
             let base = (p >> 10) as usize;
             for c in 0..w {
-                let s: i32 = (0..8).map(|k| f[k] as i32 * tmp[(base + k) * w + c]).sum();
+                let s: i32 = (0..8).map(|k| f[k] as i32 * tmp[(base + k) * w + c] as i32).sum();
                 out[r * w + c] = round2(s, r1);
             }
         }
@@ -531,10 +1322,14 @@ impl FrameDec {
     /// block_warp over the 8x8 blocks of a prediction, into `pred[l]`.
     #[allow(clippy::too_many_arguments)]
     fn block_warp(&mut self, refp: &Picture, l: usize, plane: usize, x: usize, y: usize, w: usize, h: usize, p: &[i32; 6], s: &[i32; 4], r0: u32, r1: u32) {
+        self.block_warp_plane(&refp.planes[plane], (refp.width, refp.height), l, plane, x, y, w, h, p, s, r0, r1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_warp_plane(&mut self, rp: &Plane, (ref_w, ref_h): (usize, usize), l: usize, plane: usize, x: usize, y: usize, w: usize, h: usize, p: &[i32; 6], s: &[i32; 4], r0: u32, r1: u32) {
         let (ssx, ssy) = self.sub_of(plane);
-        let rp = &refp.planes[plane];
-        let last_x = ((refp.width + ssx) >> ssx) as i32 - 1;
-        let last_y = ((refp.height + ssy) >> ssy) as i32 - 1;
+        let last_x = ((ref_w + ssx) >> ssx) as i32 - 1;
+        let last_y = ((ref_h + ssy) >> ssy) as i32 - 1;
         let [alpha, beta, gamma, delta] = *s;
         let out = &mut self.pred[l];
         let mut tmp = [0i32; 15 * 8];
@@ -582,7 +1377,7 @@ impl FrameDec {
             let (mut n, mut x4) = (0, col);
             while n < limit && x4 < self.h.mi_cols.min(col + self.b.bw4) {
                 let cm = *self.mi_at(row - 1, x4 | 1);
-                let step = (NUM_4X4_W[cm.size as usize] as usize).clamp(2, 16);
+                let step = (NUM_4X4_W[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
                     let (pw, ph) = (w.min((step * 4) >> ssx), (h >> 1).min(32 >> ssy));
@@ -596,7 +1391,7 @@ impl FrameDec {
             let (mut n, mut y4) = (0, row);
             while n < limit && y4 < self.h.mi_rows.min(row + self.b.bh4) {
                 let cm = *self.mi_at(y4 | 1, col - 1);
-                let step = (NUM_4X4_H[cm.size as usize] as usize).clamp(2, 16);
+                let step = (NUM_4X4_H[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
                     let (pw, ph) = ((w >> 1).min(32 >> ssx), h.min((step * 4) >> ssy));
@@ -611,9 +1406,16 @@ impl FrameDec {
     fn predict_overlap(&mut self, plane: usize, cm: &Mi, x4: usize, y4: usize, pw: usize, ph: usize, left: bool) {
         let (ssx, ssy) = self.sub_of(plane);
         let (px, py) = ((x4 * 4) >> ssx, (y4 * 4) >> ssy);
-        let Some(refp) = self.refs[cm.ref_frame[0] as usize].clone() else { return };
+        let Some(refp_ptr) = self.refs[cm.ref_frame[0] as usize].as_deref().map(|r| r as *const Picture) else { return };
         let (r0, r1) = self.rounding(false);
-        self.block_inter(&refp.planes[plane], (refp.width, refp.height), 0, plane, px, py, pw, ph, cm.mv[0], cm.interp, r0, r1);
+        // SAFETY: `self.refs[..]` is immutable during `block_inter`.
+        let refp = unsafe { &*refp_ptr };
+        if refp.is_u8() {
+            let wide = refp.to_u16_planes();
+            self.block_inter(&wide[plane], (refp.width, refp.height), 0, plane, px, py, pw, ph, cm.mv(0), cm.interp(), r0, r1);
+        } else {
+            self.block_inter(&refp.planes[plane], (refp.width, refp.height), 0, plane, px, py, pw, ph, cm.mv(0), cm.interp(), r0, r1);
+        }
         let mask = obmc_mask(if left { pw } else { ph });
         let max = (1i32 << self.bd) - 1;
         let (x0, y0) = self.pix_org(plane);
@@ -655,7 +1457,260 @@ unsafe fn av1_copy_shift_avx2(src: &[u16], sstride: usize, dst: &mut [i32], w: u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn av1_horiz_row_avx2(src: &[u16], dst: &mut [i32], hf: &[i16; 8], r0: u32) {
+unsafe fn av1_hcopy_row_avx2(src: &[u16], dst: &mut [i16], sh: u32) {
+    use std::arch::x86_64::*;
+    let w = dst.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let mut c = 0usize;
+    while c + 16 <= w {
+        _mm256_storeu_si256(dp.add(c).cast(), _mm256_sll_epi16(_mm256_loadu_si256(sp.add(c).cast()), vsh));
+        c += 16;
+    }
+    if c + 8 <= w {
+        _mm_storeu_si128(dp.add(c).cast(), _mm_sll_epi16(_mm_loadu_si128(sp.add(c).cast()), vsh));
+        c += 8;
+    }
+    while c < w {
+        *dp.add(c) = ((*sp.add(c) as i32) << sh) as i16;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_vcopy_avx2(src: &[i16], dst: &mut [i32], r1: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if r1 == 0 { 0 } else { 1i32 << (r1 - 1) };
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vr1 = _mm_cvtsi32_si128(r1 as i32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(sp.add(i).cast())));
+        _mm256_storeu_si256(dp.add(i).cast(), _mm256_sra_epi32(_mm256_add_epi32(v, vrnd), vr1));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = round2((*sp.add(i) as i32) << 7, r1);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_store_clamp_avx2(src: &[i32], dst: &mut [u16], stride: usize, w: usize, h: usize, max: i32) {
+    use std::arch::x86_64::*;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(max);
+    let zero128 = _mm_setzero_si128();
+    let vmax128 = _mm_set1_epi32(max);
+    for r in 0..h {
+        let sr = sp.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 16 <= w {
+            let a = _mm256_min_epi32(_mm256_max_epi32(_mm256_loadu_si256(sr.add(c).cast()), zero), vmax);
+            let b = _mm256_min_epi32(_mm256_max_epi32(_mm256_loadu_si256(sr.add(c + 8).cast()), zero), vmax);
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(a, b));
+            _mm256_storeu_si256(dr.add(c).cast(), p);
+            c += 16;
+        }
+        if c + 8 <= w {
+            let a = _mm256_min_epi32(_mm256_max_epi32(_mm256_loadu_si256(sr.add(c).cast()), zero), vmax);
+            let p = _mm_packus_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a));
+            _mm_storeu_si128(dr.add(c).cast(), p);
+            c += 8;
+        }
+        if c + 4 <= w {
+            let a = _mm_min_epi32(_mm_max_epi32(_mm_loadu_si128(sr.add(c).cast()), zero128), vmax128);
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi32(a, a));
+            c += 4;
+        }
+        while c < w {
+            *dr.add(c) = (*sr.add(c)).clamp(0, max) as u16;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn av1_compound_avg_avx2(p0: &[i32], p1: &[i32], dst: &mut [u16], stride: usize, w: usize, h: usize, sh: u32, max: i32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(max);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 16 <= w {
+            let v0 = _mm256_sra_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_loadu_si256(a0.add(c).cast()), _mm256_loadu_si256(a1.add(c).cast())), vrnd), vsh);
+            let v1 = _mm256_sra_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_loadu_si256(a0.add(c + 8).cast()), _mm256_loadu_si256(a1.add(c + 8).cast())), vrnd), vsh);
+            let c0 = _mm256_min_epi32(_mm256_max_epi32(v0, zero), vmax);
+            let c1 = _mm256_min_epi32(_mm256_max_epi32(v1, zero), vmax);
+            _mm256_storeu_si256(dr.add(c).cast(), _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(c0, c1)));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let v0 = _mm256_sra_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_loadu_si256(a0.add(c).cast()), _mm256_loadu_si256(a1.add(c).cast())), vrnd), vsh);
+            let c0 = _mm256_min_epi32(_mm256_max_epi32(v0, zero), vmax);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256::<1>(c0)));
+            c += 8;
+        }
+        if c + 4 <= w {
+            let v0 = _mm_sra_epi32(_mm_add_epi32(_mm_add_epi32(_mm_loadu_si128(a0.add(c).cast()), _mm_loadu_si128(a1.add(c).cast())), _mm256_castsi256_si128(vrnd)), vsh);
+            let c0 = _mm_min_epi32(_mm_max_epi32(v0, _mm256_castsi256_si128(zero)), _mm256_castsi256_si128(vmax));
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi32(c0, c0));
+            c += 4;
+        }
+        while c < w {
+            *dr.add(c) = round2(*a0.add(c) + *a1.add(c), sh).clamp(0, max) as u16;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn av1_compound_dist_avx2(p0: &[i32], p1: &[i32], dst: &mut [u16], stride: usize, w: usize, h: usize, fw: i32, bw: i32, sh: u32, max: i32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let vfw = _mm256_set1_epi32(fw);
+    let vbw = _mm256_set1_epi32(bw);
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(max);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 8 <= w {
+            let sum = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_loadu_si256(a0.add(c).cast()), vfw),
+                _mm256_mullo_epi32(_mm256_loadu_si256(a1.add(c).cast()), vbw),
+            );
+            let v0 = _mm256_sra_epi32(_mm256_add_epi32(sum, vrnd), vsh);
+            let c0 = _mm256_min_epi32(_mm256_max_epi32(v0, zero), vmax);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256::<1>(c0)));
+            c += 8;
+        }
+        if c + 4 <= w {
+            let sum = _mm_add_epi32(
+                _mm_mullo_epi32(_mm_loadu_si128(a0.add(c).cast()), _mm256_castsi256_si128(vfw)),
+                _mm_mullo_epi32(_mm_loadu_si128(a1.add(c).cast()), _mm256_castsi256_si128(vbw)),
+            );
+            let v0 = _mm_sra_epi32(_mm_add_epi32(sum, _mm256_castsi256_si128(vrnd)), vsh);
+            let c0 = _mm_min_epi32(_mm_max_epi32(v0, _mm256_castsi256_si128(zero)), _mm256_castsi256_si128(vmax));
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi32(c0, c0));
+            c += 4;
+        }
+        while c < w {
+            *dr.add(c) = round2(fw * *a0.add(c) + bw * *a1.add(c), sh).clamp(0, max) as u16;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_diffwtd_mask_avx2(p0: &[i32], p1: &[i32], mask: &mut [u8], n: usize, sh: u32, inv: bool) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let mp = mask.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let v38 = _mm256_set1_epi32(38);
+    let v64 = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let diff = _mm256_abs_epi32(_mm256_sub_epi32(_mm256_loadu_si256(s0.add(i).cast()), _mm256_loadu_si256(s1.add(i).cast())));
+        let d = _mm256_sra_epi32(_mm256_add_epi32(diff, vrnd), vsh);
+        // `d >= 0`, so `d / 16 == d >> 4`.
+        let mut v = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(v38, _mm256_srai_epi32::<4>(d)), zero), v64);
+        if inv {
+            v = _mm256_sub_epi32(v64, v);
+        }
+        let p16 = _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let p8 = _mm_packus_epi16(p16, p16);
+        _mm_storel_epi64(mp.add(i).cast(), p8);
+        i += 8;
+    }
+    while i < n {
+        let d = round2((*s0.add(i) - *s1.add(i)).abs(), sh);
+        let v = (38 + d / 16).clamp(0, 64) as u8;
+        *mp.add(i) = if inv { 64 - v } else { v };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn av1_mask_blend_full_avx2(p0: &[i32], p1: &[i32], mk: &[u8], ms: usize, dst: &mut [u16], stride: usize, w: usize, h: usize, sh: u32, max: i32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let mp = mk.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let v64 = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(max);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let mr = mp.add(r * ms);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 8 <= w {
+            let mv = _mm256_cvtepu8_epi32(_mm_loadl_epi64(mr.add(c).cast()));
+            let imv = _mm256_sub_epi32(v64, mv);
+            let sum = _mm256_add_epi32(
+                _mm256_mullo_epi32(mv, _mm256_loadu_si256(a0.add(c).cast())),
+                _mm256_mullo_epi32(imv, _mm256_loadu_si256(a1.add(c).cast())),
+            );
+            let v0 = _mm256_sra_epi32(_mm256_add_epi32(sum, vrnd), vsh);
+            let c0 = _mm256_min_epi32(_mm256_max_epi32(v0, zero), vmax);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256::<1>(c0)));
+            c += 8;
+        }
+        while c < w {
+            let mv = *mr.add(c) as i32;
+            *dr.add(c) = round2(mv * *a0.add(c) + (64 - mv) * *a1.add(c), sh).clamp(0, max) as u16;
+            c += 1;
+        }
+    }
+}
+
+/// 16-wide even/odd `vpmaddwd` horizontal 8-tap AV1 filter storing directly to `i16` `tmp`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_horiz_row_avx2(src: &[u16], dst: &mut [i16], hf: &[i16; 8], r0: u32) {
     use std::arch::x86_64::*;
     #[inline(always)]
     fn pack_pair(a: i16, b: i16) -> i32 {
@@ -666,138 +1721,101 @@ unsafe fn av1_horiz_row_avx2(src: &[u16], dst: &mut [i32], hf: &[i16; 8], r0: u3
     let sp = src.as_ptr();
     let dp = dst.as_mut_ptr();
     let rnd = if r0 == 0 { 0 } else { 1i32 << (r0 - 1) };
-
-    if w == 4 {
-        let k01 = _mm_set1_epi32(pack_pair(hf[0], hf[1]));
-        let k23 = _mm_set1_epi32(pack_pair(hf[2], hf[3]));
-        let k45 = _mm_set1_epi32(pack_pair(hf[4], hf[5]));
-        let k67 = _mm_set1_epi32(pack_pair(hf[6], hf[7]));
-        let vrnd = _mm_set1_epi32(rnd);
-        let vr0 = _mm_cvtsi32_si128(r0 as i32);
-        let v0 = _mm_loadu_si128(sp.cast());
-        let v3 = _mm_loadu_si128(sp.add(3).cast());
-        let s0 = v0;
-        let s1 = _mm_srli_si128(v0, 2);
-        let s2 = _mm_srli_si128(v0, 4);
-        let s3 = v3;
-        let s4 = _mm_srli_si128(v3, 2);
-        let s5 = _mm_srli_si128(v3, 4);
-        let s6 = _mm_srli_si128(v3, 6);
-        let s7 = _mm_srli_si128(v3, 8);
-        let mut acc = _mm_add_epi32(vrnd, _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), k01));
-        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), k23));
-        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), k45));
-        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), k67));
-        _mm_storeu_si128(dp.cast(), _mm_sra_epi32(acc, vr0));
-        return;
-    }
-
     let k01 = _mm256_set1_epi32(pack_pair(hf[0], hf[1]));
     let k23 = _mm256_set1_epi32(pack_pair(hf[2], hf[3]));
     let k45 = _mm256_set1_epi32(pack_pair(hf[4], hf[5]));
     let k67 = _mm256_set1_epi32(pack_pair(hf[6], hf[7]));
     let vrnd = _mm256_set1_epi32(rnd);
     let vr0 = _mm_cvtsi32_si128(r0 as i32);
+
     let mut c = 0usize;
-    while c + 8 <= w {
-        let v0 = _mm_loadu_si128(sp.add(c).cast());
-        let v7 = _mm_loadu_si128(sp.add(c + 7).cast());
-        let v8 = _mm_srli_si128(v7, 2);
-        let s0 = v0;
-        let s1 = _mm_alignr_epi8(v8, v0, 2);
-        let s2 = _mm_alignr_epi8(v8, v0, 4);
-        let s3 = _mm_alignr_epi8(v8, v0, 6);
-        let s4 = _mm_alignr_epi8(v8, v0, 8);
-        let s5 = _mm_alignr_epi8(v8, v0, 10);
-        let s6 = _mm_alignr_epi8(v8, v0, 12);
-        let s7 = v7;
-
-        let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(s0, s1), _mm_unpacklo_epi16(s0, s1));
-        let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(s2, s3), _mm_unpacklo_epi16(s2, s3));
-        let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(s4, s5), _mm_unpacklo_epi16(s4, s5));
-        let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(s6, s7), _mm_unpacklo_epi16(s6, s7));
-
-        let mut acc = _mm256_add_epi32(vrnd, _mm256_madd_epi16(p01, k01));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
-        _mm256_storeu_si256(dp.add(c).cast(), _mm256_sra_epi32(acc, vr0));
+    while c + 16 <= w {
+        // Direct even/odd vpmaddwd: 0 shuffles in the tap loop, 16 pixels/iter!
+        let mut even = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c).cast()), k01));
+        let mut odd = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 1).cast()), k01));
+        even = _mm256_add_epi32(even, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 2).cast()), k23));
+        odd = _mm256_add_epi32(odd, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 3).cast()), k23));
+        even = _mm256_add_epi32(even, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 4).cast()), k45));
+        odd = _mm256_add_epi32(odd, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 5).cast()), k45));
+        even = _mm256_add_epi32(even, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 6).cast()), k67));
+        odd = _mm256_add_epi32(odd, _mm256_madd_epi16(_mm256_loadu_si256(sp.add(c + 7).cast()), k67));
+        let es = _mm256_sra_epi32(even, vr0);
+        let os = _mm256_sra_epi32(odd, vr0);
+        let ep = _mm256_packs_epi32(es, es);
+        let op = _mm256_packs_epi32(os, os);
+        _mm256_storeu_si256(dp.add(c).cast(), _mm256_unpacklo_epi16(ep, op));
+        c += 16;
+    }
+    if c + 8 <= w {
+        let cq01 = _mm256_castsi256_si128(k01);
+        let cq23 = _mm256_castsi256_si128(k23);
+        let cq45 = _mm256_castsi256_si128(k45);
+        let cq67 = _mm256_castsi256_si128(k67);
+        let vrnd128 = _mm256_castsi256_si128(vrnd);
+        let mut even = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_loadu_si128(sp.add(c).cast()), cq01));
+        let mut odd = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 1).cast()), cq01));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 2).cast()), cq23));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 3).cast()), cq23));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 4).cast()), cq45));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 5).cast()), cq45));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 6).cast()), cq67));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadu_si128(sp.add(c + 7).cast()), cq67));
+        let es = _mm_sra_epi32(even, vr0);
+        let os = _mm_sra_epi32(odd, vr0);
+        _mm_storeu_si128(dp.add(c).cast(), _mm_unpacklo_epi16(_mm_packs_epi32(es, es), _mm_packs_epi32(os, os)));
         c += 8;
+    }
+    if c + 4 <= w {
+        let cq01 = _mm256_castsi256_si128(k01);
+        let cq23 = _mm256_castsi256_si128(k23);
+        let cq45 = _mm256_castsi256_si128(k45);
+        let cq67 = _mm256_castsi256_si128(k67);
+        let vrnd128 = _mm256_castsi256_si128(vrnd);
+        let mut even = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c).cast()), cq01));
+        let mut odd = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 1).cast()), cq01));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 2).cast()), cq23));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 3).cast()), cq23));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 4).cast()), cq45));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 5).cast()), cq45));
+        even = _mm_add_epi32(even, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 6).cast()), cq67));
+        odd = _mm_add_epi32(odd, _mm_madd_epi16(_mm_loadl_epi64(sp.add(c + 7).cast()), cq67));
+        let es = _mm_sra_epi32(even, vr0);
+        let os = _mm_sra_epi32(odd, vr0);
+        _mm_storel_epi64(dp.add(c).cast(), _mm_unpacklo_epi16(_mm_packs_epi32(es, es), _mm_packs_epi32(os, os)));
+        c += 4;
     }
     while c < w {
         let mut s = 0i32;
         for k in 0..8 {
             s += hf[k] as i32 * *sp.add(c + k) as i32;
         }
-        *dp.add(c) = round2(s, r0);
+        *dp.add(c) = round2(s, r0) as i16;
         c += 1;
     }
 }
 
+/// 16-wide `vpmaddwd` vertical 8-tap AV1 filter over `i16` `tmp` -> `i32` `out` (replaces 8x `vpmulld`!).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn av1_vert_block_avx2(tmp: &[i32], out: &mut [i32], w: usize, h: usize, vf: &[i16; 8], r1: u32) {
+unsafe fn av1_vert_block_avx2(tmp: &[i16], out: &mut [i32], w: usize, h: usize, vf: &[i16; 8], r1: u32) {
     use std::arch::x86_64::*;
+    #[inline(always)]
+    fn pack_pair(a: i16, b: i16) -> i32 {
+        ((a as u16 as u32) | ((b as u16 as u32) << 16)) as i32
+    }
+
     let tp = tmp.as_ptr();
     let op = out.as_mut_ptr();
     let rnd = if r1 == 0 { 0 } else { 1i32 << (r1 - 1) };
-
-    if w == 4 {
-        let k = [
-            _mm_set1_epi32(vf[0] as i32),
-            _mm_set1_epi32(vf[1] as i32),
-            _mm_set1_epi32(vf[2] as i32),
-            _mm_set1_epi32(vf[3] as i32),
-            _mm_set1_epi32(vf[4] as i32),
-            _mm_set1_epi32(vf[5] as i32),
-            _mm_set1_epi32(vf[6] as i32),
-            _mm_set1_epi32(vf[7] as i32),
-        ];
-        let vrnd = _mm_set1_epi32(rnd);
-        let vr1 = _mm_cvtsi32_si128(r1 as i32);
-        let mut r0 = _mm_loadu_si128(tp.cast());
-        let mut r1v = _mm_loadu_si128(tp.add(4).cast());
-        let mut r2 = _mm_loadu_si128(tp.add(8).cast());
-        let mut r3 = _mm_loadu_si128(tp.add(12).cast());
-        let mut r4 = _mm_loadu_si128(tp.add(16).cast());
-        let mut r5 = _mm_loadu_si128(tp.add(20).cast());
-        let mut r6 = _mm_loadu_si128(tp.add(24).cast());
-        for j in 0..h {
-            let r7 = _mm_loadu_si128(tp.add((j + 7) * 4).cast());
-            let mut acc = _mm_add_epi32(vrnd, _mm_mullo_epi32(r0, k[0]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r1v, k[1]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r2, k[2]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r3, k[3]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r4, k[4]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r5, k[5]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r6, k[6]));
-            acc = _mm_add_epi32(acc, _mm_mullo_epi32(r7, k[7]));
-            _mm_storeu_si128(op.add(j * 4).cast(), _mm_sra_epi32(acc, vr1));
-            r0 = r1v;
-            r1v = r2;
-            r2 = r3;
-            r3 = r4;
-            r4 = r5;
-            r5 = r6;
-            r6 = r7;
-        }
-        return;
-    }
-
-    let k = [
-        _mm256_set1_epi32(vf[0] as i32),
-        _mm256_set1_epi32(vf[1] as i32),
-        _mm256_set1_epi32(vf[2] as i32),
-        _mm256_set1_epi32(vf[3] as i32),
-        _mm256_set1_epi32(vf[4] as i32),
-        _mm256_set1_epi32(vf[5] as i32),
-        _mm256_set1_epi32(vf[6] as i32),
-        _mm256_set1_epi32(vf[7] as i32),
-    ];
+    let k01 = _mm256_set1_epi32(pack_pair(vf[0], vf[1]));
+    let k23 = _mm256_set1_epi32(pack_pair(vf[2], vf[3]));
+    let k45 = _mm256_set1_epi32(pack_pair(vf[4], vf[5]));
+    let k67 = _mm256_set1_epi32(pack_pair(vf[6], vf[7]));
     let vrnd = _mm256_set1_epi32(rnd);
     let vr1 = _mm_cvtsi32_si128(r1 as i32);
+
     let mut c = 0usize;
-    while c + 8 <= w {
+    while c + 16 <= w {
         let tc = tp.add(c);
         let oc = op.add(c);
         let mut r0 = _mm256_loadu_si256(tc.cast());
@@ -808,15 +1826,52 @@ unsafe fn av1_vert_block_avx2(tmp: &[i32], out: &mut [i32], w: usize, h: usize, 
         let mut r5 = _mm256_loadu_si256(tc.add(5 * w).cast());
         let mut r6 = _mm256_loadu_si256(tc.add(6 * w).cast());
         for j in 0..h {
+            let mut lo = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1v), k01));
+            let mut hi = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1v), k01));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r2, r3), k23));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r2, r3), k23));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r4, r5), k45));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r4, r5), k45));
             let r7 = _mm256_loadu_si256(tc.add((j + 7) * w).cast());
-            let mut acc = _mm256_add_epi32(vrnd, _mm256_mullo_epi32(r0, k[0]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r1v, k[1]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r2, k[2]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r3, k[3]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r4, k[4]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r5, k[5]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r6, k[6]));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(r7, k[7]));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r6, r7), k67));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r6, r7), k67));
+            let s_lo = _mm256_sra_epi32(lo, vr1);
+            let s_hi = _mm256_sra_epi32(hi, vr1);
+            // `s_lo` has lanes [0..4 | 8..12], `s_hi` has lanes [4..8 | 12..16].
+            let out0 = _mm256_permute2x128_si256::<0x20>(s_lo, s_hi);
+            let out1 = _mm256_permute2x128_si256::<0x31>(s_lo, s_hi);
+            _mm256_storeu_si256(oc.add(j * w).cast(), out0);
+            _mm256_storeu_si256(oc.add(j * w + 8).cast(), out1);
+            r0 = r1v;
+            r1v = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = r6;
+            r6 = r7;
+        }
+        c += 16;
+    }
+    if c + 8 <= w {
+        let tc = tp.add(c);
+        let oc = op.add(c);
+        let mut r0 = _mm_loadu_si128(tc.cast());
+        let mut r1v = _mm_loadu_si128(tc.add(w).cast());
+        let mut r2 = _mm_loadu_si128(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadu_si128(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadu_si128(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadu_si128(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadu_si128(tc.add(6 * w).cast());
+        for j in 0..h {
+            let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(r0, r1v), _mm_unpacklo_epi16(r0, r1v));
+            let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(r2, r3), _mm_unpacklo_epi16(r2, r3));
+            let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(r4, r5), _mm_unpacklo_epi16(r4, r5));
+            let r7 = _mm_loadu_si128(tc.add((j + 7) * w).cast());
+            let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(r6, r7), _mm_unpacklo_epi16(r6, r7));
+            let mut acc = _mm256_add_epi32(vrnd, _mm256_madd_epi16(p01, k01));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
             _mm256_storeu_si256(oc.add(j * w).cast(), _mm256_sra_epi32(acc, vr1));
             r0 = r1v;
             r1v = r2;
@@ -828,11 +1883,43 @@ unsafe fn av1_vert_block_avx2(tmp: &[i32], out: &mut [i32], w: usize, h: usize, 
         }
         c += 8;
     }
+    if c + 4 <= w {
+        let tc = tp.add(c);
+        let oc = op.add(c);
+        let cq01 = _mm256_castsi256_si128(k01);
+        let cq23 = _mm256_castsi256_si128(k23);
+        let cq45 = _mm256_castsi256_si128(k45);
+        let cq67 = _mm256_castsi256_si128(k67);
+        let vrnd128 = _mm256_castsi256_si128(vrnd);
+        let mut r0 = _mm_loadl_epi64(tc.cast());
+        let mut r1v = _mm_loadl_epi64(tc.add(w).cast());
+        let mut r2 = _mm_loadl_epi64(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadl_epi64(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadl_epi64(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadl_epi64(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadl_epi64(tc.add(6 * w).cast());
+        for j in 0..h {
+            let mut acc = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1v), cq01));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), cq23));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r4, r5), cq45));
+            let r7 = _mm_loadl_epi64(tc.add((j + 7) * w).cast());
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r6, r7), cq67));
+            _mm_storeu_si128(oc.add(j * w).cast(), _mm_sra_epi32(acc, vr1));
+            r0 = r1v;
+            r1v = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = r6;
+            r6 = r7;
+        }
+        c += 4;
+    }
     while c < w {
         for j in 0..h {
             let mut s = 0i32;
             for t in 0..8 {
-                s += vf[t] as i32 * *tp.add((j + t) * w + c);
+                s += vf[t] as i32 * *tp.add((j + t) * w + c) as i32;
             }
             *op.add(j * w + c) = round2(s, r1);
         }
@@ -863,23 +1950,23 @@ mod simd_tests {
                 for phase in 1..16 {
                     let hf = &SUBPEL_FILTERS[filt][phase];
                     for &w in &[4usize, 8, 16, 32] {
-                        let mut a = vec![0i32; w];
-                        let mut b = vec![0i32; w];
+                        let mut a = vec![0i16; w];
+                        let mut b = vec![0i16; w];
                         unsafe { av1_horiz_row_avx2(&src[..w + 7], &mut a, hf, r0) };
                         for c in 0..w {
                             let s: i32 = (0..8).map(|k| hf[k] as i32 * src[c + k] as i32).sum();
-                            b[c] = round2(s, r0);
+                            b[c] = round2(s, r0) as i16;
                         }
                         assert_eq!(a, b, "horiz bd={bd} filt={filt} phase={phase} w={w}");
 
                         let h = 8usize;
-                        let tmp: Vec<i32> = (0..(h + 7) * w).map(|_| ((next() >> 16) as i16 as i32) * 2).collect();
+                        let tmp: Vec<i16> = (0..(h + 7) * w).map(|_| ((next() >> 17) as i16) / 2).collect();
                         let mut va = vec![0i32; w * h];
                         let mut vb = vec![0i32; w * h];
                         unsafe { av1_vert_block_avx2(&tmp, &mut va, w, h, hf, r1) };
                         for r in 0..h {
                             for c in 0..w {
-                                let s: i32 = (0..8).map(|k| hf[k] as i32 * tmp[(r + k) * w + c]).sum();
+                                let s: i32 = (0..8).map(|k| hf[k] as i32 * tmp[(r + k) * w + c] as i32).sum();
                                 vb[r * w + c] = round2(s, r1);
                             }
                         }
@@ -887,6 +1974,1360 @@ mod simd_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn av1_u8_inter_matches_u16_all_modes_and_widths() {
+        let mut state = 0xCAFE_1234u32;
+        let mut next = || -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let rstride = 160usize;
+        let rh = 160usize;
+        let rdata8: Vec<u8> = (0..rstride * rh).map(|_| (next() >> 24) as u8).collect();
+        let last_x = 150i32;
+        let last_y = 150i32;
+        let mut tmp = vec![0i16; 128 * 280];
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        for &(w, h) in &[(4usize, 4usize), (8, 8), (16, 8), (32, 16), (64, 16)] {
+            for &(ix, iy) in &[(10i32, 12i32), (-2, 1), (last_x - w as i32 + 2, last_y - h as i32 + 2)] {
+                for &(hx, hy) in &[(0usize, 0usize), (5, 0), (0, 8), (11, 7), (8, 8)] {
+                    for &f in &[0u8, 1, 2, 3] {
+                        let filt = [f, f];
+                        let fx = &SUBPEL_FILTERS[filter_idx(filt[1], w)][hx];
+                        let fy = &SUBPEL_FILTERS[filter_idx(filt[0], h)][hy];
+                        // Scalar reference (exact 2D spec).
+                        let mut ref_tmp = vec![0i16; (h + 7) * w];
+                        for r in 0..h + 7 {
+                            let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+                            for c in 0..w {
+                                let s: i32 = (0..8).map(|k| fx[k] as i32 * rdata8[yy * rstride + (ix + c as i32 + k as i32 - 3).clamp(0, last_x) as usize] as i32).sum();
+                                ref_tmp[r * w + c] = round2(s, 3) as i16;
+                            }
+                        }
+                        let mut ref_u8 = vec![0u8; w * h];
+                        let mut ref_i16_r7 = vec![0i16; w * h];
+                        let mut ref_i16_r11 = vec![0i16; w * h];
+                        for r in 0..h {
+                            for c in 0..w {
+                                let s: i32 = (0..8).map(|k| fy[k] as i32 * ref_tmp[(r + k) * w + c] as i32).sum();
+                                ref_u8[r * w + c] = round2(s, 11).clamp(0, 255) as u8;
+                                ref_i16_r11[r * w + c] = round2(s, 11) as i16;
+                                ref_i16_r7[r * w + c] = round2(s, 7) as i16;
+                            }
+                        }
+                        // Test direct uni-pred u8 -> u8.
+                        let dstride = w + 7;
+                        let mut dst = vec![0u8; dstride * h];
+                        av1_unscaled_u8_to_u8(&rdata8, rstride, last_x, last_y, &mut dst, dstride, &mut tmp, ix, iy, hx, hy, w, h, filt, has_avx2);
+                        for r in 0..h {
+                            assert_eq!(&dst[r * dstride..r * dstride + w], &ref_u8[r * w..r * w + w], "u8->u8 w={w} h={h} ix={ix} iy={iy} hx={hx} hy={hy} f={f} r={r}");
+                        }
+                        // Test u8 -> i16 (r1 = 7 compound and r1 = 11 interintra/obmc).
+                        let mut out7 = vec![0i16; w * h];
+                        av1_unscaled_u8_to_i16(&rdata8, rstride, last_x, last_y, &mut out7, &mut tmp, ix, iy, hx, hy, w, h, filt, 7, has_avx2);
+                        assert_eq!(out7, ref_i16_r7, "u8->i16 r7 w={w} h={h} ix={ix} iy={iy} hx={hx} hy={hy} f={f}");
+
+                        let mut out11 = vec![0i16; w * h];
+                        av1_unscaled_u8_to_i16(&rdata8, rstride, last_x, last_y, &mut out11, &mut tmp, ix, iy, hx, hy, w, h, filt, 11, has_avx2);
+                        assert_eq!(out11, ref_i16_r11, "u8->i16 r11 w={w} h={h} ix={ix} iy={iy} hx={hx} hy={hy} f={f}");
+                    }
+                }
+            }
+        }
+
+        // Test compound i16 -> u8 kernels (avg, dist, diffwtd, mask_blend).
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 {
+            for &(w, h) in &[(4usize, 4usize), (8, 8), (16, 8), (32, 8)] {
+                let p0: Vec<i16> = (0..w * h).map(|_| ((next() >> 18) as i16) - 2000).collect();
+                let p1: Vec<i16> = (0..w * h).map(|_| ((next() >> 18) as i16) - 2000).collect();
+                let mk: Vec<u8> = (0..w * h).map(|_| ((next() >> 24) % 65) as u8).collect();
+                let stride = w + 5;
+                let mut a = vec![0u8; stride * h];
+                let mut b = vec![0u8; stride * h];
+                unsafe { av1_compound_avg_i16_u8_avx2(&p0, &p1, &mut a, stride, w, h, 5) };
+                for r in 0..h {
+                    for c in 0..w {
+                        b[r * stride + c] = round2(p0[r * w + c] as i32 + p1[r * w + c] as i32, 5).clamp(0, 255) as u8;
+                    }
+                }
+                assert_eq!(a, b, "avg i16->u8 w={w}");
+
+                a.fill(0);
+                b.fill(0);
+                unsafe { av1_compound_dist_i16_u8_avx2(&p0, &p1, &mut a, stride, w, h, 11, 5, 8) };
+                for r in 0..h {
+                    for c in 0..w {
+                        b[r * stride + c] = round2(11 * p0[r * w + c] as i32 + 5 * p1[r * w + c] as i32, 8).clamp(0, 255) as u8;
+                    }
+                }
+                assert_eq!(a, b, "dist i16->u8 w={w}");
+
+                if w >= 8 {
+                    a.fill(0);
+                    b.fill(0);
+                    unsafe { av1_mask_blend_full_i16_u8_avx2(&p0, &p1, &mk, w, &mut a, stride, w, h, 10) };
+                    for r in 0..h {
+                        for c in 0..w {
+                            let mv = mk[r * w + c] as i32;
+                            b[r * stride + c] = round2(mv * p0[r * w + c] as i32 + (64 - mv) * p1[r * w + c] as i32, 10).clamp(0, 255) as u8;
+                        }
+                    }
+                    assert_eq!(a, b, "mask_blend i16->u8 w={w}");
+                }
+
+                if w * h >= 16 {
+                    for &inv in &[false, true] {
+                        let mut ma = vec![0u8; w * h];
+                        let mut mb = vec![0u8; w * h];
+                        unsafe { av1_diffwtd_mask_i16_avx2(&p0, &p1, &mut ma, w * h, 4, inv) };
+                        for i in 0..w * h {
+                            let d = round2((p0[i] as i32 - p1[i] as i32).abs(), 4);
+                            let v = (38 + d / 16).clamp(0, 64) as u8;
+                            mb[i] = if inv { 64 - v } else { v };
+                        }
+                        assert_eq!(ma, mb, "diffwtd i16 w={w} inv={inv}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Direct unscaled 8-bit uni-pred MC from `u8` reference into `u8` destination (`r0=3, r1=11`),
+/// bypassing `pred16` completely for copy, 1D H, 1D V, and 2D!
+#[allow(clippy::too_many_arguments)]
+fn av1_unscaled_u8_to_u8(
+    rdata: &[u8],
+    rstride: usize,
+    last_x: i32,
+    last_y: i32,
+    dst: &mut [u8],
+    dstride: usize,
+    tmp: &mut [i16],
+    ix: i32,
+    iy: i32,
+    hx: usize,
+    hy: usize,
+    w: usize,
+    h: usize,
+    filt: [u8; 2],
+    has_avx2: bool,
+) {
+    let (hcopy, vcopy) = (hx == 0, hy == 0);
+    if hcopy && vcopy {
+        if ix >= 0 && iy >= 0 && ix + w as i32 - 1 <= last_x && iy + h as i32 - 1 <= last_y {
+            let (ux, uy) = (ix as usize, iy as usize);
+            for r in 0..h {
+                let srow = &rdata[(uy + r) * rstride + ux..(uy + r) * rstride + ux + w];
+                dst[r * dstride..r * dstride + w].copy_from_slice(srow);
+            }
+        } else {
+            for r in 0..h {
+                let yy = (iy + r as i32).clamp(0, last_y) as usize;
+                let srow = &rdata[yy * rstride..];
+                let drow = &mut dst[r * dstride..r * dstride + w];
+                for c in 0..w {
+                    drow[c] = srow[(ix + c as i32).clamp(0, last_x) as usize];
+                }
+            }
+        }
+        return;
+    }
+
+    if vcopy {
+        // 1D Horizontal only: direct `u8 -> u8` without `tmp`!
+        let hf8 = &HALF_SUBPEL_I8[filter_idx(filt[1], w)][hx];
+        let inside_x = ix - 3 >= 0 && ix + w as i32 + 4 <= last_x;
+        let mut line = [0u8; 128 + 16];
+        for r in 0..h {
+            let yy = (iy + r as i32).clamp(0, last_y) as usize;
+            let src_row = &rdata[yy * rstride..];
+            let s: &[u8] = if inside_x && w >= 8 {
+                &src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]
+            } else if inside_x {
+                line[..w + 7].copy_from_slice(&src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]);
+                &line[..w + 7]
+            } else {
+                for c in 0..w + 7 {
+                    line[c] = src_row[(ix - 3 + c as i32).clamp(0, last_x) as usize];
+                }
+                &line[..w + 7]
+            };
+            let drow = &mut dst[r * dstride..r * dstride + w];
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                // SAFETY: AVX2 checked once per frame; for `w == 4`, `s` points into `line` (144 bytes).
+                unsafe { av1_horiz_1d_u8_to_u8_avx2(s, drow, hf8) };
+                continue;
+            }
+            for c in 0..w {
+                let hsum = hf8[0] as i32 * s[c] as i32
+                    + hf8[1] as i32 * s[c + 1] as i32
+                    + hf8[2] as i32 * s[c + 2] as i32
+                    + hf8[3] as i32 * s[c + 3] as i32
+                    + hf8[4] as i32 * s[c + 4] as i32
+                    + hf8[5] as i32 * s[c + 5] as i32
+                    + hf8[6] as i32 * s[c + 6] as i32
+                    + hf8[7] as i32 * s[c + 7] as i32;
+                let t = (hsum + 2) >> 2;
+                drow[c] = ((t + 8) >> 4).clamp(0, 255) as u8;
+            }
+        }
+        return;
+    }
+
+    if hcopy {
+        // 1D Vertical only: direct `u8 -> u8` with `vpmaddubsw` without `tmp`!
+        let vf8 = &HALF_SUBPEL_I8[filter_idx(filt[0], h)][hy];
+        let inside_x = ix >= 0 && ix + w as i32 - 1 <= last_x;
+        let mut rptrs = [std::ptr::null::<u8>(); 128 + 7];
+        #[cfg(target_arch = "x86_64")]
+        if inside_x && has_avx2 && w >= 4 {
+            let ux = ix as usize;
+            for (r, slot) in rptrs.iter_mut().enumerate().take(h + 7) {
+                let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+                // SAFETY: `inside_x` and `clamp(0, last_y)` guarantee `yy * rstride + ux + w <= rdata.len()`.
+                *slot = unsafe { rdata.as_ptr().add(yy * rstride + ux) };
+            }
+            // SAFETY: AVX2 checked once per frame; all `h + 7` row pointers have `>= w` bytes.
+            unsafe { av1_vert_1d_u8_to_u8_avx2(&rptrs[..h + 7], dst, dstride, w, h, vf8) };
+            return;
+        }
+        let _ = (has_avx2, &rptrs);
+        for r in 0..h {
+            let mut rows = [0usize; 8];
+            for k in 0..8 {
+                rows[k] = (iy + r as i32 + k as i32 - 3).clamp(0, last_y) as usize * rstride;
+            }
+            let drow = &mut dst[r * dstride..r * dstride + w];
+            for c in 0..w {
+                let xx = (ix + c as i32).clamp(0, last_x) as usize;
+                let vsum = vf8[0] as i32 * rdata[rows[0] + xx] as i32
+                    + vf8[1] as i32 * rdata[rows[1] + xx] as i32
+                    + vf8[2] as i32 * rdata[rows[2] + xx] as i32
+                    + vf8[3] as i32 * rdata[rows[3] + xx] as i32
+                    + vf8[4] as i32 * rdata[rows[4] + xx] as i32
+                    + vf8[5] as i32 * rdata[rows[5] + xx] as i32
+                    + vf8[6] as i32 * rdata[rows[6] + xx] as i32
+                    + vf8[7] as i32 * rdata[rows[7] + xx] as i32;
+                drow[c] = ((vsum + 32) >> 6).clamp(0, 255) as u8;
+            }
+        }
+        return;
+    }
+
+    // 2D separable: H pass (`u8 -> i16` via `vpmaddubsw`) + V pass (`i16 -> u8` via `vpmaddwd`).
+    let hf8 = &HALF_SUBPEL_I8[filter_idx(filt[1], w)][hx];
+    let vf16 = &SUBPEL_FILTERS[filter_idx(filt[0], h)][hy];
+    let inside_x = ix - 3 >= 0 && ix + w as i32 + 4 <= last_x;
+    let mut line = [0u8; 128 + 16];
+    for r in 0..h + 7 {
+        let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+        let src_row = &rdata[yy * rstride..];
+        let s: &[u8] = if inside_x && w >= 8 {
+            &src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]
+        } else if inside_x {
+            line[..w + 7].copy_from_slice(&src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]);
+            &line[..w + 7]
+        } else {
+            for c in 0..w + 7 {
+                line[c] = src_row[(ix - 3 + c as i32).clamp(0, last_x) as usize];
+            }
+            &line[..w + 7]
+        };
+        let t = &mut tmp[r * w..(r + 1) * w];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 && w >= 4 {
+            // SAFETY: AVX2 checked once per frame; for `w == 4`, `s` points into `line`.
+            unsafe { av1_horiz_u8_to_i16_avx2(s, t, hf8) };
+            continue;
+        }
+        for c in 0..w {
+            let hsum = hf8[0] as i32 * s[c] as i32
+                + hf8[1] as i32 * s[c + 1] as i32
+                + hf8[2] as i32 * s[c + 2] as i32
+                + hf8[3] as i32 * s[c + 3] as i32
+                + hf8[4] as i32 * s[c + 4] as i32
+                + hf8[5] as i32 * s[c + 5] as i32
+                + hf8[6] as i32 * s[c + 6] as i32
+                + hf8[7] as i32 * s[c + 7] as i32;
+            t[c] = ((hsum + 2) >> 2) as i16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 && w >= 4 {
+        // SAFETY: AVX2 checked once per frame; `tmp` has `(h + 7) * w`, `dst` covers `h` rows.
+        unsafe { av1_vert_2d_i16_to_u8_avx2(tmp, dst, dstride, w, h, vf16) };
+        return;
+    }
+    for r in 0..h {
+        let drow = &mut dst[r * dstride..r * dstride + w];
+        for c in 0..w {
+            let s = vf16[0] as i32 * tmp[r * w + c] as i32
+                + vf16[1] as i32 * tmp[(r + 1) * w + c] as i32
+                + vf16[2] as i32 * tmp[(r + 2) * w + c] as i32
+                + vf16[3] as i32 * tmp[(r + 3) * w + c] as i32
+                + vf16[4] as i32 * tmp[(r + 4) * w + c] as i32
+                + vf16[5] as i32 * tmp[(r + 5) * w + c] as i32
+                + vf16[6] as i32 * tmp[(r + 6) * w + c] as i32
+                + vf16[7] as i32 * tmp[(r + 7) * w + c] as i32;
+            drow[c] = round2(s, 11).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Unscaled 8-bit MC from `u8` reference into `i16` `pred16[l]` (for compound `r1=7`, or
+/// interintra/OBMC/IntraBC `r1=11`).
+#[allow(clippy::too_many_arguments)]
+fn av1_unscaled_u8_to_i16(
+    rdata: &[u8],
+    rstride: usize,
+    last_x: i32,
+    last_y: i32,
+    out: &mut [i16],
+    tmp: &mut [i16],
+    ix: i32,
+    iy: i32,
+    hx: usize,
+    hy: usize,
+    w: usize,
+    h: usize,
+    filt: [u8; 2],
+    r1: u32,
+    has_avx2: bool,
+) {
+    let (hcopy, vcopy) = (hx == 0, hy == 0);
+    if hcopy && vcopy {
+        let sh = 11 - r1; // 4 when r1=7 (compound), 0 when r1=11 (single)
+        let inside = ix >= 0 && iy >= 0 && ix + w as i32 - 1 <= last_x && iy + h as i32 - 1 <= last_y;
+        if inside {
+            let (ux, uy) = (ix as usize, iy as usize);
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 8 {
+                // SAFETY: AVX2 checked once per frame; `inside` guarantees bounds.
+                unsafe { av1_copy_u8_shift_i16_avx2(&rdata[uy * rstride + ux..], rstride, out, w, h, sh) };
+                return;
+            }
+            for r in 0..h {
+                let srow = &rdata[(uy + r) * rstride + ux..];
+                let drow = &mut out[r * w..r * w + w];
+                for c in 0..w {
+                    drow[c] = (srow[c] as i16) << sh;
+                }
+            }
+        } else {
+            for r in 0..h {
+                let yy = (iy + r as i32).clamp(0, last_y) as usize;
+                let srow = &rdata[yy * rstride..];
+                let drow = &mut out[r * w..r * w + w];
+                for c in 0..w {
+                    drow[c] = (srow[(ix + c as i32).clamp(0, last_x) as usize] as i16) << sh;
+                }
+            }
+        }
+        return;
+    }
+
+    if vcopy {
+        let hf8 = &HALF_SUBPEL_I8[filter_idx(filt[1], w)][hx];
+        let inside_x = ix - 3 >= 0 && ix + w as i32 + 4 <= last_x;
+        let mut line = [0u8; 128 + 16];
+        for r in 0..h {
+            let yy = (iy + r as i32).clamp(0, last_y) as usize;
+            let src_row = &rdata[yy * rstride..];
+            let s: &[u8] = if inside_x && w >= 8 {
+                &src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]
+            } else if inside_x {
+                line[..w + 7].copy_from_slice(&src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]);
+                &line[..w + 7]
+            } else {
+                for c in 0..w + 7 {
+                    line[c] = src_row[(ix - 3 + c as i32).clamp(0, last_x) as usize];
+                }
+                &line[..w + 7]
+            };
+            let drow = &mut out[r * w..(r + 1) * w];
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && w >= 4 {
+                if r1 == 7 {
+                    // SAFETY: AVX2 checked once per frame; `round2(t << 7, 7) == t`.
+                    unsafe { av1_horiz_u8_to_i16_avx2(s, drow, hf8) };
+                } else {
+                    // SAFETY: AVX2 checked once per frame.
+                    unsafe { av1_horiz_1d_u8_to_i16_r11_avx2(s, drow, hf8) };
+                }
+                continue;
+            }
+            for c in 0..w {
+                let hsum = hf8[0] as i32 * s[c] as i32
+                    + hf8[1] as i32 * s[c + 1] as i32
+                    + hf8[2] as i32 * s[c + 2] as i32
+                    + hf8[3] as i32 * s[c + 3] as i32
+                    + hf8[4] as i32 * s[c + 4] as i32
+                    + hf8[5] as i32 * s[c + 5] as i32
+                    + hf8[6] as i32 * s[c + 6] as i32
+                    + hf8[7] as i32 * s[c + 7] as i32;
+                let t = (hsum + 2) >> 2;
+                drow[c] = (if r1 == 7 { t } else { (t + 8) >> 4 }) as i16;
+            }
+        }
+        return;
+    }
+
+    if hcopy {
+        let vf8 = &HALF_SUBPEL_I8[filter_idx(filt[0], h)][hy];
+        let inside_x = ix >= 0 && ix + w as i32 - 1 <= last_x;
+        let mut rptrs = [std::ptr::null::<u8>(); 128 + 7];
+        #[cfg(target_arch = "x86_64")]
+        if inside_x && has_avx2 && w >= 4 {
+            let ux = ix as usize;
+            for (r, slot) in rptrs.iter_mut().enumerate().take(h + 7) {
+                let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+                *slot = unsafe { rdata.as_ptr().add(yy * rstride + ux) };
+            }
+            // SAFETY: AVX2 checked once per frame.
+            unsafe { av1_vert_1d_u8_to_i16_avx2(&rptrs[..h + 7], out, w, h, vf8, r1) };
+            return;
+        }
+        let _ = (has_avx2, &rptrs);
+        let (rnd, sh) = if r1 == 7 { (2, 2) } else { (32, 6) };
+        for r in 0..h {
+            let mut rows = [0usize; 8];
+            for k in 0..8 {
+                rows[k] = (iy + r as i32 + k as i32 - 3).clamp(0, last_y) as usize * rstride;
+            }
+            let drow = &mut out[r * w..r * w + w];
+            for c in 0..w {
+                let xx = (ix + c as i32).clamp(0, last_x) as usize;
+                let vsum = vf8[0] as i32 * rdata[rows[0] + xx] as i32
+                    + vf8[1] as i32 * rdata[rows[1] + xx] as i32
+                    + vf8[2] as i32 * rdata[rows[2] + xx] as i32
+                    + vf8[3] as i32 * rdata[rows[3] + xx] as i32
+                    + vf8[4] as i32 * rdata[rows[4] + xx] as i32
+                    + vf8[5] as i32 * rdata[rows[5] + xx] as i32
+                    + vf8[6] as i32 * rdata[rows[6] + xx] as i32
+                    + vf8[7] as i32 * rdata[rows[7] + xx] as i32;
+                drow[c] = ((vsum + rnd) >> sh) as i16;
+            }
+        }
+        return;
+    }
+
+    let hf8 = &HALF_SUBPEL_I8[filter_idx(filt[1], w)][hx];
+    let vf16 = &SUBPEL_FILTERS[filter_idx(filt[0], h)][hy];
+    let inside_x = ix - 3 >= 0 && ix + w as i32 + 4 <= last_x;
+    let mut line = [0u8; 128 + 16];
+    for r in 0..h + 7 {
+        let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+        let src_row = &rdata[yy * rstride..];
+        let s: &[u8] = if inside_x && w >= 8 {
+            &src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]
+        } else if inside_x {
+            line[..w + 7].copy_from_slice(&src_row[(ix - 3) as usize..(ix - 3) as usize + w + 7]);
+            &line[..w + 7]
+        } else {
+            for c in 0..w + 7 {
+                line[c] = src_row[(ix - 3 + c as i32).clamp(0, last_x) as usize];
+            }
+            &line[..w + 7]
+        };
+        let t = &mut tmp[r * w..(r + 1) * w];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 && w >= 4 {
+            // SAFETY: AVX2 checked once per frame.
+            unsafe { av1_horiz_u8_to_i16_avx2(s, t, hf8) };
+            continue;
+        }
+        for c in 0..w {
+            let hsum = hf8[0] as i32 * s[c] as i32
+                + hf8[1] as i32 * s[c + 1] as i32
+                + hf8[2] as i32 * s[c + 2] as i32
+                + hf8[3] as i32 * s[c + 3] as i32
+                + hf8[4] as i32 * s[c + 4] as i32
+                + hf8[5] as i32 * s[c + 5] as i32
+                + hf8[6] as i32 * s[c + 6] as i32
+                + hf8[7] as i32 * s[c + 7] as i32;
+            t[c] = ((hsum + 2) >> 2) as i16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 && w >= 4 {
+        // SAFETY: AVX2 checked once per frame.
+        unsafe { av1_vert_2d_i16_to_i16_avx2(tmp, out, w, h, vf16, r1) };
+        return;
+    }
+    for r in 0..h {
+        for c in 0..w {
+            let s = vf16[0] as i32 * tmp[r * w + c] as i32
+                + vf16[1] as i32 * tmp[(r + 1) * w + c] as i32
+                + vf16[2] as i32 * tmp[(r + 2) * w + c] as i32
+                + vf16[3] as i32 * tmp[(r + 3) * w + c] as i32
+                + vf16[4] as i32 * tmp[(r + 4) * w + c] as i32
+                + vf16[5] as i32 * tmp[(r + 5) * w + c] as i32
+                + vf16[6] as i32 * tmp[(r + 6) * w + c] as i32
+                + vf16[7] as i32 * tmp[(r + 7) * w + c] as i32;
+            out[r * w + c] = round2(s, r1) as i16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn pack_i8_pair(a: i8, b: i8) -> i16 {
+    ((a as u8 as u16) | ((b as u8 as u16) << 8)) as i16
+}
+
+/// 32-wide `vpmaddubsw` horizontal filter `u8 -> i16` (`(H + 2) >> 2`, exact for all AV1 filters).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_horiz_u8_to_i16_avx2(src: &[u8], dst: &mut [i16], hf: &[i8; 8]) {
+    use std::arch::x86_64::*;
+    let w = dst.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let k01 = _mm256_set1_epi16(pack_i8_pair(hf[0], hf[1]));
+    let k23 = _mm256_set1_epi16(pack_i8_pair(hf[2], hf[3]));
+    let k45 = _mm256_set1_epi16(pack_i8_pair(hf[4], hf[5]));
+    let k67 = _mm256_set1_epi16(pack_i8_pair(hf[6], hf[7]));
+    let v2 = _mm256_set1_epi16(2);
+
+    let mut c = 0usize;
+    while c + 32 <= w {
+        let mut even = _mm256_add_epi16(v2, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c).cast()), k01));
+        let mut odd = _mm256_add_epi16(v2, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 1).cast()), k01));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 2).cast()), k23));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 3).cast()), k23));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 4).cast()), k45));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 5).cast()), k45));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 6).cast()), k67));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 7).cast()), k67));
+        even = _mm256_srai_epi16::<2>(even);
+        odd = _mm256_srai_epi16::<2>(odd);
+        let lo = _mm256_unpacklo_epi16(even, odd);
+        let hi = _mm256_unpackhi_epi16(even, odd);
+        _mm256_storeu_si256(dp.add(c).cast(), _mm256_permute2x128_si256::<0x20>(lo, hi));
+        _mm256_storeu_si256(dp.add(c + 16).cast(), _mm256_permute2x128_si256::<0x31>(lo, hi));
+        c += 32;
+    }
+    let q01 = _mm256_castsi256_si128(k01);
+    let q23 = _mm256_castsi256_si128(k23);
+    let q45 = _mm256_castsi256_si128(k45);
+    let q67 = _mm256_castsi256_si128(k67);
+    let v2_128 = _mm256_castsi256_si128(v2);
+    if c + 16 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<2>(even);
+        odd = _mm_srai_epi16::<2>(odd);
+        _mm_storeu_si128(dp.add(c).cast(), _mm_unpacklo_epi16(even, odd));
+        _mm_storeu_si128(dp.add(c + 8).cast(), _mm_unpackhi_epi16(even, odd));
+        c += 16;
+    }
+    if c + 8 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<2>(even);
+        odd = _mm_srai_epi16::<2>(odd);
+        _mm_storeu_si128(dp.add(c).cast(), _mm_unpacklo_epi16(even, odd));
+        c += 8;
+    }
+    if c + 4 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<2>(even);
+        odd = _mm_srai_epi16::<2>(odd);
+        _mm_storel_epi64(dp.add(c).cast(), _mm_unpacklo_epi16(even, odd));
+    }
+}
+
+/// 32-wide `vpmaddubsw` 1D horizontal uni-pred directly `u8 -> u8` (ZERO cross-lane permutes!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_horiz_1d_u8_to_u8_avx2(src: &[u8], dst: &mut [u8], hf: &[i8; 8]) {
+    use std::arch::x86_64::*;
+    let w = dst.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let k01 = _mm256_set1_epi16(pack_i8_pair(hf[0], hf[1]));
+    let k23 = _mm256_set1_epi16(pack_i8_pair(hf[2], hf[3]));
+    let k45 = _mm256_set1_epi16(pack_i8_pair(hf[4], hf[5]));
+    let k67 = _mm256_set1_epi16(pack_i8_pair(hf[6], hf[7]));
+    let v2 = _mm256_set1_epi16(2);
+    let v8 = _mm256_set1_epi16(8);
+
+    let mut c = 0usize;
+    while c + 32 <= w {
+        let mut even = _mm256_add_epi16(v2, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c).cast()), k01));
+        let mut odd = _mm256_add_epi16(v2, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 1).cast()), k01));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 2).cast()), k23));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 3).cast()), k23));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 4).cast()), k45));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 5).cast()), k45));
+        even = _mm256_add_epi16(even, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 6).cast()), k67));
+        odd = _mm256_add_epi16(odd, _mm256_maddubs_epi16(_mm256_loadu_si256(sp.add(c + 7).cast()), k67));
+        even = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_srai_epi16::<2>(even), v8));
+        odd = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_srai_epi16::<2>(odd), v8));
+        let lo = _mm256_unpacklo_epi16(even, odd);
+        let hi = _mm256_unpackhi_epi16(even, odd);
+        // `lo`=[0..8|16..24], `hi`=[8..16|24..32] -> `packus_epi16(lo, hi)`=[0..32] linearly!
+        _mm256_storeu_si256(dp.add(c).cast(), _mm256_packus_epi16(lo, hi));
+        c += 32;
+    }
+    let q01 = _mm256_castsi256_si128(k01);
+    let q23 = _mm256_castsi256_si128(k23);
+    let q45 = _mm256_castsi256_si128(k45);
+    let q67 = _mm256_castsi256_si128(k67);
+    let v2_128 = _mm256_castsi256_si128(v2);
+    let v8_128 = _mm256_castsi256_si128(v8);
+    if c + 16 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadu_si128(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(even), v8_128));
+        odd = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(odd), v8_128));
+        _mm_storeu_si128(dp.add(c).cast(), _mm_packus_epi16(_mm_unpacklo_epi16(even, odd), _mm_unpackhi_epi16(even, odd)));
+        c += 16;
+    }
+    if c + 8 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(even), v8_128));
+        odd = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(odd), v8_128));
+        let v = _mm_unpacklo_epi16(even, odd);
+        _mm_storel_epi64(dp.add(c).cast(), _mm_packus_epi16(v, v));
+        c += 8;
+    }
+    if c + 4 <= w {
+        let mut even = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c).cast()), q01));
+        let mut odd = _mm_add_epi16(v2_128, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 1).cast()), q01));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 2).cast()), q23));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 3).cast()), q23));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 4).cast()), q45));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 5).cast()), q45));
+        even = _mm_add_epi16(even, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 6).cast()), q67));
+        odd = _mm_add_epi16(odd, _mm_maddubs_epi16(_mm_loadl_epi64(sp.add(c + 7).cast()), q67));
+        even = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(even), v8_128));
+        odd = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_srai_epi16::<2>(odd), v8_128));
+        let v = _mm_unpacklo_epi16(even, odd);
+        (dp.add(c) as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(v, v)));
+    }
+}
+
+/// 32-wide `vpmaddubsw` 1D horizontal filter `u8 -> i16` with `r1 = 11` (for interintra/OBMC).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_horiz_1d_u8_to_i16_r11_avx2(src: &[u8], dst: &mut [i16], hf: &[i8; 8]) {
+    use std::arch::x86_64::*;
+    av1_horiz_u8_to_i16_avx2(src, dst, hf);
+    let dp = dst.as_mut_ptr();
+    let w = dst.len();
+    let v8 = _mm256_set1_epi16(8);
+    let mut c = 0usize;
+    while c + 16 <= w {
+        let x = _mm256_loadu_si256(dp.add(c).cast());
+        _mm256_storeu_si256(dp.add(c).cast(), _mm256_srai_epi16::<4>(_mm256_add_epi16(x, v8)));
+        c += 16;
+    }
+    while c < w {
+        *dp.add(c) = (*dp.add(c) + 8) >> 4;
+        c += 1;
+    }
+}
+
+/// 32-wide `vpmaddubsw` 1D vertical uni-pred directly `u8 -> u8` (`(V_half + 32) >> 6`, ZERO permutes!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_vert_1d_u8_to_u8_avx2(rptrs: &[*const u8], dst: &mut [u8], dstride: usize, w: usize, h: usize, vf: &[i8; 8]) {
+    use std::arch::x86_64::*;
+    let dp = dst.as_mut_ptr();
+    let k01 = _mm256_set1_epi16(pack_i8_pair(vf[0], vf[1]));
+    let k23 = _mm256_set1_epi16(pack_i8_pair(vf[2], vf[3]));
+    let k45 = _mm256_set1_epi16(pack_i8_pair(vf[4], vf[5]));
+    let k67 = _mm256_set1_epi16(pack_i8_pair(vf[6], vf[7]));
+    let v32 = _mm256_set1_epi16(32);
+
+    let mut c = 0usize;
+    while c + 32 <= w {
+        let mut r0 = _mm256_loadu_si256(rptrs[0].add(c).cast());
+        let mut r1 = _mm256_loadu_si256(rptrs[1].add(c).cast());
+        let mut r2 = _mm256_loadu_si256(rptrs[2].add(c).cast());
+        let mut r3 = _mm256_loadu_si256(rptrs[3].add(c).cast());
+        let mut r4 = _mm256_loadu_si256(rptrs[4].add(c).cast());
+        let mut r5 = _mm256_loadu_si256(rptrs[5].add(c).cast());
+        let mut r6 = _mm256_loadu_si256(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm256_loadu_si256(rptrs[j + 7].add(c).cast());
+            let mut lo = _mm256_add_epi16(v32, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r0, r1), k01));
+            let mut hi = _mm256_add_epi16(v32, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r0, r1), k01));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r2, r3), k23));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r2, r3), k23));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r4, r5), k45));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r4, r5), k45));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r6, r7), k67));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r6, r7), k67));
+            lo = _mm256_srai_epi16::<6>(lo);
+            hi = _mm256_srai_epi16::<6>(hi);
+            _mm256_storeu_si256(dp.add(j * dstride + c).cast(), _mm256_packus_epi16(lo, hi));
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 32;
+    }
+    let q01 = _mm256_castsi256_si128(k01);
+    let q23 = _mm256_castsi256_si128(k23);
+    let q45 = _mm256_castsi256_si128(k45);
+    let q67 = _mm256_castsi256_si128(k67);
+    let v32_128 = _mm256_castsi256_si128(v32);
+    if c + 16 <= w {
+        let mut r0 = _mm_loadu_si128(rptrs[0].add(c).cast());
+        let mut r1 = _mm_loadu_si128(rptrs[1].add(c).cast());
+        let mut r2 = _mm_loadu_si128(rptrs[2].add(c).cast());
+        let mut r3 = _mm_loadu_si128(rptrs[3].add(c).cast());
+        let mut r4 = _mm_loadu_si128(rptrs[4].add(c).cast());
+        let mut r5 = _mm_loadu_si128(rptrs[5].add(c).cast());
+        let mut r6 = _mm_loadu_si128(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm_loadu_si128(rptrs[j + 7].add(c).cast());
+            let mut lo = _mm_add_epi16(v32_128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1), q01));
+            let mut hi = _mm_add_epi16(v32_128, _mm_maddubs_epi16(_mm_unpackhi_epi8(r0, r1), q01));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r2, r3), q23));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r4, r5), q45));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r6, r7), q67));
+            _mm_storeu_si128(dp.add(j * dstride + c).cast(), _mm_packus_epi16(_mm_srai_epi16::<6>(lo), _mm_srai_epi16::<6>(hi)));
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 16;
+    }
+    if c + 8 <= w {
+        let mut r0 = _mm_loadl_epi64(rptrs[0].add(c).cast());
+        let mut r1 = _mm_loadl_epi64(rptrs[1].add(c).cast());
+        let mut r2 = _mm_loadl_epi64(rptrs[2].add(c).cast());
+        let mut r3 = _mm_loadl_epi64(rptrs[3].add(c).cast());
+        let mut r4 = _mm_loadl_epi64(rptrs[4].add(c).cast());
+        let mut r5 = _mm_loadl_epi64(rptrs[5].add(c).cast());
+        let mut r6 = _mm_loadl_epi64(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm_loadl_epi64(rptrs[j + 7].add(c).cast());
+            let mut acc = _mm_add_epi16(v32_128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1), q01));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            let s = _mm_srai_epi16::<6>(acc);
+            _mm_storel_epi64(dp.add(j * dstride + c).cast(), _mm_packus_epi16(s, s));
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 8;
+    }
+    if c + 4 <= w {
+        let load4 = |p: *const u8| _mm_cvtsi32_si128((p as *const i32).read_unaligned());
+        let mut r0 = load4(rptrs[0].add(c));
+        let mut r1 = load4(rptrs[1].add(c));
+        let mut r2 = load4(rptrs[2].add(c));
+        let mut r3 = load4(rptrs[3].add(c));
+        let mut r4 = load4(rptrs[4].add(c));
+        let mut r5 = load4(rptrs[5].add(c));
+        let mut r6 = load4(rptrs[6].add(c));
+        for j in 0..h {
+            let r7 = load4(rptrs[j + 7].add(c));
+            let mut acc = _mm_add_epi16(v32_128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1), q01));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            let s = _mm_srai_epi16::<6>(acc);
+            (dp.add(j * dstride + c) as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(s, s)));
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+    }
+}
+
+/// 32-wide `vpmaddubsw` 1D vertical filter `u8 -> i16` (`r1 = 7` compound or `r1 = 11` single).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_vert_1d_u8_to_i16_avx2(rptrs: &[*const u8], out: &mut [i16], w: usize, h: usize, vf: &[i8; 8], r1: u32) {
+    use std::arch::x86_64::*;
+    let op = out.as_mut_ptr();
+    let k01 = _mm256_set1_epi16(pack_i8_pair(vf[0], vf[1]));
+    let k23 = _mm256_set1_epi16(pack_i8_pair(vf[2], vf[3]));
+    let k45 = _mm256_set1_epi16(pack_i8_pair(vf[4], vf[5]));
+    let k67 = _mm256_set1_epi16(pack_i8_pair(vf[6], vf[7]));
+    let vrnd = _mm256_set1_epi16(if r1 == 7 { 2 } else { 32 });
+    let is_r7 = r1 == 7;
+
+    let mut c = 0usize;
+    while c + 32 <= w {
+        let mut r0 = _mm256_loadu_si256(rptrs[0].add(c).cast());
+        let mut r1v = _mm256_loadu_si256(rptrs[1].add(c).cast());
+        let mut r2 = _mm256_loadu_si256(rptrs[2].add(c).cast());
+        let mut r3 = _mm256_loadu_si256(rptrs[3].add(c).cast());
+        let mut r4 = _mm256_loadu_si256(rptrs[4].add(c).cast());
+        let mut r5 = _mm256_loadu_si256(rptrs[5].add(c).cast());
+        let mut r6 = _mm256_loadu_si256(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm256_loadu_si256(rptrs[j + 7].add(c).cast());
+            let mut lo = _mm256_add_epi16(vrnd, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r0, r1v), k01));
+            let mut hi = _mm256_add_epi16(vrnd, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r0, r1v), k01));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r2, r3), k23));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r2, r3), k23));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r4, r5), k45));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r4, r5), k45));
+            lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r6, r7), k67));
+            hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r6, r7), k67));
+            let (sl, sh) = if is_r7 { (_mm256_srai_epi16::<2>(lo), _mm256_srai_epi16::<2>(hi)) } else { (_mm256_srai_epi16::<6>(lo), _mm256_srai_epi16::<6>(hi)) };
+            _mm256_storeu_si256(op.add(j * w + c).cast(), _mm256_permute2x128_si256::<0x20>(sl, sh));
+            _mm256_storeu_si256(op.add(j * w + c + 16).cast(), _mm256_permute2x128_si256::<0x31>(sl, sh));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 32;
+    }
+    let q01 = _mm256_castsi256_si128(k01);
+    let q23 = _mm256_castsi256_si128(k23);
+    let q45 = _mm256_castsi256_si128(k45);
+    let q67 = _mm256_castsi256_si128(k67);
+    let vrnd128 = _mm256_castsi256_si128(vrnd);
+    if c + 16 <= w {
+        let mut r0 = _mm_loadu_si128(rptrs[0].add(c).cast());
+        let mut r1v = _mm_loadu_si128(rptrs[1].add(c).cast());
+        let mut r2 = _mm_loadu_si128(rptrs[2].add(c).cast());
+        let mut r3 = _mm_loadu_si128(rptrs[3].add(c).cast());
+        let mut r4 = _mm_loadu_si128(rptrs[4].add(c).cast());
+        let mut r5 = _mm_loadu_si128(rptrs[5].add(c).cast());
+        let mut r6 = _mm_loadu_si128(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm_loadu_si128(rptrs[j + 7].add(c).cast());
+            let mut lo = _mm_add_epi16(vrnd128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1v), q01));
+            let mut hi = _mm_add_epi16(vrnd128, _mm_maddubs_epi16(_mm_unpackhi_epi8(r0, r1v), q01));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r2, r3), q23));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r4, r5), q45));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r6, r7), q67));
+            let (sl, sh) = if is_r7 { (_mm_srai_epi16::<2>(lo), _mm_srai_epi16::<2>(hi)) } else { (_mm_srai_epi16::<6>(lo), _mm_srai_epi16::<6>(hi)) };
+            _mm_storeu_si128(op.add(j * w + c).cast(), sl);
+            _mm_storeu_si128(op.add(j * w + c + 8).cast(), sh);
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 16;
+    }
+    if c + 8 <= w {
+        let mut r0 = _mm_loadl_epi64(rptrs[0].add(c).cast());
+        let mut r1v = _mm_loadl_epi64(rptrs[1].add(c).cast());
+        let mut r2 = _mm_loadl_epi64(rptrs[2].add(c).cast());
+        let mut r3 = _mm_loadl_epi64(rptrs[3].add(c).cast());
+        let mut r4 = _mm_loadl_epi64(rptrs[4].add(c).cast());
+        let mut r5 = _mm_loadl_epi64(rptrs[5].add(c).cast());
+        let mut r6 = _mm_loadl_epi64(rptrs[6].add(c).cast());
+        for j in 0..h {
+            let r7 = _mm_loadl_epi64(rptrs[j + 7].add(c).cast());
+            let mut acc = _mm_add_epi16(vrnd128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1v), q01));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            let s = if is_r7 { _mm_srai_epi16::<2>(acc) } else { _mm_srai_epi16::<6>(acc) };
+            _mm_storeu_si128(op.add(j * w + c).cast(), s);
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 8;
+    }
+    if c + 4 <= w {
+        let load4 = |p: *const u8| _mm_cvtsi32_si128((p as *const i32).read_unaligned());
+        let mut r0 = load4(rptrs[0].add(c));
+        let mut r1v = load4(rptrs[1].add(c));
+        let mut r2 = load4(rptrs[2].add(c));
+        let mut r3 = load4(rptrs[3].add(c));
+        let mut r4 = load4(rptrs[4].add(c));
+        let mut r5 = load4(rptrs[5].add(c));
+        let mut r6 = load4(rptrs[6].add(c));
+        for j in 0..h {
+            let r7 = load4(rptrs[j + 7].add(c));
+            let mut acc = _mm_add_epi16(vrnd128, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1v), q01));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r2, r3), q23));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r4, r5), q45));
+            acc = _mm_add_epi16(acc, _mm_maddubs_epi16(_mm_unpacklo_epi8(r6, r7), q67));
+            let s = if is_r7 { _mm_srai_epi16::<2>(acc) } else { _mm_srai_epi16::<6>(acc) };
+            _mm_storel_epi64(op.add(j * w + c).cast(), s);
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+    }
+}
+
+/// 16-wide `vpmaddwd` 2D vertical filter `i16 -> u8` (`r1 = 11`) straight into `dst` (ZERO permutes!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_vert_2d_i16_to_u8_avx2(tmp: &[i16], dst: &mut [u8], dstride: usize, w: usize, h: usize, vf: &[i16; 8]) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    fn pack_pair(a: i16, b: i16) -> i32 {
+        ((a as u16 as u32) | ((b as u16 as u32) << 16)) as i32
+    }
+    let tp = tmp.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let k01 = _mm256_set1_epi32(pack_pair(vf[0], vf[1]));
+    let k23 = _mm256_set1_epi32(pack_pair(vf[2], vf[3]));
+    let k45 = _mm256_set1_epi32(pack_pair(vf[4], vf[5]));
+    let k67 = _mm256_set1_epi32(pack_pair(vf[6], vf[7]));
+    let vrnd = _mm256_set1_epi32(1024);
+
+    let mut c = 0usize;
+    while c + 16 <= w {
+        let tc = tp.add(c);
+        let mut r0 = _mm256_loadu_si256(tc.cast());
+        let mut r1v = _mm256_loadu_si256(tc.add(w).cast());
+        let mut r2 = _mm256_loadu_si256(tc.add(2 * w).cast());
+        let mut r3 = _mm256_loadu_si256(tc.add(3 * w).cast());
+        let mut r4 = _mm256_loadu_si256(tc.add(4 * w).cast());
+        let mut r5 = _mm256_loadu_si256(tc.add(5 * w).cast());
+        let mut r6 = _mm256_loadu_si256(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm256_loadu_si256(tc.add((j + 7) * w).cast());
+            let mut lo = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1v), k01));
+            let mut hi = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1v), k01));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r2, r3), k23));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r2, r3), k23));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r4, r5), k45));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r4, r5), k45));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r6, r7), k67));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r6, r7), k67));
+            let p16 = _mm256_packs_epi32(_mm256_srai_epi32::<11>(lo), _mm256_srai_epi32::<11>(hi));
+            let lo128 = _mm256_castsi256_si128(p16);
+            let hi128 = _mm256_extracti128_si256::<1>(p16);
+            _mm_storeu_si128(dp.add(j * dstride + c).cast(), _mm_packus_epi16(lo128, hi128));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 16;
+    }
+    if c + 8 <= w {
+        let tc = tp.add(c);
+        let mut r0 = _mm_loadu_si128(tc.cast());
+        let mut r1v = _mm_loadu_si128(tc.add(w).cast());
+        let mut r2 = _mm_loadu_si128(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadu_si128(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadu_si128(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadu_si128(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadu_si128(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm_loadu_si128(tc.add((j + 7) * w).cast());
+            let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(r0, r1v), _mm_unpacklo_epi16(r0, r1v));
+            let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(r2, r3), _mm_unpacklo_epi16(r2, r3));
+            let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(r4, r5), _mm_unpacklo_epi16(r4, r5));
+            let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(r6, r7), _mm_unpacklo_epi16(r6, r7));
+            let mut acc = _mm256_add_epi32(vrnd, _mm256_madd_epi16(p01, k01));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
+            let s = _mm256_srai_epi32::<11>(acc);
+            let p16 = _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            _mm_storel_epi64(dp.add(j * dstride + c).cast(), _mm_packus_epi16(p16, p16));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 8;
+    }
+    if c + 4 <= w {
+        let tc = tp.add(c);
+        let cq01 = _mm256_castsi256_si128(k01);
+        let cq23 = _mm256_castsi256_si128(k23);
+        let cq45 = _mm256_castsi256_si128(k45);
+        let cq67 = _mm256_castsi256_si128(k67);
+        let vrnd128 = _mm256_castsi256_si128(vrnd);
+        let mut r0 = _mm_loadl_epi64(tc.cast());
+        let mut r1v = _mm_loadl_epi64(tc.add(w).cast());
+        let mut r2 = _mm_loadl_epi64(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadl_epi64(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadl_epi64(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadl_epi64(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadl_epi64(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm_loadl_epi64(tc.add((j + 7) * w).cast());
+            let mut acc = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1v), cq01));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), cq23));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r4, r5), cq45));
+            acc = _mm_add_epi16_unused_avoided(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r6, r7), cq67));
+            let s = _mm_srai_epi32::<11>(acc);
+            let p16 = _mm_packs_epi32(s, s);
+            (dp.add(j * dstride + c) as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16)));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn _mm_add_epi16_unused_avoided(a: std::arch::x86_64::__m128i, b: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    std::arch::x86_64::_mm_add_epi32(a, b)
+}
+
+/// 16-wide `vpmaddwd` 2D vertical filter `i16 -> i16` (`r1 = 7` compound or `r1 = 11` single, ZERO permutes!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_vert_2d_i16_to_i16_avx2(tmp: &[i16], out: &mut [i16], w: usize, h: usize, vf: &[i16; 8], r1: u32) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    fn pack_pair(a: i16, b: i16) -> i32 {
+        ((a as u16 as u32) | ((b as u16 as u32) << 16)) as i32
+    }
+    let tp = tmp.as_ptr();
+    let op = out.as_mut_ptr();
+    let k01 = _mm256_set1_epi32(pack_pair(vf[0], vf[1]));
+    let k23 = _mm256_set1_epi32(pack_pair(vf[2], vf[3]));
+    let k45 = _mm256_set1_epi32(pack_pair(vf[4], vf[5]));
+    let k67 = _mm256_set1_epi32(pack_pair(vf[6], vf[7]));
+    let vrnd = _mm256_set1_epi32(1i32 << (r1 - 1));
+    let is_r7 = r1 == 7;
+
+    let mut c = 0usize;
+    while c + 16 <= w {
+        let tc = tp.add(c);
+        let mut r0 = _mm256_loadu_si256(tc.cast());
+        let mut r1v = _mm256_loadu_si256(tc.add(w).cast());
+        let mut r2 = _mm256_loadu_si256(tc.add(2 * w).cast());
+        let mut r3 = _mm256_loadu_si256(tc.add(3 * w).cast());
+        let mut r4 = _mm256_loadu_si256(tc.add(4 * w).cast());
+        let mut r5 = _mm256_loadu_si256(tc.add(5 * w).cast());
+        let mut r6 = _mm256_loadu_si256(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm256_loadu_si256(tc.add((j + 7) * w).cast());
+            let mut lo = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1v), k01));
+            let mut hi = _mm256_add_epi32(vrnd, _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1v), k01));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r2, r3), k23));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r2, r3), k23));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r4, r5), k45));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r4, r5), k45));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(r6, r7), k67));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(r6, r7), k67));
+            let (sl, sh) = if is_r7 { (_mm256_srai_epi32::<7>(lo), _mm256_srai_epi32::<7>(hi)) } else { (_mm256_srai_epi32::<11>(lo), _mm256_srai_epi32::<11>(hi)) };
+            _mm256_storeu_si256(op.add(j * w + c).cast(), _mm256_packs_epi32(sl, sh));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 16;
+    }
+    if c + 8 <= w {
+        let tc = tp.add(c);
+        let mut r0 = _mm_loadu_si128(tc.cast());
+        let mut r1v = _mm_loadu_si128(tc.add(w).cast());
+        let mut r2 = _mm_loadu_si128(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadu_si128(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadu_si128(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadu_si128(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadu_si128(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm_loadu_si128(tc.add((j + 7) * w).cast());
+            let p01 = _mm256_set_m128i(_mm_unpackhi_epi16(r0, r1v), _mm_unpacklo_epi16(r0, r1v));
+            let p23 = _mm256_set_m128i(_mm_unpackhi_epi16(r2, r3), _mm_unpacklo_epi16(r2, r3));
+            let p45 = _mm256_set_m128i(_mm_unpackhi_epi16(r4, r5), _mm_unpacklo_epi16(r4, r5));
+            let p67 = _mm256_set_m128i(_mm_unpackhi_epi16(r6, r7), _mm_unpacklo_epi16(r6, r7));
+            let mut acc = _mm256_add_epi32(vrnd, _mm256_madd_epi16(p01, k01));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p23, k23));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p45, k45));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p67, k67));
+            let s = if is_r7 { _mm256_srai_epi32::<7>(acc) } else { _mm256_srai_epi32::<11>(acc) };
+            _mm_storeu_si128(op.add(j * w + c).cast(), _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s)));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+        c += 8;
+    }
+    if c + 4 <= w {
+        let tc = tp.add(c);
+        let cq01 = _mm256_castsi256_si128(k01);
+        let cq23 = _mm256_castsi256_si128(k23);
+        let cq45 = _mm256_castsi256_si128(k45);
+        let cq67 = _mm256_castsi256_si128(k67);
+        let vrnd128 = _mm256_castsi256_si128(vrnd);
+        let mut r0 = _mm_loadl_epi64(tc.cast());
+        let mut r1v = _mm_loadl_epi64(tc.add(w).cast());
+        let mut r2 = _mm_loadl_epi64(tc.add(2 * w).cast());
+        let mut r3 = _mm_loadl_epi64(tc.add(3 * w).cast());
+        let mut r4 = _mm_loadl_epi64(tc.add(4 * w).cast());
+        let mut r5 = _mm_loadl_epi64(tc.add(5 * w).cast());
+        let mut r6 = _mm_loadl_epi64(tc.add(6 * w).cast());
+        for j in 0..h {
+            let r7 = _mm_loadl_epi64(tc.add((j + 7) * w).cast());
+            let mut acc = _mm_add_epi32(vrnd128, _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1v), cq01));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3), cq23));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r4, r5), cq45));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(r6, r7), cq67));
+            let s = if is_r7 { _mm_srai_epi32::<7>(acc) } else { _mm_srai_epi32::<11>(acc) };
+            _mm_storel_epi64(op.add(j * w + c).cast(), _mm_packs_epi32(s, s));
+            r0 = r1v; r1v = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_copy_u8_shift_i16_avx2(src: &[u8], sstride: usize, dst: &mut [i16], w: usize, h: usize, sh: u32) {
+    use std::arch::x86_64::*;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    for r in 0..h {
+        let sr = sp.add(r * sstride);
+        let dr = dp.add(r * w);
+        let mut c = 0usize;
+        while c + 16 <= w {
+            let v = _mm256_cvtepu8_epi16(_mm_loadu_si128(sr.add(c).cast()));
+            _mm256_storeu_si256(dr.add(c).cast(), _mm256_sll_epi16(v, vsh));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let v = _mm_cvtepu8_epi16(_mm_loadl_epi64(sr.add(c).cast()));
+            _mm_storeu_si128(dr.add(c).cast(), _mm_sll_epi16(v, vsh));
+            c += 8;
+        }
+        while c < w {
+            *dr.add(c) = (*sr.add(c) as i16) << sh;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_store_clamp_i16_u8_avx2(src: &[i16], dst: &mut [u8], stride: usize, w: usize, h: usize) {
+    use std::arch::x86_64::*;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for r in 0..h {
+        let sr = sp.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 32 <= w {
+            let a = _mm256_loadu_si256(sr.add(c).cast());
+            let b = _mm256_loadu_si256(sr.add(c + 16).cast());
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(a, b));
+            _mm256_storeu_si256(dr.add(c).cast(), p);
+            c += 32;
+        }
+        if c + 16 <= w {
+            let a = _mm_loadu_si128(sr.add(c).cast());
+            let b = _mm_loadu_si128(sr.add(c + 8).cast());
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi16(a, b));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let a = _mm_loadu_si128(sr.add(c).cast());
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi16(a, a));
+            c += 8;
+        }
+        while c < w {
+            *dr.add(c) = (*sr.add(c)).clamp(0, 255) as u8;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_compound_avg_i16_u8_avx2(p0: &[i16], p1: &[i16], dst: &mut [u8], stride: usize, w: usize, h: usize, sh: u32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i16 << (sh - 1) };
+    let vrnd = _mm256_set1_epi16(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let vrnd128 = _mm256_castsi256_si128(vrnd);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 32 <= w {
+            let v0 = _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_loadu_si256(a0.add(c).cast()), _mm256_loadu_si256(a1.add(c).cast())), vrnd), vsh);
+            let v1 = _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_loadu_si256(a0.add(c + 16).cast()), _mm256_loadu_si256(a1.add(c + 16).cast())), vrnd), vsh);
+            _mm256_storeu_si256(dr.add(c).cast(), _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(v0, v1)));
+            c += 32;
+        }
+        if c + 16 <= w {
+            let v = _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_loadu_si256(a0.add(c).cast()), _mm256_loadu_si256(a1.add(c).cast())), vrnd), vsh);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let v = _mm_sra_epi16(_mm_add_epi16(_mm_add_epi16(_mm_loadu_si128(a0.add(c).cast()), _mm_loadu_si128(a1.add(c).cast())), vrnd128), vsh);
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi16(v, v));
+            c += 8;
+        }
+        if c + 4 <= w {
+            let v = _mm_sra_epi16(_mm_add_epi16(_mm_add_epi16(_mm_loadl_epi64(a0.add(c).cast()), _mm_loadl_epi64(a1.add(c).cast())), vrnd128), vsh);
+            (dr.add(c) as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(v, v)));
+            c += 4;
+        }
+        while c < w {
+            *dr.add(c) = round2(*a0.add(c) as i32 + *a1.add(c) as i32, sh).clamp(0, 255) as u8;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn av1_compound_dist_i16_u8_avx2(p0: &[i16], p1: &[i16], dst: &mut [u8], stride: usize, w: usize, h: usize, fw: i32, bw: i32, sh: u32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let k = _mm256_set1_epi32(((fw as u16 as u32) | ((bw as u16 as u32) << 16)) as i32);
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let k128 = _mm256_castsi256_si128(k);
+    let vrnd128 = _mm256_castsi256_si128(vrnd);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 16 <= w {
+            let x0 = _mm256_loadu_si256(a0.add(c).cast());
+            let x1 = _mm256_loadu_si256(a1.add(c).cast());
+            let lo = _mm256_sra_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), k), vrnd), vsh);
+            let hi = _mm256_sra_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), k), vrnd), vsh);
+            let p16 = _mm256_packs_epi32(lo, hi);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256::<1>(p16)));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let x0 = _mm_loadu_si128(a0.add(c).cast());
+            let x1 = _mm_loadu_si128(a1.add(c).cast());
+            let lo = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(x0, x1), k128), vrnd128), vsh);
+            let hi = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(x0, x1), k128), vrnd128), vsh);
+            let p16 = _mm_packs_epi32(lo, hi);
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi16(p16, p16));
+            c += 8;
+        }
+        if c + 4 <= w {
+            let x0 = _mm_loadl_epi64(a0.add(c).cast());
+            let x1 = _mm_loadl_epi64(a1.add(c).cast());
+            let lo = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(x0, x1), k128), vrnd128), vsh);
+            let p16 = _mm_packs_epi32(lo, lo);
+            (dr.add(c) as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16)));
+            c += 4;
+        }
+        while c < w {
+            *dr.add(c) = round2(fw * *a0.add(c) as i32 + bw * *a1.add(c) as i32, sh).clamp(0, 255) as u8;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn av1_diffwtd_mask_i16_avx2(p0: &[i16], p1: &[i16], mask: &mut [u8], n: usize, sh: u32, inv: bool) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let mp = mask.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i16 << (sh - 1) };
+    let vrnd = _mm256_set1_epi16(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let v38 = _mm256_set1_epi16(38);
+    let v64 = _mm256_set1_epi16(64);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let diff = _mm256_abs_epi16(_mm256_sub_epi16(_mm256_loadu_si256(s0.add(i).cast()), _mm256_loadu_si256(s1.add(i).cast())));
+        let d = _mm256_sra_epi16(_mm256_add_epi16(diff, vrnd), vsh);
+        let mut v = _mm256_min_epi16(_mm256_add_epi16(v38, _mm256_srai_epi16::<4>(d)), v64);
+        if inv {
+            v = _mm256_sub_epi16(v64, v);
+        }
+        _mm_storeu_si128(mp.add(i).cast(), _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)));
+        i += 16;
+    }
+    while i < n {
+        let d = round2((*s0.add(i) as i32 - *s1.add(i) as i32).abs(), sh);
+        let v = (38 + d / 16).clamp(0, 64) as u8;
+        *mp.add(i) = if inv { 64 - v } else { v };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn av1_mask_blend_full_i16_u8_avx2(p0: &[i16], p1: &[i16], mk: &[u8], ms: usize, dst: &mut [u8], stride: usize, w: usize, h: usize, sh: u32) {
+    use std::arch::x86_64::*;
+    let s0 = p0.as_ptr();
+    let s1 = p1.as_ptr();
+    let mp = mk.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let rnd = if sh == 0 { 0 } else { 1i32 << (sh - 1) };
+    let vrnd = _mm256_set1_epi32(rnd);
+    let vsh = _mm_cvtsi32_si128(sh as i32);
+    let v64 = _mm256_set1_epi16(64);
+    let vrnd128 = _mm256_castsi256_si128(vrnd);
+    let v64_128 = _mm256_castsi256_si128(v64);
+    for r in 0..h {
+        let a0 = s0.add(r * w);
+        let a1 = s1.add(r * w);
+        let mr = mp.add(r * ms);
+        let dr = dp.add(r * stride);
+        let mut c = 0usize;
+        while c + 16 <= w {
+            let mv = _mm256_cvtepu8_epi16(_mm_loadu_si128(mr.add(c).cast()));
+            let imv = _mm256_sub_epi16(v64, mv);
+            let x0 = _mm256_loadu_si256(a0.add(c).cast());
+            let x1 = _mm256_loadu_si256(a1.add(c).cast());
+            let lo = _mm256_sra_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), _mm256_unpacklo_epi16(mv, imv)), vrnd), vsh);
+            let hi = _mm256_sra_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), _mm256_unpackhi_epi16(mv, imv)), vrnd), vsh);
+            let p16 = _mm256_packs_epi32(lo, hi);
+            _mm_storeu_si128(dr.add(c).cast(), _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256::<1>(p16)));
+            c += 16;
+        }
+        if c + 8 <= w {
+            let mv = _mm_cvtepu8_epi16(_mm_loadl_epi64(mr.add(c).cast()));
+            let imv = _mm_sub_epi16(v64_128, mv);
+            let x0 = _mm_loadu_si128(a0.add(c).cast());
+            let x1 = _mm_loadu_si128(a1.add(c).cast());
+            let lo = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(x0, x1), _mm_unpacklo_epi16(mv, imv)), vrnd128), vsh);
+            let hi = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(x0, x1), _mm_unpackhi_epi16(mv, imv)), vrnd128), vsh);
+            let p16 = _mm_packs_epi32(lo, hi);
+            _mm_storel_epi64(dr.add(c).cast(), _mm_packus_epi16(p16, p16));
+            c += 8;
+        }
+        while c < w {
+            let mv = *mr.add(c) as i32;
+            *dr.add(c) = round2(mv * *a0.add(c) as i32 + (64 - mv) * *a1.add(c) as i32, sh).clamp(0, 255) as u8;
+            c += 1;
         }
     }
 }

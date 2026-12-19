@@ -27,7 +27,7 @@ pub(crate) mod tables;
 
 use bits::{split_annexb, unescape};
 use crate::picture_workers::PictureWorkers;
-use crate::plane_copy::{append_u16_window, copy_u16_window};
+use crate::plane_copy::{append_u16_window, append_u8_window, copy_u16_window, copy_u8_window};
 pub use enc::H264Encoder;
 use dpb::{DecodedPic, Pending, RefList};
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
@@ -92,24 +92,39 @@ pub(super) struct RowPub {
     out: Publisher,
     bd: u32,
     is_ref: bool,
+    zero_copy: bool,
     decoded: usize,
     filtered: usize,
+    active_rows: usize,
     row_counts: Vec<u16>,
     out_planes: Option<Vec<Vec<u8>>>,
 }
 
 impl RowPub {
     fn new(out: Publisher, bd: u32, is_ref: bool) -> Self {
-        let mb_h = out.pic().mb_h;
-        let mut rp = RowPub { out, bd, is_ref, decoded: 0, filtered: 0, row_counts: vec![0; mb_h], out_planes: None };
-        rp.prepare_output();
+        let pic = out.pic();
+        let mb_h = pic.mb_h;
+        let [cl, cr, ct, _cb] = pic.crop;
+        let zero_copy = !is_ref && out.is_u8() && cl == 0 && cr == 0 && ct == 0 && pic.cf != 0;
+        let mut rp = RowPub { out, bd, is_ref, zero_copy, decoded: 0, filtered: 0, active_rows: 0, row_counts: vec![0; mb_h], out_planes: None };
+        if !zero_copy {
+            rp.prepare_output();
+        }
         rp
+    }
+
+    #[inline(always)]
+    pub(super) fn is_u8(&self) -> bool {
+        self.out.is_u8()
     }
 
     #[inline(always)]
     pub(super) fn note_mb(&mut self, mby: usize) {
         if let Some(c) = self.row_counts.get_mut(mby) {
             *c += 1;
+            if mby + 1 > self.active_rows {
+                self.active_rows = mby + 1;
+            }
         }
     }
 
@@ -122,12 +137,14 @@ impl RowPub {
         let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
         let wide = pic.bit_depth > 8;
         let gray = pic.cf == 0 && !wide;
+        let ch_mb = if c422 || c444 { 16 } else { 8 };
+        let y_cap = if !wide { (pic.mb_w * 16 * pic.mb_h * 16).max(w * h) } else { (w * h) << 1 };
+        let c_cap = if !wide { (pic.mb_w * pic.cw * pic.mb_h * ch_mb).max(cw * ch) } else { (cw * ch) << 1 };
         let mut planes = Vec::with_capacity(if gray { 1 } else { 3 });
-        planes.push(pic.planes.take((w * h) << usize::from(wide)));
+        planes.push(pic.planes.take(y_cap));
         if !gray {
-            let cbytes = (cw * ch) << usize::from(wide);
-            planes.push(pic.planes.take(cbytes));
-            planes.push(pic.planes.take(cbytes));
+            planes.push(pic.planes.take(c_cap));
+            planes.push(pic.planes.take(c_cap));
         }
         self.out_planes = Some(planes);
     }
@@ -143,10 +160,15 @@ impl RowPub {
         let [cl, cr, ct, cb] = pic.crop;
         let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
         let wide = pic.bit_depth > 8;
+        let is_u8 = self.out.is_u8();
         let y0 = (from_mb * 16).max(ct);
         let y1 = (to_mb * 16).min(ct + h);
         if y0 < y1 {
-            append_u16_window(&mut planes[0], self.out.published_plane(0), pic.mb_w * 16, (cl, y0), (w, y1 - y0), wide);
+            if is_u8 {
+                append_u8_window(&mut planes[0], self.out.published_plane8(0), pic.mb_w * 16, (cl, y0), (w, y1 - y0));
+            } else {
+                append_u16_window(&mut planes[0], self.out.published_plane(0), pic.mb_w * 16, (cl, y0), (w, y1 - y0), wide);
+            }
         }
         let gray = pic.cf == 0 && !wide;
         if !gray {
@@ -159,8 +181,14 @@ impl RowPub {
             let cy1 = (to_mb * ch_mb).min(cy_ct + ch);
             if cy0 < cy1 {
                 let cs = pic.mb_w * pic.cw;
-                for pl in 1..3 {
-                    append_u16_window(&mut planes[pl], self.out.published_plane(pl), cs, (cx, cy0), (cw, cy1 - cy0), wide);
+                if is_u8 {
+                    for pl in 1..3 {
+                        append_u8_window(&mut planes[pl], self.out.published_plane8(pl), cs, (cx, cy0), (cw, cy1 - cy0));
+                    }
+                } else {
+                    for pl in 1..3 {
+                        append_u16_window(&mut planes[pl], self.out.published_plane(pl), cs, (cx, cy0), (cw, cy1 - cy0), wide);
+                    }
                 }
             }
         }
@@ -202,6 +230,16 @@ impl RowPub {
         self.out.plane_tail(pl)
     }
 
+    #[inline(always)]
+    pub(super) fn plane8_tail_ref(&self, pl: usize) -> &[u8] {
+        self.out.plane8_tail_ref(pl)
+    }
+
+    #[inline(always)]
+    pub(super) fn plane8_tail(&mut self, pl: usize) -> &mut [u8] {
+        self.out.plane8_tail(pl)
+    }
+
     pub(super) fn advance(&mut self, pic: &Picture) {
         let w = pic.mb_w as u16;
         while self.decoded < pic.mb_h && self.row_counts[self.decoded] == w {
@@ -211,12 +249,17 @@ impl RowPub {
         // publish row r once row r + 1 is filtered too.
         if self.decoded > self.filtered + 1 {
             let row0 = self.out.rows();
-            let mut tails = self.out.plane_tails();
-            deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..self.decoded - 1);
+            if self.out.is_u8() {
+                let mut tails = self.out.plane8_tails();
+                deblock::deblock_rows_on_u8(&mut tails, row0, &pic.mbs, pic.ring_mask, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.filtered..self.decoded - 1);
+            } else {
+                let mut tails = self.out.plane_tails();
+                deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, pic.ring_mask, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..self.decoded - 1);
+            }
             self.filtered = self.decoded - 1;
             let new_done = self.filtered - 1;
             if self.is_ref {
-                self.out.publish_direct(&pic.mbs, new_done);
+                self.out.publish_direct_ring(&pic.mbs, pic.ring_mask, new_done);
             } else {
                 self.out.advance_non_ref(new_done);
             }
@@ -227,8 +270,16 @@ impl RowPub {
     fn finish(mut self, pic: &Picture) {
         let h = pic.mb_h;
         let row0 = self.out.rows();
-        let mut tails = self.out.plane_tails();
-        deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..h);
+        let filter_end = if pic.ring_mask != 0 { self.active_rows.min(h) } else { h };
+        if self.filtered < filter_end {
+            if self.out.is_u8() {
+                let mut tails = self.out.plane8_tails();
+                deblock::deblock_rows_on_u8(&mut tails, row0, &pic.mbs, pic.ring_mask, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.filtered..filter_end);
+            } else {
+                let mut tails = self.out.plane_tails();
+                deblock::deblock_rows_on(&mut tails, row0, &pic.mbs, pic.ring_mask, &pic.slices, (pic.mb_w, pic.cf, pic.ch), self.bd, self.filtered..filter_end);
+            }
+        }
         if self.is_ref {
             // Advance local cursor to pack final rows and store `frame` before signaling `is_complete`,
             // eliminating any race with `emit_ready` while still keeping dependent-frame latency < 3 us.
@@ -237,8 +288,31 @@ impl RowPub {
             if let Some(frame) = self.take_output_frame() {
                 *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
             }
-            // Reset cursor to `row0` so `publish_direct` packs ColMb for `row0..h` and marks `h`.
-            self.out.publish_remaining_ref(&pic.mbs, row0, h);
+            // Reset cursor to `row0` so `publish_remaining_ref_ring` packs ColMb for `row0..h` and marks `h`.
+            self.out.publish_remaining_ref_ring(&pic.mbs, pic.ring_mask, row0, self.active_rows, h);
+        } else if self.zero_copy {
+            let pic = self.out.pic();
+            let [cl, cr, ct, cb] = pic.crop;
+            let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
+            let c422 = pic.cf == 2;
+            let c444 = pic.cf == 3;
+            let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
+            let pix_fmt = if c444 {
+                PixelFormat::Yuv444p
+            } else if c422 {
+                PixelFormat::Yuv422p
+            } else {
+                PixelFormat::Yuv420p
+            };
+            // SAFETY: `!self.is_ref` and `mark_complete()` has not been called yet, so zero other
+            // threads can access `planes8`.
+            let [mut y, mut u, mut v] = unsafe { self.out.take_planes8_zero_copy() };
+            y.truncate(w * h);
+            u.truncate(cw * ch);
+            v.truncate(cw * ch);
+            let frame = VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: 0, planes: vec![y, u, v] };
+            *self.out.pic().frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+            self.out.mark_complete();
         } else {
             self.out.advance_non_ref(h);
             self.pack_rows(row0, h);
@@ -256,12 +330,14 @@ impl RowPub {
 #[allow(clippy::too_many_arguments)]
 fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: Vec<SliceJob>, poc: [i32; 2], is_ref: bool, out: Publisher, pool: Arc<BufPool>) -> Option<Error> {
     let (mb_w, mb_h, cf, bd) = (sps.mb_width, sps.mb_height, sps.chroma_format_idc as u8, sps.bit_depth_luma);
-    let mbs = pool.take_work_mbs(mb_w * mb_h);
     let mut err = None;
 
     if !sps.mb_adaptive_frame_field {
-        // Progressive zero-copy fast path: decode & deblock directly in `Published::planes`.
-        let mut pic = Picture::metadata_only(mb_w, mb_h, cf, mbs);
+        // Progressive zero-copy fast path: decode & deblock directly in `Published::planes8`/`planes`,
+        // using a 4-row L2-resident `MbInfo` ring for single-slice pictures (153 KB vs 2.61 MB at 1080p).
+        let use_ring = slices.len() == 1 && slices[0].hdr.first_mb == 0 && mb_h > 4;
+        let (mbs, ring_mask) = if use_ring { (pool.take_work_mbs(4 * mb_w), 3) } else { (pool.take_work_mbs(mb_w * mb_h), 0) };
+        let mut pic = Picture::metadata_ring(mb_w, mb_h, cf, mbs, ring_mask);
         let mut row_pub = RowPub::new(out, bd, is_ref);
         for s in &slices {
             let hdr = &s.hdr;
@@ -276,6 +352,8 @@ fn decode_picture(sps: Arc<Sps>, pps: Arc<Pps>, scale: Arc<LevelScale>, slices: 
         pool.give_work_mbs(pic.mbs);
         return err;
     }
+
+    let mbs = pool.take_work_mbs(mb_w * mb_h);
 
     // MBAFF path: decode into pooled work planes and publish MB-pair rows to `Published`.
     let ch = if cf >= 2 { 16 } else { 8 };
@@ -346,6 +424,35 @@ fn output(pic: &DecodedPic, planes: [&[u16]; 3]) -> VideoFrame {
     VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: 0, planes: out }
 }
 
+/// The output frame of an 8-bit picture stored in native `u8` planes.
+fn output_u8(pic: &DecodedPic, planes: [&[u8]; 3]) -> VideoFrame {
+    let [cl, cr, ct, cb] = pic.crop;
+    let (w, h) = (pic.mb_w * 16 - cl - cr, pic.mb_h * 16 - ct - cb);
+    let c422 = pic.cf == 2;
+    let c444 = pic.cf == 3;
+    let (cw, ch) = (if c444 { w } else { w.div_ceil(2) }, if c422 || c444 { h } else { h.div_ceil(2) });
+    let gray = pic.cf == 0;
+    let copy = |src: &[u8], stride: usize, at: (usize, usize), (w, h): (usize, usize)| {
+        copy_u8_window(pic.planes.take(w * h), src, stride, at, (w, h))
+    };
+    let mut out = vec![copy(planes[0], pic.mb_w * 16, (cl, ct), (w, h))];
+    let cs = pic.mb_w * pic.cw;
+    let (cx, cy) = (if c444 { cl } else { cl / 2 }, if c422 || c444 { ct } else { ct / 2 });
+    for pl in 1..if gray { 1 } else { 3 } {
+        out.push(copy(planes[pl], cs, (cx, cy), (cw, ch)));
+    }
+    let pix_fmt = if gray {
+        PixelFormat::Gray8
+    } else if c444 {
+        PixelFormat::Yuv444p
+    } else if c422 {
+        PixelFormat::Yuv422p
+    } else {
+        PixelFormat::Yuv420p
+    };
+    VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts: 0, planes: out }
+}
+
 fn unsupported(msg: &str) -> Error {
     Error::new(ErrorCode::UnsupportedCodec, msg.to_string())
 }
@@ -354,7 +461,7 @@ impl H264Decoder {
     /// Decodes up to as many pictures at once as there are cores, at most 16. Pictures then come
     /// out a few calls later than with one thread.
     pub fn new() -> Self {
-        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(16))
+        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
     }
 
     /// Decodes up to `n` pictures at once, each on its own thread; 1 decodes on the caller's thread.
@@ -410,7 +517,13 @@ impl H264Decoder {
     fn emit(&mut self, p: Pending) {
         let pic = &p.pic;
         let frame = pic.frame.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let mut frame = frame.unwrap_or_else(|| output(pic, [0, 1, 2].map(|pl| pic.data.plane(pl, pic.mb_h))));
+        let mut frame = frame.unwrap_or_else(|| {
+            if pic.data.is_u8() {
+                output_u8(pic, [0, 1, 2].map(|pl| pic.data.plane8(pl, pic.mb_h)))
+            } else {
+                output(pic, [0, 1, 2].map(|pl| pic.data.plane(pl, pic.mb_h)))
+            }
+        });
         frame.pts = p.pts;
         self.out_orders.push(p.pic.order);
         self.dpb.release(p.pic);
@@ -462,9 +575,9 @@ impl H264Decoder {
                 while self.running.len() >= self.threads {
                     self.join_oldest();
                 }
-                let published = Published::alloc(&self.bufs, mb_w, mb_h, cf, bd);
-                let (pic, out) = Publisher::new(decoded(published));
                 let is_ref = c.hdr.nal_ref_idc != 0;
+                let published = Published::alloc(&self.bufs, mb_w, mb_h, cf, bd, is_ref);
+                let (pic, out) = Publisher::new(decoded(published));
                 let (sps, pps, scale, slices, poc, pool) = (c.sps.clone(), c.pps.clone(), c.scale.clone(), std::mem::take(&mut c.slices), c.poc, self.bufs.clone());
                 if let Err(e) = self.running.start(move || decode_picture(sps, pps, scale, slices, poc, is_ref, out, pool)) {
                     self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an H.264 decoding thread: {e}")));

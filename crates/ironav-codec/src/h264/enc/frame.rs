@@ -392,7 +392,7 @@ impl<'a> FrameCoder<'a> {
             dist: (1, 2),
             b_slice: false,
             // allocated when the slice is coded, or given by `with_pic`
-            pic: Picture { mb_w, mb_h, cf: 1, cw: 8, ch: 8, planes: [Vec::new(), Vec::new(), Vec::new()], mbs: Vec::new(), slices: Vec::new(), mbaff: false },
+            pic: Picture { mb_w, mb_h, cf: 1, cw: 8, ch: 8, planes: [Vec::new(), Vec::new(), Vec::new()], mbs: Vec::new(), ring_mask: 0, slices: Vec::new(), mbaff: false },
             rows,
             slice_id,
             mb_w,

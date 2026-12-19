@@ -460,11 +460,18 @@ pub fn open_demuxer_sequential(path: &Path) -> Result<Box<dyn Demuxer>> {
     open_with(path, OpenMode::Sequential)
 }
 
+/// Metadata-only [`open_demuxer`] for `probe`: reads container headers/tracks without expanding
+/// per-sample tables or scanning clusters. Packet reads are not supported on the returned demuxer.
+pub fn open_demuxer_probe(path: &Path) -> Result<Box<dyn Demuxer>> {
+    open_with(path, OpenMode::Probe)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Full,
     Lazy,
     Sequential,
+    Probe,
 }
 
 fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
@@ -489,6 +496,7 @@ fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
     // allocating and discarding a large BufReader.
     if mkv::looks_like_mkv(magic) {
         return match mode {
+            OpenMode::Probe => mkv::probe(file),
             OpenMode::Lazy => mkv::lazy::open_indexed(file),
             OpenMode::Sequential => mkv::open_sequential(file),
             OpenMode::Full => Ok(Box::new(mkv::open(file)?)),
@@ -504,10 +512,10 @@ fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
         let f = BufReader::with_capacity(4 << 20, file);
         return Ok(Box::new(y4m::Y4mDemuxer::open(f)?));
     }
-    let cap = if mode == OpenMode::Lazy {
-        64 << 10
-    } else {
-        file.metadata().map_or(2 << 20, |m| (m.len() as usize).clamp(64 << 10, 2 << 20))
+    let cap = match mode {
+        OpenMode::Probe => 16 << 10,
+        OpenMode::Lazy => 64 << 10,
+        _ => file.metadata().map_or(2 << 20, |m| (m.len() as usize).clamp(64 << 10, 2 << 20)),
     };
     let mut f = BufReader::with_capacity(cap, file);
     if ts::packet_size(magic).is_some() {
@@ -537,7 +545,11 @@ fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
     } else if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
         wav::open_any(f)
     } else if mp4demux::looks_like_mp4(magic) {
-        Ok(Box::new(mp4demux::Mp4Demuxer::open(f)?))
+        if mode == OpenMode::Probe {
+            Ok(Box::new(mp4demux::Mp4Demuxer::probe(f)?))
+        } else {
+            Ok(Box::new(mp4demux::Mp4Demuxer::open(f)?))
+        }
     } else if ogg::looks_like_ogg(magic) {
         Ok(Box::new(ogg::open(f)?))
     } else if ac3::looks_like_ac3(magic) || behind_id3.as_ref().is_some_and(|b| ac3::looks_like_ac3(b)) {

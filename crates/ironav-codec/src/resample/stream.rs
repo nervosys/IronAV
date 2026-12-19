@@ -166,9 +166,15 @@ impl StreamResampler {
     fn pull_with(&mut self, room: usize, mut put: impl FnMut(usize, f32)) -> usize {
         let have = self.base + self.len as i64;
         let mut w = 0;
+        let avx2 = super::has_avx2_fma();
+        let l = self.l as i64;
+        let m = self.m as i64;
+        let step_i = m / l;
+        let step_p = (m % l) as usize;
+        let pos0 = self.next * m;
+        let mut i0 = pos0 / l;
+        let mut p = (pos0 % l) as usize;
         while w + self.channels <= room && self.end.is_none_or(|e| self.next < e) {
-            let pos = self.next * self.m as i64;
-            let (i0, p) = (pos / self.l as i64, (pos % self.l as i64) as usize);
             // the window covers input i0 - half + 1 ..= i0 + half; it must all have arrived
             if i0 + self.half as i64 >= have {
                 break;
@@ -176,10 +182,16 @@ impl StreamResampler {
             let first = (i0 - self.half as i64 + 1 - self.base) as usize;
             let row = &self.table[p * self.taps..(p + 1) * self.taps];
             for c in 0..self.channels {
-                put(w + c, self.hist[c][first..first + self.taps].iter().zip(row).map(|(a, b)| a * b).sum());
+                put(w + c, super::dot_f32(&self.hist[c][first..first + self.taps], row, avx2));
             }
             w += self.channels;
             self.next += 1;
+            i0 += step_i;
+            p += step_p;
+            if p >= self.l {
+                p -= self.l;
+                i0 += 1;
+            }
         }
         w
     }

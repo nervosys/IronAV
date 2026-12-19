@@ -1,11 +1,14 @@
 //! Tile decoding of intra frames (spec 5.11 and 7.10 to 7.13): superblock partitions, intra mode
 //! info, palettes, transform sizes and types, coefficients, prediction and reconstruction.
 
-use std::sync::Arc;
+use std::cell::UnsafeCell;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::inter_tables::*;
-use super::ipred::{predict_cfl, predict_intra, Edges, Plane};
-use super::itx::inverse_transform_add;
+use super::ipred::{predict_cfl, predict_cfl_u8, predict_intra, predict_intra_u8, Edges, Plane, Plane8};
+use super::itx::{dc_only_add_u8, inverse_transform_add, inverse_transform_add_u8};
 use super::lr;
 use super::mvpred::*;
 use super::obu::{seg_qidx, FrameHeader, SequenceHeader, TX_MODE_SELECT};
@@ -65,29 +68,88 @@ pub(crate) const INTRA_MODE_CONTEXT: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0
 const FILTER_INTRA_DIR: [u8; 5] = [0, 1, 2, 6, 0];
 const COEFF_BASE_POS_CTX_OFFSET: [usize; 3] = [26, 31, 36];
 
-/// What is kept of each 4x4 block of the frame.
+/// What is kept of each 4x4 block of the frame (packed to exactly 16 bytes so a 1080p frame's
+/// 129,600 entries occupy 2.07 MB instead of 4.67 MB and fill at 2 entries per AVX2 store).
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub struct Mi {
-    pub size: u8,
-    pub y_mode: u8,
-    pub uv_mode: u8,
-    pub skip: bool,
-    pub seg: u8,
-    /// InterTxSizes: the transform size at this 4x4.
-    pub tx: u8,
-    pub pal: [u8; 2],
+    /// Motion vectors in eighth-pels (AV1 spec range fits in `i16`).
+    pub mv_raw: [[i16; 2]; 2],
     /// RefFrames: -1 none, 0 intra, 1 to 7 LAST_FRAME to ALTREF_FRAME.
     pub ref_frame: [i8; 2],
-    /// IsInters: an inter block, or an intra block copy block (RefFrame 0 in an intra frame).
-    pub is_inter: bool,
-    pub mv: [Mv; 2],
-    pub skip_mode: bool,
-    /// InterpFilters by direction (0 vertical, 1 horizontal).
-    pub interp: [u8; 2],
-    pub comp_group_idx: u8,
-    pub compound_idx: u8,
-    /// Whether the block here has been decoded in this frame.
-    pub coded: bool,
+    /// Bits 0..5: `size` (0..=21); bit 5: `skip`; bit 6: `is_inter`; bit 7: `skip_mode`.
+    pub size_flags: u8,
+    /// Bits 0..5: `y_mode` (0..=24); bits 5..8: `seg` (0..=7).
+    pub ymode_seg: u8,
+    /// Bits 0..4: `uv_mode` (0..=13); bits 4..6: `interp[0]`; bits 6..8: `interp[1]`.
+    pub uv_interp: u8,
+    /// Bits 0..5: `tx` (0..=18); bit 5: `comp_group_idx`; bit 6: `compound_idx`.
+    pub tx_comp: u8,
+    /// Bits 0..4: `pal[0]` (0..=8); bits 4..8: `pal[1]` (0..=8).
+    pub pal_packed: u8,
+    /// Generation counter (`== FrameDec::mi_gen` iff this 4x4 was coded in the current frame).
+    pub gen: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Mi>() == 16);
+
+impl Mi {
+    #[inline(always)]
+    pub fn size(self) -> u8 {
+        self.size_flags & 0x1F
+    }
+    #[inline(always)]
+    pub fn skip(self) -> bool {
+        (self.size_flags & 0x20) != 0
+    }
+    #[inline(always)]
+    pub fn is_inter(self) -> bool {
+        (self.size_flags & 0x40) != 0
+    }
+    #[inline(always)]
+    pub fn skip_mode(self) -> bool {
+        (self.size_flags & 0x80) != 0
+    }
+    #[inline(always)]
+    pub fn y_mode(self) -> u8 {
+        self.ymode_seg & 0x1F
+    }
+    #[inline(always)]
+    pub fn seg(self) -> u8 {
+        self.ymode_seg >> 5
+    }
+    #[inline(always)]
+    pub fn uv_mode(self) -> u8 {
+        self.uv_interp & 0x0F
+    }
+    #[inline(always)]
+    pub fn interp(self) -> [u8; 2] {
+        [(self.uv_interp >> 4) & 3, self.uv_interp >> 6]
+    }
+    #[inline(always)]
+    pub fn tx(self) -> u8 {
+        self.tx_comp & 0x1F
+    }
+    #[inline(always)]
+    pub fn set_tx(&mut self, tx: u8) {
+        self.tx_comp = (self.tx_comp & !0x1F) | (tx & 0x1F);
+    }
+    #[inline(always)]
+    pub fn comp_group_idx(self) -> u8 {
+        (self.tx_comp >> 5) & 1
+    }
+    #[inline(always)]
+    pub fn compound_idx(self) -> u8 {
+        (self.tx_comp >> 6) & 1
+    }
+    #[inline(always)]
+    pub fn pal(self, plane: usize) -> u8 {
+        if plane == 0 { self.pal_packed & 0x0F } else { self.pal_packed >> 4 }
+    }
+    #[inline(always)]
+    pub fn mv(self, l: usize) -> Mv {
+        [self.mv_raw[l][0] as i32, self.mv_raw[l][1] as i32]
+    }
 }
 
 pub(crate) const MOTION_OBMC: u8 = 1;
@@ -152,8 +214,9 @@ pub(crate) struct Block {
 /// frame-parallel worker threads.
 #[derive(Default)]
 pub(crate) struct Av1BufPool {
-    planes: std::sync::Mutex<Vec<Vec<u16>>>,
-    mvs: std::sync::Mutex<Vec<Vec<SavedMv>>>,
+    planes: Mutex<Vec<Vec<u16>>>,
+    planes8: Mutex<Vec<Vec<u8>>>,
+    mvs: Mutex<Vec<Vec<SavedMv>>>,
 }
 
 impl Av1BufPool {
@@ -163,17 +226,18 @@ impl Av1BufPool {
             return Plane { data: Vec::new(), stride: w };
         }
         let reused = {
-            let mut pool = self.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pool = self.planes.lock().unwrap_or_else(PoisonError::into_inner);
             let idx = pool
                 .iter()
-                .position(|v| v.len() == need)
-                .or_else(|| pool.iter().position(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
+                .rposition(|v| v.len() == need)
+                .or_else(|| pool.iter().rposition(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
             idx.map(|i| pool.swap_remove(i))
         };
         let data = match reused {
             Some(mut v) => {
+                // Every pixel in `[0..mi_rows*4, 0..mi_cols*4]` is overwritten during tile decode,
+                // and all postfilters/MC/output clamp to the active grid; skip 6.27 MB memset/frame.
                 v.resize(need, 0);
-                v.fill(0);
                 v
             }
             None => vec![0u16; need],
@@ -185,7 +249,57 @@ impl Av1BufPool {
         if v.is_empty() {
             return;
         }
-        let mut pool = self.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pool = self.planes.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < 64 {
+            pool.push(v);
+        }
+    }
+
+    pub(crate) fn take_plane8(&self, w: usize, h: usize) -> Plane8 {
+        let need = w * h;
+        if need == 0 {
+            return Plane8 { data: Vec::new(), stride: w };
+        }
+        let reused = {
+            let mut pool = self.planes8.lock().unwrap_or_else(PoisonError::into_inner);
+            let idx = pool
+                .iter()
+                .rposition(|v| v.len() == need)
+                .or_else(|| pool.iter().rposition(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
+            idx.map(|i| pool.swap_remove(i))
+        };
+        let data = match reused {
+            Some(mut v) => {
+                v.resize(need, 0);
+                v
+            }
+            None => vec![0u8; need],
+        };
+        Plane8 { data, stride: w }
+    }
+
+    pub(crate) fn take_u8_out(&self, cap_need: usize) -> Vec<u8> {
+        let reused = {
+            let mut pool = self.planes8.lock().unwrap_or_else(PoisonError::into_inner);
+            let idx = pool
+                .iter()
+                .rposition(|v| v.capacity() >= cap_need && v.capacity() <= cap_need.saturating_mul(2));
+            idx.map(|i| pool.swap_remove(i))
+        };
+        match reused {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(cap_need),
+        }
+    }
+
+    pub(crate) fn give_plane8(&self, v: Vec<u8>) {
+        if v.is_empty() {
+            return;
+        }
+        let mut pool = self.planes8.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() < 64 {
             pool.push(v);
         }
@@ -230,6 +344,7 @@ impl Av1BufPool {
 #[derive(Default)]
 pub(crate) struct FrameScratch {
     mi: Vec<Mi>,
+    mi_gen: u8,
     pal_colors: Vec<[u16; 16]>,
     cdef_idx: Vec<i8>,
     lf_tx: [Vec<u8>; 3],
@@ -240,21 +355,140 @@ pub(crate) struct FrameScratch {
     left_dc: [Vec<u8>; 3],
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
-    decoded: [Vec<bool>; 3],
     color_map: [Vec<u8>; 2],
-    quant: Vec<u32>,
     dq: Vec<i32>,
     res: Vec<i32>,
-    tx_types: Vec<u8>,
     tpl: Vec<Tpl>,
     pred: [Vec<i32>; 2],
-    tmp: Vec<i32>,
+    pred16: [Vec<i16>; 2],
+    tmp: Vec<i16>,
     mask: Vec<u8>,
+}
+
+/// Thread-safe 8-bit plane whose top rows (`< ready_y`) are read concurrently by dependent frames
+/// while the producing worker streams postfilters into disjoint rows (`>= ready_y`).
+pub struct RowPlane8 {
+    data: Vec<UnsafeCell<u8>>,
+    pub stride: usize,
+}
+
+// SAFETY: writers only access `tail_mut(row0)` for `row0 >= ready_y`; readers only access
+// `prefix(rows)` for `rows <= ready_y` after synchronizing on `RowGate::wait_y`.
+unsafe impl Sync for RowPlane8 {}
+
+impl RowPlane8 {
+    pub fn empty() -> Self {
+        Self { data: Vec::new(), stride: 0 }
+    }
+
+    pub fn from_plane8(p: Plane8) -> Self {
+        let mut v = ManuallyDrop::new(p.data);
+        // SAFETY: `UnsafeCell<u8>` is `#[repr(transparent)]` with identical layout to `u8`.
+        let data = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast(), v.len(), v.capacity()) };
+        Self { data, stride: p.stride }
+    }
+
+    pub fn take_vec(&mut self) -> Vec<u8> {
+        let v = std::mem::take(&mut self.data);
+        self.stride = 0;
+        let mut v = ManuallyDrop::new(v);
+        // SAFETY: inverse of `from_plane8`.
+        unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast(), v.len(), v.capacity()) }
+    }
+
+    #[inline(always)]
+    pub fn rows(&self) -> usize {
+        self.data.len().checked_div(self.stride).unwrap_or(0)
+    }
+
+    /// Returns a shared view of the first `rows` finalized rows.
+    ///
+    /// # Safety
+    /// Caller must have synchronized via `Picture::wait_y` so nothing mutates rows `< rows`.
+    #[inline(always)]
+    pub unsafe fn prefix(&self, rows: usize) -> &[u8] {
+        let n = (rows * self.stride).min(self.data.len());
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast(), n) }
+    }
+
+    /// Returns a mutable view of rows `row0..` for the sole postfilter writer.
+    ///
+    /// # Safety
+    /// Only the single postfilter thread may call this, and `row0` must be `>=` the
+    /// plane's published `ready_y` row count so no reader aliases the returned slice.
+    #[allow(clippy::mut_from_ref)]
+    #[inline(always)]
+    pub unsafe fn tail_mut(&self, row0: usize) -> &mut [u8] {
+        let off = (row0 * self.stride).min(self.data.len());
+        let len = self.data.len() - off;
+        unsafe { std::slice::from_raw_parts_mut(self.data.as_ptr().add(off).cast_mut().cast(), len) }
+    }
+}
+
+/// Per-picture row-readiness gate for overlapping reference postfiltering with dependent inter frames.
+pub struct RowGate {
+    ready_y: AtomicUsize,
+    waiters: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl RowGate {
+    pub fn new(initial_y: usize) -> Self {
+        Self {
+            ready_y: AtomicUsize::new(initial_y),
+            waiters: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn ready_y(&self) -> usize {
+        self.ready_y.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_ready_y(&self, y: usize) {
+        self.ready_y.fetch_max(y, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn wait_y(&self, need_y: usize) -> usize {
+        let cur = self.ready_y.load(Ordering::Acquire);
+        if cur >= need_y {
+            return cur;
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            let cur = self.ready_y.load(Ordering::Acquire);
+            if cur >= need_y {
+                return cur;
+            }
+        }
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let res = loop {
+            let cur = self.ready_y.load(Ordering::SeqCst);
+            if cur >= need_y {
+                break cur;
+            }
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        };
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        res
+    }
 }
 
 /// A decoded frame as a reference: its pictures and what later frames read of its motion.
 pub struct Picture {
     pub planes: [Plane; 3],
+    pub planes8: [RowPlane8; 3],
+    pub gate: RowGate,
     /// The upscaled width and the height.
     pub width: usize,
     pub height: usize,
@@ -276,11 +510,46 @@ pub struct Picture {
     pub(crate) pool: Option<Arc<Av1BufPool>>,
 }
 
+impl Picture {
+    #[inline(always)]
+    pub fn is_u8(&self) -> bool {
+        self.planes8[0].stride > 0
+    }
+
+    #[inline(always)]
+    pub fn wait_y(&self, need_y: usize) -> usize {
+        self.gate.wait_y(need_y)
+    }
+
+    #[inline(always)]
+    pub fn mark_ready_y(&self, y: usize) {
+        self.gate.mark_ready_y(y);
+    }
+
+    /// Materializes `u16` planes from `planes8` (only used by rare paths such as film grain).
+    pub fn to_u16_planes(&self) -> [Plane; 3] {
+        self.wait_y(self.height);
+        std::array::from_fn(|p| {
+            let src = &self.planes8[p];
+            if src.stride == 0 {
+                Plane::new(0, 0)
+            } else {
+                // SAFETY: `wait_y(self.height)` above guarantees all rows are finalized and immutable.
+                let s = unsafe { src.prefix(src.rows()) };
+                Plane { data: s.iter().map(|&v| v as u16).collect(), stride: src.stride }
+            }
+        })
+    }
+}
+
 impl Drop for Picture {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
             for p in &mut self.planes {
                 pool.give_plane(std::mem::take(&mut p.data));
+            }
+            for p in &mut self.planes8 {
+                pool.give_plane8(p.take_vec());
             }
             pool.give_mvs(std::mem::take(&mut self.mvs));
         }
@@ -350,11 +619,17 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
 pub struct FrameDec {
     pub seq: SequenceHeader,
     pub h: FrameHeader,
+    /// True when decoding an 8-bit non-superres non-RGB frame into native `u8` `planes8`.
+    pub use_u8: bool,
     /// The output planes: the frame's, or a tile worker's window (from its `pix_org`).
     pub planes: [Plane; 3],
+    /// Native 8-bit output planes when `use_u8` is true.
+    pub planes8: [Plane8; 3],
     /// Mode info per 4x4 of the window, `mi_stride` apart (see `mi_idx`).
     pub mi: Vec<Mi>,
     pub mi_stride: usize,
+    /// Current frame's generation stamp in `mi[i].gen` (eliminates 2 MB memset per frame).
+    pub(crate) mi_gen: u8,
     /// The 4x4 row and column of the output window's top-left: 0, 0 but in a tile worker.
     pub(crate) org: [usize; 2],
     pal_colors: Vec<[u16; 16]>,
@@ -380,12 +655,15 @@ pub struct FrameDec {
     current_q: i32,
     dlf: [i32; 4],
     read_deltas: bool,
-    pub(crate) decoded: [Vec<bool>; 3],
+    pub(crate) decoded: [[u64; DEC_STRIDE]; 3],
     pub(crate) b: Block,
     color_map: [Vec<u8>; 2],
-    quant: Vec<u32>,
+    /// Padded 36x36 coefficient level grid (`4`-px zero border on right & bottom) for zero-bounds-check
+    /// `base_ctx` and `br_ctx`. Kept zero between TUs by clearing written `eob` positions.
+    levels: [u8; LVL_STRIDE * LVL_STRIDE],
     dq: Vec<i32>,
     res: Vec<i32>,
+    pub(crate) has_avx2: bool,
     /// The restoration units of each plane (empty where the plane has none).
     pub lr: [lr::Units; 3],
     /// RefLrWiener and RefSgrXqd: the previous unit's values, which the next unit codes against.
@@ -401,17 +679,20 @@ pub struct FrameDec {
     /// SavedMvs per 8x8 of the window, `mvs_stride` apart.
     pub saved_mvs: Vec<SavedMv>,
     pub(crate) mvs_stride: usize,
-    /// TxTypes of the luma 4x4s of the window, for the chroma transform types of inter blocks
-    /// (read within the block only, so never merged into the frame).
-    tx_types: Vec<u8>,
+    /// TxTypes of the luma 4x4s within the current block (at most 32x32 4x4s = 1 KB L1-hot).
+    tx_types: [u8; 32 * 32],
     /// Shear parameters of each global motion model, when it can warp.
     pub(crate) gm_shear: [Option<[i32; 4]>; 8],
     pub(crate) pred: [Vec<i32>; 2],
-    pub(crate) tmp: Vec<i32>,
+    pub(crate) pred16: [Vec<i16>; 2],
+    pub(crate) tmp: Vec<i16>,
     pub(crate) mask: Vec<u8>,
+    /// Cached per-reference `ready_y` watermark to skip atomic loads on 99.9% of inter blocks.
+    pub(crate) ref_done_y: [usize; 8],
 }
 
 const DEC_STRIDE: usize = 35;
+const LVL_STRIDE: usize = 36;
 
 /// What tile workers share with their frame: the frame-wide state that tile decoding reads and
 /// never writes. Each tile starts from the same CDFs, which the caller hands to `decode_tile`.
@@ -419,6 +700,8 @@ const DEC_STRIDE: usize = 35;
 pub(crate) struct FrameShared {
     seq: SequenceHeader,
     h: FrameHeader,
+    use_u8: bool,
+    mi_gen: u8,
     refs: [Option<Arc<Picture>>; 8],
     prev_seg: Option<Arc<Picture>>,
     tpl: Arc<Vec<Tpl>>,
@@ -431,7 +714,8 @@ impl FrameShared {
     pub(crate) fn tile_worker(&self, tile_row: usize, tile_col: usize) -> FrameDec {
         let h = &self.h;
         let win = [h.mi_row_starts[tile_row], h.mi_row_starts[tile_row + 1], h.mi_col_starts[tile_col], h.mi_col_starts[tile_col + 1]];
-        let mut w = FrameDec::with_window(self.seq.clone(), self.h.clone(), win);
+        let mut w = FrameDec::with_window_mode(self.seq.clone(), self.h.clone(), win, self.use_u8);
+        w.mi_gen = self.mi_gen;
         w.refs = self.refs.clone();
         w.prev_seg = self.prev_seg.clone();
         w.tpl = self.tpl.clone();
@@ -443,6 +727,7 @@ impl FrameShared {
 /// the tile's worker writes (`FrameDec::write_out`) while the other tiles write theirs.
 pub(crate) struct TileOut<'a> {
     planes: [Vec<&'a mut [u16]>; 3],
+    planes8: [Vec<&'a mut [u8]>; 3],
     mi: Vec<&'a mut [Mi]>,
     pal_colors: Vec<&'a mut [[u16; 16]]>,
     delta_lf: Vec<&'a mut [[i8; 4]]>,
@@ -507,24 +792,56 @@ impl FrameDec {
             v.fill(val);
             v
         }
+        #[inline]
+        fn take_scratch<T: Clone>(src: &mut Vec<T>, len: usize, val: T) -> Vec<T> {
+            let mut v = std::mem::take(src);
+            v.resize(len, val);
+            v
+        }
         let sb = if seq.use_128x128_superblock { 128 } else { 64 };
         let ss = [seq.subsampling_x as usize, seq.subsampling_y as usize];
         let (r1, c1) = (h.mi_rows, h.mi_cols);
         let (aw, ah) = ((c1 * 4).div_ceil(sb) * sb, (r1 * 4).div_ceil(sb) * sb);
         let num_planes = seq.num_planes();
-        let planes = [
-            pool.take_plane(aw, ah),
-            pool.take_plane(aw >> ss[0], ah >> ss[1]),
-            pool.take_plane(aw >> ss[0], ah >> ss[1]),
-        ];
+        let use_u8 = seq.bit_depth == 8 && h.superres_denom == 8 && !seq.rgb;
+        let (planes, planes8) = if use_u8 {
+            (
+                [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
+                [
+                    pool.take_plane8(aw, ah),
+                    if num_planes > 1 { pool.take_plane8(aw >> ss[0], ah >> ss[1]) } else { Plane8::new(0, 0) },
+                    if num_planes > 1 { pool.take_plane8(aw >> ss[0], ah >> ss[1]) } else { Plane8::new(0, 0) },
+                ],
+            )
+        } else {
+            (
+                [
+                    pool.take_plane(aw, ah),
+                    pool.take_plane(aw >> ss[0], ah >> ss[1]),
+                    pool.take_plane(aw >> ss[0], ah >> ss[1]),
+                ],
+                [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)],
+            )
+        };
         let mi_n = c1 * r1;
         let cdef_stride = c1.div_ceil(16);
         let lf_stride = [aw / 4, (aw >> ss[0]) / 4, (aw >> ss[0]) / 4];
+        // Every 4x4 inside `mi_rows x mi_cols` is written by `transform_block` before `lf` reads it.
         let lf_tx = [
-            reset_vec(&mut sc.lf_tx[0], lf_stride[0] * ah / 4, 0),
-            reset_vec(&mut sc.lf_tx[1], lf_stride[1] * (ah >> ss[1]) / 4, 0),
-            reset_vec(&mut sc.lf_tx[2], lf_stride[2] * (ah >> ss[1]) / 4, 0),
+            take_scratch(&mut sc.lf_tx[0], lf_stride[0] * ah / 4, 0),
+            take_scratch(&mut sc.lf_tx[1], lf_stride[1] * (ah >> ss[1]) / 4, 0),
+            take_scratch(&mut sc.lf_tx[2], lf_stride[2] * (ah >> ss[1]) / 4, 0),
         ];
+        // Generation-stamped `mi`: skip 2.07 MB `fill(Mi::default())` on 254 out of 255 frames!
+        let mut mi = std::mem::take(&mut sc.mi);
+        let mi_gen = if sc.mi_gen == 255 || mi.len() != mi_n {
+            mi.resize(mi_n, Mi::default());
+            mi.fill(Mi::default());
+            1u8
+        } else {
+            sc.mi_gen + 1
+        };
+        sc.mi_gen = mi_gen;
         let mvs_stride = c1.div_ceil(2);
         let actx_len = aw / 4 + 32;
         let lctx_len = ah / 4 + 32;
@@ -549,8 +866,23 @@ impl FrameDec {
             Vec::new()
         };
         let tpl_len = r1.div_ceil(2) * c1.div_ceil(2);
-        let tpl = Arc::new(reset_vec(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }));
-        let saved_mvs = pool.take_mvs(r1.div_ceil(2) * mvs_stride);
+        // When `use_ref_frame_mvs` is true, `setup_motion_field()` overwrites `tpl` immediately.
+        let tpl = if h.use_ref_frame_mvs {
+            Arc::new(take_scratch(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }))
+        } else {
+            Arc::new(reset_vec(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }))
+        };
+        // Non-reference leaf frames (`refresh_frame_flags == 0`) are never referenced by later
+        // frames' motion fields, so skip allocating and writing `saved_mvs`.
+        let saved_mvs = if h.refresh_frame_flags != 0 {
+            pool.take_mvs(r1.div_ceil(2) * mvs_stride)
+        } else {
+            Vec::new()
+        };
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
         FrameDec {
             lr: lr_units,
             ref_wiener: [[lr::WIENER_TAPS_MID; 2]; 3],
@@ -559,12 +891,15 @@ impl FrameDec {
             cdef_idx: reset_vec(&mut sc.cdef_idx, cdef_stride * r1.div_ceil(16), -1),
             cdef_stride,
             delta_lf,
-            mi: reset_vec(&mut sc.mi, mi_n, Mi::default()),
+            mi,
             mi_stride: c1,
+            mi_gen,
             org: [0, 0],
             lf_tx,
             lf_stride,
+            use_u8,
             planes,
+            planes8,
             ss,
             bd: seq.bit_depth,
             num_planes,
@@ -593,16 +928,13 @@ impl FrameDec {
             current_q: h.base_q_idx,
             dlf: [0; 4],
             read_deltas: false,
-            decoded: [
-                reset_vec(&mut sc.decoded[0], DEC_STRIDE * DEC_STRIDE, false),
-                reset_vec(&mut sc.decoded[1], DEC_STRIDE * DEC_STRIDE, false),
-                reset_vec(&mut sc.decoded[2], DEC_STRIDE * DEC_STRIDE, false),
-            ],
+            decoded: [[0u64; DEC_STRIDE]; 3],
             b: Block::default(),
-            color_map: [reset_vec(&mut sc.color_map[0], 64 * 64, 0), reset_vec(&mut sc.color_map[1], 64 * 64, 0)],
-            quant: reset_vec(&mut sc.quant, 1024, 0),
+            color_map: [take_scratch(&mut sc.color_map[0], 64 * 64, 0), take_scratch(&mut sc.color_map[1], 64 * 64, 0)],
+            levels: [0u8; LVL_STRIDE * LVL_STRIDE],
             dq: reset_vec(&mut sc.dq, 1024, 0),
-            res: reset_vec(&mut sc.res, 4096, 0),
+            res: take_scratch(&mut sc.res, 4096, 0),
+            has_avx2,
             above_seg_pred: reset_vec(&mut sc.above_seg_pred, actx_len, 0),
             left_seg_pred: reset_vec(&mut sc.left_seg_pred, lctx_len, 0),
             refs: Default::default(),
@@ -611,11 +943,21 @@ impl FrameDec {
             tpl_stride: mvs_stride,
             saved_mvs,
             mvs_stride,
-            tx_types: reset_vec(&mut sc.tx_types, mi_n, 0),
+            tx_types: [0u8; 32 * 32],
             gm_shear: std::array::from_fn(|i| super::inter::setup_shear(&h.gm_params[i])),
-            pred: [reset_vec(&mut sc.pred[0], 128 * 128, 0), reset_vec(&mut sc.pred[1], 128 * 128, 0)],
-            tmp: reset_vec(&mut sc.tmp, 128 * (128 * 2 + 16 + 8), 0),
-            mask: reset_vec(&mut sc.mask, 128 * 128, 0),
+            pred: if use_u8 {
+                [std::mem::take(&mut sc.pred[0]), std::mem::take(&mut sc.pred[1])]
+            } else {
+                [take_scratch(&mut sc.pred[0], 128 * 128, 0), take_scratch(&mut sc.pred[1], 128 * 128, 0)]
+            },
+            pred16: if use_u8 {
+                [take_scratch(&mut sc.pred16[0], 128 * 128, 0), take_scratch(&mut sc.pred16[1], 128 * 128, 0)]
+            } else {
+                [std::mem::take(&mut sc.pred16[0]), std::mem::take(&mut sc.pred16[1])]
+            },
+            tmp: take_scratch(&mut sc.tmp, 128 * (128 * 2 + 16 + 8), 0),
+            mask: take_scratch(&mut sc.mask, 128 * 128, 0),
+            ref_done_y: [0; 8],
             seq,
             h,
         }
@@ -626,6 +968,9 @@ impl FrameDec {
     pub(crate) fn recycle_into(mut self, pool: &Av1BufPool, sc: &mut FrameScratch) {
         for p in &mut self.planes {
             pool.give_plane(std::mem::take(&mut p.data));
+        }
+        for p in &mut self.planes8 {
+            pool.give_plane8(std::mem::take(&mut p.data));
         }
         pool.give_mvs(std::mem::take(&mut self.saved_mvs));
         sc.mi = self.mi;
@@ -643,23 +988,29 @@ impl FrameDec {
         sc.left_dc = self.left_dc;
         sc.above_seg_pred = self.above_seg_pred;
         sc.left_seg_pred = self.left_seg_pred;
-        sc.decoded = self.decoded;
         sc.color_map = self.color_map;
-        sc.quant = self.quant;
         sc.dq = self.dq;
         sc.res = self.res;
-        sc.tx_types = self.tx_types;
         if let Ok(tpl) = Arc::try_unwrap(self.tpl) {
             sc.tpl = tpl;
         }
         sc.pred = self.pred;
+        sc.pred16 = self.pred16;
         sc.tmp = self.tmp;
         sc.mask = self.mask;
     }
 
     /// The frame-wide state its tile workers share.
     pub(crate) fn shared(&self) -> FrameShared {
-        FrameShared { seq: self.seq.clone(), h: self.h.clone(), refs: self.refs.clone(), prev_seg: self.prev_seg.clone(), tpl: self.tpl.clone() }
+        FrameShared {
+            seq: self.seq.clone(),
+            h: self.h.clone(),
+            use_u8: self.use_u8,
+            mi_gen: self.mi_gen,
+            refs: self.refs.clone(),
+            prev_seg: self.prev_seg.clone(),
+            tpl: self.tpl.clone(),
+        }
     }
 
     /// A frame state like this one's, with nothing coded: the same headers, references and motion
@@ -726,12 +1077,16 @@ impl FrameDec {
         let (mi_rows, mi_cols) = (bounds(rs, &|s| s, h.mi_rows), bounds(cs, &|s| s, h.mi_cols));
         let n = (rs.len() - 1) * (cs.len() - 1);
         let mut it_planes: Vec<std::vec::IntoIter<Vec<&mut [u16]>>> = Vec::new();
+        let mut it_planes8: Vec<std::vec::IntoIter<Vec<&mut [u8]>>> = Vec::new();
         let mut it_lf: Vec<std::vec::IntoIter<Vec<&mut [u8]>>> = Vec::new();
-        for (p, (pl, lf)) in self.planes.iter_mut().zip(self.lf_tx.iter_mut()).enumerate() {
+        for (p, ((pl, pl8), lf)) in self.planes.iter_mut().zip(self.planes8.iter_mut()).zip(self.lf_tx.iter_mut()).enumerate() {
             let (sx, sy) = if p == 0 { (0, 0) } else { (self.ss[0], self.ss[1]) };
             let rows = bounds(rs, &|s| (s * 4) >> sy, pl.data.len() / pl.stride.max(1));
             let cols = bounds(cs, &|s| (s * 4) >> sx, pl.stride);
             it_planes.push(split_grid(&mut pl.data, pl.stride, &rows, &cols).into_iter());
+            let rows8 = bounds(rs, &|s| (s * 4) >> sy, pl8.data.len() / pl8.stride.max(1));
+            let cols8 = bounds(cs, &|s| (s * 4) >> sx, pl8.stride);
+            it_planes8.push(split_grid(&mut pl8.data, pl8.stride, &rows8, &cols8).into_iter());
             let ls = self.lf_stride[p];
             let rows = bounds(rs, &|s| s >> sy, lf.len() / ls.max(1));
             let cols = bounds(cs, &|s| s >> sx, ls);
@@ -750,6 +1105,7 @@ impl FrameDec {
             let lf_tx = std::array::from_fn(|p| it_lf[p].next().unwrap_or_default());
             out.push(TileOut {
                 planes: std::array::from_fn(|p| it_planes[p].next().unwrap_or_default()),
+                planes8: std::array::from_fn(|p| it_planes8[p].next().unwrap_or_default()),
                 mi: mi.next().unwrap_or_default(),
                 pal_colors: pal.next().unwrap_or_default(),
                 delta_lf: dlf.next().unwrap_or_default(),
@@ -765,8 +1121,14 @@ impl FrameDec {
     /// palette colours, delta LF values, CDEF indices, loop filter transform sizes and saved
     /// motion vectors (the restoration units are `merge_lr`'s).
     pub(crate) fn write_out(&self, o: &mut TileOut) {
-        for p in 0..self.num_planes {
-            paste(&mut o.planes[p], &self.planes[p].data, self.planes[p].stride);
+        if self.use_u8 {
+            for p in 0..self.num_planes {
+                paste(&mut o.planes8[p], &self.planes8[p].data, self.planes8[p].stride);
+            }
+        } else {
+            for p in 0..self.num_planes {
+                paste(&mut o.planes[p], &self.planes[p].data, self.planes[p].stride);
+            }
         }
         paste(&mut o.mi, &self.mi, self.mi_stride);
         paste(&mut o.pal_colors, &self.pal_colors, self.mi_stride);
@@ -802,12 +1164,30 @@ impl FrameDec {
     /// A `FrameDec` whose outputs cover the 4x4 rows `win[0]..win[1]` and columns `win[2]..win[3]`
     /// (the whole frame, or a tile); its planes and loop filter sizes reach the superblocks' ends.
     fn with_window(seq: SequenceHeader, h: FrameHeader, win: [usize; 4]) -> FrameDec {
+        Self::with_window_mode(seq, h, win, false)
+    }
+
+    fn with_window_mode(seq: SequenceHeader, h: FrameHeader, win: [usize; 4], use_u8: bool) -> FrameDec {
         let sb = if seq.use_128x128_superblock { 128 } else { 64 };
         let ss = [seq.subsampling_x as usize, seq.subsampling_y as usize];
         let [r0, r1, c0, c1] = win;
         let (aw, ah) = ((c1 * 4).div_ceil(sb) * sb - c0 * 4, (r1 * 4).div_ceil(sb) * sb - r0 * 4);
         let num_planes = seq.num_planes();
-        let planes = [Plane::new(aw, ah), Plane::new(aw >> ss[0], ah >> ss[1]), Plane::new(aw >> ss[0], ah >> ss[1])];
+        let (planes, planes8) = if use_u8 {
+            (
+                [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
+                [
+                    Plane8::new(aw, ah),
+                    if num_planes > 1 { Plane8::new(aw >> ss[0], ah >> ss[1]) } else { Plane8::new(0, 0) },
+                    if num_planes > 1 { Plane8::new(aw >> ss[0], ah >> ss[1]) } else { Plane8::new(0, 0) },
+                ],
+            )
+        } else {
+            (
+                [Plane::new(aw, ah), Plane::new(aw >> ss[0], ah >> ss[1]), Plane::new(aw >> ss[0], ah >> ss[1])],
+                [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)],
+            )
+        };
         let mi_n = (c1 - c0) * (r1 - r0);
         let cdef_stride = c1.div_ceil(16) - c0 / 16;
         let lf_stride = [aw / 4, (aw >> ss[0]) / 4, (aw >> ss[0]) / 4];
@@ -837,10 +1217,13 @@ impl FrameDec {
             delta_lf: if h.delta_lf_present { vec![[0; 4]; mi_n] } else { Vec::new() },
             mi: vec![Mi::default(); mi_n],
             mi_stride: c1 - c0,
+            mi_gen: 1,
             org: [r0, c0],
             lf_tx,
             lf_stride,
+            use_u8,
             planes,
+            planes8,
             ss,
             bd: seq.bit_depth,
             num_planes,
@@ -853,25 +1236,35 @@ impl FrameDec {
             current_q: h.base_q_idx,
             dlf: [0; 4],
             read_deltas: false,
-            decoded: [vec![false; DEC_STRIDE * DEC_STRIDE], vec![false; DEC_STRIDE * DEC_STRIDE], vec![false; DEC_STRIDE * DEC_STRIDE]],
+            decoded: [[0u64; DEC_STRIDE]; 3],
             b: Block::default(),
             color_map: [vec![0; 64 * 64], vec![0; 64 * 64]],
-            quant: vec![0; 1024],
+            levels: [0u8; LVL_STRIDE * LVL_STRIDE],
             dq: vec![0; 1024],
             res: vec![0; 4096],
+            #[cfg(target_arch = "x86_64")]
+            has_avx2: std::arch::is_x86_feature_detected!("avx2"),
+            #[cfg(not(target_arch = "x86_64"))]
+            has_avx2: false,
             above_seg_pred: vec![0; fw / 4 + 32],
             left_seg_pred: vec![0; fh / 4 + 32],
             refs: Default::default(),
             prev_seg: None,
             tpl: Arc::default(),
             tpl_stride: h.mi_cols.div_ceil(2),
-            saved_mvs: vec![SavedMv { rf: -1, mv: [0, 0] }; (r1.div_ceil(2) - r0 / 2) * mvs_stride],
+            saved_mvs: if h.refresh_frame_flags != 0 {
+                vec![SavedMv { rf: -1, mv: [0, 0] }; (r1.div_ceil(2) - r0 / 2) * mvs_stride]
+            } else {
+                Vec::new()
+            },
             mvs_stride,
-            tx_types: vec![0; mi_n],
+            tx_types: [0u8; 32 * 32],
             gm_shear: std::array::from_fn(|i| super::inter::setup_shear(&h.gm_params[i])),
-            pred: [vec![0; 128 * 128], vec![0; 128 * 128]],
+            pred: if use_u8 { [Vec::new(), Vec::new()] } else { [vec![0; 128 * 128], vec![0; 128 * 128]] },
+            pred16: if use_u8 { [vec![0; 128 * 128], vec![0; 128 * 128]] } else { [Vec::new(), Vec::new()] },
             tmp: vec![0; 128 * (128 * 2 + 16 + 8)],
             mask: vec![0; 128 * 128],
+            ref_done_y: [0; 8],
             seq,
             h,
         }
@@ -1037,24 +1430,29 @@ impl FrameDec {
     }
 
     fn clear_block_decoded(&mut self, r: usize, c: usize) {
-        let sb4 = self.sb4 as isize;
+        let sb4 = self.sb4;
         for plane in 0..self.num_planes {
             let (ssx, ssy) = self.sub(plane);
-            let sb_w4 = ((self.tile[3] - c) >> ssx) as isize;
-            let sb_h4 = ((self.tile[1] - r) >> ssy) as isize;
+            let sb_w4 = (self.tile[3] - c) >> ssx;
+            let sb_h4 = (self.tile[1] - r) >> ssy;
             let d = &mut self.decoded[plane];
-            for y in -1..=(sb4 >> ssy) {
-                for x in -1..=(sb4 >> ssx) {
-                    d[((y + 1) as usize) * DEC_STRIDE + (x + 1) as usize] = (y < 0 && x < sb_w4) || (x < 0 && y < sb_h4);
-                }
+            let rows = (sb4 >> ssy) + 1;
+            let top_n = (sb_w4 + 1).min((sb4 >> ssx) + 2);
+            d[0] = (1u64 << top_n) - 1;
+            let left_end = sb_h4.min(sb4 >> ssy);
+            if left_end > 0 {
+                d[1..=left_end].fill(1);
             }
-            d[((sb4 >> ssy) + 1) as usize * DEC_STRIDE] = false;
+            if left_end < rows {
+                d[left_end + 1..=rows].fill(0);
+            }
+            d[rows] = 0;
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_decoded(&self, plane: usize, y: isize, x: isize) -> bool {
-        self.decoded[plane][((y + 1) as usize) * DEC_STRIDE + (x + 1) as usize]
+        (self.decoded[plane][(y + 1) as usize] >> ((x + 1) as usize)) & 1 != 0
     }
 
     fn decode_partition(&mut self, t: &mut Tile, r: usize, c: usize, bs: usize) -> Result<()> {
@@ -1072,8 +1470,8 @@ impl FrameDec {
             0
         } else {
             let bsl = MI_W_LOG2[bs] as usize;
-            let above = avail_u && (MI_W_LOG2[self.mi_at(r - 1, c).size as usize] as usize) < bsl;
-            let left = avail_l && (MI_H_LOG2[self.mi_at(r, c - 1).size as usize] as usize) < bsl;
+            let above = avail_u && (MI_W_LOG2[self.mi_at(r - 1, c).size() as usize] as usize) < bsl;
+            let left = avail_l && (MI_H_LOG2[self.mi_at(r, c - 1).size() as usize] as usize) < bsl;
             let ctx = left as usize * 2 + above as usize;
             let cdf: &mut [u16] = match bsl {
                 1 => &mut t.cdf.partition_w8[ctx],
@@ -1196,7 +1594,7 @@ impl FrameDec {
             self.reset_block_context();
         }
         self.store_mi();
-        if !self.h.frame_is_intra() {
+        if !self.h.frame_is_intra() && !self.saved_mvs.is_empty() {
             self.save_mvs();
         }
         if self.b.is_inter {
@@ -1214,8 +1612,8 @@ impl FrameDec {
         self.b.skip = if self.h.seg_id_pre_skip && self.seg_feature(self.b.seg, SEG_LVL_SKIP) {
             true
         } else {
-            let ctx = (self.b.avail_u && self.mi_at(r - 1, c).skip) as usize + (self.b.avail_l && self.mi_at(r, c - 1).skip) as usize;
-            t.sd.symbol(&mut t.cdf.skip[ctx]) == 1
+            let ctx = (self.b.avail_u && self.mi_at(r - 1, c).skip()) as usize + (self.b.avail_l && self.mi_at(r, c - 1).skip()) as usize;
+            t.sd.symbol2(&mut t.cdf.skip[ctx]) == 1
         };
     }
 
@@ -1292,8 +1690,8 @@ impl FrameDec {
     fn intra_block_mode_info(&mut self, t: &mut Tile, kf: bool) {
         let (r, c) = (self.b.row, self.b.col);
         let y = if kf {
-            let above = if self.b.avail_u { self.mi_at(r - 1, c).y_mode } else { DC_PRED };
-            let left = if self.b.avail_l { self.mi_at(r, c - 1).y_mode } else { DC_PRED };
+            let above = if self.b.avail_u { self.mi_at(r - 1, c).y_mode() } else { DC_PRED };
+            let left = if self.b.avail_l { self.mi_at(r, c - 1).y_mode() } else { DC_PRED };
             t.sd.symbol(&mut t.cdf.kf_y_mode[INTRA_MODE_CONTEXT[above as usize]][INTRA_MODE_CONTEXT[left as usize]]) as u8
         } else {
             t.sd.symbol(&mut t.cdf.y_mode[SIZE_GROUP[self.b.size] as usize]) as u8
@@ -1387,9 +1785,9 @@ impl FrameDec {
         }
         let (r, c) = (self.b.row, self.b.col);
         let (au, al) = (self.b.avail_u, self.b.avail_l);
-        let u = if au { self.mi_at(r - 1, c).seg as i32 } else { -1 };
-        let l = if al { self.mi_at(r, c - 1).seg as i32 } else { -1 };
-        let ul = if au && al { self.mi_at(r - 1, c - 1).seg as i32 } else { -1 };
+        let u = if au { self.mi_at(r - 1, c).seg() as i32 } else { -1 };
+        let l = if al { self.mi_at(r, c - 1).seg() as i32 } else { -1 };
+        let ul = if au && al { self.mi_at(r - 1, c - 1).seg() as i32 } else { -1 };
         let pred = if u == -1 {
             l.max(0)
         } else if l == -1 || ul == u {
@@ -1476,8 +1874,8 @@ impl FrameDec {
     /// get_palette_cache: the sorted, distinct colours of the above and left palettes.
     fn palette_cache(&self, plane: usize, cache: &mut [u16; 16]) -> usize {
         let (r, c) = (self.b.row, self.b.col);
-        let above_n = if (r * 4) % 64 != 0 && self.b.avail_u { self.mi_at(r - 1, c).pal[plane] as usize } else { 0 };
-        let left_n = if self.b.avail_l { self.mi_at(r, c - 1).pal[plane] as usize } else { 0 };
+        let above_n = if (r * 4) % 64 != 0 && self.b.avail_u { self.mi_at(r - 1, c).pal(plane) as usize } else { 0 };
+        let left_n = if self.b.avail_l { self.mi_at(r, c - 1).pal(plane) as usize } else { 0 };
         let above = if above_n > 0 { &self.pal_colors[self.mi_idx(r - 1, c)][plane * 8..] } else { &[][..] };
         let left = if left_n > 0 { &self.pal_colors[self.mi_idx(r, c - 1)][plane * 8..] } else { &[][..] };
         let (mut ai, mut li, mut n) = (0, 0, 0);
@@ -1548,8 +1946,8 @@ impl FrameDec {
         let bsize_ctx = MI_W_LOG2[bs] as usize + MI_H_LOG2[bs] as usize - 2;
         let bd = self.bd;
         if self.b.y_mode == DC_PRED {
-            let ctx = (self.b.avail_u && self.mi_at(r - 1, c).pal[0] > 0) as usize + (self.b.avail_l && self.mi_at(r, c - 1).pal[0] > 0) as usize;
-            if t.sd.symbol(&mut t.cdf.palette_y_mode[bsize_ctx][ctx]) == 1 {
+            let ctx = (self.b.avail_u && self.mi_at(r - 1, c).pal(0) > 0) as usize + (self.b.avail_l && self.mi_at(r, c - 1).pal(0) > 0) as usize;
+            if t.sd.symbol2(&mut t.cdf.palette_y_mode[bsize_ctx][ctx]) == 1 {
                 let n = t.sd.symbol(&mut t.cdf.palette_y_size[bsize_ctx]) + 2;
                 self.b.pal_size[0] = n;
                 self.palette_colors(t, 0, n, 1);
@@ -1676,13 +2074,13 @@ impl FrameDec {
             let (r, c) = (self.b.row, self.b.col);
             let above_w = if self.b.avail_u {
                 let m = self.mi_at(r - 1, c);
-                if m.is_inter { 4usize << MI_W_LOG2[m.size as usize] } else { 1usize << TX_W_LOG2[m.tx as usize] }
+                if m.is_inter() { 4usize << MI_W_LOG2[m.size() as usize] } else { 1usize << TX_W_LOG2[m.tx() as usize] }
             } else {
                 0
             };
             let left_h = if self.b.avail_l {
                 let m = self.mi_at(r, c - 1);
-                if m.is_inter { 4usize << MI_H_LOG2[m.size as usize] } else { 1usize << TX_H_LOG2[m.tx as usize] }
+                if m.is_inter() { 4usize << MI_H_LOG2[m.size() as usize] } else { 1usize << TX_H_LOG2[m.tx() as usize] }
             } else {
                 0
             };
@@ -1716,41 +2114,68 @@ impl FrameDec {
         let (r, c) = (b.row, b.col);
         let rows = b.bh4.min(self.h.mi_rows - r);
         let cols = b.bw4.min(self.h.mi_cols - c);
-        let pal = b.pal_size[0] > 0 || b.pal_size[1] > 0;
-        let mut colors = [0u16; 16];
-        colors[..8].copy_from_slice(&b.pal[0]);
-        colors[8..].copy_from_slice(&b.pal[1]);
-        let dlf = [self.dlf[0] as i8, self.dlf[1] as i8, self.dlf[2] as i8, self.dlf[3] as i8];
         let i0 = self.mi_idx(r, c);
-        for y in 0..rows {
-            for x in 0..cols {
-                let i = i0 + y * self.mi_stride + x;
-                let m = &mut self.mi[i];
-                m.size = b.size as u8;
-                m.y_mode = b.y_mode;
-                if b.has_chroma {
-                    m.uv_mode = b.uv_mode;
+        let stride = self.mi_stride;
+        let base = Mi {
+            mv_raw: [
+                [b.mv[0][0] as i16, b.mv[0][1] as i16],
+                [b.mv[1][0] as i16, b.mv[1][1] as i16],
+            ],
+            ref_frame: b.ref_frame,
+            size_flags: (b.size as u8 & 0x1F)
+                | ((b.skip as u8) << 5)
+                | ((b.is_inter as u8) << 6)
+                | ((b.skip_mode as u8) << 7),
+            ymode_seg: (b.y_mode & 0x1F) | ((b.seg as u8) << 5),
+            uv_interp: (if b.has_chroma { b.uv_mode & 0x0F } else { 0 })
+                | ((b.interp[0] & 3) << 4)
+                | ((b.interp[1] & 3) << 6),
+            tx_comp: (b.tx as u8 & 0x1F)
+                | ((b.comp_group_idx & 1) << 5)
+                | ((b.compound_idx & 1) << 6),
+            pal_packed: (b.pal_size[0] as u8 & 0x0F) | ((b.pal_size[1] as u8) << 4),
+            gen: self.mi_gen,
+        };
+        let pal = b.pal_size[0] > 0 || b.pal_size[1] > 0;
+        let has_dlf = !self.delta_lf.is_empty();
+        if !b.var_tx && !pal && !has_dlf {
+            // Fast path (>95% of blocks): blast 16-byte `Mi` per row via vectorized `slice::fill`.
+            for y in 0..rows {
+                let row = i0 + y * stride;
+                self.mi[row..row + cols].fill(base);
+            }
+            return;
+        }
+        let tx_comp_hi = base.tx_comp & !0x1F;
+        if b.var_tx {
+            for y in 0..rows {
+                let row = i0 + y * stride;
+                for m in &mut self.mi[row..row + cols] {
+                    let prev_tx = m.tx_comp & 0x1F;
+                    *m = base;
+                    m.tx_comp = prev_tx | tx_comp_hi;
                 }
-                m.skip = b.skip;
-                m.seg = b.seg as u8;
-                if !b.var_tx {
-                    m.tx = b.tx as u8;
-                }
-                m.pal = [b.pal_size[0] as u8, b.pal_size[1] as u8];
-                m.ref_frame = b.ref_frame;
-                m.is_inter = b.is_inter;
-                m.mv = b.mv;
-                m.skip_mode = b.skip_mode;
-                m.interp = b.interp;
-                m.comp_group_idx = b.comp_group_idx;
-                m.compound_idx = b.compound_idx;
-                m.coded = true;
-                if pal {
-                    self.pal_colors[i] = colors;
-                }
-                if !self.delta_lf.is_empty() {
-                    self.delta_lf[i] = dlf;
-                }
+            }
+        } else {
+            for y in 0..rows {
+                let row = i0 + y * stride;
+                self.mi[row..row + cols].fill(base);
+            }
+        }
+        if pal {
+            let mut colors = [0u16; 16];
+            colors[..8].copy_from_slice(&b.pal[0]);
+            colors[8..].copy_from_slice(&b.pal[1]);
+            for y in 0..rows {
+                let row = i0 + y * stride;
+                self.pal_colors[row..row + cols].fill(colors);
+            }
+        }
+        if has_dlf {
+            let dlf = [self.dlf[0] as i8, self.dlf[1] as i8, self.dlf[2] as i8, self.dlf[3] as i8];
+            for y in 0..rows {
+                let row = i0 + y * stride;
+                self.delta_lf[row..row + cols].fill(dlf);
             }
         }
     }
@@ -1810,7 +2235,7 @@ impl FrameDec {
         if x >= self.h.mi_cols * 4 || y >= self.h.mi_rows * 4 {
             return Ok(());
         }
-        let tx = self.mi_at(y >> 2, x >> 2).tx as usize;
+        let tx = self.mi_at(y >> 2, x >> 2).tx() as usize;
         if w <= 1 << TX_W_LOG2[tx] && h <= 1 << TX_H_LOG2[tx] {
             return self.transform_block(t, 0, x, y, tx, 0, 0);
         }
@@ -1837,7 +2262,7 @@ impl FrameDec {
             if plane > 0 && m.ref_frame[0] > 0 {
                 return false;
             }
-            let mode = if plane == 0 { m.y_mode } else { m.uv_mode };
+            let mode = if plane == 0 { m.y_mode() } else { m.uv_mode() };
             (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&mode)
         };
         let mut s = false;
@@ -1891,11 +2316,21 @@ impl FrameDec {
             let (w, h) = (1usize << log2w, 1usize << log2h);
             let map = &self.color_map[pt];
             let pal = &self.b.pal[plane];
-            let p = &mut self.planes[plane];
-            for i in 0..h {
-                let row = (py + i) * p.stride + px;
-                for j in 0..w {
-                    p.data[row + j] = pal[map[(y * 4 + i) * 64 + x * 4 + j] as usize];
+            if self.use_u8 {
+                let p = &mut self.planes8[plane];
+                for i in 0..h {
+                    let row = (py + i) * p.stride + px;
+                    for j in 0..w {
+                        p.data[row + j] = pal[map[(y * 4 + i) * 64 + x * 4 + j] as usize] as u8;
+                    }
+                }
+            } else {
+                let p = &mut self.planes[plane];
+                for i in 0..h {
+                    let row = (py + i) * p.stride + px;
+                    for j in 0..w {
+                        p.data[row + j] = pal[map[(y * 4 + i) * 64 + x * 4 + j] as usize];
+                    }
                 }
             }
         } else {
@@ -1919,14 +2354,24 @@ impl FrameDec {
             let (angle, filter) = if plane == 0 { (self.b.angle_y, self.b.filter) } else { (self.b.angle_uv, None) };
             let edge_filter = self.seq.enable_intra_edge_filter;
             let bd = self.bd;
-            predict_intra(&mut self.planes[plane], px, py, log2w, log2h, mode, angle, filter, &e, smooth, edge_filter, bd);
-            if is_cfl {
-                // the luma window starts at the chroma window's position scaled up (tiles start on
-                // superblocks)
-                let (lx0, ly0) = self.pix_org(0);
-                let (mw, mh) = (self.b.max_luma_w - lx0, self.b.max_luma_h - ly0);
-                let (luma, chroma) = self.planes.split_at_mut(1);
-                predict_cfl(&mut chroma[plane - 1], px, py, log2w, log2h, ssx as u32, ssy as u32, self.b.cfl[plane - 1], &luma[0], mw, mh, bd);
+            if self.use_u8 {
+                predict_intra_u8(&mut self.planes8[plane], px, py, log2w, log2h, mode, angle, filter, &e, smooth, edge_filter);
+                if is_cfl {
+                    let (lx0, ly0) = self.pix_org(0);
+                    let (mw, mh) = (self.b.max_luma_w - lx0, self.b.max_luma_h - ly0);
+                    let (luma, chroma) = self.planes8.split_at_mut(1);
+                    predict_cfl_u8(&mut chroma[plane - 1], px, py, log2w, log2h, ssx as u32, ssy as u32, self.b.cfl[plane - 1], &luma[0], mw, mh);
+                }
+            } else {
+                predict_intra(&mut self.planes[plane], px, py, log2w, log2h, mode, angle, filter, &e, smooth, edge_filter, bd);
+                if is_cfl {
+                    // the luma window starts at the chroma window's position scaled up (tiles start on
+                    // superblocks)
+                    let (lx0, ly0) = self.pix_org(0);
+                    let (mw, mh) = (self.b.max_luma_w - lx0, self.b.max_luma_h - ly0);
+                    let (luma, chroma) = self.planes.split_at_mut(1);
+                    predict_cfl(&mut chroma[plane - 1], px, py, log2w, log2h, ssx as u32, ssy as u32, self.b.cfl[plane - 1], &luma[0], mw, mh, bd);
+                }
             }
         }
         if plane == 0 {
@@ -1937,24 +2382,62 @@ impl FrameDec {
             let (eob, tx_type) = self.coeffs(t, plane, sx, sy, tx)?;
             if eob > 0 {
                 let lossless = self.b.lossless;
-                let p = &mut self.planes[plane];
-                let off = py * p.stride + px;
-                if eob == 1 && tx_type == 0 && !lossless {
-                    super::itx::dc_only_add(self.dq[0], tx, self.bd, &mut p.data[off..], p.stride);
+                if self.use_u8 {
+                    let p = &mut self.planes8[plane];
+                    let off = py * p.stride + px;
+                    if eob == 1 && tx_type == 0 && !lossless {
+                        dc_only_add_u8(self.dq[0], tx, &mut p.data[off..], p.stride);
+                        self.dq[0] = 0;
+                    } else {
+                        inverse_transform_add_u8(&self.dq, tx, tx_type, lossless, &mut p.data[off..], p.stride, &mut self.res);
+                        let adj = ADJUSTED_TX_SIZE[tx];
+                        let n = 1usize << (TX_W_LOG2[adj] + TX_H_LOG2[adj]);
+                        if eob * 4 <= n {
+                            let scan = scan_for(tx, tx_type);
+                            for &pos in &scan[..eob] {
+                                self.dq[pos as usize] = 0;
+                            }
+                        } else {
+                            self.dq[..n].fill(0);
+                        }
+                    }
                 } else {
-                    inverse_transform_add(&self.dq, tx, tx_type, self.bd, lossless, &mut p.data[off..], p.stride, &mut self.res);
+                    let p = &mut self.planes[plane];
+                    let off = py * p.stride + px;
+                    if eob == 1 && tx_type == 0 && !lossless {
+                        super::itx::dc_only_add(self.dq[0], tx, self.bd, &mut p.data[off..], p.stride);
+                        self.dq[0] = 0;
+                    } else {
+                        inverse_transform_add(&self.dq, tx, tx_type, self.bd, lossless, &mut p.data[off..], p.stride, &mut self.res);
+                        let adj = ADJUSTED_TX_SIZE[tx];
+                        let n = 1usize << (TX_W_LOG2[adj] + TX_H_LOG2[adj]);
+                        if eob * 4 <= n {
+                            let scan = scan_for(tx, tx_type);
+                            for &pos in &scan[..eob] {
+                                self.dq[pos as usize] = 0;
+                            }
+                        } else {
+                            self.dq[..n].fill(0);
+                        }
+                    }
                 }
             }
         }
         let ls = self.lf_stride[plane];
         let (lr0, lc0) = ((row >> ssy) - (self.org[0] >> ssy), (col >> ssx) - (self.org[1] >> ssx));
+        let tx_u8 = tx as u8;
+        let lf = &mut self.lf_tx[plane];
+        let lf_len = lf.len();
         for i in 0..step_y {
-            for j in 0..step_x {
-                if let Some(v) = self.lf_tx[plane].get_mut((lr0 + i) * ls + lc0 + j) {
-                    *v = tx as u8;
-                }
-                self.decoded[plane][(dr + i + 1) * DEC_STRIDE + dc + j + 1] = true;
+            let start = (lr0 + i) * ls + lc0;
+            let end = (start + step_x).min(lf_len);
+            if start < end {
+                lf[start..end].fill(tx_u8);
             }
+        }
+        let dmask = ((1u64 << step_x) - 1) << (dc + 1);
+        for rm in &mut self.decoded[plane][dr + 1..dr + 1 + step_y] {
+            *rm |= dmask;
         }
         Ok(())
     }
@@ -2015,7 +2498,7 @@ impl FrameDec {
         let tt = if self.b.is_inter {
             let (ssx, ssy) = self.sub(plane);
             let (x, y) = (self.b.col.max(x4 << ssx), self.b.row.max(y4 << ssy));
-            self.tx_types[self.mi_idx(y, x)]
+            self.tx_types[(y - self.b.row) * 32 + (x - self.b.col)]
         } else {
             MODE_TO_TXFM[self.b.uv_mode as usize]
         };
@@ -2044,177 +2527,318 @@ impl FrameDec {
         let ptype = (plane > 0) as usize;
         let bsize = plane_block(self.b.size, ssx, ssy);
         let (bw, bh) = (4usize << MI_W_LOG2[bsize], 4usize << MI_H_LOG2[bsize]);
-        let ax = x4..(x4 + w4).min(max_x4);
-        let ly = y4..(y4 + h4).min(max_y4);
+        let ax_end = (x4 + w4).min(max_x4);
+        let ly_end = (y4 + h4).min(max_y4);
         let ctx = if plane == 0 {
-            let top = self.above_lvl[0][ax.clone()].iter().copied().max().unwrap_or(0);
-            let left = self.left_lvl[0][ly.clone()].iter().copied().max().unwrap_or(0);
             if bw == 1 << log2w && bh == 1 << log2h {
                 0
-            } else if top == 0 && left == 0 {
-                1
-            } else if top == 0 || left == 0 {
-                2 + (top.max(left) > 3) as usize
-            } else if top.max(left) <= 3 {
-                4
-            } else if top.min(left) <= 3 {
-                5
             } else {
-                6
+                let top = self.above_lvl[0][x4..ax_end].iter().copied().max().unwrap_or(0);
+                let left = self.left_lvl[0][y4..ly_end].iter().copied().max().unwrap_or(0);
+                if top == 0 && left == 0 {
+                    1
+                } else if top == 0 || left == 0 {
+                    2 + (top.max(left) > 3) as usize
+                } else if top.max(left) <= 3 {
+                    4
+                } else if top.min(left) <= 3 {
+                    5
+                } else {
+                    6
+                }
             }
         } else {
-            let above = ax.clone().any(|i| self.above_lvl[plane][i] | self.above_dc[plane][i] != 0);
-            let left = ly.clone().any(|i| self.left_lvl[plane][i] | self.left_dc[plane][i] != 0);
+            let above = (x4..ax_end).any(|i| self.above_lvl[plane][i] | self.above_dc[plane][i] != 0);
+            let left = (y4..ly_end).any(|i| self.left_lvl[plane][i] | self.left_dc[plane][i] != 0);
             7 + above as usize + left as usize + if bw * bh > 1 << (log2w + log2h) { 3 } else { 0 }
         };
-        let all_zero = t.sd.symbol(&mut t.cdf.txb_skip[tx_ctx][ctx]) == 1;
+        let all_zero = t.sd.symbol2(&mut t.cdf.txb_skip[tx_ctx][ctx]) == 1;
+        if all_zero {
+            self.above_lvl[plane][x4..x4 + w4].fill(0);
+            self.above_dc[plane][x4..x4 + w4].fill(0);
+            self.left_lvl[plane][y4..y4 + h4].fill(0);
+            self.left_dc[plane][y4..y4 + h4].fill(0);
+            if plane == 0 && self.b.is_inter && self.b.has_chroma {
+                let n = ax_end - x4;
+                for y in y4..ly_end {
+                    let i = (y - self.b.row) * 32 + (x4 - self.b.col);
+                    self.tx_types[i..i + n].fill(DCT_DCT);
+                }
+            }
+            return Ok((0, DCT_DCT));
+        }
+
+        let tt = self.tx_type(t, plane, tx, x4, y4);
+        let class = tx_class(tt);
+        let eob_multi = log2w.min(5) + log2h.min(5) - 4;
+        let ectx = (class != 0) as usize;
+        let c = &mut t.cdf;
+        let eob_pt = 1 + match eob_multi {
+            0 => t.sd.symbol(&mut c.eob16[ptype][ectx]),
+            1 => t.sd.symbol(&mut c.eob32[ptype][ectx]),
+            2 => t.sd.symbol(&mut c.eob64[ptype][ectx]),
+            3 => t.sd.symbol(&mut c.eob128[ptype][ectx]),
+            4 => t.sd.symbol(&mut c.eob256[ptype][ectx]),
+            5 => t.sd.symbol(&mut c.eob512[ptype][ectx]),
+            _ => t.sd.symbol(&mut c.eob1024[ptype][ectx]),
+        };
+        let mut eob = if eob_pt < 2 { eob_pt } else { (1 << (eob_pt - 2)) + 1 };
+        if eob_pt >= 3 {
+            if t.sd.symbol2(&mut c.eob_extra[tx_ctx][ptype][eob_pt - 3]) == 1 {
+                eob += 1 << (eob_pt - 3);
+            }
+            for i in 1..eob_pt - 2 {
+                if t.sd.bool() {
+                    eob += 1 << (eob_pt - 3 - i);
+                }
+            }
+        }
+        let br_cdf = tx_ctx.min(TX_32X32);
+        let (dcq, acq) = self.plane_quant(plane);
+        let qm_level = if self.h.using_qmatrix && !self.b.lossless && tt < IDTX { [self.h.qm_y, self.h.qm_u, self.h.qm_v][plane] } else { 15 };
+        let qm = (qm_level < 15).then(|| weights(qm_level, plane, tx, 1 << log2w.min(5), 1 << log2h.min(5)));
+        let dq_shift = (1usize << (log2w + log2h) > 256) as u32 + (1usize << (log2w + log2h) > 1024) as u32;
+        let lim = 1i64 << (7 + self.bd);
+
+        #[inline(always)]
+        fn read_golomb(sd: &mut SymbolDecoder) -> Result<u32> {
+            let mut length = 0u32;
+            loop {
+                length += 1;
+                if sd.bool() {
+                    break;
+                }
+                if length > 32 {
+                    return Err(super::obu::invalid("coefficient Golomb code too long"));
+                }
+            }
+            let mut x = 1u32;
+            for _ in 0..length - 1 {
+                x = (x << 1) | sd.bool() as u32;
+            }
+            Ok(x + 14)
+        }
+
         let mut cul = 0u32;
         let mut dc_cat = 0u8;
-        let mut eob = 0;
-        let mut tt = DCT_DCT;
-        if !all_zero {
-            tt = self.tx_type(t, plane, tx, x4, y4);
-            let class = tx_class(tt);
-            let scan = scan_for(tx, tt);
-            let eob_multi = log2w.min(5) + log2h.min(5) - 4;
-            let ectx = (class != 0) as usize;
-            let c = &mut t.cdf;
-            let eob_pt = 1 + match eob_multi {
-                0 => t.sd.symbol(&mut c.eob16[ptype][ectx]),
-                1 => t.sd.symbol(&mut c.eob32[ptype][ectx]),
-                2 => t.sd.symbol(&mut c.eob64[ptype][ectx]),
-                3 => t.sd.symbol(&mut c.eob128[ptype][ectx]),
-                4 => t.sd.symbol(&mut c.eob256[ptype][ectx]),
-                5 => t.sd.symbol(&mut c.eob512[ptype][ectx]),
-                _ => t.sd.symbol(&mut c.eob1024[ptype][ectx]),
-            };
-            eob = if eob_pt < 2 { eob_pt } else { (1 << (eob_pt - 2)) + 1 };
-            if eob_pt >= 3 {
-                if t.sd.symbol(&mut c.eob_extra[tx_ctx][ptype][eob_pt - 3]) == 1 {
-                    eob += 1 << (eob_pt - 3);
-                }
-                for i in 1..eob_pt - 2 {
-                    if t.sd.literal(1) == 1 {
-                        eob += 1 << (eob_pt - 3 - i);
+
+        if eob == 1 {
+            // Fast path (~40% of nonzero TUs): DC-only block, zero `levels` grid touches!
+            let mut level = t.sd.symbol3(&mut t.cdf.coeff_base_eob[tx_ctx][ptype][0]) as u32 + 1;
+            if level > 2 {
+                for _ in 0..4 {
+                    let k = t.sd.symbol4(&mut t.cdf.coeff_br[br_cdf][ptype][0]) as u32;
+                    level += k;
+                    if k < 3 {
+                        break;
                     }
                 }
             }
+            let mut dc_sign = 0i32;
+            for &v in &self.above_dc[plane][x4..ax_end] {
+                if v == 1 { dc_sign -= 1; } else if v == 2 { dc_sign += 1; }
+            }
+            for &v in &self.left_dc[plane][y4..ly_end] {
+                if v == 1 { dc_sign -= 1; } else if v == 2 { dc_sign += 1; }
+            }
+            let dc_ctx = if dc_sign < 0 { 1 } else if dc_sign > 0 { 2 } else { 0 };
+            let sign = t.sd.symbol2(&mut t.cdf.dc_sign[ptype][dc_ctx]) == 1;
+            if level > 14 {
+                level = read_golomb(&mut t.sd)?;
+            }
+            dc_cat = if sign { 1 } else { 2 };
+            level &= 0xFFFFF;
+            cul = level.min(63);
+            let mut q = dcq;
+            if let Some(w) = qm {
+                q = (q * w[0] as u32 + 16) >> 5;
+            }
+            let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
+            self.dq[0] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+        } else {
+            let scan = scan_for(tx, tt);
             let adj = ADJUSTED_TX_SIZE[tx];
             let bwl = TX_W_LOG2[adj] as usize;
             let txh = 1usize << TX_H_LOG2[adj];
             let n = txh << bwl;
-            let quant = &mut self.quant;
-            quant[..n].fill(0);
-            let br_cdf = tx_ctx.min(TX_32X32);
-            for ci in (0..eob).rev() {
+            let col_mask = (1usize << bwl) - 1;
+            let levels = &mut self.levels;
+            let ctx_off = &COEFF_BASE_CTX_OFFSET[tx];
+            // Compact stack list of nonzero coeffs: `pos (10b) | lidx (11b) | level (4b)`.
+            let mut nz = [std::mem::MaybeUninit::<u32>::uninit(); 1024];
+            let mut nz_len = 1usize;
+
+            // EOB coefficient (`ci == eob - 1`), hoisted out of the reverse loop.
+            {
+                let ci = eob - 1;
                 let pos = scan[ci] as usize;
-                let mut level = if ci == eob - 1 {
-                    let ctx = if ci == 0 {
-                        0
-                    } else if ci <= n / 8 {
-                        1
-                    } else if ci <= n / 4 {
-                        2
-                    } else {
-                        3
-                    };
-                    t.sd.symbol(&mut c.coeff_base_eob[tx_ctx][ptype][ctx]) as u32 + 1
+                let row = pos >> bwl;
+                let col = pos & col_mask;
+                let lidx = row * LVL_STRIDE + col;
+                let eob_ctx = if ci <= n / 8 {
+                    1
+                } else if ci <= n / 4 {
+                    2
                 } else {
-                    let ctx = base_ctx(quant, tx, class, bwl, txh, pos);
-                    t.sd.symbol(&mut c.coeff_base[tx_ctx][ptype][ctx]) as u32
+                    3
                 };
+                let mut level = t.sd.symbol3(&mut t.cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx]) as u32 + 1;
                 if level > 2 {
-                    let ctx = br_ctx(quant, class, bwl, txh, pos);
+                    let ctx = br_ctx_padded(levels, class, row, col, lidx);
                     for _ in 0..4 {
-                        let k = t.sd.symbol(&mut c.coeff_br[br_cdf][ptype][ctx]) as u32;
+                        let k = t.sd.symbol4(&mut t.cdf.coeff_br[br_cdf][ptype][ctx]) as u32;
                         level += k;
                         if k < 3 {
                             break;
                         }
                     }
                 }
-                quant[pos] = level;
+                levels[lidx] = level as u8;
+                nz[0].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
             }
-            let mut dc_sign = 0i32;
-            for i in ax.clone() {
-                match self.above_dc[plane][i] {
-                    1 => dc_sign -= 1,
-                    2 => dc_sign += 1,
-                    _ => {}
+
+            // Remaining coefficients `eob - 2` down to `0`, specialized for `class == 0` (>90%).
+            let base_cdfs = &mut t.cdf.coeff_base[tx_ctx][ptype];
+            let br_cdfs = &mut t.cdf.coeff_br[br_cdf][ptype];
+            if class == 0 {
+                for ci in (0..eob - 1).rev() {
+                    let pos = scan[ci] as usize;
+                    let row = pos >> bwl;
+                    let col = pos & col_mask;
+                    let lidx = row * LVL_STRIDE + col;
+                    let mag = levels[lidx + 1].min(3)
+                        + levels[lidx + LVL_STRIDE].min(3)
+                        + levels[lidx + LVL_STRIDE + 1].min(3)
+                        + levels[lidx + 2].min(3)
+                        + levels[lidx + 2 * LVL_STRIDE].min(3);
+                    let ctx = if pos == 0 {
+                        0
+                    } else {
+                        ((mag + 1) >> 1).min(4) as usize + ctx_off[row.min(4)][col.min(4)] as usize
+                    };
+                    let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
+                    if level != 0 {
+                        if level > 2 {
+                            let bmag = levels[lidx + 1] + levels[lidx + LVL_STRIDE] + levels[lidx + LVL_STRIDE + 1];
+                            let bctx = ((bmag + 1) >> 1).min(6) as usize
+                                + if pos == 0 { 0 } else if row < 2 && col < 2 { 7 } else { 14 };
+                            for _ in 0..4 {
+                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                                level += k;
+                                if k < 3 {
+                                    break;
+                                }
+                            }
+                        }
+                        levels[lidx] = level as u8;
+                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                        nz_len += 1;
+                    }
                 }
-            }
-            for i in ly.clone() {
-                match self.left_dc[plane][i] {
-                    1 => dc_sign -= 1,
-                    2 => dc_sign += 1,
-                    _ => {}
-                }
-            }
-            let dc_ctx = match dc_sign {
-                ..=-1 => 1,
-                0 => 0,
-                _ => 2,
-            };
-            let (dcq, acq) = self.plane_quant(plane);
-            let qm_level = if self.h.using_qmatrix && !self.b.lossless && tt < IDTX { [self.h.qm_y, self.h.qm_u, self.h.qm_v][plane] } else { 15 };
-            let qm = (qm_level < 15).then(|| weights(qm_level, plane, tx, 1 << log2w.min(5), 1 << log2h.min(5)));
-            let dq_shift = (1usize << (log2w + log2h) > 256) as u32 + (1usize << (log2w + log2h) > 1024) as u32;
-            let lim = 1i64 << (7 + self.bd);
-            if eob == 1 && tt == 0 && !self.b.lossless {
-                self.dq[0] = 0;
             } else {
-                self.dq[..n].fill(0);
+                for ci in (0..eob - 1).rev() {
+                    let pos = scan[ci] as usize;
+                    let row = pos >> bwl;
+                    let col = pos & col_mask;
+                    let lidx = row * LVL_STRIDE + col;
+                    let ctx = base_ctx_padded(levels, ctx_off, class, row, col, lidx);
+                    let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
+                    if level != 0 {
+                        if level > 2 {
+                            let bctx = br_ctx_padded(levels, class, row, col, lidx);
+                            for _ in 0..4 {
+                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                                level += k;
+                                if k < 3 {
+                                    break;
+                                }
+                            }
+                        }
+                        levels[lidx] = level as u8;
+                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                        nz_len += 1;
+                    }
+                }
             }
-            for ci in 0..eob {
-                let pos = scan[ci] as usize;
-                let mut level = self.quant[pos];
-                if level == 0 {
-                    continue;
-                }
-                let sign = if ci == 0 { t.sd.symbol(&mut t.cdf.dc_sign[ptype][dc_ctx]) == 1 } else { t.sd.literal(1) == 1 };
-                if level > 14 {
-                    let mut length = 0;
-                    loop {
-                        length += 1;
-                        if t.sd.literal(1) == 1 {
-                            break;
-                        }
-                        if length > 32 {
-                            return Err(super::obu::invalid("coefficient Golomb code too long"));
-                        }
+
+            // Forward pass over ONLY nonzero coefficients (descending `nz` = ascending `ci` order).
+            // SAFETY: `nz[0..nz_len]` were all initialized above.
+            let nz_slice: &[u32] = unsafe { std::slice::from_raw_parts(nz.as_ptr().cast(), nz_len) };
+            let mut ac_end = nz_len;
+            // Handle DC coefficient (`pos == 0`, always at `ci == 0`, i.e., `nz_slice[nz_len - 1]`).
+            if ac_end > 0 {
+                let first = nz_slice[ac_end - 1];
+                if (first & 0x3FF) == 0 {
+                    ac_end -= 1;
+                    self.levels[0] = 0;
+                    let mut dc_sign = 0i32;
+                    for &v in &self.above_dc[plane][x4..ax_end] {
+                        if v == 1 { dc_sign -= 1; } else if v == 2 { dc_sign += 1; }
                     }
-                    let mut x = 1u32;
-                    for _ in 0..length - 1 {
-                        x = (x << 1) | t.sd.literal(1);
+                    for &v in &self.left_dc[plane][y4..ly_end] {
+                        if v == 1 { dc_sign -= 1; } else if v == 2 { dc_sign += 1; }
                     }
-                    level = x + 14;
-                }
-                if pos == 0 {
+                    let dc_ctx = if dc_sign < 0 { 1 } else if dc_sign > 0 { 2 } else { 0 };
+                    let sign = t.sd.symbol2(&mut t.cdf.dc_sign[ptype][dc_ctx]) == 1;
+                    let mut level = first >> 21;
+                    if level > 14 {
+                        level = read_golomb(&mut t.sd)?;
+                    }
                     dc_cat = if sign { 1 } else { 2 };
+                    level &= 0xFFFFF;
+                    cul += level;
+                    let mut q = dcq;
+                    if let Some(w) = qm {
+                        q = (q * w[0] as u32 + 16) >> 5;
+                    }
+                    let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
+                    self.dq[0] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
                 }
-                level &= 0xFFFFF;
-                cul += level;
-                let mut q = if ci == 0 { dcq } else { acq };
-                if let Some(w) = qm {
-                    q = (q * w[pos] as u32 + 16) >> 5;
+            }
+            // Handle all nonzero AC coefficients (no `ci == 0` / `pos == 0` branches!).
+            if let Some(w) = qm {
+                for &packed in nz_slice[..ac_end].iter().rev() {
+                    let pos = (packed & 0x3FF) as usize;
+                    let lidx = ((packed >> 10) & 0x7FF) as usize;
+                    let mut level = packed >> 21;
+                    self.levels[lidx] = 0;
+                    let sign = t.sd.bool();
+                    if level > 14 {
+                        level = read_golomb(&mut t.sd)?;
+                    }
+                    level &= 0xFFFFF;
+                    cul += level;
+                    let q = (acq * w[pos] as u32 + 16) >> 5;
+                    let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
+                    self.dq[pos] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
                 }
-                let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
-                self.dq[pos] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+            } else {
+                let acq64 = acq as u64;
+                for &packed in nz_slice[..ac_end].iter().rev() {
+                    let pos = (packed & 0x3FF) as usize;
+                    let lidx = ((packed >> 10) & 0x7FF) as usize;
+                    let mut level = packed >> 21;
+                    self.levels[lidx] = 0;
+                    let sign = t.sd.bool();
+                    if level > 14 {
+                        level = read_golomb(&mut t.sd)?;
+                    }
+                    level &= 0xFFFFF;
+                    cul += level;
+                    let d = (((level as u64 * acq64) & 0xFFFFFF) >> dq_shift) as i64;
+                    self.dq[pos] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+                }
             }
             cul = cul.min(63);
         }
-        for i in x4..x4 + w4 {
-            self.above_lvl[plane][i] = cul as u8;
-            self.above_dc[plane][i] = dc_cat;
-        }
-        for i in y4..y4 + h4 {
-            self.left_lvl[plane][i] = cul as u8;
-            self.left_dc[plane][i] = dc_cat;
-        }
-        if plane == 0 && self.b.is_inter {
-            let n = (x4 + w4).min(self.h.mi_cols) - x4;
-            for y in y4..(y4 + h4).min(self.h.mi_rows) {
-                let i = self.mi_idx(y, x4);
+        self.above_lvl[plane][x4..x4 + w4].fill(cul as u8);
+        self.above_dc[plane][x4..x4 + w4].fill(dc_cat);
+        self.left_lvl[plane][y4..y4 + h4].fill(cul as u8);
+        self.left_dc[plane][y4..y4 + h4].fill(dc_cat);
+        if plane == 0 && self.b.is_inter && self.b.has_chroma {
+            let n = ax_end - x4;
+            for y in y4..ly_end {
+                let i = (y - self.b.row) * 32 + (x4 - self.b.col);
                 self.tx_types[i..i + n].fill(tt);
             }
         }
@@ -2264,6 +2888,61 @@ fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
         return if diff & 1 == 1 { r + ((diff + 1) >> 1) } else { r - (diff >> 1) };
     }
     max - (diff + 1)
+}
+
+/// Zero-bounds-check `get_coeff_base_ctx` over the 4-px zero-bordered 36x36 `levels` grid.
+#[inline(always)]
+fn base_ctx_padded(levels: &[u8; LVL_STRIDE * LVL_STRIDE], ctx_off: &[[i8; 5]; 5], class: u8, row: usize, col: usize, idx: usize) -> usize {
+    if class == 0 {
+        let mag = levels[idx + 1].min(3)
+            + levels[idx + LVL_STRIDE].min(3)
+            + levels[idx + LVL_STRIDE + 1].min(3)
+            + levels[idx + 2].min(3)
+            + levels[idx + 2 * LVL_STRIDE].min(3);
+        let ctx = ((mag + 1) >> 1).min(4) as usize;
+        if row == 0 && col == 0 {
+            0
+        } else {
+            ctx + ctx_off[row.min(4)][col.min(4)] as usize
+        }
+    } else if class == 1 {
+        let mag = levels[idx + 1].min(3)
+            + levels[idx + LVL_STRIDE].min(3)
+            + levels[idx + 2].min(3)
+            + levels[idx + 3].min(3)
+            + levels[idx + 4].min(3);
+        let ctx = ((mag + 1) >> 1).min(4) as usize;
+        ctx + COEFF_BASE_POS_CTX_OFFSET[col.min(2)]
+    } else {
+        let mag = levels[idx + 1].min(3)
+            + levels[idx + LVL_STRIDE].min(3)
+            + levels[idx + 2 * LVL_STRIDE].min(3)
+            + levels[idx + 3 * LVL_STRIDE].min(3)
+            + levels[idx + 4 * LVL_STRIDE].min(3);
+        let ctx = ((mag + 1) >> 1).min(4) as usize;
+        ctx + COEFF_BASE_POS_CTX_OFFSET[row.min(2)]
+    }
+}
+
+/// Zero-bounds-check `get_br_ctx` over the 4-px zero-bordered 36x36 `levels` grid.
+/// Entries in `levels` are in `0..=15`, so `.min(15)` is implicit.
+#[inline(always)]
+fn br_ctx_padded(levels: &[u8; LVL_STRIDE * LVL_STRIDE], class: u8, row: usize, col: usize, idx: usize) -> usize {
+    let mag = match class {
+        0 => levels[idx + 1] + levels[idx + LVL_STRIDE] + levels[idx + LVL_STRIDE + 1],
+        1 => levels[idx + 1] + levels[idx + LVL_STRIDE] + levels[idx + 2],
+        _ => levels[idx + 1] + levels[idx + LVL_STRIDE] + levels[idx + 2 * LVL_STRIDE],
+    };
+    let mag = ((mag + 1) >> 1).min(6) as usize;
+    if row == 0 && col == 0 {
+        return mag;
+    }
+    let near = match class {
+        0 => row < 2 && col < 2,
+        1 => col == 0,
+        _ => row == 0,
+    };
+    mag + if near { 7 } else { 14 }
 }
 
 /// The coefficient context of a non-final coefficient (get_coeff_base_ctx).

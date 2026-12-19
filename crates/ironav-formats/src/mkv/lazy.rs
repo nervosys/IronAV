@@ -130,7 +130,7 @@ impl<R: Seek> Seek for Shared<R> {
 
 impl<R: Read + Seek> Scan<R> {
     /// Take the Chapters or Attachments the SeekHead places past the first cluster.
-    fn level1_at(&mut self, at: u64) -> Result<()> {
+    pub(super) fn level1_at(&mut self, at: u64) -> Result<()> {
         self.r.seek(SeekFrom::Start(at))?;
         self.pos = at;
         self.pending = None;

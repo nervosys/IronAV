@@ -68,10 +68,16 @@ fn dir_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 
 /// Why telemetry is off, or `None` when it is on.
 pub fn disabled_reason() -> Option<String> {
-    reason(&|k| std::env::var(k).ok(), dir().as_deref())
+    let env = |k: &str| std::env::var(k).ok();
+    reason_lazy(&env, dir)
 }
 
+#[cfg(test)]
 fn reason(env: &dyn Fn(&str) -> Option<String>, dir: Option<&Path>) -> Option<String> {
+    reason_lazy(env, || dir.map(Path::to_path_buf))
+}
+
+fn reason_lazy(env: &dyn Fn(&str) -> Option<String>, get_dir: impl FnOnce() -> Option<PathBuf>) -> Option<String> {
     let set = |k: &str| env(k).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
     let off = |v: &str| matches!(v, "0" | "false" | "off" | "no");
     if set("DO_NOT_TRACK").is_some_and(|v| !off(&v)) {
@@ -90,9 +96,10 @@ fn reason(env: &dyn Fn(&str) -> Option<String>, dir: Option<&Path>) -> Option<St
     if set("CARGO_PKG_NAME").is_some() {
         return Some("run by cargo".into());
     }
-    let Some(dir) = dir else {
+    let Some(dir) = get_dir() else {
         return Some("there is no directory to keep the install id in".into());
     };
+    let dir = dir.as_path();
     if dir.join("telemetry-disabled").exists() {
         return Some(format!("{} exists", dir.join("telemetry-disabled").display()));
     }
@@ -208,8 +215,31 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn fast_random_u64() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u64(now_ns());
+    h.finish()
+}
+
+fn fast_random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        let chunk = fast_random_u64().to_le_bytes();
+        let take = (N - i).min(8);
+        out[i..i + take].copy_from_slice(&chunk[..take]);
+        i += take;
+    }
+    out
+}
+
 fn random_u64() -> u64 {
-    u64::from_le_bytes(ironav_live::random_bytes::<8>())
+    fast_random_u64()
 }
 
 /// A random version 4 UUID, hyphenated: the collector takes `[A-Za-z0-9-]{8,64}`.
@@ -238,9 +268,21 @@ fn backoff(failures: u32) -> u64 {
 }
 
 /// Writes `data` to `path` through a temporary file in the same directory, so that a reader never
-/// sees half of it; readable by its owner only on Unix.
+/// sees half of it; readable by its owner only on Unix. Flushed to the disk before the rename, so
+/// that a power cut cannot leave an empty install id or key behind it (which would mint a new
+/// install, or register again).
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!(".tmp-{}-{}", std::process::id(), hex(&ironav_live::random_bytes::<4>())));
+    write_through(path, data, true)
+}
+
+/// As [`write_atomic`] without the flush, for queued records: one is written by every run as it
+/// exits, and losing one to a power cut costs only that record.
+fn write_atomic_unsynced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_through(path, data, false)
+}
+
+fn write_through(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()> {
+    let tmp = path.with_file_name(format!(".tmp-{}-{}", std::process::id(), hex(&fast_random_bytes::<4>())));
     {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
@@ -251,7 +293,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         }
         let mut f = o.open(&tmp)?;
         std::io::Write::write_all(&mut f, data)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -326,11 +370,11 @@ impl Store {
         if spans.is_empty() || std::fs::create_dir_all(self.spool()).is_err() {
             return;
         }
-        let name = format!("{:020}-{}.json", now_ns(), hex(&ironav_live::random_bytes::<4>()));
+        let name = format!("{:020}-{}.json", now_ns(), hex(&fast_random_bytes::<4>()));
         if let Ok(b) = serde_json::to_vec(&Queued { version: version.into(), spans }) {
-            let _ = write_atomic(&self.spool().join(name), &b);
+            let _ = write_atomic_unsynced(&self.spool().join(name), &b);
         }
-        let mut files = self.queued();
+        let mut files = self.queued_unsorted();
         if files.len() > MAX_SPOOL_FILES {
             files.sort();
             for f in &files[..files.len() - MAX_SPOOL_FILES] {
@@ -339,9 +383,13 @@ impl Store {
         }
     }
 
-    fn queued(&self) -> Vec<PathBuf> {
+    fn queued_unsorted(&self) -> Vec<PathBuf> {
         let Ok(rd) = std::fs::read_dir(self.spool()) else { return Vec::new() };
-        let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
+        rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect()
+    }
+
+    fn queued(&self) -> Vec<PathBuf> {
+        let mut v = self.queued_unsorted();
         v.sort();
         v
     }
@@ -656,8 +704,8 @@ pub fn start(command: &str) {
     let live = Live {
         store,
         install_id,
-        trace: hex(&ironav_live::random_bytes::<16>()),
-        session: hex(&ironav_live::random_bytes::<16>()),
+        trace: hex(&fast_random_bytes::<16>()),
+        session: hex(&fast_random_bytes::<16>()),
         command: command.to_string(),
         started: Instant::now(),
         started_ns,
@@ -794,7 +842,7 @@ fn record(live: &Live, name: &str, kind: &str, severity: &str, elapsed: Duration
     attrs.splice(0..0, [("event.type".to_string(), Attr::Str(kind.into())), ("severity".to_string(), Attr::Str(severity.into())), ("session.id".to_string(), Attr::Str(live.session.clone()))]);
     attrs.push(("duration_ms".into(), Attr::Int(elapsed.as_millis() as i64)));
     attrs.push(("duration_us".into(), Attr::Int(elapsed.as_micros() as i64)));
-    let span = Span { name: name.into(), trace: live.trace.clone(), id: hex(&ironav_live::random_bytes::<8>()), start_ns: end.saturating_sub(elapsed.as_nanos() as u64), end_ns: end, attrs };
+    let span = Span { name: name.into(), trace: live.trace.clone(), id: hex(&fast_random_bytes::<8>()), start_ns: end.saturating_sub(elapsed.as_nanos() as u64), end_ns: end, attrs };
     lock(&live.spans).push(span);
 }
 

@@ -5,8 +5,9 @@
 
 pub struct RangeDecoder<'a> {
     data: &'a [u8],
-    /// Next bit to read from the front.
-    bit_pos: usize,
+    /// Next byte index to read from the front; `rem_bit` holds bit 0 of the preceding byte.
+    byte_pos: usize,
+    rem_bit: u32,
     range: u32,
     value: u32,
     total_bits: u32,
@@ -42,18 +43,19 @@ pub fn isqrt(x: u32) -> u32 {
 
 impl<'a> RangeDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
+        let b0 = data.first().copied().unwrap_or(0) as u32;
         let mut rc = Self {
             data,
-            bit_pos: 0,
+            byte_pos: 1,
+            rem_bit: b0 & 1,
             range: 128,
-            value: 0,
+            value: 127 - (b0 >> 1),
             total_bits: 9,
             raw_end: data.len(),
             raw_bytes: data.len() as u32,
             raw_cache_len: 0,
             raw_cache: 0,
         };
-        rc.value = 127 - rc.bits(7);
         rc.normalize();
         rc
     }
@@ -83,23 +85,20 @@ impl<'a> RangeDecoder<'a> {
         self.range
     }
 
-    fn bits(&mut self, n: u32) -> u32 {
-        let byte = self.bit_pos >> 3;
-        let off = (self.bit_pos & 7) as u32;
-        let at = |i: usize| self.data.get(i).copied().unwrap_or(0) as u32;
-        let w = at(byte) << 8 | at(byte + 1);
-        self.bit_pos += n as usize;
-        (w >> (16 - off - n)) & ((1 << n) - 1)
-    }
-
+    #[inline]
     fn normalize(&mut self) {
         while self.range <= BOT {
-            self.value = ((self.value << 8) | (self.bits(8) ^ 0xFF)) & (TOP - 1);
+            let b = if self.byte_pos < self.data.len() { self.data[self.byte_pos] as u32 } else { 0 };
+            self.byte_pos += 1;
+            let sym = ((self.rem_bit << 7) | (b >> 1)) & 0xFF;
+            self.rem_bit = b & 1;
+            self.value = ((self.value << 8) | (sym ^ 0xFF)) & (TOP - 1);
             self.range <<= 8;
             self.total_bits += 8;
         }
     }
 
+    #[inline]
     fn update(&mut self, scale: u32, low: u32, high: u32, total: u32) {
         self.value -= scale * (total - high);
         self.range = if low != 0 { scale * (high - low) } else { self.range - scale * (total - high) };
@@ -107,19 +106,22 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// Whole bits used so far.
+    #[inline]
     pub fn tell(&self) -> i32 {
         (self.total_bits - log2(self.range) - 1) as i32
     }
 
     /// Bits used so far in eighths.
+    #[inline]
     pub fn tell_frac(&self) -> i32 {
         tell_frac_of(self.total_bits, self.range)
     }
 
     /// Decode a symbol with the cumulative distribution `cdf` (`cdf[0]` is the total).
+    #[inline]
     pub fn cdf(&mut self, cdf: &[u16]) -> usize {
         let total = cdf[0] as u32;
-        let scale = self.range / total;
+        let scale = if total & (total - 1) == 0 { self.range >> total.trailing_zeros() } else { self.range / total };
         let symbol = self.value / scale + 1;
         let symbol = total - symbol.min(total);
         let cdf = &cdf[1..];
@@ -134,6 +136,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// A bit that is set with probability `2^-bits`.
+    #[inline]
     pub fn log(&mut self, bits: u32) -> u32 {
         let scale = self.range >> bits;
         let k = if self.value >= scale {
@@ -149,10 +152,14 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// 0 to 25 raw bits from the end of the frame.
+    #[inline]
     pub fn raw(&mut self, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
         while self.raw_bytes > 0 && self.raw_cache_len < count {
             self.raw_end -= 1;
-            let b = self.data.get(self.raw_end).copied().unwrap_or(0) as u32;
+            let b = self.data[self.raw_end] as u32;
             self.raw_cache |= b << self.raw_cache_len;
             self.raw_cache_len += 8;
             self.raw_bytes -= 1;
@@ -165,6 +172,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// A uniformly distributed integer in `0..size`.
+    #[inline]
     pub fn uint(&mut self, size: u32) -> u32 {
         let bits = ilog(size - 1);
         let total = if bits > 8 { ((size - 1) >> (bits - 8)) + 1 } else { size };
@@ -181,6 +189,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// CELT's stereo angle: probability 3 up to `k0`, then 1.
+    #[inline]
     pub fn uint_step(&mut self, k0: u32) -> u32 {
         let total = (k0 + 1) * 3 + k0;
         let scale = self.range / total;
@@ -193,6 +202,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// CELT's angle with a triangular distribution.
+    #[inline]
     pub fn uint_tri(&mut self, qn: u32) -> u32 {
         let total = ((qn >> 1) + 1) * ((qn >> 1) + 1);
         let scale = self.range / total;
@@ -213,6 +223,7 @@ impl<'a> RangeDecoder<'a> {
     }
 
     /// A Laplace-distributed integer (CELT's coarse band energy).
+    #[inline]
     pub fn laplace(&mut self, symbol: u32, decay: u32) -> i32 {
         let mut symbol = symbol;
         let mut value = 0i32;
@@ -264,27 +275,35 @@ pub trait Coder {
 
 impl Coder for RangeDecoder<'_> {
     const ENC: bool = false;
+    #[inline]
     fn tell(&self) -> i32 {
         RangeDecoder::tell(self)
     }
+    #[inline]
     fn tell_frac(&self) -> i32 {
         RangeDecoder::tell_frac(self)
     }
+    #[inline]
     fn cdf(&mut self, cdf: &[u16], _: usize) -> usize {
         RangeDecoder::cdf(self, cdf)
     }
+    #[inline]
     fn log(&mut self, bits: u32, _: u32) -> u32 {
         RangeDecoder::log(self, bits)
     }
+    #[inline]
     fn raw(&mut self, count: u32, _: u32) -> u32 {
         RangeDecoder::raw(self, count)
     }
+    #[inline]
     fn uint(&mut self, size: u32, _: u32) -> u32 {
         RangeDecoder::uint(self, size)
     }
+    #[inline]
     fn uint_step(&mut self, k0: u32, _: u32) -> u32 {
         RangeDecoder::uint_step(self, k0)
     }
+    #[inline]
     fn uint_tri(&mut self, qn: u32, _: u32) -> u32 {
         RangeDecoder::uint_tri(self, qn)
     }

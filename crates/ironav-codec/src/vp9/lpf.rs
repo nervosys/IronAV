@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use super::dec::*;
-use super::lpf_dsp::{filter_edge, Samples};
+use super::lpf_dsp::{filter_edge_u8_with, filter_edge_with, Samples, Samples8};
 
 pub(super) struct Luts {
     lim: [u8; 64],
@@ -75,6 +75,44 @@ impl Samples for Shared<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Shared8<'a> {
+    ptr: *mut u8,
+    len: usize,
+    _plane: PhantomData<&'a mut [u8]>,
+}
+
+// SAFETY: same disjoint-superblock invariant as `Shared`.
+unsafe impl Send for Shared8<'_> {}
+unsafe impl Sync for Shared8<'_> {}
+
+impl<'a> Shared8<'a> {
+    fn new(plane: &'a mut [u8]) -> Self {
+        Shared8 { ptr: plane.as_mut_ptr(), len: plane.len(), _plane: PhantomData }
+    }
+}
+
+impl Samples8 for Shared8<'_> {
+    #[inline]
+    fn get(&self, i: usize) -> u8 {
+        debug_assert!(i < self.len);
+        // SAFETY: in bounds, and no other thread is writing this sample.
+        unsafe { *self.ptr.add(i) }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, v: u8) {
+        debug_assert!(i < self.len);
+        // SAFETY: in bounds, and no other thread is using this sample.
+        unsafe { *self.ptr.add(i) = v }
+    }
+
+    #[inline]
+    fn as_mut_ptr_len(&mut self) -> (*mut u8, usize) {
+        (self.ptr, self.len)
+    }
+}
+
 /// Cache-line-aligned row progress with waiters-guarded condvar sleep (avoids false sharing and
 /// `yield_now()` spin-wait thrashing under CPU contention).
 #[repr(align(64))]
@@ -130,29 +168,72 @@ impl Drop for RowDone<'_> {
     }
 }
 
+trait EdgeFilter {
+    fn ls(&self) -> usize;
+    #[allow(clippy::too_many_arguments)]
+    fn f(&mut self, dir: usize, pos: usize, count: usize, wd: usize, e: i32, i: i32, h: i32);
+
+    /// Two 8-sample runs along the edge with their own thresholds; merges into a single 16-wide
+    /// AVX2 call when both runs share identical width and filter thresholds.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn mix2(&mut self, dir: usize, pos: usize, wd1: usize, wd2: usize, e: (i32, i32), i: (i32, i32), h: (i32, i32)) {
+        if wd1 == wd2 && e.0 == e.1 && i.0 == i.1 && h.0 == h.1 {
+            self.f(dir, pos, 16, wd1, e.0, i.0, h.0);
+            return;
+        }
+        let second = if dir == 0 { 8 * self.ls() } else { 8 };
+        self.f(dir, pos, 8, wd1, e.0, i.0, h.0);
+        self.f(dir, pos + second, 8, wd2, e.1, i.1, h.1);
+    }
+}
+
 struct Plane<'a> {
     buf: Shared<'a>,
     ls: usize,
     bpp: u32,
+    has_sse41: bool,
 }
 
-impl Plane<'_> {
-    /// `dir` 0 filters the edges between columns, 1 the edges between rows.
-    #[allow(clippy::too_many_arguments)]
-    fn f(&mut self, dir: usize, pos: usize, count: usize, wd: usize, e: i32, i: i32, h: i32) {
-        if dir == 0 {
-            filter_edge(&mut self.buf, pos, 1, self.ls, count, wd, e, i, h, self.bpp);
-        } else {
-            filter_edge(&mut self.buf, pos, self.ls, 1, count, wd, e, i, h, self.bpp);
-        }
+impl EdgeFilter for Plane<'_> {
+    #[inline(always)]
+    fn ls(&self) -> usize {
+        self.ls
     }
 
-    /// Two 8 sample runs along the edge with their own thresholds.
+    /// `dir` 0 filters the edges between columns, 1 the edges between rows.
     #[allow(clippy::too_many_arguments)]
-    fn mix2(&mut self, dir: usize, pos: usize, wd1: usize, wd2: usize, e: (i32, i32), i: (i32, i32), h: (i32, i32)) {
-        let second = if dir == 0 { 8 * self.ls } else { 8 };
-        self.f(dir, pos, 8, wd1, e.0, i.0, h.0);
-        self.f(dir, pos + second, 8, wd2, e.1, i.1, h.1);
+    #[inline]
+    fn f(&mut self, dir: usize, pos: usize, count: usize, wd: usize, e: i32, i: i32, h: i32) {
+        if dir == 0 {
+            filter_edge_with(&mut self.buf, pos, 1, self.ls, count, wd, e, i, h, self.bpp, self.has_sse41);
+        } else {
+            filter_edge_with(&mut self.buf, pos, self.ls, 1, count, wd, e, i, h, self.bpp, self.has_sse41);
+        }
+    }
+}
+
+struct Plane8<'a> {
+    buf: Shared8<'a>,
+    ls: usize,
+    has_avx2: bool,
+    has_sse41: bool,
+}
+
+impl EdgeFilter for Plane8<'_> {
+    #[inline(always)]
+    fn ls(&self) -> usize {
+        self.ls
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn f(&mut self, dir: usize, pos: usize, count: usize, wd: usize, e: i32, i: i32, h: i32) {
+        if dir == 0 {
+            filter_edge_u8_with(&mut self.buf, pos, 1, self.ls, count, wd, e, i, h, self.has_avx2, self.has_sse41);
+        } else {
+            filter_edge_u8_with(&mut self.buf, pos, self.ls, 1, count, wd, e, i, h, self.has_avx2, self.has_sse41);
+        }
     }
 }
 
@@ -161,8 +242,8 @@ fn thr(l: &Luts, lv: u8) -> (i32, i32, i32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plane_cols(p: &mut Plane, luts: &Luts, col: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], mask: &[[u8; 4]; 8], dst: usize) {
-    let ls = p.ls;
+fn plane_cols<P: EdgeFilter>(p: &mut P, luts: &Luts, col: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], mask: &[[u8; 4]; 8], dst: usize) {
+    let ls = p.ls();
     let mut dst = dst;
     let mut lvl = 0usize;
     let mut y = 0;
@@ -233,8 +314,8 @@ fn plane_cols(p: &mut Plane, luts: &Luts, col: usize, ss_h: usize, ss_v: usize, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plane_rows(p: &mut Plane, luts: &Luts, row: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], mask: &[[u8; 4]; 8], dst: usize) {
-    let ls = p.ls;
+fn plane_rows<P: EdgeFilter>(p: &mut P, luts: &Luts, row: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], mask: &[[u8; 4]; 8], dst: usize) {
+    let ls = p.ls();
     let mut dst = dst;
     let mut lvl = 0usize;
     for y in 0..8 {
@@ -300,6 +381,50 @@ fn plane_rows(p: &mut Plane, luts: &Luts, row: usize, ss_h: usize, ss_v: usize, 
     }
 }
 
+/// Filters a single superblock row `sbr` directly on mutable 8-bit `u8` plane tails beginning at `row0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loopfilter_sb_row_u8_on(
+    tails: &mut [&mut [u8]; 3],
+    row0: [usize; 3],
+    strides: [usize; 3],
+    lflvl: &[Filt],
+    sb_cols: usize,
+    ss_h: usize,
+    ss_v: usize,
+    luts: &Luts,
+    sbr: usize,
+) {
+    let uvm = if ss_h | ss_v != 0 { 1 } else { 0 };
+    #[cfg(target_arch = "x86_64")]
+    let (has_avx2, has_sse41) = (
+        std::arch::is_x86_feature_detected!("avx2"),
+        std::arch::is_x86_feature_detected!("sse4.1"),
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let (has_avx2, has_sse41) = (false, false);
+    let [y, u, v] = tails;
+    let planes = [Shared8::new(y), Shared8::new(u), Shared8::new(v)];
+    let row = sbr * 8;
+    let ly = row * 8 - row0[0];
+    let cy = ((row * 8) >> ss_v) - row0[1];
+    for sbc in 0..sb_cols {
+        let f = &lflvl[sbr * sb_cols + sbc];
+        let col = sbc * 8;
+        {
+            let mut p = Plane8 { buf: planes[0], ls: strides[0], has_avx2, has_sse41 };
+            let dst = ly * strides[0] + col * 8;
+            plane_cols(&mut p, luts, col, 0, 0, &f.level, &f.mask[0][0], dst);
+            plane_rows(&mut p, luts, row, 0, 0, &f.level, &f.mask[0][1], dst);
+        }
+        for pl in 1..3 {
+            let mut p = Plane8 { buf: planes[pl], ls: strides[pl], has_avx2, has_sse41 };
+            let dst = cy * strides[pl] + ((col * 8) >> ss_h);
+            plane_cols(&mut p, luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
+            plane_rows(&mut p, luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);
+        }
+    }
+}
+
 /// Filters a single superblock row `sbr` directly on mutable plane tails beginning at `row0`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn loopfilter_sb_row_on(
@@ -315,6 +440,10 @@ pub(super) fn loopfilter_sb_row_on(
     sbr: usize,
 ) {
     let uvm = if ss_h | ss_v != 0 { 1 } else { 0 };
+    #[cfg(target_arch = "x86_64")]
+    let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_sse41 = false;
     let [y, u, v] = tails;
     let planes = [Shared::new(y), Shared::new(u), Shared::new(v)];
     let row = sbr * 8;
@@ -324,13 +453,13 @@ pub(super) fn loopfilter_sb_row_on(
         let f = &lflvl[sbr * sb_cols + sbc];
         let col = sbc * 8;
         {
-            let mut p = Plane { buf: planes[0], ls: strides[0], bpp };
+            let mut p = Plane { buf: planes[0], ls: strides[0], bpp, has_sse41 };
             let dst = ly * strides[0] + col * 8;
             plane_cols(&mut p, luts, col, 0, 0, &f.level, &f.mask[0][0], dst);
             plane_rows(&mut p, luts, row, 0, 0, &f.level, &f.mask[0][1], dst);
         }
         for pl in 1..3 {
-            let mut p = Plane { buf: planes[pl], ls: strides[pl], bpp };
+            let mut p = Plane { buf: planes[pl], ls: strides[pl], bpp, has_sse41 };
             let dst = cy * strides[pl] + ((col * 8) >> ss_h);
             plane_cols(&mut p, luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
             plane_rows(&mut p, luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);
@@ -346,6 +475,7 @@ impl Dec {
         let luts = Luts::new(sharpness);
         let (ss_h, ss_v) = (self.ss_h, self.ss_v);
         let bpp = self.bpp;
+        let has_sse41 = self.has_sse41;
         let strides = self.cur.stride;
         let uvm = if ss_h | ss_v != 0 { 1 } else { 0 };
         let (sb_rows, sb_cols) = (self.sb_rows, self.sb_cols);
@@ -356,13 +486,13 @@ impl Dec {
             let f = &lflvl[sbr * sb_cols + sbc];
             let (row, col) = (sbr * 8, sbc * 8);
             {
-                let mut p = Plane { buf: planes[0], ls: strides[0], bpp };
+                let mut p = Plane { buf: planes[0], ls: strides[0], bpp, has_sse41 };
                 let dst = row * 8 * strides[0] + col * 8;
                 plane_cols(&mut p, &luts, col, 0, 0, &f.level, &f.mask[0][0], dst);
                 plane_rows(&mut p, &luts, row, 0, 0, &f.level, &f.mask[0][1], dst);
             }
             for pl in 1..3 {
-                let mut p = Plane { buf: planes[pl], ls: strides[pl], bpp };
+                let mut p = Plane { buf: planes[pl], ls: strides[pl], bpp, has_sse41 };
                 let dst = ((row * 8) >> ss_v) * strides[pl] + ((col * 8) >> ss_h);
                 plane_cols(&mut p, &luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
                 plane_rows(&mut p, &luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);

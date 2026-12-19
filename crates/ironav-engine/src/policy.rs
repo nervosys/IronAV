@@ -71,7 +71,12 @@ impl Policy {
 
     /// The policy the environment asks for. `mcp` picks the strict defaults.
     pub fn from_env(mcp: bool) -> Policy {
-        Policy::from_lookup(mcp, &|k| std::env::var(k).ok(), std::env::current_dir().ok())
+        let cwd = if mcp && std::env::var_os(ROOTS_VAR).is_none_or(|v| v.is_empty()) {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        Policy::from_lookup(mcp, &|k| std::env::var(k).ok(), cwd)
     }
 
     pub fn from_lookup(mcp: bool, get: &dyn Fn(&str) -> Option<String>, cwd: Option<PathBuf>) -> Policy {

@@ -46,6 +46,10 @@ impl Plc {
         }
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Takes `n` decoded samples of each plane, fading them in from the concealment if it was the
     /// last output.
     pub(super) fn decoded(&mut self, planes: &mut [Vec<f32>; 2], n: usize) {

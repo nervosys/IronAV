@@ -37,6 +37,8 @@ impl Default for MvRef {
 }
 
 /// A decoded picture. Planes are allocated in whole superblocks; only `w` x `h` is meaningful.
+/// 8-bit frame-parallel pictures store samples natively in `planes8` (halving DPB working set and
+/// enabling 32-wide `vpmaddubsw` MC and AVX2 `u8` LPF); 10/12-bit and encoder pictures use `planes`.
 pub struct Pic {
     pub w: usize,
     pub h: usize,
@@ -44,6 +46,7 @@ pub struct Pic {
     pub ss_v: bool,
     pub bpp: u32,
     pub planes: [Vec<u16>; 3],
+    pub planes8: [Vec<u8>; 3],
     pub stride: [usize; 3],
     pub mv: Vec<MvRef>,
     pub segmap: Vec<u8>,
@@ -63,6 +66,33 @@ impl Pic {
             ss_v,
             bpp,
             planes: [vec![mid; ys * yr], vec![mid; cs * cr], vec![mid; cs * cr]],
+            planes8: [Vec::new(), Vec::new(), Vec::new()],
+            stride: [ys, cs, cs],
+            mv: vec![MvRef::default(); sbc * 8 * sbr * 8],
+            segmap: vec![0; sbc * 8 * sbr * 8],
+            pts,
+        }
+    }
+
+    /// Allocates a picture with demand-zero sample planes (native `u8` for 8-bit, `u16` for 10/12-bit)
+    /// for frame-parallel workers that overwrite every active pixel.
+    pub fn new_zeroed(w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> Pic {
+        let (sbc, sbr) = (w.div_ceil(64), h.div_ceil(64));
+        let (ys, yr) = (sbc * 64, sbr * 64);
+        let (cs, cr) = (ys >> ss_h as usize, yr >> ss_v as usize);
+        let (planes, planes8) = if bpp == 8 {
+            ([Vec::new(), Vec::new(), Vec::new()], [vec![0u8; ys * yr], vec![0u8; cs * cr], vec![0u8; cs * cr]])
+        } else {
+            ([vec![0u16; ys * yr], vec![0u16; cs * cr], vec![0u16; cs * cr]], [Vec::new(), Vec::new(), Vec::new()])
+        };
+        Pic {
+            w,
+            h,
+            ss_h,
+            ss_v,
+            bpp,
+            planes,
+            planes8,
             stride: [ys, cs, cs],
             mv: vec![MvRef::default(); sbc * 8 * sbr * 8],
             segmap: vec![0; sbc * 8 * sbr * 8],
@@ -78,6 +108,7 @@ impl Pic {
             ss_v: false,
             bpp: 8,
             planes: [Vec::new(), Vec::new(), Vec::new()],
+            planes8: [Vec::new(), Vec::new(), Vec::new()],
             stride: [0; 3],
             mv: Vec::new(),
             segmap: Vec::new(),
@@ -258,6 +289,10 @@ pub struct Dec {
     /// directly into `SharedPic` tails instead of `self.cur`.
     pub publ: Option<Publisher>,
     pub cur_stride: [usize; 3],
+    /// Row origins of `self.cur` when decoding a tile column into an L2-resident SB-row strip.
+    pub cur_plane_row0: [usize; 3],
+    pub cur_mv_off: usize,
+    pub cur_segmap_off: usize,
     /// The three active references, by reference slot 0..2.
     pub refs: [Option<Arc<SharedPic>>; 3],
     /// Cached published luma row counts per reference slot to skip repeated atomic loads.
@@ -314,8 +349,58 @@ pub struct Dec {
     pub uveob: [Vec<u16>; 2],
     pub coef_cache: [u8; 1024],
     pub lflvl: Vec<Filt>,
+    /// Reusable sub-pixel MC scratch buffers (replaces per-block TLS RefCell borrows).
+    pub mc_tmp: Box<[u16; 71 * 71]>,
+    pub mc_mid: Box<[u16; 71 * 64]>,
+    pub mc_tmp8: Box<[u8; 71 * 71]>,
+    pub mc_mid8: Box<[u8; 71 * 64]>,
+    /// True when decoding natively into `u8` 8-bit sample planes.
+    pub use_u8: bool,
+    /// Hoisted CPU feature flags (eliminates per-block / per-TU CPUID dispatch).
+    pub has_avx2: bool,
+    pub has_sse41: bool,
     /// Pictures of earlier forks, kept so that forking does not allocate a new picture every frame.
     pub pool: Vec<Pic>,
+}
+
+/// Reusable heap buffers pooled across VP9 frames (saves ~250 KB alloc + memset per frame).
+pub struct DecScratch {
+    counts: Box<Counts>,
+    above_partition: Vec<u8>,
+    above_skip: Vec<u8>,
+    above_txfm: Vec<u8>,
+    above_mode: Vec<u8>,
+    above_y_nnz: Vec<u8>,
+    above_uv_nnz: [Vec<u8>; 2],
+    above_intra: Vec<u8>,
+    above_comp: Vec<u8>,
+    above_ref: Vec<u8>,
+    above_filter: Vec<u8>,
+    above_segpred: Vec<u8>,
+    above_mv: Vec<[Mv; 2]>,
+    block: Vec<i32>,
+    uvblock: [Vec<i32>; 2],
+    eob: Vec<u16>,
+    uveob: [Vec<u16>; 2],
+    lflvl: Vec<Filt>,
+    mc_tmp: Box<[u16; 71 * 71]>,
+    mc_mid: Box<[u16; 71 * 64]>,
+    mc_tmp8: Box<[u8; 71 * 71]>,
+    mc_mid8: Box<[u8; 71 * 64]>,
+    /// Reusable 1-SB-row strip picture for tile-column parallel workers.
+    pub tile_pic: Option<Pic>,
+}
+
+#[inline]
+fn detect_simd() -> (bool, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (std::arch::is_x86_feature_detected!("avx2"), std::arch::is_x86_feature_detected!("sse4.1"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (false, false)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -326,6 +411,17 @@ pub struct Mv32 {
 
 impl Dec {
     pub fn new(h: FrameHeader, p: Probs, coef: CoefProbs, cur: Pic) -> Dec {
+        Self::new_with_scratch(h, p, coef, cur, None, true)
+    }
+
+    pub fn new_with_scratch(
+        h: FrameHeader,
+        p: Probs,
+        coef: CoefProbs,
+        cur: Pic,
+        scratch: Option<DecScratch>,
+        need_counts: bool,
+    ) -> Dec {
         let ss_h = h.ss_h as usize;
         let ss_v = h.ss_v as usize;
         let cols = h.width.div_ceil(8);
@@ -333,7 +429,107 @@ impl Dec {
         let sb_cols = cols.div_ceil(8);
         let sb_rows = rows.div_ceil(8);
         let n = sb_cols * 8 + 16;
+        let sb_total = sb_cols * sb_rows;
         let cur_stride = cur.stride;
+        let use_u8 = h.bpp == 8 && !cur.planes8[0].is_empty();
+        let (has_avx2, has_sse41) = detect_simd();
+        if let Some(mut s) = scratch {
+            if need_counts {
+                *s.counts = Counts::default();
+            }
+            s.above_partition.resize(n, 0);
+            s.above_skip.resize(n, 0);
+            s.above_txfm.clear();
+            s.above_txfm.resize(n, 0);
+            s.above_mode.resize(2 * n, 0);
+            s.above_y_nnz.resize(2 * n, 0);
+            s.above_uv_nnz[0].resize(2 * n, 0);
+            s.above_uv_nnz[1].resize(2 * n, 0);
+            s.above_intra.clear();
+            s.above_intra.resize(n, 0);
+            s.above_comp.clear();
+            s.above_comp.resize(n, 0);
+            s.above_ref.clear();
+            s.above_ref.resize(n, 0);
+            s.above_filter.clear();
+            s.above_filter.resize(n, 0);
+            s.above_segpred.resize(n, 0);
+            s.above_mv.clear();
+            s.above_mv.resize(2 * n, [Mv::default(); 2]);
+            if s.lflvl.len() < sb_total {
+                s.lflvl.resize(sb_total, Filt::default());
+            }
+            return Dec {
+                bpp: h.bpp,
+                h,
+                p,
+                coef,
+                counts: s.counts,
+                cur,
+                publ: None,
+                cur_stride,
+                cur_plane_row0: [0; 3],
+                cur_mv_off: 0,
+                cur_segmap_off: 0,
+                refs: [None, None, None],
+                ref_pix_done: [0; 3],
+                prev: None,
+                prev_mv_done: std::cell::Cell::new(0),
+                segmap_ref: None,
+                seg_mv_done: 0,
+                c: Rac::new(&[0]).unwrap(),
+                cols,
+                rows,
+                sb_cols,
+                sb_rows,
+                ss_h,
+                ss_v,
+                tile_col_start: 0,
+                row: 0,
+                col: 0,
+                b: Blk::default(),
+                min_mv: Mv32::default(),
+                max_mv: Mv32::default(),
+                above_partition: s.above_partition,
+                above_skip: s.above_skip,
+                above_txfm: s.above_txfm,
+                above_mode: s.above_mode,
+                above_y_nnz: s.above_y_nnz,
+                above_uv_nnz: s.above_uv_nnz,
+                above_intra: s.above_intra,
+                above_comp: s.above_comp,
+                above_ref: s.above_ref,
+                above_filter: s.above_filter,
+                above_segpred: s.above_segpred,
+                above_mv: s.above_mv,
+                left_partition: [0; 8],
+                left_skip: [0; 8],
+                left_txfm: [0; 8],
+                left_mode: [0; 16],
+                left_y_nnz: [0; 16],
+                left_uv_nnz: [[0; 16]; 2],
+                left_intra: [0; 8],
+                left_comp: [0; 8],
+                left_ref: [0; 8],
+                left_filter: [0; 8],
+                left_segpred: [0; 8],
+                left_mv: [[Mv::default(); 2]; 16],
+                block: s.block,
+                uvblock: s.uvblock,
+                eob: s.eob,
+                uveob: s.uveob,
+                coef_cache: [0; 1024],
+                lflvl: s.lflvl,
+                mc_tmp: s.mc_tmp,
+                mc_mid: s.mc_mid,
+                mc_tmp8: s.mc_tmp8,
+                mc_mid8: s.mc_mid8,
+                use_u8,
+                has_avx2,
+                has_sse41,
+                pool: Vec::new(),
+            };
+        }
         Dec {
             bpp: h.bpp,
             h,
@@ -343,6 +539,9 @@ impl Dec {
             cur,
             publ: None,
             cur_stride,
+            cur_plane_row0: [0; 3],
+            cur_mv_off: 0,
+            cur_segmap_off: 0,
             refs: [None, None, None],
             ref_pix_done: [0; 3],
             prev: None,
@@ -391,17 +590,63 @@ impl Dec {
             eob: vec![0; 256],
             uveob: [vec![0; 256], vec![0; 256]],
             coef_cache: [0; 1024],
-            lflvl: vec![Filt::default(); sb_cols * sb_rows],
+            lflvl: vec![Filt::default(); sb_total],
+            mc_tmp: Box::new([0u16; 71 * 71]),
+            mc_mid: Box::new([0u16; 71 * 64]),
+            mc_tmp8: Box::new([0u8; 71 * 71]),
+            mc_mid8: Box::new([0u8; 71 * 64]),
+            use_u8,
+            has_avx2,
+            has_sse41,
             pool: Vec::new(),
         }
     }
 
-    pub fn with_publisher(h: FrameHeader, p: Probs, coef: CoefProbs, publ: Publisher) -> Dec {
+    pub fn with_publisher_scratch(
+        h: FrameHeader,
+        p: Probs,
+        coef: CoefProbs,
+        publ: Publisher,
+        scratch: Option<DecScratch>,
+    ) -> Dec {
         let cur_stride = publ.pic().stride;
-        let mut d = Dec::new(h, p, coef, Pic::empty());
+        let use_u8 = publ.pic().is_u8();
+        let mut d = Dec::new_with_scratch(h, p, coef, Pic::empty(), scratch, false);
         d.publ = Some(publ);
         d.cur_stride = cur_stride;
+        d.use_u8 = use_u8;
         d
+    }
+
+    pub fn into_scratch(self) -> (Pic, DecScratch) {
+        (
+            self.cur,
+            DecScratch {
+                counts: self.counts,
+                above_partition: self.above_partition,
+                above_skip: self.above_skip,
+                above_txfm: self.above_txfm,
+                above_mode: self.above_mode,
+                above_y_nnz: self.above_y_nnz,
+                above_uv_nnz: self.above_uv_nnz,
+                above_intra: self.above_intra,
+                above_comp: self.above_comp,
+                above_ref: self.above_ref,
+                above_filter: self.above_filter,
+                above_segpred: self.above_segpred,
+                above_mv: self.above_mv,
+                block: self.block,
+                uvblock: self.uvblock,
+                eob: self.eob,
+                uveob: self.uveob,
+                lflvl: self.lflvl,
+                mc_tmp: self.mc_tmp,
+                mc_mid: self.mc_mid,
+                mc_tmp8: self.mc_tmp8,
+                mc_mid8: self.mc_mid8,
+                tile_pic: None,
+            },
+        )
     }
 
     #[inline(always)]
@@ -409,7 +654,7 @@ impl Dec {
         if let Some(p) = &self.publ {
             p.plane_tail_ref(pl)
         } else {
-            (&self.cur.planes[pl], 0)
+            (&self.cur.planes[pl], self.cur_plane_row0[pl])
         }
     }
 
@@ -418,7 +663,25 @@ impl Dec {
         if let Some(p) = &mut self.publ {
             p.plane_tail_mut(pl)
         } else {
-            (&mut self.cur.planes[pl], 0)
+            (&mut self.cur.planes[pl], self.cur_plane_row0[pl])
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_plane8_ref(&self, pl: usize) -> (&[u8], usize) {
+        if let Some(p) = &self.publ {
+            p.plane8_tail_ref(pl)
+        } else {
+            (&self.cur.planes8[pl], self.cur_plane_row0[pl])
+        }
+    }
+
+    #[inline(always)]
+    pub fn cur_plane8_mut(&mut self, pl: usize) -> (&mut [u8], usize) {
+        if let Some(p) = &mut self.publ {
+            p.plane8_tail_mut(pl)
+        } else {
+            (&mut self.cur.planes8[pl], self.cur_plane_row0[pl])
         }
     }
 
@@ -427,7 +690,7 @@ impl Dec {
         if let Some(p) = &self.publ {
             p.mv_get(idx)
         } else {
-            self.cur.mv[idx]
+            self.cur.mv[idx - self.cur_mv_off]
         }
     }
 
@@ -436,7 +699,7 @@ impl Dec {
         if let Some(p) = &mut self.publ {
             p.mv_tail_mut()
         } else {
-            (&mut self.cur.mv, 0)
+            (&mut self.cur.mv, self.cur_mv_off)
         }
     }
 
@@ -445,7 +708,7 @@ impl Dec {
         if let Some(p) = &mut self.publ {
             p.segmap_tail_mut()
         } else {
-            (&mut self.cur.segmap, 0)
+            (&mut self.cur.segmap, self.cur_segmap_off)
         }
     }
 

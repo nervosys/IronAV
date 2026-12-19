@@ -39,6 +39,36 @@ impl PlanePool {
     }
 }
 
+/// Copies a window of 8-bit decoded samples directly into `out` (emptied first, grown only if needed).
+pub(crate) fn copy_u8_window(mut out: Vec<u8>, src: &[u8], stride: usize, (x, y): (usize, usize), (w, h): (usize, usize)) -> Vec<u8> {
+    out.clear();
+    append_u8_window(&mut out, src, stride, (x, y), (w, h));
+    out
+}
+
+/// Appends a window of 8-bit decoded samples directly into `out`.
+pub(crate) fn append_u8_window(out: &mut Vec<u8>, src: &[u8], stride: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
+    let count = w * h;
+    if count == 0 {
+        return;
+    }
+    out.reserve(count);
+    if x == 0 && w == stride {
+        out.extend_from_slice(&src[y * stride..][..count]);
+    } else {
+        let start = out.len();
+        let dest = &mut out.spare_capacity_mut()[..count];
+        for (dr, r) in (y..y + h).enumerate() {
+            // SAFETY: `src` and `dest` do not overlap; each row has `w` initialized bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(r * stride + x), dest.as_mut_ptr().add(dr * w).cast::<u8>(), w);
+            }
+        }
+        // SAFETY: all `h` rows of `w` bytes in `dest` were initialized above.
+        unsafe { out.set_len(start + count) };
+    }
+}
+
 /// Copies a window of decoded samples into an 8-bit or little-endian 16-bit output plane, written
 /// into `out` (emptied first, and grown only if it is too small).
 pub(crate) fn copy_u16_window(mut out: Vec<u8>, src: &[u16], stride: usize, (x, y): (usize, usize), (w, h): (usize, usize), wide: bool) -> Vec<u8> {
@@ -192,6 +222,22 @@ mod tests {
                 append_u16_window(&mut inc, &input, stride, (x, 7), (w, 1), wide);
                 assert_eq!(inc, full);
             }
+        }
+    }
+
+    #[test]
+    fn u8_window_copy_and_append_match_u16() {
+        let stride = 73;
+        let height = 9;
+        let input8: Vec<u8> = (0..stride * height).map(|i| ((i * 197 + 11) & 0xff) as u8).collect();
+        let input16: Vec<u16> = input8.iter().map(|&v| v as u16).collect();
+        for (x, w) in [(0, stride), (5, 31), (5, 32), (5, 64), (1, 17)] {
+            let expected = copy_u16_window(Vec::new(), &input16, stride, (x, 2), (w, 6), false);
+            assert_eq!(copy_u8_window(Vec::new(), &input8, stride, (x, 2), (w, 6)), expected);
+            let mut inc = Vec::with_capacity(expected.len());
+            append_u8_window(&mut inc, &input8, stride, (x, 2), (w, 2));
+            append_u8_window(&mut inc, &input8, stride, (x, 4), (w, 4));
+            assert_eq!(inc, expected);
         }
     }
 }

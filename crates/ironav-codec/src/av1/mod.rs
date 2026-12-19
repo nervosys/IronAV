@@ -29,15 +29,15 @@ pub mod symbol;
 pub mod tables;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
 
 use crate::picture_workers::PictureWorkers;
-use crate::plane_copy::{copy_u16_window, PlanePool};
-use block::{Av1BufPool, FrameDec, FrameScratch, Picture};
-use ipred::Plane;
+use crate::plane_copy::{copy_u16_window, copy_u8_window, PlanePool};
+use block::{Av1BufPool, FrameDec, FrameScratch, Picture, RowGate, RowPlane8};
+use ipred::{Plane, Plane8};
 use obu::*;
 use symbol::Cdfs;
 
@@ -91,6 +91,249 @@ pub(crate) fn postfilter(f: &mut FrameDec, threads: usize) {
     });
 }
 
+#[derive(Default)]
+struct StreamPfScratch {
+    prev_pre: [[Vec<u8>; 2]; 3],
+    next_pre: [[Vec<u8>; 2]; 3],
+    sub_prev: [[Vec<u8>; 2]; 3],
+    cdef_in: [Vec<u8>; 3],
+}
+
+/// Ensures `pic.mark_ready_y(usize::MAX)` fires even on early return or panic so dependent inter
+/// frames waiting on `pic.wait_y(...)` never deadlock.
+struct ReadyGuard<'a> {
+    pic: &'a Picture,
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        self.pic.mark_ready_y(usize::MAX);
+    }
+}
+
+/// Zero-`PRE`-clone 64-row streaming postfilter for native 8-bit non-superres frames: streams
+/// deblock -> CDEF -> loop restoration stripe-by-stripe in L2 cache (~200 KB total) and updates
+/// `pic.mark_ready_y(...)` after every 64-luma-row stripe so dependent frames overlap immediately!
+fn postfilter_u8_streaming(f: &FrameDec, pic: &Picture) {
+    let _done_guard = ReadyGuard { pic };
+    let has_lf = f.h.lf_level[0] != 0 || f.h.lf_level[1] != 0;
+    let num_planes = f.num_planes;
+    let cdef_n = 1usize << f.h.cdef_bits;
+    let cdef_enabled = f.seq.enable_cdef && !f.h.coded_lossless && !f.h.allow_intrabc;
+    let has_cdef_y = cdef_enabled && (0..cdef_n).any(|i| f.h.cdef_y_pri[i] != 0 || f.h.cdef_y_sec[i] != 0);
+    let has_cdef_uv = cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0 || f.h.cdef_uv_sec[i] != 0);
+    let has_cdef = (has_cdef_y || has_cdef_uv) && !f.cdef_idx.iter().all(|&i| i < 0);
+    // The CDEF direction is searched on luma whenever any primary strength is set, chroma's
+    // included (see `cdef_stripe_u8`), so luma's input is needed even when luma is not filtered.
+    let cdef_reads_y = has_cdef_y || (cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0));
+    let uses_lr = f.h.uses_lr;
+    let need_plane_pre = [
+        cdef_reads_y || f.h.lr_type[0] != lr::RESTORE_NONE,
+        num_planes > 1 && (has_cdef_uv || f.h.lr_type[1] != lr::RESTORE_NONE),
+        num_planes > 2 && (has_cdef_uv || f.h.lr_type[2] != lr::RESTORE_NONE),
+    ];
+    let need_plane_cdef = [cdef_reads_y, has_cdef_uv, has_cdef_uv];
+    let height = f.h.height as usize;
+    if !has_lf && !has_cdef && !uses_lr {
+        pic.mark_ready_y(height);
+        return;
+    }
+
+    let mi_rows = f.h.mi_rows;
+    let grid_h = mi_rows * 4;
+    let ss = f.ss;
+    let strides = [pic.planes8[0].stride, pic.planes8[1].stride, pic.planes8[2].stride];
+
+    std::thread_local! {
+        static PF8: std::cell::RefCell<StreamPfScratch> = std::cell::RefCell::new(StreamPfScratch::default());
+    }
+    PF8.with(|cell| {
+        let mut sc_guard = cell.borrow_mut();
+        let sc = &mut *sc_guard;
+        if has_cdef || uses_lr {
+            for p in 0..num_planes {
+                if !need_plane_pre[p] {
+                    continue;
+                }
+                let st = strides[p];
+                for r in 0..2 {
+                    sc.prev_pre[p][r].resize(st, 0);
+                    sc.next_pre[p][r].resize(st, 0);
+                    if need_plane_cdef[p] {
+                        sc.sub_prev[p][r].resize(st, 0);
+                    }
+                }
+            }
+        }
+
+        for m in 0usize.. {
+            let ss_y = 64 * m as isize - 8;
+            if ss_y >= grid_h as isize {
+                break;
+            }
+            let y0_luma = ss_y.max(0) as usize;
+            let y0s = [y0_luma, y0_luma >> ss[1], y0_luma >> ss[1]];
+
+            // SAFETY: this thread is the sole postfilter writer; `pic.ready_y <= y0_luma`, so
+            // `tail_mut(y0s[p])` is strictly disjoint from all readers' `prefix(<= y0s[p])`.
+            let mut tails: [&mut [u8]; 3] = unsafe {
+                [
+                    pic.planes8[0].tail_mut(y0s[0]),
+                    pic.planes8[1].tail_mut(y0s[1]),
+                    pic.planes8[2].tail_mut(y0s[2]),
+                ]
+            };
+
+            // 1) Deblock band `m` (Pass 0 shifted +2 MI rows ahead so Pass 1 never reads
+            //    un-vertically-filtered pixels and never writes into rows < y0s[p]).
+            if has_lf {
+                let v0 = if m == 0 { 0 } else { (16 * m + 2).min(mi_rows) };
+                let v1 = (16 * m + 18).min(mi_rows);
+                let h0 = (16 * m).min(mi_rows);
+                let h1 = (16 * m + 16).min(mi_rows);
+                if v0 < v1 || h0 < h1 {
+                    lf::deblock_band_u8(f, &mut tails, strides, y0s, v0..v1, h0..h1);
+                }
+            }
+
+            // 2) Save the bottom 2 deblocked rows of stripe `m` for stripe `m + 1`'s CDEF & LR.
+            let r0 = y0_luma / 4;
+            let r1 = ((64 * m + 56) / 4).min(mi_rows);
+            if has_cdef || uses_lr {
+                for p in 0..num_planes {
+                    if !need_plane_pre[p] {
+                        continue;
+                    }
+                    let sy = if p == 0 { 0 } else { ss[1] };
+                    let st = strides[p];
+                    let y0 = y0s[p];
+                    let next_ss = (64 * (m + 1) - 8) >> sy;
+                    if next_ss <= pic.planes8[p].rows() && next_ss >= y0 + 2 {
+                        let ra = next_ss - 2 - y0;
+                        let rb = next_ss - 1 - y0;
+                        sc.next_pre[p][0][..st].copy_from_slice(&tails[p][ra * st..(ra + 1) * st]);
+                        sc.next_pre[p][1][..st].copy_from_slice(&tails[p][rb * st..(rb + 1) * st]);
+                    }
+                }
+            }
+
+            // 3) Run CDEF in 16-luma-row L1D-hot sub-strips (<= 38 KB `cdef_in` vs 130 KB),
+            //    writing directly into `tails[p]` and leaving rows `>= se + 1` untouched for LR.
+            let stripe_has_cdef = has_cdef && r0 < r1 && {
+                let cr0 = r0 >> 4;
+                let cr1 = ((r1 - 1) >> 4).min(f.h.mi_rows.div_ceil(16).saturating_sub(1));
+                let mut any = false;
+                for cr in cr0..=cr1 {
+                    let row_slice = &f.cdef_idx[cr * f.cdef_stride..(cr + 1) * f.cdef_stride];
+                    if row_slice.iter().any(|&v| {
+                        v >= 0 && {
+                            let u = v as usize;
+                            f.h.cdef_y_pri[u] != 0
+                                || f.h.cdef_y_sec[u] != 0
+                                || (num_planes > 1 && (f.h.cdef_uv_pri[u] != 0 || f.h.cdef_uv_sec[u] != 0))
+                        }
+                    }) {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            };
+            if stripe_has_cdef {
+                if m > 0 {
+                    for p in 0..num_planes {
+                        if need_plane_cdef[p] {
+                            let st = strides[p];
+                            sc.sub_prev[p][0][..st].copy_from_slice(&sc.prev_pre[p][0][..st]);
+                            sc.sub_prev[p][1][..st].copy_from_slice(&sc.prev_pre[p][1][..st]);
+                        }
+                    }
+                }
+                let mut sr0 = r0;
+                while sr0 < r1 {
+                    let sr1 = (sr0 + 4).min(r1);
+                    let sub_y0_luma = sr0 * 4;
+                    let sub_y0s = [sub_y0_luma, sub_y0_luma >> ss[1], sub_y0_luma >> ss[1]];
+                    for p in 0..num_planes {
+                        if !need_plane_cdef[p] {
+                            continue;
+                        }
+                        let sy = if p == 0 { 0 } else { ss[1] };
+                        let st = strides[p];
+                        let rel_y = sub_y0s[p] - y0s[p];
+                        let sh_cdef = (((sr1 - sr0 + 1) & !1) * 4) >> sy;
+                        let need = (sh_cdef + 4) * st;
+                        if sc.cdef_in[p].len() < need {
+                            sc.cdef_in[p].resize(need, 0);
+                        }
+                        let cin = &mut sc.cdef_in[p][..need];
+                        if sub_y0s[p] >= 2 {
+                            cin[..st].copy_from_slice(&sc.sub_prev[p][0][..st]);
+                            cin[st..2 * st].copy_from_slice(&sc.sub_prev[p][1][..st]);
+                        }
+                        let avail_rows = (tails[p].len() / st.max(1)).saturating_sub(rel_y);
+                        let copy_rows = (sh_cdef + 2).min(avail_rows);
+                        if copy_rows > 0 {
+                            cin[2 * st..(2 + copy_rows) * st].copy_from_slice(&tails[p][rel_y * st..(rel_y + copy_rows) * st]);
+                        }
+                        if sr1 < r1 && sh_cdef >= 2 {
+                            sc.sub_prev[p][0][..st].copy_from_slice(&cin[sh_cdef * st..(sh_cdef + 1) * st]);
+                            sc.sub_prev[p][1][..st].copy_from_slice(&cin[(sh_cdef + 1) * st..(sh_cdef + 2) * st]);
+                        }
+                    }
+                    let [t0, t1, t2] = &mut tails;
+                    let mut sub_tails: [&mut [u8]; 3] = [
+                        &mut t0[(sub_y0s[0] - y0s[0]) * strides[0]..],
+                        &mut t1[(sub_y0s[1] - y0s[1]) * strides[1]..],
+                        &mut t2[(sub_y0s[2] - y0s[2]) * strides[2]..],
+                    ];
+                    let cin_refs: [&[u8]; 3] = [&sc.cdef_in[0], &sc.cdef_in[1], &sc.cdef_in[2]];
+                    cdef::cdef_stripe_u8(f, &cin_refs, &mut sub_tails, strides, sub_y0s, sr0, sr1);
+                    sr0 = sr1;
+                }
+            }
+
+            // 4) Run Loop Restoration on stripe `m`, reading CDEF output from `tails[p]` inside
+            //    `[ss, se]`, `prev_pre` above `ss`, and untouched deblocked `tails[p]` below `se`.
+            if uses_lr {
+                for p in 0..num_planes {
+                    if f.h.lr_type[p] == lr::RESTORE_NONE {
+                        continue;
+                    }
+                    let sy = if p == 0 { 0 } else { ss[1] };
+                    let ph = (height + sy) >> sy;
+                    let ss_p = (64 * m as isize - 8) >> sy;
+                    if ss_p >= ph as isize {
+                        continue;
+                    }
+                    let se_p = ss_p + (64 >> sy) as isize - 1;
+                    let y0 = y0s[p];
+                    let y1 = (se_p.min(ph as isize - 1)) as usize;
+                    let sh_lr = y1 + 1 - y0;
+                    let st = strides[p];
+                    let (band, rest) = tails[p].split_at_mut(sh_lr * st);
+                    let pre_above = [&sc.prev_pre[p][0][..], &sc.prev_pre[p][1][..]];
+                    let pre_below = if rest.len() >= 2 * st {
+                        [&rest[..st], &rest[st..2 * st]]
+                    } else if rest.len() >= st {
+                        [&rest[..st], &rest[..st]]
+                    } else {
+                        [&[][..], &[][..]]
+                    };
+                    lr::lr_stripe_u8_inplace(f, p, m, band, st, pre_above, pre_below);
+                }
+            }
+
+            if has_cdef || uses_lr {
+                std::mem::swap(&mut sc.prev_pre, &mut sc.next_pre);
+            }
+            let _ = tails;
+            pic.mark_ready_y((64 * m + 56).min(height));
+        }
+        pic.mark_ready_y(height);
+    });
+}
+
 /// A plane's rows from `row0` on, for one thread to filter: `data` holds whole rows of `stride`.
 pub(crate) struct Band<'a> {
     pub data: &'a mut [u16],
@@ -126,14 +369,17 @@ pub(crate) fn for_each_par<T: Send>(items: Vec<T>, threads: usize, job: impl Fn(
 type ReadyPair = (Arc<Picture>, Arc<Cdfs>);
 
 /// Reference slot shared between the parser thread and frame-parallel worker threads.
-/// Header metadata (`state`) is known immediately on submission; decoded `(Picture, Cdfs)` and
-/// pre-packed output `Frame` are published once the frame's worker finishes.
+/// Header metadata (`state`) is known immediately on submission; decoded `(Picture, Cdfs)` are
+/// published immediately after `postfilter` (unblocking dependent inter frames BEFORE `pack_frame`
+/// and film grain run), and the packed output `Frame` is published separately.
 struct SharedSlot {
     state: RefState,
     ready: AtomicBool,
     data: Mutex<Option<std::result::Result<ReadyPair, String>>>,
     cv: Condvar,
+    output_ready: AtomicBool,
     output: Mutex<Option<Result<Frame>>>,
+    output_cv: Condvar,
 }
 
 impl SharedSlot {
@@ -143,7 +389,9 @@ impl SharedSlot {
             ready: AtomicBool::new(false),
             data: Mutex::new(None),
             cv: Condvar::new(),
+            output_ready: AtomicBool::new(false),
             output: Mutex::new(None),
+            output_cv: Condvar::new(),
         }
     }
 
@@ -152,22 +400,41 @@ impl SharedSlot {
         self.ready.load(Ordering::Acquire)
     }
 
-    fn publish(&self, pic: Arc<Picture>, cdfs: Arc<Cdfs>, output: Option<Result<Frame>>) {
-        if let Some(out) = output {
-            *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Some(out);
-        }
+    #[inline]
+    fn is_output_ready(&self) -> bool {
+        self.output_ready.load(Ordering::Acquire)
+    }
+
+    fn publish_ref(&self, pic: Arc<Picture>, cdfs: Arc<Cdfs>) {
         let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         *g = Some(Ok((pic, cdfs)));
         self.ready.store(true, Ordering::Release);
         self.cv.notify_all();
     }
 
+    fn publish_output(&self, output: Result<Frame>) {
+        let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = Some(output);
+        self.output_ready.store(true, Ordering::Release);
+        self.output_cv.notify_all();
+    }
+
     fn fail(&self, msg: String) {
-        let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.is_none() {
-            *g = Some(Err(msg));
-            self.ready.store(true, Ordering::Release);
-            self.cv.notify_all();
+        {
+            let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() {
+                *g = Some(Err(msg.clone()));
+                self.ready.store(true, Ordering::Release);
+                self.cv.notify_all();
+            }
+        }
+        {
+            let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() {
+                *g = Some(Err(invalid(&msg)));
+                self.output_ready.store(true, Ordering::Release);
+                self.output_cv.notify_all();
+            }
         }
     }
 
@@ -193,14 +460,15 @@ impl SharedSlot {
     }
 
     fn take_output(&self) -> Result<Frame> {
-        let out = self.output.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match out {
-            Some(res) => res,
-            None => {
-                // Worker failed before packing output; surface its error.
-                self.wait_ready()?;
-                Err(invalid("AV1 missing output frame"))
+        let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(res) = g.take() {
+                return res;
             }
+            if self.is_output_ready() {
+                return Err(invalid("AV1 missing output frame"));
+            }
+            g = self.output_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -234,9 +502,10 @@ enum DisplayItem {
 }
 
 impl DisplayItem {
-    fn slot(&self) -> &SharedSlot {
+    fn is_ready_to_emit(&self) -> bool {
         match self {
-            DisplayItem::Coded(s) | DisplayItem::Existing { slot: s, .. } => s,
+            DisplayItem::Coded(s) => s.is_output_ready(),
+            DisplayItem::Existing { slot, .. } => slot.is_ready(),
         }
     }
 }
@@ -302,7 +571,9 @@ fn is_last_tile_group(h: &FrameHeader, data: &[u8]) -> Result<bool> {
 }
 
 /// Decodes one tile group into `f` from `cdf`, updating `saved` when the context update tile runs.
-fn decode_tile_group(f: &mut FrameDec, cdf: &Cdfs, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize) -> Result<()> {
+/// When `owned_cdf` is `Some` and the tile group has a single tile (`tiles.len() == 1`), moves
+/// `owned_cdf` directly into `decode_tile` without cloning the 40 KB `Cdfs` table.
+fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Option<Box<Cdfs>>, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize) -> Result<()> {
     let h = &f.h;
     let num = h.num_tiles();
     let mut b = Bits::new(data);
@@ -332,15 +603,24 @@ fn decode_tile_group(f: &mut FrameDec, cdf: &Cdfs, saved: &mut Option<Box<Cdfs>>
     }
     // Intra block copy predicts from the frame being decoded, so its tiles decode in place.
     if threads > 1 && tiles.len() > 1 && !h.allow_intrabc {
-        for (tn, res) in decode_tiles_par(f, cdf, &tiles, threads) {
+        let base = cdf.unwrap_or_else(|| owned_cdf.as_deref().expect("cdf"));
+        for (tn, res) in decode_tiles_par(f, base, &tiles, threads) {
             let out = res?;
             if tn == ctx_tile {
                 *saved = Some(out);
             }
         }
+    } else if tiles.len() == 1 {
+        let (tn, tile) = tiles[0];
+        let tile_cdf = owned_cdf.take().unwrap_or_else(|| Box::new(cdf.expect("cdf").clone()));
+        let out = f.decode_tile(tile, tn / cols, tn % cols, tile_cdf)?;
+        if tn == ctx_tile {
+            *saved = Some(out);
+        }
     } else {
+        let base = cdf.unwrap_or_else(|| owned_cdf.as_deref().expect("cdf"));
         for (tn, tile) in tiles {
-            let out = f.decode_tile(tile, tn / cols, tn % cols, Box::new(cdf.clone()))?;
+            let out = f.decode_tile(tile, tn / cols, tn % cols, Box::new(base.clone()))?;
             if tn == ctx_tile {
                 *saved = Some(out);
             }
@@ -351,14 +631,43 @@ fn decode_tile_group(f: &mut FrameDec, cdf: &Cdfs, saved: &mut Option<Box<Cdfs>>
 
 /// Packs a decoded `Picture` (with optional film grain) into an output `Frame`, reusing plane
 /// buffers from `out_pool`.
-fn pack_frame(p: &Picture, grain: Option<&film_grain::FilmGrain>, pts: i64, out_pool: &Mutex<PlanePool>) -> Result<Frame> {
+fn pack_frame(p: &Picture, grain: Option<&film_grain::FilmGrain>, pts: i64, buf_pool: &Av1BufPool, out_pool: &Mutex<PlanePool>) -> Result<Frame> {
+    p.wait_y(p.height);
+    if p.is_u8() && grain.is_none() && !p.rgb {
+        let pix_fmt = match (p.mono, p.ss) {
+            (true, _) => PixelFormat::Gray8,
+            (false, [1, 1]) => PixelFormat::Yuv420p,
+            (false, [1, 0]) => PixelFormat::Yuv422p,
+            (false, [0, 0]) => PixelFormat::Yuv444p,
+            _ => return Err(unsupported("this subsampling has no output format")),
+        };
+        let nplanes = if p.mono { 1 } else { 3 };
+        let mut planes = Vec::with_capacity(nplanes);
+        for pl in 0..nplanes {
+            let (w, h) = if pl == 0 { (p.width, p.height) } else { ((p.width + p.ss[0]) >> p.ss[0], (p.height + p.ss[1]) >> p.ss[1]) };
+            let src = &p.planes8[pl];
+            let cap_hint = (src.rows() * src.stride).max(w * h);
+            let buf = buf_pool.take_u8_out(cap_hint);
+            // SAFETY: `p.wait_y(p.height)` above guarantees all rows are finalized and immutable.
+            let slice = unsafe { src.prefix(src.rows()) };
+            planes.push(copy_u8_window(buf, slice, src.stride, (0, 0), (w, h)));
+        }
+        return Ok(Frame::Video(VideoFrame { width: p.width as u32, height: p.height as u32, pix_fmt, pts, planes }));
+    }
+    let wide_tmp;
+    let base_planes: &[Plane; 3] = if p.is_u8() {
+        wide_tmp = p.to_u16_planes();
+        &wide_tmp
+    } else {
+        &p.planes
+    };
     let grained;
     let pix: &[Plane; 3] = match grain {
         Some(g) => {
-            grained = film_grain::apply(g, &p.planes, p.width, p.height, p.bd, if p.mono { 1 } else { 3 }, p.rgb);
+            grained = film_grain::apply(g, base_planes, p.width, p.height, p.bd, if p.mono { 1 } else { 3 }, p.rgb);
             &grained
         }
-        None => &p.planes,
+        None => base_planes,
     };
     if p.rgb && !p.mono {
         if p.bd != 8 || p.ss != [0, 0] {
@@ -406,6 +715,16 @@ fn pack_frame(p: &Picture, grain: Option<&film_grain::FilmGrain>, pts: i64, out_
     Ok(Frame::Video(VideoFrame { width: p.width as u32, height: p.height as u32, pix_fmt, pts, planes }))
 }
 
+struct ActiveGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct FrameJob {
     seq: SequenceHeader,
     h: FrameHeader,
@@ -414,7 +733,8 @@ struct FrameJob {
     primary: Option<Arc<SharedSlot>>,
     ref_slots: [Option<Arc<SharedSlot>>; 7],
     slot: Arc<SharedSlot>,
-    inner_threads: usize,
+    max_threads: usize,
+    active_running: Arc<AtomicUsize>,
     buf_pool: Arc<Av1BufPool>,
     out_pool: Arc<Mutex<PlanePool>>,
 }
@@ -422,7 +742,7 @@ struct FrameJob {
 fn run_frame_job(job: FrameJob) -> Option<Error> {
     let mut guard = SlotGuard { slot: job.slot.clone(), published: false };
     let res = (|| -> Result<()> {
-        // Wait for dependencies BEFORE taking/touching frame working buffers.
+        // Wait for dependencies BEFORE taking/touching frame working buffers or counting active cores.
         let mut primary_pair: Option<ReadyPair> = None;
         if let Some(ref ps) = job.primary {
             primary_pair = Some(ps.wait_ready()?);
@@ -446,10 +766,35 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             }
         }
 
-        let cdf = match &primary_pair {
-            Some((_, c)) => Box::new((**c).clone()),
-            None => Cdfs::new(job.h.base_q_idx),
+        // Track how many frame workers are actively computing (not asleep in wait_ready) so
+        // critical-path bottleneck frames (keyframes, ARFs, Golden frames) dynamically fan out
+        // tile decode and postfilter across all idle cores without oversubscribing.
+        job.active_running.fetch_add(1, Ordering::AcqRel);
+        let active_guard = ActiveGuard { active: job.active_running.clone() };
+        let spare_threads = |max_t: usize, act: &AtomicUsize| -> usize {
+            if max_t <= 1 {
+                1
+            } else {
+                (max_t / act.load(Ordering::Acquire).max(1)).max(1)
+            }
         };
+
+        let single_tile_reuse = job.tile_groups.len() == 1 && job.h.num_tiles() == 1 && !job.h.disable_frame_end_update_cdf;
+        let cdf_ref: Option<Arc<Cdfs>>;
+        let mut owned_cdf: Option<Box<Cdfs>>;
+        if single_tile_reuse {
+            owned_cdf = Some(match &primary_pair {
+                Some((_, c)) => Box::new((**c).clone()),
+                None => Cdfs::new(job.h.base_q_idx),
+            });
+            cdf_ref = primary_pair.as_ref().map(|(_, c)| c.clone());
+        } else {
+            cdf_ref = None;
+            owned_cdf = Some(match &primary_pair {
+                Some((_, c)) => Box::new((**c).clone()),
+                None => Cdfs::new(job.h.base_q_idx),
+            });
+        }
 
         std::thread_local! {
             static SCRATCH: std::cell::RefCell<FrameScratch> = std::cell::RefCell::new(FrameScratch::default());
@@ -471,8 +816,16 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
 
             let mut saved: Option<Box<Cdfs>> = None;
             let dec_res = (|| -> Result<()> {
-                for tg in &job.tile_groups {
-                    decode_tile_group(&mut f, &cdf, &mut saved, tg, job.inner_threads)?;
+                let tile_threads = spare_threads(job.max_threads, &job.active_running);
+                if single_tile_reuse {
+                    // Move `owned_cdf` directly into the single tile with zero extra 40 KB clone.
+                    decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads)?;
+                } else {
+                    let base = owned_cdf.as_deref();
+                    let mut no_take = None;
+                    for tg in &job.tile_groups {
+                        decode_tile_group(&mut f, base, &mut no_take, &mut saved, tg, tile_threads)?;
+                    }
                 }
                 Ok(())
             })();
@@ -481,41 +834,159 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 return Err(e);
             }
 
-            postfilter(&mut f, job.inner_threads);
+            let show_frame = f.h.show_frame;
+            let is_ref = f.h.refresh_frame_flags != 0;
+            let grain = f.h.grain.clone();
+            if f.use_u8 && !is_ref {
+                // Non-reference leaf frame (~50% of B-pyramid frames): nobody will ever reference
+                // this picture, so skip CDF/seg_id/Arc publication and hand `planes8` directly into
+                // the output `VideoFrame` with ZERO memcpy when `stride == width`!
+                let [p0, p1, p2] = std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]);
+                let mut pic = Picture {
+                    width: f.h.upscaled_width as usize,
+                    height: f.h.height as usize,
+                    bd: f.bd,
+                    ss: f.ss,
+                    mono: f.num_planes == 1,
+                    rgb: f.seq.rgb,
+                    planes: [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
+                    planes8: [RowPlane8::from_plane8(p0), RowPlane8::from_plane8(p1), RowPlane8::from_plane8(p2)],
+                    gate: RowGate::new(0),
+                    frame_type: f.h.frame_type,
+                    order_hint: f.h.order_hint,
+                    saved_hints: f.h.order_hints,
+                    mi_rows: f.h.mi_rows,
+                    mi_cols: f.h.mi_cols,
+                    mvs: Vec::new(),
+                    seg_ids: Vec::new(),
+                    pool: Some(job.buf_pool.clone()),
+                };
+                postfilter_u8_streaming(&f, &pic);
+                f.recycle_into(&job.buf_pool, &mut sc);
+                drop(active_guard);
+                if show_frame {
+                    let nplanes = if pic.mono { 1 } else { 3 };
+                    let can_zero_copy = grain.is_none()
+                        && !pic.rgb
+                        && pic.planes8[0].stride == pic.width
+                        && (nplanes == 1 || pic.planes8[1].stride == ((pic.width + pic.ss[0]) >> pic.ss[0]));
+                    let output = if can_zero_copy {
+                        match (pic.mono, pic.ss) {
+                            (true, _) => Some(PixelFormat::Gray8),
+                            (false, [1, 1]) => Some(PixelFormat::Yuv420p),
+                            (false, [1, 0]) => Some(PixelFormat::Yuv422p),
+                            (false, [0, 0]) => Some(PixelFormat::Yuv444p),
+                            _ => None,
+                        }
+                        .map(|pix_fmt| {
+                            let mut planes = Vec::with_capacity(nplanes);
+                            for pl in 0..nplanes {
+                                let (w, h) = if pl == 0 {
+                                    (pic.width, pic.height)
+                                } else {
+                                    ((pic.width + pic.ss[0]) >> pic.ss[0], (pic.height + pic.ss[1]) >> pic.ss[1])
+                                };
+                                let mut v = pic.planes8[pl].take_vec();
+                                v.truncate(w * h);
+                                planes.push(v);
+                            }
+                            Ok(Frame::Video(VideoFrame { width: pic.width as u32, height: pic.height as u32, pix_fmt, pts: job.pts, planes }))
+                        })
+                        .unwrap_or_else(|| pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool))
+                    } else {
+                        pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool)
+                    };
+                    job.slot.publish_output(output);
+                }
+                guard.published = true;
+                return Ok(());
+            }
 
-            let mut final_cdfs = if f.h.disable_frame_end_update_cdf { cdf } else { saved.unwrap_or(cdf) };
-            final_cdfs.clear_counts();
+            let final_cdfs: Arc<Cdfs> = if f.h.disable_frame_end_update_cdf {
+                if let Some(mut c) = owned_cdf {
+                    c.clear_counts();
+                    Arc::from(c)
+                } else {
+                    cdf_ref.unwrap()
+                }
+            } else if let Some(mut s) = saved {
+                s.clear_counts();
+                Arc::from(s)
+            } else if let Some(mut c) = owned_cdf {
+                c.clear_counts();
+                Arc::from(c)
+            } else {
+                cdf_ref.unwrap()
+            };
 
             let seg_ids = if !f.h.seg_enabled {
                 Vec::new()
             } else if !f.h.seg_update_map {
                 f.prev_seg.as_ref().map_or_else(Vec::new, |p| p.seg_ids.clone())
             } else {
-                f.mi.iter().map(|m| m.seg).collect()
+                f.mi.iter().map(|m| m.seg()).collect()
             };
-            let show_frame = f.h.show_frame;
-            let grain = f.h.grain.clone();
-            let pic = Arc::new(Picture {
-                width: f.h.upscaled_width as usize,
-                height: f.h.height as usize,
-                bd: f.bd,
-                ss: f.ss,
-                mono: f.num_planes == 1,
-                rgb: f.seq.rgb,
-                planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
-                frame_type: f.h.frame_type,
-                order_hint: f.h.order_hint,
-                saved_hints: f.h.order_hints,
-                mi_rows: f.h.mi_rows,
-                mi_cols: f.h.mi_cols,
-                mvs: std::mem::take(&mut f.saved_mvs),
-                seg_ids,
-                pool: Some(job.buf_pool.clone()),
-            });
-            f.recycle_into(&job.buf_pool, &mut sc);
+            let pic = if f.use_u8 {
+                let [p0, p1, p2] = std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]);
+                let pic = Arc::new(Picture {
+                    width: f.h.upscaled_width as usize,
+                    height: f.h.height as usize,
+                    bd: f.bd,
+                    ss: f.ss,
+                    mono: f.num_planes == 1,
+                    rgb: f.seq.rgb,
+                    planes: [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
+                    planes8: [RowPlane8::from_plane8(p0), RowPlane8::from_plane8(p1), RowPlane8::from_plane8(p2)],
+                    gate: RowGate::new(0),
+                    frame_type: f.h.frame_type,
+                    order_hint: f.h.order_hint,
+                    saved_hints: f.h.order_hints,
+                    mi_rows: f.h.mi_rows,
+                    mi_cols: f.h.mi_cols,
+                    mvs: std::mem::take(&mut f.saved_mvs),
+                    seg_ids,
+                    pool: Some(job.buf_pool.clone()),
+                });
+                // Publish CDFs, MVs, seg_ids, and row-gated Picture IMMEDIATELY before postfilter
+                // so dependent inter frames start motion field + entropy + MC in parallel!
+                job.slot.publish_ref(pic.clone(), final_cdfs);
+                postfilter_u8_streaming(&f, &pic);
+                f.recycle_into(&job.buf_pool, &mut sc);
+                drop(active_guard);
+                pic
+            } else {
+                let pf_threads = spare_threads(job.max_threads, &job.active_running);
+                postfilter(&mut f, pf_threads);
+                let h = f.h.height as usize;
+                let pic = Arc::new(Picture {
+                    width: f.h.upscaled_width as usize,
+                    height: h,
+                    bd: f.bd,
+                    ss: f.ss,
+                    mono: f.num_planes == 1,
+                    rgb: f.seq.rgb,
+                    planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
+                    planes8: [RowPlane8::empty(), RowPlane8::empty(), RowPlane8::empty()],
+                    gate: RowGate::new(h),
+                    frame_type: f.h.frame_type,
+                    order_hint: f.h.order_hint,
+                    saved_hints: f.h.order_hints,
+                    mi_rows: f.h.mi_rows,
+                    mi_cols: f.h.mi_cols,
+                    mvs: std::mem::take(&mut f.saved_mvs),
+                    seg_ids,
+                    pool: Some(job.buf_pool.clone()),
+                });
+                f.recycle_into(&job.buf_pool, &mut sc);
+                drop(active_guard);
+                job.slot.publish_ref(pic.clone(), final_cdfs);
+                pic
+            };
 
-            let output = show_frame.then(|| pack_frame(&pic, grain.as_ref(), job.pts, &job.out_pool));
-            job.slot.publish(pic, Arc::from(final_cdfs), output);
+            if show_frame {
+                let output = pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool);
+                job.slot.publish_output(output);
+            }
             guard.published = true;
             Ok(())
         })
@@ -539,6 +1010,8 @@ pub struct Av1Decoder {
     /// Maximum frame-parallel worker threads (1 runs synchronously on the caller's thread).
     threads: usize,
     workers: PictureWorkers<Option<Error>>,
+    /// Number of frame workers currently actively executing (not blocked in `wait_ready`).
+    active_running: Arc<AtomicUsize>,
     /// HDR metadata from the metadata OBUs seen so far.
     hdr: HdrMetadata,
     /// Reusable reference plane and MV buffer pool.
@@ -551,7 +1024,7 @@ impl Av1Decoder {
     /// `extradata` is the av1C box (or Matroska CodecPrivate), whose config OBUs may hold the
     /// sequence header. Decodes independent frames in parallel across up to 16 worker threads.
     pub fn new(extradata: &[u8]) -> Self {
-        Self::with_threads(extradata, std::thread::available_parallelism().map_or(1, |n| n.get()).min(16))
+        Self::with_threads(extradata, std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
     }
 
     /// Single-threaded low-delay decoder: returns each decoded picture immediately from the
@@ -572,6 +1045,7 @@ impl Av1Decoder {
             out: Vec::new(),
             threads,
             workers: PictureWorkers::new(threads, "ironav-av1", None),
+            active_running: Arc::new(AtomicUsize::new(0)),
             hdr: HdrMetadata::default(),
             buf_pool: Arc::new(Av1BufPool::default()),
             out_pool: Arc::new(Mutex::new(PlanePool::default())),
@@ -606,7 +1080,7 @@ impl Av1Decoder {
             self.join_oldest_worker()?;
         }
         while let Some(front) = self.display.front() {
-            if !front.slot().is_ready() {
+            if !front.is_ready_to_emit() {
                 break;
             }
             let item = self.display.pop_front().unwrap();
@@ -614,7 +1088,7 @@ impl Av1Decoder {
                 DisplayItem::Coded(slot) => slot.take_output()?,
                 DisplayItem::Existing { slot, pts } => {
                     let (pic, _) = slot.wait_ready()?;
-                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.out_pool)?
+                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.buf_pool, &self.out_pool)?
                 }
             };
             self.out.push(frame);
@@ -655,15 +1129,6 @@ impl Av1Decoder {
         let slot = Arc::new(SharedSlot::new(state));
         let show_frame = h.show_frame;
         let refresh = h.refresh_frame_flags;
-        let is_key = h.frame_type == KEY_FRAME;
-
-        // When a keyframe arrives with no other frames in flight, let its tile/postfilter stages
-        // fan out across the codec pool so downstream frames unblock faster.
-        let inner_threads = if self.threads > 1 && is_key && self.workers.is_empty() {
-            self.threads
-        } else {
-            1
-        };
 
         let job = FrameJob {
             seq,
@@ -673,7 +1138,8 @@ impl Av1Decoder {
             primary,
             ref_slots,
             slot: slot.clone(),
-            inner_threads,
+            max_threads: self.threads,
+            active_running: self.active_running.clone(),
             buf_pool: self.buf_pool.clone(),
             out_pool: self.out_pool.clone(),
         };
@@ -793,7 +1259,7 @@ impl Decoder for Av1Decoder {
                 DisplayItem::Coded(slot) => slot.take_output()?,
                 DisplayItem::Existing { slot, pts } => {
                     let (pic, _) = slot.wait_ready()?;
-                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.out_pool)?
+                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.buf_pool, &self.out_pool)?
                 }
             };
             self.out.push(frame);
@@ -815,7 +1281,14 @@ impl Decoder for Av1Decoder {
 
     fn recycle(&mut self, frame: Frame) {
         if let Frame::Video(v) = frame {
-            self.out_pool.lock().unwrap_or_else(PoisonError::into_inner).give(v.planes);
+            let is_u8 = matches!(v.pix_fmt, PixelFormat::Gray8 | PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p);
+            if is_u8 {
+                for p in v.planes {
+                    self.buf_pool.give_plane8(p);
+                }
+            } else {
+                self.out_pool.lock().unwrap_or_else(PoisonError::into_inner).give(v.planes);
+            }
         }
     }
 

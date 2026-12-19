@@ -570,7 +570,7 @@ impl FrameEnc {
             if plane > 0 && m.ref_frame[0] > 0 {
                 return false;
             }
-            let mode = if plane == 0 { m.y_mode } else { m.uv_mode };
+            let mode = if plane == 0 { m.y_mode() } else { m.uv_mode() };
             (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&mode)
         };
         let mut s = false;
@@ -668,8 +668,8 @@ impl FrameEnc {
         let mut mb = [0f64; 13];
         let mut ab = [[0f64; 7]; 13];
         let (r, c) = (base.row, base.col);
-        let above = if base.avail_u { self.mi_at(r - 1, c).y_mode } else { DC_PRED };
-        let left = if base.avail_l { self.mi_at(r, c - 1).y_mode } else { DC_PRED };
+        let above = if base.avail_u { self.mi_at(r - 1, c).y_mode() } else { DC_PRED };
+        let left = if base.avail_l { self.mi_at(r, c - 1).y_mode() } else { DC_PRED };
         for m in 0..=MAX_MODE as usize {
             mb[m] = if !luma {
                 sym_bits(&self.cdf.uv_mode_cfl[ymode as usize], m)
@@ -842,8 +842,8 @@ impl FrameEnc {
         let has_cols = c + half < self.mi_cols;
         let p = self.plan.get(&(r, c, bs)).map_or(3, |&p| p as usize);
         let bsl = MI_W_LOG2[bs] as usize;
-        let above = r > self.f.tile[0] && (MI_W_LOG2[self.mi_at(r - 1, c).size as usize] as usize) < bsl;
-        let left = c > self.f.tile[2] && (MI_H_LOG2[self.mi_at(r, c - 1).size as usize] as usize) < bsl;
+        let above = r > self.f.tile[0] && (MI_W_LOG2[self.mi_at(r - 1, c).size() as usize] as usize) < bsl;
+        let left = c > self.f.tile[2] && (MI_H_LOG2[self.mi_at(r, c - 1).size() as usize] as usize) < bsl;
         let ctx = left as usize * 2 + above as usize;
         if has_rows && has_cols {
             let cdf: &mut [u16] = match bsl {
@@ -1528,7 +1528,7 @@ impl FrameEnc {
 
     /// Codes the mode info of the block: the skip flag, then the inter or intra mode info.
     fn write_mode_info(&mut self, r: usize, c: usize, bs: usize, skip: bool, inter: Option<InterChoice>) {
-        let ctx = self.above_mi().is_some_and(|m| m.skip) as usize + self.left_mi().is_some_and(|m| m.skip) as usize;
+        let ctx = self.above_mi().is_some_and(|m| m.skip()) as usize + self.left_mi().is_some_and(|m| m.skip()) as usize;
         self.se.symbol(skip as usize, &mut self.cdf.skip[ctx]);
         let is_inter = self.f.b.is_inter;
         if !self.key {
@@ -1558,8 +1558,8 @@ impl FrameEnc {
         }
         let (y_mode, ang_y, uv_mode, ang_uv) = (self.f.b.y_mode, self.f.b.angle_y, self.f.b.uv_mode, self.f.b.angle_uv);
         if self.key {
-            let above = if r > self.f.tile[0] { self.mi_at(r - 1, c).y_mode } else { DC_PRED };
-            let left = if c > self.f.tile[2] { self.mi_at(r, c - 1).y_mode } else { DC_PRED };
+            let above = if r > self.f.tile[0] { self.mi_at(r - 1, c).y_mode() } else { DC_PRED };
+            let left = if c > self.f.tile[2] { self.mi_at(r, c - 1).y_mode() } else { DC_PRED };
             self.se.symbol(y_mode as usize, &mut self.cdf.kf_y_mode[INTRA_MODE_CONTEXT[above as usize]][INTRA_MODE_CONTEXT[left as usize]]);
         } else {
             self.se.symbol(y_mode as usize, &mut self.cdf.y_mode[SIZE_GROUP[bs] as usize]);

@@ -47,6 +47,7 @@ impl<T: Copy> Cells<T> {
 /// The buffers of a published picture, for a new one to reuse.
 struct Spare {
     planes: [Vec<u16>; 3],
+    planes8: [Vec<u8>; 3],
     mv: Vec<MvField>,
 }
 
@@ -75,14 +76,17 @@ impl BufPool {
         }
     }
 
-    fn take_shared(&self, lens: [usize; 3], mv: usize) -> Option<Spare> {
+    fn take_shared(&self, lens: [usize; 3], mv: usize, use_u8: bool) -> Option<Spare> {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(b) = s.pop() {
-            if b.mv.len() == mv && b.planes.iter().zip(lens).all(|(p, n)| p.len() == n) {
-                return Some(b);
-            }
-        }
-        None
+        let idx = s.iter().rposition(|b| {
+            b.mv.len() == mv
+                && if use_u8 {
+                    b.planes8.iter().zip(lens).all(|(p, n)| p.len() == n)
+                } else {
+                    b.planes.iter().zip(lens).all(|(p, n)| p.len() == n)
+                }
+        })?;
+        Some(s.swap_remove(idx))
     }
 }
 
@@ -90,6 +94,7 @@ impl BufPool {
 /// luma rows are final.
 pub struct SharedFrame {
     planes: [Cells<u16>; 3],
+    planes8: [Cells<u8>; 3],
     mv: Cells<MvField>,
     pub width: usize,
     pub height: usize,
@@ -130,33 +135,54 @@ impl SharedFrame {
             _ => (w, h),
         };
         let (w16, h16) = (w.div_ceil(16), h.div_ceil(16));
+        let use_u8 = sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8;
         let mid = |bd: u32| 1u16 << (bd - 1);
         let lens = [w * h, cw * ch, cw * ch];
-        let Spare { planes, mv } = match pool.take_shared(lens, w16 * h16) {
+        let Spare { planes, planes8, mv } = match pool.take_shared(lens, w16 * h16, use_u8) {
             Some(mut s) => {
                 if grey {
-                    s.planes[0].fill(mid(sps.bit_depth_luma));
-                    s.planes[1].fill(mid(sps.bit_depth_chroma));
-                    s.planes[2].fill(mid(sps.bit_depth_chroma));
+                    if use_u8 {
+                        for p in &mut s.planes8 {
+                            p.fill(128u8);
+                        }
+                    } else {
+                        s.planes[0].fill(mid(sps.bit_depth_luma));
+                        s.planes[1].fill(mid(sps.bit_depth_chroma));
+                        s.planes[2].fill(mid(sps.bit_depth_chroma));
+                    }
                     s.mv.fill(MvField::default());
                 }
                 s
             }
             None => {
-                if grey {
+                if use_u8 {
+                    let v = if grey { 128u8 } else { 0u8 };
+                    Spare {
+                        planes: [Vec::new(), Vec::new(), Vec::new()],
+                        planes8: [vec![v; lens[0]], vec![v; lens[1]], vec![v; lens[2]]],
+                        mv: vec![MvField::default(); w16 * h16],
+                    }
+                } else if grey {
                     Spare {
                         planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]],
+                        planes8: [Vec::new(), Vec::new(), Vec::new()],
                         mv: vec![MvField::default(); w16 * h16],
                     }
                 } else {
                     // Demand-zero pages so workers fault them in parallel instead of serially on the caller thread.
-                    Spare { planes: [vec![0u16; lens[0]], vec![0u16; lens[1]], vec![0u16; lens[2]]], mv: vec![MvField::default(); w16 * h16] }
+                    Spare {
+                        planes: [vec![0u16; lens[0]], vec![0u16; lens[1]], vec![0u16; lens[2]]],
+                        planes8: [Vec::new(), Vec::new(), Vec::new()],
+                        mv: vec![MvField::default(); w16 * h16],
+                    }
                 }
             }
         };
         let [a, b, c] = planes;
+        let [a8, b8, c8] = planes8;
         SharedFrame {
             planes: [Cells::new(a), Cells::new(b), Cells::new(c)],
+            planes8: [Cells::new(a8), Cells::new(b8), Cells::new(c8)],
             mv: Cells::new(mv),
             width: w,
             height: h,
@@ -232,12 +258,38 @@ impl SharedFrame {
         }
     }
 
+    /// Whether this picture stores samples natively as `u8` (8-bit luma and chroma).
+    #[inline(always)]
+    pub fn is_u8(&self) -> bool {
+        !self.planes8[0].0.is_empty()
+    }
+
+    /// Waits for `rows` luma rows using a caller-owned high-water cache to skip atomic loads on hit.
+    #[inline(always)]
+    pub fn wait_cached(&self, rows: usize, cached: &mut usize) -> usize {
+        let rows = rows.min(self.height);
+        if *cached >= rows {
+            return *cached;
+        }
+        let d = self.wait(rows);
+        *cached = d;
+        d
+    }
+
     /// The final rows of a plane, at least those that go with the first `rows` luma rows: waits for them.
     pub fn plane(&self, c: usize, rows: usize) -> &[u16] {
         let d = self.wait(rows);
         let stride = if c == 0 { self.width } else { self.cwidth };
         // SAFETY: the publisher wrote these rows before its release store of `done`, which `wait`
         // loaded with acquire, and from then on it writes only rows past them
+        unsafe { self.planes[c].prefix(self.plane_rows(c, d) * stride) }
+    }
+
+    #[inline(always)]
+    pub fn plane_cached(&self, c: usize, rows: usize, cached: &mut usize) -> &[u16] {
+        let d = self.wait_cached(rows, cached);
+        let stride = if c == 0 { self.width } else { self.cwidth };
+        // SAFETY: as in `plane`
         unsafe { self.planes[c].prefix(self.plane_rows(c, d) * stride) }
     }
 
@@ -250,9 +302,43 @@ impl SharedFrame {
         unsafe { (self.planes[1].prefix(len), self.planes[2].prefix(len)) }
     }
 
+    #[inline(always)]
+    pub fn chroma_planes_cached(&self, rows: usize, cached: &mut usize) -> (&[u16], &[u16]) {
+        let d = self.wait_cached(rows, cached);
+        let len = self.plane_rows(1, d) * self.cwidth;
+        // SAFETY: as in `plane`
+        unsafe { (self.planes[1].prefix(len), self.planes[2].prefix(len)) }
+    }
+
+    /// The final rows of an 8-bit plane, waiting via `cached`.
+    #[inline(always)]
+    pub fn plane8_cached(&self, c: usize, rows: usize, cached: &mut usize) -> &[u8] {
+        let d = self.wait_cached(rows, cached);
+        let stride = if c == 0 { self.width } else { self.cwidth };
+        // SAFETY: as in `plane`
+        unsafe { self.planes8[c].prefix(self.plane_rows(c, d) * stride) }
+    }
+
+    /// The final rows of both 8-bit chroma planes, waiting via `cached`.
+    #[inline(always)]
+    pub fn chroma_planes8_cached(&self, rows: usize, cached: &mut usize) -> (&[u8], &[u8]) {
+        let d = self.wait_cached(rows, cached);
+        let len = self.plane_rows(1, d) * self.cwidth;
+        // SAFETY: as in `plane`
+        unsafe { (self.planes8[1].prefix(len), self.planes8[2].prefix(len)) }
+    }
+
     /// The whole plane, once the picture is final.
     pub fn full_plane(&self, c: usize) -> &[u16] {
         self.plane(c, self.height)
+    }
+
+    /// The whole 8-bit plane, once the picture is final.
+    pub fn full_plane8(&self, c: usize) -> &[u8] {
+        let d = self.wait(self.height);
+        let stride = if c == 0 { self.width } else { self.cwidth };
+        // SAFETY: as in `plane`
+        unsafe { self.planes8[c].prefix(self.plane_rows(c, d) * stride) }
     }
 
     /// The collocated motion of the 16x16 block containing luma position (`x`, `y`), once its rows are final.
@@ -262,6 +348,17 @@ impl SharedFrame {
             return None;
         }
         let d = self.wait(y16 * 16 + 4);
+        // SAFETY: as in `plane`
+        unsafe { self.mv.prefix(self.mv_rows(d) * self.w16) }.get(y16 * self.w16 + x16).copied()
+    }
+
+    #[inline(always)]
+    pub fn mv_cached(&self, x: usize, y: usize, cached: &mut usize) -> Option<MvField> {
+        let (x16, y16) = (x >> 4, y >> 4);
+        if x16 >= self.w16 || y16 >= self.h16 {
+            return None;
+        }
+        let d = self.wait_cached(y16 * 16 + 4, cached);
         // SAFETY: as in `plane`
         unsafe { self.mv.prefix(self.mv_rows(d) * self.w16) }.get(y16 * self.w16 + x16).copied()
     }
@@ -283,9 +380,15 @@ impl SharedFrame {
 
 impl Drop for SharedFrame {
     fn drop(&mut self) {
-        let take = |c: &mut Cells<u16>| std::mem::replace(c, Cells(Vec::new())).into_vec();
+        let take16 = |c: &mut Cells<u16>| std::mem::replace(c, Cells(Vec::new())).into_vec();
+        let take8 = |c: &mut Cells<u8>| std::mem::replace(c, Cells(Vec::new())).into_vec();
         let [a, b, c] = &mut self.planes;
-        let spare = Spare { planes: [take(a), take(b), take(c)], mv: std::mem::replace(&mut self.mv, Cells(Vec::new())).into_vec() };
+        let [a8, b8, c8] = &mut self.planes8;
+        let spare = Spare {
+            planes: [take16(a), take16(b), take16(c)],
+            planes8: [take8(a8), take8(b8), take8(c8)],
+            mv: std::mem::replace(&mut self.mv, Cells(Vec::new())).into_vec(),
+        };
         let mut s = self.pool.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if s.len() < MAX_SPARE {
             s.push(spare);
@@ -343,6 +446,33 @@ impl Publisher {
         let stride = if c == 0 { p.width } else { p.cwidth };
         // SAFETY: only this publisher writes `planes`, and rows below `self.n` are final and never written again.
         unsafe { p.planes[c].prefix(p.plane_rows(c, self.n) * stride) }
+    }
+
+    /// The three 8-bit planes from the first row that is not final on.
+    pub fn tails8(&mut self) -> [&mut [u8]; 3] {
+        let p = &*self.pic;
+        let stride = [p.width, p.cwidth, p.cwidth];
+        // SAFETY: readers see only rows below `done`, which equals `n`, and `&mut self` is unique.
+        std::array::from_fn(|c| unsafe { p.planes8[c].tail(p.plane_rows(c, self.n) * stride[c]) })
+    }
+
+    /// One 8-bit plane from its first unpublished row on, with its row stride and starting sample row.
+    #[inline(always)]
+    pub fn plane8_tail(&mut self, c: usize) -> (&mut [u8], usize, usize) {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        let row0 = p.plane_rows(c, self.n);
+        // SAFETY: as in `tails8`, readers see only rows below `done`, and `&mut self` is unique.
+        (unsafe { p.planes8[c].tail(row0 * stride) }, stride, row0)
+    }
+
+    /// Published rows of 8-bit component `c` (`0..plane_rows(c, self.n)`).
+    #[inline(always)]
+    pub fn published_plane8(&self, c: usize) -> &[u8] {
+        let p = &*self.pic;
+        let stride = if c == 0 { p.width } else { p.cwidth };
+        // SAFETY: only this publisher writes `planes8`, and rows below `self.n` are final and never written again.
+        unsafe { p.planes8[c].prefix(p.plane_rows(c, self.n) * stride) }
     }
 
     /// Rows of component `c` that `d` final luma rows make final.

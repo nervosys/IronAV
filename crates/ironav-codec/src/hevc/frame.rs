@@ -28,6 +28,8 @@ pub struct Frame {
     pub planes: [Vec<u16>; 3],
     /// The planes after deblocking, before sample adaptive offset, kept while SAO needs them (empty until then).
     pub snap: [Vec<u16>; 3],
+    /// 8-bit SAO snapshot planes reused across frames in `BufPool`.
+    pub snap8: [Vec<u8>; 3],
     pub width: usize,
     pub height: usize,
     /// Chroma plane size (zero for monochrome).
@@ -93,13 +95,15 @@ pub struct CurPic {
     pub edges: Vec<u8>,
     /// Samples the loop filters must leave alone (PCM with loop filter disabled, transquant bypass).
     pub nofilter: Vec<u8>,
+    /// Whether any entry in `nofilter` was written non-zero for this picture.
+    pub nofilter_dirty: bool,
     pub ctb_slice_addr: Vec<i32>,
     pub ctb_slice_idx: Vec<u16>,
     pub slices: Vec<SliceInfo>,
     pub sao: Vec<Sao>,
     pub ctbs_done: usize,
     /// Reusable slice decoding scratch buffers (kept across pictures in `BufPool`).
-    pub coef: Vec<i32>,
+    pub coef: Vec<i16>,
     pub(super) mc: super::inter::McScratch,
 }
 
@@ -150,14 +154,23 @@ impl CurPic {
             f.poc = poc;
             f.pts = pts;
             f.crop = sps.crop;
-            pic.pred_mode.fill(PRED_NONE);
-            pic.skip.fill(0);
-            pic.ct_depth.fill(0);
-            pic.ipm.fill(1);
-            pic.qp.fill(0);
-            pic.nz.fill(0);
-            pic.edges.fill(0);
-            pic.nofilter.fill(0);
+            if need_planes {
+                pic.pred_mode.fill(PRED_NONE);
+                pic.skip.fill(0);
+                pic.ct_depth.fill(0);
+                pic.ipm.fill(1);
+                pic.qp.fill(0);
+                pic.nz.fill(0);
+                pic.edges.fill(0);
+                pic.nofilter.fill(0);
+                pic.nofilter_dirty = false;
+            } else if pic.nofilter_dirty {
+                // Row-following decoding clears `edges` and `nz` per CTB while hot in L1,
+                // writes `skip`/`ct_depth`/`ipm`/`pred_mode`/`qp` before any `avail` neighbor
+                // reads them, and resets missing/failed CTBs via `clear_ctb_meta`.
+                pic.nofilter.fill(0);
+                pic.nofilter_dirty = false;
+            }
             // CTB size can change without changing the picture dimensions.
             pic.ctb_slice_addr.clear();
             pic.ctb_slice_addr.resize(nctb, -1);
@@ -178,6 +191,7 @@ impl CurPic {
             frame: Frame {
                 planes,
                 snap: [Vec::new(), Vec::new(), Vec::new()],
+                snap8: [Vec::new(), Vec::new(), Vec::new()],
                 width: w,
                 height: h,
                 cwidth: cw,
@@ -201,6 +215,7 @@ impl CurPic {
             nz: vec![0; n4],
             edges: vec![0; n4],
             nofilter: vec![0; n4],
+            nofilter_dirty: false,
             ctb_slice_addr: vec![-1; nctb],
             ctb_slice_idx: vec![0; nctb],
             slices: Vec::new(),
@@ -211,14 +226,40 @@ impl CurPic {
         }
     }
 
-    /// Clears `pred_mode` for CTB `rs` so unwritten motion entries of a failed CTB are never read.
-    pub fn clear_ctb_pred_mode(&mut self, sps: &Sps, rs: usize) {
+    /// Clears `edges` and `nz` for CTB `rs` right before decoding it while its 4x4 block slice is hot in L1.
+    #[inline]
+    pub fn clear_ctb_edges_nz(&mut self, sps: &Sps, rs: usize) {
         let size = 1usize << sps.log2_ctb;
         let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
         let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+        let (xa, xb) = (x0 >> 2, x1.div_ceil(4));
+        let w4 = self.w4;
         for y4 in (y0 >> 2)..y1.div_ceil(4) {
-            self.pred_mode[y4 * self.w4 + (x0 >> 2)..y4 * self.w4 + x1.div_ceil(4)].fill(PRED_NONE);
+            let row = y4 * w4;
+            self.edges[row + xa..row + xb].fill(0);
+            self.nz[row + xa..row + xb].fill(0);
         }
+    }
+
+    /// Clears all per-4x4 metadata that loop filters or neighbors could read on a missing or failed CTB.
+    pub fn clear_ctb_meta(&mut self, sps: &Sps, rs: usize) {
+        let size = 1usize << sps.log2_ctb;
+        let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+        let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+        let (xa, xb) = (x0 >> 2, x1.div_ceil(4));
+        let w4 = self.w4;
+        for y4 in (y0 >> 2)..y1.div_ceil(4) {
+            let row = y4 * w4;
+            self.pred_mode[row + xa..row + xb].fill(PRED_NONE);
+            self.edges[row + xa..row + xb].fill(0);
+            self.nz[row + xa..row + xb].fill(0);
+            self.qp[row + xa..row + xb].fill(0);
+        }
+    }
+
+    /// Clears `pred_mode` for CTB `rs` so unwritten motion entries of a failed CTB are never read.
+    pub fn clear_ctb_pred_mode(&mut self, sps: &Sps, rs: usize) {
+        self.clear_ctb_meta(sps, rs);
     }
 
     /// Greys CTB `rs` (raster scan) when a slice fails while decoding it, so stale samples from a
@@ -253,6 +294,23 @@ pub fn grey_ctb(sps: &Sps, rs: usize, planes: [&mut [u16]; 3], top: [usize; 3]) 
         for y in y0 >> sy..y1 >> sy {
             let row = (y - top[c]) * width;
             plane[row + (x0 >> sx)..row + (x1 >> sx)].fill(1 << (depth - 1));
+        }
+    }
+}
+
+/// Fills the samples of CTB `rs` (raster scan) with mid-grey in 8-bit `planes`, picture-wide planes
+/// that begin at sample row `top[c]` of component `c`.
+pub fn grey_ctb_u8(sps: &Sps, rs: usize, planes: [&mut [u8]; 3], top: [usize; 3]) {
+    let size = 1usize << sps.log2_ctb;
+    let (x0, y0) = ((rs % sps.ctb_w) * size, (rs / sps.ctb_w) * size);
+    let (x1, y1) = ((x0 + size).min(sps.width), (y0 + size).min(sps.height));
+    let components = if sps.chroma_format_idc == 0 { 1 } else { 3 };
+    for (c, plane) in planes.into_iter().enumerate().take(components) {
+        let (sx, sy) = if c == 0 { (0, 0) } else { sps.chroma_shift() };
+        let width = sps.width >> sx;
+        for y in y0 >> sy..y1 >> sy {
+            let row = (y - top[c]) * width;
+            plane[row + (x0 >> sx)..row + (x1 >> sx)].fill(128u8);
         }
     }
 }

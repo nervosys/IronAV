@@ -128,20 +128,21 @@ impl FrameDec {
     }
 
     fn is_global_block(&self, m: &Mi, rf: i8) -> bool {
-        (m.y_mode == GLOBALMV || m.y_mode == GLOBAL_GLOBALMV) && self.h.gm_type[rf as usize] > GM_TRANSLATION && MI_W_LOG2[m.size as usize] >= 1 && MI_H_LOG2[m.size as usize] >= 1
+        let ym = m.y_mode();
+        (ym == GLOBALMV || ym == GLOBAL_GLOBALMV) && self.h.gm_type[rf as usize] > GM_TRANSLATION && MI_W_LOG2[m.size() as usize] >= 1 && MI_H_LOG2[m.size() as usize] >= 1
     }
 
     fn add_ref_mv_candidate(&self, st: &mut MvStack, m: &Mi, weight: u32) {
-        if !m.is_inter {
+        if !m.is_inter() {
             return;
         }
         let rf = self.b.ref_frame;
         if rf[1] <= 0 {
             for cl in 0..2 {
                 if m.ref_frame[cl] == rf[0] {
-                    let mut cand = if self.is_global_block(m, rf[0]) { st.global[0] } else { m.mv[cl] };
+                    let mut cand = if self.is_global_block(m, rf[0]) { st.global[0] } else { m.mv(cl) };
                     self.lower_precision(&mut cand);
-                    if has_newmv(m.y_mode) {
+                    if has_newmv(m.y_mode()) {
                         st.new_count += 1;
                     }
                     st.found = true;
@@ -157,14 +158,14 @@ impl FrameDec {
                 }
             }
         } else if m.ref_frame == rf {
-            let mut cand = [m.mv[0], m.mv[1]];
+            let mut cand = [m.mv(0), m.mv(1)];
             for (i, c) in cand.iter_mut().enumerate() {
                 if self.is_global_block(m, rf[i]) {
                     *c = st.global[i];
                 }
                 self.lower_precision(c);
             }
-            if has_newmv(m.y_mode) {
+            if has_newmv(m.y_mode()) {
                 st.new_count += 1;
             }
             st.found = true;
@@ -195,7 +196,7 @@ impl FrameDec {
                 break;
             }
             let m = *self.mi_at(r as usize, c as usize);
-            let mut len = b.bw4.min(NUM_4X4_W[m.size as usize] as usize);
+            let mut len = b.bw4.min(NUM_4X4_W[m.size() as usize] as usize);
             if dr.abs() > 1 {
                 len = len.max(2);
             }
@@ -222,7 +223,7 @@ impl FrameDec {
                 break;
             }
             let m = *self.mi_at(r as usize, c as usize);
-            let mut len = b.bh4.min(NUM_4X4_H[m.size as usize] as usize);
+            let mut len = b.bh4.min(NUM_4X4_H[m.size() as usize] as usize);
             if dc.abs() > 1 {
                 len = len.max(2);
             }
@@ -238,7 +239,7 @@ impl FrameDec {
         let (r, c) = (self.b.row as isize + dr, self.b.col as isize + dc);
         if self.inside(r, c) {
             let m = *self.mi_at(r as usize, c as usize);
-            if m.coded {
+            if m.gen == self.mi_gen {
                 self.add_ref_mv_candidate(st, &m, 4);
             }
         }
@@ -323,7 +324,7 @@ impl FrameDec {
 
     /// The candidate's vector for list `l` towards `rf`, negated when the sign biases differ.
     fn signed_mv(&self, m: &Mi, l: usize, rf: i8) -> Mv {
-        let mv = m.mv[l];
+        let mv = m.mv(l);
         if self.h.sign_bias[m.ref_frame[l] as usize] != self.h.sign_bias[rf as usize] {
             [-mv[0], -mv[1]]
         } else {
@@ -349,7 +350,7 @@ impl FrameDec {
                 let m = *self.mi_at(r as usize, c as usize);
                 neighbours[n_nb] = m;
                 n_nb += 1;
-                idx += if pass == 0 { NUM_4X4_W[m.size as usize] } else { NUM_4X4_H[m.size as usize] } as usize;
+                idx += if pass == 0 { NUM_4X4_W[m.size() as usize] } else { NUM_4X4_H[m.size() as usize] } as usize;
             }
         }
         let neighbours = &neighbours[..n_nb];
@@ -362,7 +363,7 @@ impl FrameDec {
                     let can = m.ref_frame[l];
                     for k in 0..2 {
                         if can == rf[k] && nid[k] < 2 {
-                            id[k][nid[k]] = m.mv[l];
+                            id[k][nid[k]] = m.mv(l);
                             nid[k] += 1;
                         } else if can > 0 && ndiff[k] < 2 {
                             diff[k][ndiff[k]] = self.signed_mv(m, l, rf[k]);
@@ -543,17 +544,18 @@ impl FrameDec {
             return;
         }
         let m = *self.mi_at(r as usize, c as usize);
-        if !m.coded || m.ref_frame[0] != b.ref_frame[0] || m.ref_frame[1] != -1 {
+        if m.gen != self.mi_gen || m.ref_frame[0] != b.ref_frame[0] || m.ref_frame[1] != -1 {
             return;
         }
-        let (cw4, ch4) = (NUM_4X4_W[m.size as usize] as isize, NUM_4X4_H[m.size as usize] as isize);
+        let (cw4, ch4) = (NUM_4X4_W[m.size() as usize] as isize, NUM_4X4_H[m.size() as usize] as isize);
         let (cr, cc) = (r & !(ch4 - 1), c & !(cw4 - 1));
         let mid_y = (cr * 4 + ch4 * 2 - 1) as i32;
         let mid_x = (cc * 4 + cw4 * 2 - 1) as i32;
         let thresh = ((b.bw4.max(b.bh4) * 4) as i32).clamp(16, 112);
-        let diff = (m.mv[0][0] - b.mv[0][0]).abs() + (m.mv[0][1] - b.mv[0][1]).abs();
+        let mmv = m.mv(0);
+        let diff = (mmv[0] - b.mv[0][0]).abs() + (mmv[1] - b.mv[0][1]).abs();
         let valid = diff <= thresh;
-        let cand = [mid_y * 8, mid_x * 8, mid_y * 8 + m.mv[0][0], mid_x * 8 + m.mv[0][1]];
+        let cand = [mid_y * 8, mid_x * 8, mid_y * 8 + mmv[0], mid_x * 8 + mmv[1]];
         s.scanned += 1;
         if !valid && s.scanned > 1 {
             return;
@@ -571,7 +573,7 @@ impl FrameDec {
         let (w4, h4) = (b.bw4, b.bh4);
         let (mut do_tl, mut do_tr) = (true, true);
         if b.avail_u {
-            let src_w = NUM_4X4_W[self.mi_at(b.row - 1, b.col).size as usize] as usize;
+            let src_w = NUM_4X4_W[self.mi_at(b.row - 1, b.col).size() as usize] as usize;
             if w4 <= src_w {
                 let col_off = -((b.col & (src_w - 1)) as isize);
                 if col_off < 0 {
@@ -584,14 +586,14 @@ impl FrameDec {
             } else {
                 let mut i = 0;
                 while i < w4.min(self.h.mi_cols - b.col) {
-                    let src_w = NUM_4X4_W[self.mi_at(b.row - 1, b.col + i).size as usize] as usize;
+                    let src_w = NUM_4X4_W[self.mi_at(b.row - 1, b.col + i).size() as usize] as usize;
                     self.add_sample(&mut s, -1, i as isize);
                     i += src_w;
                 }
             }
         }
         if b.avail_l {
-            let src_h = NUM_4X4_H[self.mi_at(b.row, b.col - 1).size as usize] as usize;
+            let src_h = NUM_4X4_H[self.mi_at(b.row, b.col - 1).size() as usize] as usize;
             if h4 <= src_h {
                 if b.row & (src_h - 1) != 0 {
                     do_tl = false;
@@ -600,7 +602,7 @@ impl FrameDec {
             } else {
                 let mut i = 0;
                 while i < h4.min(self.h.mi_rows - b.row) {
-                    let src_h = NUM_4X4_H[self.mi_at(b.row + i, b.col - 1).size as usize] as usize;
+                    let src_h = NUM_4X4_H[self.mi_at(b.row + i, b.col - 1).size() as usize] as usize;
                     self.add_sample(&mut s, i as isize, -1);
                     i += src_h;
                 }
@@ -711,10 +713,13 @@ impl FrameDec {
                 s = SavedMv { rf, mv: b.mv[l] };
             }
         }
-        for y in (b.row >> 1)..(b.row >> 1) + y_mis.div_ceil(2) {
-            for x in (b.col >> 1)..(b.col >> 1) + x_mis.div_ceil(2) {
-                self.saved_mvs[(y - r0) * cols + x - c0] = s;
-            }
+        let row0 = (b.row >> 1) - r0;
+        let col0 = (b.col >> 1) - c0;
+        let ny = y_mis.div_ceil(2);
+        let nx = x_mis.div_ceil(2);
+        for y in row0..row0 + ny {
+            let off = y * cols + col0;
+            self.saved_mvs[off..off + nx].fill(s);
         }
     }
 }
