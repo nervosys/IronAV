@@ -36,7 +36,7 @@ use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, Pack
 
 use crate::picture_workers::PictureWorkers;
 use crate::plane_copy::{copy_u16_window, copy_u8_window, PlanePool};
-use block::{Av1BufPool, FrameDec, FrameScratch, Picture, RowGate, RowPlane8};
+use block::{Av1BufPool, FrameDec, FrameScratch, Pass, Picture, RowGate, RowPlane8};
 use ipred::{Plane, Plane8};
 use obu::*;
 use symbol::Cdfs;
@@ -111,45 +111,56 @@ impl Drop for ReadyGuard<'_> {
     }
 }
 
+std::thread_local! {
+    static PF8: std::cell::RefCell<StreamPfScratch> = std::cell::RefCell::new(StreamPfScratch::default());
+}
+
 /// Zero-`PRE`-clone 64-row streaming postfilter for native 8-bit non-superres frames: streams
 /// deblock -> CDEF -> loop restoration stripe-by-stripe in L2 cache (~200 KB total) and updates
-/// `pic.mark_ready_y(...)` after every 64-luma-row stripe so dependent frames overlap immediately!
-fn postfilter_u8_streaming(f: &FrameDec, pic: &Picture) {
-    let _done_guard = ReadyGuard { pic };
-    let has_lf = f.h.lf_level[0] != 0 || f.h.lf_level[1] != 0;
-    let num_planes = f.num_planes;
-    let cdef_n = 1usize << f.h.cdef_bits;
-    let cdef_enabled = f.seq.enable_cdef && !f.h.coded_lossless && !f.h.allow_intrabc;
-    let has_cdef_y = cdef_enabled && (0..cdef_n).any(|i| f.h.cdef_y_pri[i] != 0 || f.h.cdef_y_sec[i] != 0);
-    let has_cdef_uv = cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0 || f.h.cdef_uv_sec[i] != 0);
-    let has_cdef = (has_cdef_y || has_cdef_uv) && !f.cdef_idx.iter().all(|&i| i < 0);
-    // The CDEF direction is searched on luma whenever any primary strength is set, chroma's
-    // included (see `cdef_stripe_u8`), so luma's input is needed even when luma is not filtered.
-    let cdef_reads_y = has_cdef_y || (cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0));
-    let uses_lr = f.h.uses_lr;
-    let need_plane_pre = [
-        cdef_reads_y || f.h.lr_type[0] != lr::RESTORE_NONE,
-        num_planes > 1 && (has_cdef_uv || f.h.lr_type[1] != lr::RESTORE_NONE),
-        num_planes > 2 && (has_cdef_uv || f.h.lr_type[2] != lr::RESTORE_NONE),
-    ];
-    let need_plane_cdef = [cdef_reads_y, has_cdef_uv, has_cdef_uv];
-    let height = f.h.height as usize;
-    if !has_lf && !has_cdef && !uses_lr {
-        pic.mark_ready_y(height);
-        return;
-    }
+/// `pic.mark_ready_y(...)` after every 64-luma-row stripe so dependent frames overlap immediately.
+///
+/// Stripe `m` filters luma rows from `64 m - 8` and reads reconstructed rows up to about
+/// `64 m + 80`, so it can run as soon as `64 m + 128` rows are reconstructed (`ready`), which lets
+/// `reconstruct_streaming` interleave it with reconstruction.
+struct StreamPf {
+    sc: StreamPfScratch,
+    m: usize,
+    any: bool,
+    has_lf: bool,
+    has_cdef: bool,
+    uses_lr: bool,
+    num_planes: usize,
+    need_plane_pre: [bool; 3],
+    need_plane_cdef: [bool; 3],
+    height: usize,
+    mi_rows: usize,
+    grid_h: usize,
+    ss: [usize; 2],
+    strides: [usize; 3],
+}
 
-    let mi_rows = f.h.mi_rows;
-    let grid_h = mi_rows * 4;
-    let ss = f.ss;
-    let strides = [pic.planes8[0].stride, pic.planes8[1].stride, pic.planes8[2].stride];
-
-    std::thread_local! {
-        static PF8: std::cell::RefCell<StreamPfScratch> = std::cell::RefCell::new(StreamPfScratch::default());
-    }
-    PF8.with(|cell| {
-        let mut sc_guard = cell.borrow_mut();
-        let sc = &mut *sc_guard;
+impl StreamPf {
+    fn new(f: &FrameDec, pic: &Picture) -> Self {
+        let has_lf = f.h.lf_level[0] != 0 || f.h.lf_level[1] != 0;
+        let num_planes = f.num_planes;
+        let cdef_n = 1usize << f.h.cdef_bits;
+        let cdef_enabled = f.seq.enable_cdef && !f.h.coded_lossless && !f.h.allow_intrabc;
+        let has_cdef_y = cdef_enabled && (0..cdef_n).any(|i| f.h.cdef_y_pri[i] != 0 || f.h.cdef_y_sec[i] != 0);
+        let has_cdef_uv = cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0 || f.h.cdef_uv_sec[i] != 0);
+        let has_cdef = (has_cdef_y || has_cdef_uv) && !f.cdef_idx.iter().all(|&i| i < 0);
+        // The CDEF direction is searched on luma whenever any primary strength is set, chroma's
+        // included (see `cdef_stripe_u8`), so luma's input is needed even when luma is not filtered.
+        let cdef_reads_y = has_cdef_y || (cdef_enabled && num_planes > 1 && (0..cdef_n).any(|i| f.h.cdef_uv_pri[i] != 0));
+        let uses_lr = f.h.uses_lr;
+        let need_plane_pre = [
+            cdef_reads_y || f.h.lr_type[0] != lr::RESTORE_NONE,
+            num_planes > 1 && (has_cdef_uv || f.h.lr_type[1] != lr::RESTORE_NONE),
+            num_planes > 2 && (has_cdef_uv || f.h.lr_type[2] != lr::RESTORE_NONE),
+        ];
+        let need_plane_cdef = [cdef_reads_y, has_cdef_uv, has_cdef_uv];
+        let strides = [pic.planes8[0].stride, pic.planes8[1].stride, pic.planes8[2].stride];
+        let any = has_lf || has_cdef || uses_lr;
+        let mut sc = if any { PF8.with(|cell| std::mem::take(&mut *cell.borrow_mut())) } else { StreamPfScratch::default() };
         if has_cdef || uses_lr {
             for p in 0..num_planes {
                 if !need_plane_pre[p] {
@@ -165,173 +176,217 @@ fn postfilter_u8_streaming(f: &FrameDec, pic: &Picture) {
                 }
             }
         }
-
-        for m in 0usize.. {
-            let ss_y = 64 * m as isize - 8;
-            if ss_y >= grid_h as isize {
-                break;
-            }
-            let y0_luma = ss_y.max(0) as usize;
-            let y0s = [y0_luma, y0_luma >> ss[1], y0_luma >> ss[1]];
-
-            // SAFETY: this thread is the sole postfilter writer; `pic.ready_y <= y0_luma`, so
-            // `tail_mut(y0s[p])` is strictly disjoint from all readers' `prefix(<= y0s[p])`.
-            let mut tails: [&mut [u8]; 3] = unsafe {
-                [
-                    pic.planes8[0].tail_mut(y0s[0]),
-                    pic.planes8[1].tail_mut(y0s[1]),
-                    pic.planes8[2].tail_mut(y0s[2]),
-                ]
-            };
-
-            // 1) Deblock band `m` (Pass 0 shifted +2 MI rows ahead so Pass 1 never reads
-            //    un-vertically-filtered pixels and never writes into rows < y0s[p]).
-            if has_lf {
-                let v0 = if m == 0 { 0 } else { (16 * m + 2).min(mi_rows) };
-                let v1 = (16 * m + 18).min(mi_rows);
-                let h0 = (16 * m).min(mi_rows);
-                let h1 = (16 * m + 16).min(mi_rows);
-                if v0 < v1 || h0 < h1 {
-                    lf::deblock_band_u8(f, &mut tails, strides, y0s, v0..v1, h0..h1);
-                }
-            }
-
-            // 2) Save the bottom 2 deblocked rows of stripe `m` for stripe `m + 1`'s CDEF & LR.
-            let r0 = y0_luma / 4;
-            let r1 = ((64 * m + 56) / 4).min(mi_rows);
-            if has_cdef || uses_lr {
-                for p in 0..num_planes {
-                    if !need_plane_pre[p] {
-                        continue;
-                    }
-                    let sy = if p == 0 { 0 } else { ss[1] };
-                    let st = strides[p];
-                    let y0 = y0s[p];
-                    let next_ss = (64 * (m + 1) - 8) >> sy;
-                    if next_ss <= pic.planes8[p].rows() && next_ss >= y0 + 2 {
-                        let ra = next_ss - 2 - y0;
-                        let rb = next_ss - 1 - y0;
-                        sc.next_pre[p][0][..st].copy_from_slice(&tails[p][ra * st..(ra + 1) * st]);
-                        sc.next_pre[p][1][..st].copy_from_slice(&tails[p][rb * st..(rb + 1) * st]);
-                    }
-                }
-            }
-
-            // 3) Run CDEF in 16-luma-row L1D-hot sub-strips (<= 38 KB `cdef_in` vs 130 KB),
-            //    writing directly into `tails[p]` and leaving rows `>= se + 1` untouched for LR.
-            let stripe_has_cdef = has_cdef && r0 < r1 && {
-                let cr0 = r0 >> 4;
-                let cr1 = ((r1 - 1) >> 4).min(f.h.mi_rows.div_ceil(16).saturating_sub(1));
-                let mut any = false;
-                for cr in cr0..=cr1 {
-                    let row_slice = &f.cdef_idx[cr * f.cdef_stride..(cr + 1) * f.cdef_stride];
-                    if row_slice.iter().any(|&v| {
-                        v >= 0 && {
-                            let u = v as usize;
-                            f.h.cdef_y_pri[u] != 0
-                                || f.h.cdef_y_sec[u] != 0
-                                || (num_planes > 1 && (f.h.cdef_uv_pri[u] != 0 || f.h.cdef_uv_sec[u] != 0))
-                        }
-                    }) {
-                        any = true;
-                        break;
-                    }
-                }
-                any
-            };
-            if stripe_has_cdef {
-                if m > 0 {
-                    for p in 0..num_planes {
-                        if need_plane_cdef[p] {
-                            let st = strides[p];
-                            sc.sub_prev[p][0][..st].copy_from_slice(&sc.prev_pre[p][0][..st]);
-                            sc.sub_prev[p][1][..st].copy_from_slice(&sc.prev_pre[p][1][..st]);
-                        }
-                    }
-                }
-                let mut sr0 = r0;
-                while sr0 < r1 {
-                    let sr1 = (sr0 + 4).min(r1);
-                    let sub_y0_luma = sr0 * 4;
-                    let sub_y0s = [sub_y0_luma, sub_y0_luma >> ss[1], sub_y0_luma >> ss[1]];
-                    for p in 0..num_planes {
-                        if !need_plane_cdef[p] {
-                            continue;
-                        }
-                        let sy = if p == 0 { 0 } else { ss[1] };
-                        let st = strides[p];
-                        let rel_y = sub_y0s[p] - y0s[p];
-                        let sh_cdef = (((sr1 - sr0 + 1) & !1) * 4) >> sy;
-                        let need = (sh_cdef + 4) * st;
-                        if sc.cdef_in[p].len() < need {
-                            sc.cdef_in[p].resize(need, 0);
-                        }
-                        let cin = &mut sc.cdef_in[p][..need];
-                        if sub_y0s[p] >= 2 {
-                            cin[..st].copy_from_slice(&sc.sub_prev[p][0][..st]);
-                            cin[st..2 * st].copy_from_slice(&sc.sub_prev[p][1][..st]);
-                        }
-                        let avail_rows = (tails[p].len() / st.max(1)).saturating_sub(rel_y);
-                        let copy_rows = (sh_cdef + 2).min(avail_rows);
-                        if copy_rows > 0 {
-                            cin[2 * st..(2 + copy_rows) * st].copy_from_slice(&tails[p][rel_y * st..(rel_y + copy_rows) * st]);
-                        }
-                        if sr1 < r1 && sh_cdef >= 2 {
-                            sc.sub_prev[p][0][..st].copy_from_slice(&cin[sh_cdef * st..(sh_cdef + 1) * st]);
-                            sc.sub_prev[p][1][..st].copy_from_slice(&cin[(sh_cdef + 1) * st..(sh_cdef + 2) * st]);
-                        }
-                    }
-                    let [t0, t1, t2] = &mut tails;
-                    let mut sub_tails: [&mut [u8]; 3] = [
-                        &mut t0[(sub_y0s[0] - y0s[0]) * strides[0]..],
-                        &mut t1[(sub_y0s[1] - y0s[1]) * strides[1]..],
-                        &mut t2[(sub_y0s[2] - y0s[2]) * strides[2]..],
-                    ];
-                    let cin_refs: [&[u8]; 3] = [&sc.cdef_in[0], &sc.cdef_in[1], &sc.cdef_in[2]];
-                    cdef::cdef_stripe_u8(f, &cin_refs, &mut sub_tails, strides, sub_y0s, sr0, sr1);
-                    sr0 = sr1;
-                }
-            }
-
-            // 4) Run Loop Restoration on stripe `m`, reading CDEF output from `tails[p]` inside
-            //    `[ss, se]`, `prev_pre` above `ss`, and untouched deblocked `tails[p]` below `se`.
-            if uses_lr {
-                for p in 0..num_planes {
-                    if f.h.lr_type[p] == lr::RESTORE_NONE {
-                        continue;
-                    }
-                    let sy = if p == 0 { 0 } else { ss[1] };
-                    let ph = (height + sy) >> sy;
-                    let ss_p = (64 * m as isize - 8) >> sy;
-                    if ss_p >= ph as isize {
-                        continue;
-                    }
-                    let se_p = ss_p + (64 >> sy) as isize - 1;
-                    let y0 = y0s[p];
-                    let y1 = (se_p.min(ph as isize - 1)) as usize;
-                    let sh_lr = y1 + 1 - y0;
-                    let st = strides[p];
-                    let (band, rest) = tails[p].split_at_mut(sh_lr * st);
-                    let pre_above = [&sc.prev_pre[p][0][..], &sc.prev_pre[p][1][..]];
-                    let pre_below = if rest.len() >= 2 * st {
-                        [&rest[..st], &rest[st..2 * st]]
-                    } else if rest.len() >= st {
-                        [&rest[..st], &rest[..st]]
-                    } else {
-                        [&[][..], &[][..]]
-                    };
-                    lr::lr_stripe_u8_inplace(f, p, m, band, st, pre_above, pre_below);
-                }
-            }
-
-            if has_cdef || uses_lr {
-                std::mem::swap(&mut sc.prev_pre, &mut sc.next_pre);
-            }
-            let _ = tails;
-            pic.mark_ready_y((64 * m + 56).min(height));
+        StreamPf {
+            sc,
+            m: 0,
+            any,
+            has_lf,
+            has_cdef,
+            uses_lr,
+            num_planes,
+            need_plane_pre,
+            need_plane_cdef,
+            height: f.h.height as usize,
+            mi_rows: f.h.mi_rows,
+            grid_h: f.h.mi_rows * 4,
+            ss: f.ss,
+            strides,
         }
-        pic.mark_ready_y(height);
-    });
+    }
+
+    /// Whether the next stripe can run once `done` luma rows are reconstructed.
+    fn ready(&self, done: usize) -> bool {
+        self.any && 64 * self.m < self.grid_h + 8 && done >= (64 * self.m + 128).min(self.grid_h)
+    }
+
+    /// Runs the remaining stripes and releases every row.
+    fn finish(mut self, f: &FrameDec, pic: &Picture) {
+        while self.any && 64 * self.m < self.grid_h + 8 {
+            self.step(f, pic);
+        }
+        pic.mark_ready_y(self.height);
+    }
+
+    /// Filters stripe `m` and releases the rows above its last 8.
+    fn step(&mut self, f: &FrameDec, pic: &Picture) {
+        let StreamPf { has_lf, has_cdef, uses_lr, num_planes, need_plane_pre, need_plane_cdef, height, mi_rows, grid_h: _, ss, strides, m, .. } = *self;
+        let sc = &mut self.sc;
+        self.m += 1;
+        let ss_y = 64 * m as isize - 8;
+        let y0_luma = ss_y.max(0) as usize;
+        let y0s = [y0_luma, y0_luma >> ss[1], y0_luma >> ss[1]];
+
+        // SAFETY: this thread is the sole postfilter writer; `pic.ready_y <= y0_luma`, so
+        // `tail_mut(y0s[p])` is strictly disjoint from all readers' `prefix(<= y0s[p])`.
+        let mut tails: [&mut [u8]; 3] = unsafe {
+            [
+                pic.planes8[0].tail_mut(y0s[0]),
+                pic.planes8[1].tail_mut(y0s[1]),
+                pic.planes8[2].tail_mut(y0s[2]),
+            ]
+        };
+
+        // 1) Deblock band `m` (Pass 0 shifted +2 MI rows ahead so Pass 1 never reads
+        //    un-vertically-filtered pixels and never writes into rows < y0s[p]).
+        if has_lf {
+            let v0 = if m == 0 { 0 } else { (16 * m + 2).min(mi_rows) };
+            let v1 = (16 * m + 18).min(mi_rows);
+            let h0 = (16 * m).min(mi_rows);
+            let h1 = (16 * m + 16).min(mi_rows);
+            if v0 < v1 || h0 < h1 {
+                lf::deblock_band_u8(f, &mut tails, strides, y0s, v0..v1, h0..h1);
+            }
+        }
+
+        // 2) Save the bottom 2 deblocked rows of stripe `m` for stripe `m + 1`'s CDEF & LR.
+        let r0 = y0_luma / 4;
+        let r1 = ((64 * m + 56) / 4).min(mi_rows);
+        if has_cdef || uses_lr {
+            for p in 0..num_planes {
+                if !need_plane_pre[p] {
+                    continue;
+                }
+                let sy = if p == 0 { 0 } else { ss[1] };
+                let st = strides[p];
+                let y0 = y0s[p];
+                let next_ss = (64 * (m + 1) - 8) >> sy;
+                if next_ss <= pic.planes8[p].rows() && next_ss >= y0 + 2 {
+                    let ra = next_ss - 2 - y0;
+                    let rb = next_ss - 1 - y0;
+                    sc.next_pre[p][0][..st].copy_from_slice(&tails[p][ra * st..(ra + 1) * st]);
+                    sc.next_pre[p][1][..st].copy_from_slice(&tails[p][rb * st..(rb + 1) * st]);
+                }
+            }
+        }
+
+        // 3) Run CDEF in 16-luma-row L1D-hot sub-strips (<= 38 KB `cdef_in` vs 130 KB),
+        //    writing directly into `tails[p]` and leaving rows `>= se + 1` untouched for LR.
+        let stripe_has_cdef = has_cdef && r0 < r1 && {
+            let cr0 = r0 >> 4;
+            let cr1 = ((r1 - 1) >> 4).min(f.h.mi_rows.div_ceil(16).saturating_sub(1));
+            let mut any = false;
+            for cr in cr0..=cr1 {
+                let row_slice = &f.cdef_idx[cr * f.cdef_stride..(cr + 1) * f.cdef_stride];
+                if row_slice.iter().any(|&v| {
+                    v >= 0 && {
+                        let u = v as usize;
+                        f.h.cdef_y_pri[u] != 0
+                            || f.h.cdef_y_sec[u] != 0
+                            || (num_planes > 1 && (f.h.cdef_uv_pri[u] != 0 || f.h.cdef_uv_sec[u] != 0))
+                    }
+                }) {
+                    any = true;
+                    break;
+                }
+            }
+            any
+        };
+        if stripe_has_cdef {
+            if m > 0 {
+                for p in 0..num_planes {
+                    if need_plane_cdef[p] {
+                        let st = strides[p];
+                        sc.sub_prev[p][0][..st].copy_from_slice(&sc.prev_pre[p][0][..st]);
+                        sc.sub_prev[p][1][..st].copy_from_slice(&sc.prev_pre[p][1][..st]);
+                    }
+                }
+            }
+            let mut sr0 = r0;
+            while sr0 < r1 {
+                let sr1 = (sr0 + 4).min(r1);
+                let sub_y0_luma = sr0 * 4;
+                let sub_y0s = [sub_y0_luma, sub_y0_luma >> ss[1], sub_y0_luma >> ss[1]];
+                for p in 0..num_planes {
+                    if !need_plane_cdef[p] {
+                        continue;
+                    }
+                    let sy = if p == 0 { 0 } else { ss[1] };
+                    let st = strides[p];
+                    let rel_y = sub_y0s[p] - y0s[p];
+                    let sh_cdef = (((sr1 - sr0 + 1) & !1) * 4) >> sy;
+                    let need = (sh_cdef + 4) * st;
+                    if sc.cdef_in[p].len() < need {
+                        sc.cdef_in[p].resize(need, 0);
+                    }
+                    let cin = &mut sc.cdef_in[p][..need];
+                    if sub_y0s[p] >= 2 {
+                        cin[..st].copy_from_slice(&sc.sub_prev[p][0][..st]);
+                        cin[st..2 * st].copy_from_slice(&sc.sub_prev[p][1][..st]);
+                    }
+                    let avail_rows = (tails[p].len() / st.max(1)).saturating_sub(rel_y);
+                    let copy_rows = (sh_cdef + 2).min(avail_rows);
+                    if copy_rows > 0 {
+                        cin[2 * st..(2 + copy_rows) * st].copy_from_slice(&tails[p][rel_y * st..(rel_y + copy_rows) * st]);
+                    }
+                    if sr1 < r1 && sh_cdef >= 2 {
+                        sc.sub_prev[p][0][..st].copy_from_slice(&cin[sh_cdef * st..(sh_cdef + 1) * st]);
+                        sc.sub_prev[p][1][..st].copy_from_slice(&cin[(sh_cdef + 1) * st..(sh_cdef + 2) * st]);
+                    }
+                }
+                let [t0, t1, t2] = &mut tails;
+                let mut sub_tails: [&mut [u8]; 3] = [
+                    &mut t0[(sub_y0s[0] - y0s[0]) * strides[0]..],
+                    &mut t1[(sub_y0s[1] - y0s[1]) * strides[1]..],
+                    &mut t2[(sub_y0s[2] - y0s[2]) * strides[2]..],
+                ];
+                let cin_refs: [&[u8]; 3] = [&sc.cdef_in[0], &sc.cdef_in[1], &sc.cdef_in[2]];
+                cdef::cdef_stripe_u8(f, &cin_refs, &mut sub_tails, strides, sub_y0s, sr0, sr1);
+                sr0 = sr1;
+            }
+        }
+
+        // 4) Run Loop Restoration on stripe `m`, reading CDEF output from `tails[p]` inside
+        //    `[ss, se]`, `prev_pre` above `ss`, and untouched deblocked `tails[p]` below `se`.
+        if uses_lr {
+            for p in 0..num_planes {
+                if f.h.lr_type[p] == lr::RESTORE_NONE {
+                    continue;
+                }
+                let sy = if p == 0 { 0 } else { ss[1] };
+                let ph = (height + sy) >> sy;
+                let ss_p = (64 * m as isize - 8) >> sy;
+                if ss_p >= ph as isize {
+                    continue;
+                }
+                let se_p = ss_p + (64 >> sy) as isize - 1;
+                let y0 = y0s[p];
+                let y1 = (se_p.min(ph as isize - 1)) as usize;
+                let sh_lr = y1 + 1 - y0;
+                let st = strides[p];
+                let (band, rest) = tails[p].split_at_mut(sh_lr * st);
+                let pre_above = [&sc.prev_pre[p][0][..], &sc.prev_pre[p][1][..]];
+                let pre_below = if rest.len() >= 2 * st {
+                    [&rest[..st], &rest[st..2 * st]]
+                } else if rest.len() >= st {
+                    [&rest[..st], &rest[..st]]
+                } else {
+                    [&[][..], &[][..]]
+                };
+                lr::lr_stripe_u8_inplace(f, p, m, band, st, pre_above, pre_below);
+            }
+        }
+
+        if has_cdef || uses_lr {
+            std::mem::swap(&mut sc.prev_pre, &mut sc.next_pre);
+        }
+        let _ = tails;
+        pic.mark_ready_y((64 * m + 56).min(height));
+    }
+}
+
+impl Drop for StreamPf {
+    fn drop(&mut self) {
+        if self.any {
+            let sc = std::mem::take(&mut self.sc);
+            PF8.with(|cell| *cell.borrow_mut() = sc);
+        }
+    }
+}
+
+/// Filters a fully reconstructed frame (see `StreamPf`).
+fn postfilter_u8_streaming(f: &FrameDec, pic: &Picture) {
+    let _done_guard = ReadyGuard { pic };
+    StreamPf::new(f, pic).finish(f, pic);
 }
 
 /// A plane's rows from `row0` on, for one thread to filter: `data` holds whole rows of `stride`.
@@ -739,6 +794,78 @@ struct FrameJob {
     out_pool: Arc<Mutex<PlanePool>>,
 }
 
+/// Reconstructs a frame the parse pass has read (`Pass::Parse`) into `pic`'s planes, which were
+/// the frame's own and were published, unwritten, with its CDFs and motion vectors so dependent
+/// frames could start parsing. Filters each stripe as soon as the rows it reads are
+/// reconstructed and releases its rows, so dependent frames' motion compensation follows the
+/// reconstruction down the picture instead of waiting for all of it.
+fn reconstruct_streaming(f: &mut FrameDec, pic: &Picture) -> Result<()> {
+    /// Lends `pic`'s rows from `row0` on to `f` as its planes, and takes them back without
+    /// freeing them (`pic` owns them) however reconstruction ends; on a panic it also releases
+    /// the rows dependent frames may be waiting on.
+    struct Lend<'a> {
+        f: &'a mut FrameDec,
+        pic: &'a Picture,
+    }
+    impl Lend<'_> {
+        fn lend(&mut self, row0: usize) {
+            for (p, (dst, src)) in self.f.planes8.iter_mut().zip(&self.pic.planes8).enumerate() {
+                let r0 = if p == 0 { row0 } else { row0 >> self.f.ss[1] };
+                // SAFETY: readers only read rows below `pic`'s row gate, after `wait_y`, and the
+                // gate stays below `row0` (see `reconstruct_streaming`); this thread is the only
+                // writer. The `Vec` borrows `pic`'s allocation: `take_back` forgets it before
+                // anything else touches these rows, and nothing resizes a plane while decoding.
+                let data = unsafe {
+                    let tail = src.tail_mut(r0);
+                    Vec::from_raw_parts(tail.as_mut_ptr(), tail.len(), tail.len())
+                };
+                std::mem::forget(std::mem::replace(dst, Plane8 { data, stride: src.stride }));
+                self.f.row_base[p] = r0;
+            }
+        }
+        fn take_back(&mut self) {
+            for p in &mut self.f.planes8 {
+                std::mem::forget(std::mem::replace(p, Plane8::new(0, 0)));
+            }
+        }
+    }
+    impl Drop for Lend<'_> {
+        fn drop(&mut self) {
+            self.take_back();
+            self.f.end_reconstruct();
+            if std::thread::panicking() {
+                self.pic.mark_ready_y(usize::MAX);
+            }
+        }
+    }
+    let mut pf = StreamPf::new(f, pic);
+    let height = f.h.height as usize;
+    let mut lend = Lend { f, pic };
+    lend.f.begin_reconstruct();
+    // `lend` keeps the planes empty between rows: the parse pass never wrote them.
+    lend.take_back();
+    let mut top = 0usize;
+    loop {
+        // Intra prediction reads the row above the superblock row; lend from 8 rows up to keep
+        // chroma rows whole. Every stripe run so far released only rows above `top - 64`.
+        lend.lend(top.saturating_sub(8));
+        let done = lend.f.reconstruct_sb_row();
+        lend.take_back();
+        let Some(done) = done? else { break };
+        if pf.any {
+            while pf.ready(done) {
+                pf.step(lend.f, pic);
+            }
+        } else {
+            pic.mark_ready_y(done.min(height));
+        }
+        top = done;
+    }
+    drop(lend);
+    pf.finish(f, pic);
+    Ok(())
+}
+
 fn run_frame_job(job: FrameJob) -> Option<Error> {
     let mut guard = SlotGuard { slot: job.slot.clone(), published: false };
     let res = (|| -> Result<()> {
@@ -814,6 +941,14 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 f.setup_motion_field();
             }
 
+            // Reference frames parse first and publish their CDFs and motion vectors, then
+            // reconstruct, so the frames that depend on them start parsing a whole
+            // reconstruction earlier. Intra block copy predicts from the frame as it is parsed,
+            // and several tiles decode in tile workers, so those frames decode in one pass.
+            let two_pass = f.use_u8 && f.h.refresh_frame_flags != 0 && f.h.num_tiles() == 1 && !f.h.allow_intrabc;
+            if two_pass {
+                f.pass = Pass::Parse;
+            }
             let mut saved: Option<Box<Cdfs>> = None;
             let dec_res = (|| -> Result<()> {
                 let tile_threads = spare_threads(job.max_threads, &job.active_running);
@@ -950,7 +1085,15 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 // Publish CDFs, MVs, seg_ids, and row-gated Picture IMMEDIATELY before postfilter
                 // so dependent inter frames start motion field + entropy + MC in parallel!
                 job.slot.publish_ref(pic.clone(), final_cdfs);
-                postfilter_u8_streaming(&f, &pic);
+                if two_pass {
+                    if let Err(e) = reconstruct_streaming(&mut f, &pic) {
+                        pic.mark_ready_y(usize::MAX);
+                        f.recycle_into(&job.buf_pool, &mut sc);
+                        return Err(e);
+                    }
+                } else {
+                    postfilter_u8_streaming(&f, &pic);
+                }
                 f.recycle_into(&job.buf_pool, &mut sc);
                 drop(active_guard);
                 pic
