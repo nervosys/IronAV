@@ -855,6 +855,50 @@ mod tests {
         assert_eq!(m.mastering.unwrap().max_luminance, 1000.0);
     }
 
+    /// Frames that share their planes with the decoder hold the same pictures as owned ones, also
+    /// when the caller keeps every one of them while later pictures are decoded, and whether the
+    /// picture is cropped at the bottom (shared), at the right (copied) or not at all.
+    #[test]
+    fn shared_frames_match_owned_frames() {
+        for (w, h) in [(64, 48), (64, 40), (200, 120)] {
+            let params = StreamParams::Video { width: w as u32, height: h as u32, pix_fmt: PixelFormat::Yuv420p, frame_rate: Rational::new(25, 1) };
+            let mut enc = H264Encoder::new(&params, Some(26), None).unwrap().with_refs(2);
+            let mut pkts = Vec::new();
+            for t in 0..12 {
+                pkts.extend(enc.encode(&Frame::Video(scene(w, h, t))).unwrap());
+            }
+            pkts.extend(enc.flush().unwrap());
+            for threads in [1, 4] {
+                let mut dec = H264Decoder::with_threads(threads);
+                let mut owned = Vec::new();
+                for p in &pkts {
+                    owned.extend(dec.decode(p).unwrap());
+                }
+                owned.extend(dec.flush().unwrap());
+                let mut dec = H264Decoder::with_threads(threads);
+                let mut shared = Vec::new();
+                for p in &pkts {
+                    shared.extend(dec.decode_shared(p).unwrap());
+                }
+                shared.extend(dec.flush_shared().unwrap());
+                assert_eq!(owned.len(), 12, "{w}x{h}, {threads} threads");
+                assert_eq!(shared.len(), owned.len(), "{w}x{h}, {threads} threads");
+                for (i, (o, s)) in owned.iter().zip(&shared).enumerate() {
+                    let (Frame::Video(o), ironav_core::SharedFrame::Video(s)) = (o, s) else { panic!("not video") };
+                    assert_eq!((s.width, s.height, s.pix_fmt, s.pts), (o.width, o.height, o.pix_fmt, o.pts), "{w}x{h}, {threads} threads, frame {i}");
+                    assert_eq!(s.planes(), o.planes.iter().map(Vec::as_slice).collect::<Vec<_>>(), "{w}x{h}, {threads} threads, frame {i}");
+                }
+                // the frames own what they hold once the decoder is gone
+                drop(dec);
+                let copies: Vec<_> = shared.into_iter().map(Frame::from).collect();
+                for (o, c) in owned.iter().zip(&copies) {
+                    let (Frame::Video(o), Frame::Video(c)) = (o, c) else { panic!("not video") };
+                    assert_eq!(c.planes, o.planes);
+                }
+            }
+        }
+    }
+
     #[test]
     fn decoder_rebuilds_the_encoders_reference() {
         for (w, h, slices, mode) in [(64, 48, 1, 2), (200, 120, 3, 2), (16, 16, 1, 2), (34, 18, 2, 2), (96, 80, 5, 2), (64, 48, 1, 3), (64, 48, 1, 1), (200, 120, 3, 1), (64, 48, 1, 0), (200, 120, 3, 0)] {

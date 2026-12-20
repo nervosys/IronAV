@@ -614,3 +614,165 @@ pub enum Frame {
     Audio(AudioFrame),
     Video(VideoFrame),
 }
+
+/// Sample planes that a decoder lends to the [`SharedVideoFrame`]s it returns, which keep them alive.
+/// They do not change while any frame holds them.
+pub trait PlaneSource: Send + Sync {
+    /// The samples of plane `index`, of which a frame uses a range.
+    fn plane(&self, index: usize) -> &[u8];
+}
+
+/// Where a shared frame's planes are.
+#[derive(Clone)]
+enum Planes {
+    /// Planes of its own (a frame made from a [`VideoFrame`]), whole.
+    Owned(std::sync::Arc<Vec<Vec<u8>>>),
+    /// Ranges of planes a decoder lends.
+    Lent(std::sync::Arc<dyn PlaneSource>, Vec<std::ops::Range<usize>>),
+}
+
+/// A video frame whose samples may be shared with the decoder that made it
+/// ([`Decoder::decode_shared`]), so that the decoder need not copy a picture it keeps as a reference.
+/// Its planes are laid out as [`VideoFrame::planes`] are, rows of samples one after another, and do
+/// not change while the frame exists. Dropping the last frame that shares a picture's planes hands
+/// them back to the decoder.
+#[derive(Clone)]
+pub struct SharedVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pix_fmt: PixelFormat,
+    pub pts: i64,
+    planes: Planes,
+}
+
+impl SharedVideoFrame {
+    /// A frame whose plane `i` is `ranges[i]` of `source`'s plane `i`. Panics if a range is not inside
+    /// its plane.
+    pub fn new(width: u32, height: u32, pix_fmt: PixelFormat, pts: i64, source: std::sync::Arc<dyn PlaneSource>, ranges: Vec<std::ops::Range<usize>>) -> Self {
+        for (i, r) in ranges.iter().enumerate() {
+            assert!(r.start <= r.end && r.end <= source.plane(i).len(), "plane {i} of a shared frame is out of its source's bounds");
+        }
+        SharedVideoFrame { width, height, pix_fmt, pts, planes: Planes::Lent(source, ranges) }
+    }
+
+    pub fn plane_count(&self) -> usize {
+        match &self.planes {
+            Planes::Owned(p) => p.len(),
+            Planes::Lent(_, r) => r.len(),
+        }
+    }
+
+    /// The samples of plane `index`.
+    pub fn plane(&self, index: usize) -> &[u8] {
+        match &self.planes {
+            Planes::Owned(p) => &p[index],
+            Planes::Lent(s, r) => &s.plane(index)[r[index].clone()],
+        }
+    }
+
+    pub fn planes(&self) -> Vec<&[u8]> {
+        (0..self.plane_count()).map(|i| self.plane(i)).collect()
+    }
+
+    /// The frame with planes of its own: a copy, unless it is the only holder of planes it owns.
+    pub fn into_video_frame(self) -> VideoFrame {
+        let planes = match self.planes {
+            Planes::Owned(p) => std::sync::Arc::try_unwrap(p).unwrap_or_else(|p| (*p).clone()),
+            Planes::Lent(s, r) => r.iter().enumerate().map(|(i, r)| s.plane(i)[r.clone()].to_vec()).collect(),
+        };
+        VideoFrame { width: self.width, height: self.height, pix_fmt: self.pix_fmt, pts: self.pts, planes }
+    }
+}
+
+impl From<VideoFrame> for SharedVideoFrame {
+    fn from(v: VideoFrame) -> Self {
+        SharedVideoFrame { width: v.width, height: v.height, pix_fmt: v.pix_fmt, pts: v.pts, planes: Planes::Owned(std::sync::Arc::new(v.planes)) }
+    }
+}
+
+impl std::fmt::Debug for SharedVideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedVideoFrame").field("width", &self.width).field("height", &self.height).field("pix_fmt", &self.pix_fmt).field("pts", &self.pts).field("plane_lens", &self.planes().iter().map(|p| p.len()).collect::<Vec<_>>()).finish()
+    }
+}
+
+/// A [`Frame`] whose video samples may be shared with the decoder ([`SharedVideoFrame`]).
+#[derive(Debug, Clone)]
+pub enum SharedFrame {
+    Audio(AudioFrame),
+    Video(SharedVideoFrame),
+}
+
+impl From<Frame> for SharedFrame {
+    fn from(f: Frame) -> Self {
+        match f {
+            Frame::Audio(a) => SharedFrame::Audio(a),
+            Frame::Video(v) => SharedFrame::Video(v.into()),
+        }
+    }
+}
+
+impl From<SharedFrame> for Frame {
+    fn from(f: SharedFrame) -> Self {
+        match f {
+            SharedFrame::Audio(a) => Frame::Audio(a),
+            SharedFrame::Video(v) => Frame::Video(v.into_video_frame()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Lender(Vec<Vec<u8>>);
+
+    impl PlaneSource for Lender {
+        fn plane(&self, index: usize) -> &[u8] {
+            &self.0[index]
+        }
+    }
+
+    fn owned() -> VideoFrame {
+        VideoFrame { width: 4, height: 2, pix_fmt: PixelFormat::Yuv420p, pts: 7, planes: vec![(0..8).collect(), vec![1, 2], vec![3, 4]] }
+    }
+
+    #[test]
+    fn owned_frames_round_trip_without_copying() {
+        let v = owned();
+        let w = v.clone();
+        let ptr = w.planes[0].as_ptr();
+        let s = SharedVideoFrame::from(w);
+        assert_eq!(s.plane_count(), 3);
+        assert_eq!(s.planes(), v.planes.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let back = s.into_video_frame();
+        assert_eq!(back.planes, v.planes);
+        assert_eq!((back.width, back.height, back.pts), (4, 2, 7));
+        assert_eq!(back.planes[0].as_ptr(), ptr, "the planes are the frame's own, not a copy");
+        // a clone shares the planes, so taking them out copies
+        let s = SharedVideoFrame::from(owned());
+        let t = s.clone();
+        assert_eq!(s.into_video_frame().planes, t.into_video_frame().planes);
+    }
+
+    #[test]
+    fn lent_frames_see_their_ranges_and_copy_them_out() {
+        let src: Arc<dyn PlaneSource> = Arc::new(Lender(vec![(0..12).collect(), vec![9; 6], vec![8; 6]]));
+        let s = SharedVideoFrame::new(4, 2, PixelFormat::Yuv420p, 0, src.clone(), vec![0..8, 0..2, 0..2]);
+        assert_eq!(s.plane(0), &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(s.plane(1), &[9, 9]);
+        let f = Frame::from(SharedFrame::Video(s));
+        let Frame::Video(v) = f else { panic!() };
+        assert_eq!(v.planes, vec![(0..8).collect::<Vec<u8>>(), vec![9, 9], vec![8, 8]]);
+        // the frame let go of the source
+        assert_eq!(Arc::strong_count(&src), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of its source's bounds")]
+    fn ranges_must_be_inside_the_planes() {
+        let src: Arc<dyn PlaneSource> = Arc::new(Lender(vec![vec![0; 4], vec![0; 4]]));
+        SharedVideoFrame::new(2, 2, PixelFormat::Yuv422p, 0, src, vec![0..4, 1..5]);
+    }
+}

@@ -30,7 +30,7 @@ use crate::picture_workers::PictureWorkers;
 use crate::plane_copy::{append_u16_window, append_u8_window, copy_u16_window, copy_u8_window};
 pub use enc::H264Encoder;
 use dpb::{DecodedPic, Pending, RefList};
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, PixelFormat, Result, SharedFrame, SharedVideoFrame, VideoFrame};
 use mb::{LevelScale, Picture, SliceDec, SliceParams};
 use ps::{parse_pps, parse_slice_header, parse_sps, Pps, SliceHeader, SliceType, Sps};
 use shared::{BufPool, Published, Publisher};
@@ -44,7 +44,9 @@ pub struct H264Decoder {
     pps_arc: Vec<Option<(Arc<Pps>, Arc<LevelScale>)>>,
     cur: Option<Current>,
     dpb: Dpb,
-    out: Vec<Frame>,
+    out: Vec<SharedFrame>,
+    /// The caller has asked for shared frames, so reference pictures need not be copied out.
+    share: bool,
     /// Pictures decoded at once, each on its own thread; 1 decodes on the caller's thread.
     threads: usize,
     /// Pictures being decoded on other threads, in decoding order.
@@ -106,8 +108,10 @@ impl RowPub {
         let mb_h = pic.mb_h;
         let [cl, cr, ct, _cb] = pic.crop;
         let zero_copy = !is_ref && out.is_u8() && cl == 0 && cr == 0 && ct == 0 && pic.cf != 0;
+        // a shared reference picture is its own output, made when it is emitted
+        let shared = is_ref && pic.shares_planes();
         let mut rp = RowPub { out, bd, is_ref, zero_copy, decoded: 0, filtered: 0, active_rows: 0, row_counts: vec![0; mb_h], out_planes: None };
-        if !zero_copy {
+        if !zero_copy && !shared {
             rp.prepare_output();
         }
         rp
@@ -475,6 +479,7 @@ impl H264Decoder {
             cur: None,
             dpb: Dpb::default(),
             out: Vec::new(),
+            share: false,
             threads: n,
             running: PictureWorkers::new(n, "h264", None),
             ready: VecDeque::new(),
@@ -517,6 +522,19 @@ impl H264Decoder {
     fn emit(&mut self, p: Pending) {
         let pic = &p.pic;
         let frame = pic.frame.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.out_orders.push(pic.order);
+        if frame.is_none() && pic.shares_planes() {
+            let (w, h) = (pic.mb_w * 16, pic.mb_h * 16 - pic.crop[3]);
+            let (cw, ch, pix_fmt) = match pic.cf {
+                1 => (w / 2, h.div_ceil(2), PixelFormat::Yuv420p),
+                2 => (w / 2, h, PixelFormat::Yuv422p),
+                _ => (w, h, PixelFormat::Yuv444p),
+            };
+            let source: Arc<dyn ironav_core::PlaneSource> = p.pic;
+            let frame = SharedVideoFrame::new(w as u32, h as u32, pix_fmt, p.pts, source, vec![0..w * h, 0..cw * ch, 0..cw * ch]);
+            self.out.push(SharedFrame::Video(frame));
+            return;
+        }
         let mut frame = frame.unwrap_or_else(|| {
             if pic.data.is_u8() {
                 output_u8(pic, [0, 1, 2].map(|pl| pic.data.plane8(pl, pic.mb_h)))
@@ -525,9 +543,8 @@ impl H264Decoder {
             }
         });
         frame.pts = p.pts;
-        self.out_orders.push(p.pic.order);
         self.dpb.release(p.pic);
-        self.out.push(Frame::Video(frame));
+        self.out.push(SharedFrame::Video(frame.into()));
     }
 
     fn finish_picture(&mut self) {
@@ -549,6 +566,7 @@ impl H264Decoder {
             (false, std::cmp::Ordering::Equal) => FieldOrder::Interlaced,
         };
         let bufs = self.bufs.clone();
+        let share = self.share;
         let decoded = |data| DecodedPic {
             data,
             frame: Mutex::new(None),
@@ -563,6 +581,7 @@ impl H264Decoder {
             crop,
             bit_depth: bd,
             order,
+            share,
         };
         let pic = match c.pic.take() {
             Some(mut p) => {
@@ -671,8 +690,9 @@ impl Default for H264Decoder {
     }
 }
 
-impl Decoder for H264Decoder {
-    fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+impl H264Decoder {
+    /// Decodes a packet's pictures; those ready for output are returned.
+    fn decode_frames(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
         let mut err = None;
         for nal in split_annexb(&packet.data) {
             if nal.is_empty() {
@@ -722,7 +742,8 @@ impl Decoder for H264Decoder {
         Ok(std::mem::take(&mut self.out))
     }
 
-    fn flush(&mut self) -> Result<Vec<Frame>> {
+    /// Decodes and outputs every picture still held.
+    fn flush_frames(&mut self) -> Result<Vec<SharedFrame>> {
         self.finish_picture();
         while !self.running.is_empty() {
             self.join_oldest();
@@ -735,6 +756,26 @@ impl Decoder for H264Decoder {
         }
         self.last_orders = std::mem::take(&mut self.out_orders);
         Ok(std::mem::take(&mut self.out))
+    }
+}
+
+impl Decoder for H264Decoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+        Ok(self.decode_frames(packet)?.into_iter().map(Frame::from).collect())
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        Ok(self.flush_frames()?.into_iter().map(Frame::from).collect())
+    }
+
+    fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.decode_frames(packet)
+    }
+
+    fn flush_shared(&mut self) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.flush_frames()
     }
 
     fn reset(&mut self) -> bool {

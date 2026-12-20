@@ -1,4 +1,4 @@
-use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Rational, Result, StreamInfo, StreamParams, VideoFrame};
+use crate::{Attachment, Chapter, ColorInfo, Error, ErrorCode, FieldOrder, Frame, HdrMetadata, Packet, Rational, Result, SharedFrame, StreamInfo, StreamParams, VideoFrame};
 
 // All stage traits are `Send` so the engine can run each stage on its own thread and
 // move packets/frames between stages without copying.
@@ -130,6 +130,20 @@ pub trait Decoder: Send {
     /// Enable RGB24 output where the decoder can produce exactly the requested colours.
     /// Callers must also handle the original format from this or other decoders.
     fn set_video_rgb_output(&mut self, _output: VideoRgbOutput) {}
+
+    /// [`Decoder::decode`] for frames whose samples may be shared with the decoder
+    /// ([`SharedVideoFrame`]): a decoder that keeps a picture as a reference can then return it without
+    /// copying it. A frame's planes go back to the decoder when the last frame sharing them is
+    /// dropped, so these frames need no [`Decoder::recycle`]. A decoder that does not share returns its
+    /// frames as `decode` does (owned, and not recycled).
+    fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
+        Ok(self.decode(packet)?.into_iter().map(SharedFrame::from).collect())
+    }
+
+    /// [`Decoder::flush`] for frames whose samples may be shared, as [`Decoder::decode_shared`].
+    fn flush_shared(&mut self) -> Result<Vec<SharedFrame>> {
+        Ok(self.flush()?.into_iter().map(SharedFrame::from).collect())
+    }
 
     /// Hands back a frame this decoder returned once the caller is done with it, so that a later
     /// frame can be written into its buffers instead of freshly allocated memory. Optional: a
