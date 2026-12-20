@@ -2889,23 +2889,24 @@ impl FrameDec {
                         ((mag + 1) >> 1).min(4) as usize + ctx_off[row.min(4)][col.min(4)] as usize
                     };
                     let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
-                    if level != 0 {
-                        if level > 2 {
-                            let bmag = levels[lidx + 1] + levels[lidx + LVL_STRIDE] + levels[lidx + LVL_STRIDE + 1];
-                            let bctx = ((bmag + 1) >> 1).min(6) as usize
-                                + if pos == 0 { 0 } else if row < 2 && col < 2 { 7 } else { 14 };
-                            for _ in 0..4 {
-                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
-                                level += k;
-                                if k < 3 {
-                                    break;
-                                }
+                    if level > 2 {
+                        let bmag = levels[lidx + 1] + levels[lidx + LVL_STRIDE] + levels[lidx + LVL_STRIDE + 1];
+                        let bctx = ((bmag + 1) >> 1).min(6) as usize
+                            + if pos == 0 { 0 } else if row < 2 && col < 2 { 7 } else { 14 };
+                        for _ in 0..4 {
+                            let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                            level += k;
+                            if k < 3 {
+                                break;
                             }
                         }
-                        levels[lidx] = level as u8;
-                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
-                        nz_len += 1;
                     }
+                    // Recorded without a branch on `level != 0`, which mispredicts about as often
+                    // as zero and nonzero coefficients alternate; a zero is overwritten by the next
+                    // entry, and writes the 0 already in `levels`.
+                    levels[lidx] = level as u8;
+                    nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                    nz_len += (level != 0) as usize;
                 }
             } else {
                 for ci in (0..eob - 1).rev() {
@@ -2915,21 +2916,19 @@ impl FrameDec {
                     let lidx = row * LVL_STRIDE + col;
                     let ctx = base_ctx_padded(levels, ctx_off, class, row, col, lidx);
                     let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
-                    if level != 0 {
-                        if level > 2 {
-                            let bctx = br_ctx_padded(levels, class, row, col, lidx);
-                            for _ in 0..4 {
-                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
-                                level += k;
-                                if k < 3 {
-                                    break;
-                                }
+                    if level > 2 {
+                        let bctx = br_ctx_padded(levels, class, row, col, lidx);
+                        for _ in 0..4 {
+                            let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                            level += k;
+                            if k < 3 {
+                                break;
                             }
                         }
-                        levels[lidx] = level as u8;
-                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
-                        nz_len += 1;
                     }
+                    levels[lidx] = level as u8;
+                    nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                    nz_len += (level != 0) as usize;
                 }
             }
 

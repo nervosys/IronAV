@@ -768,6 +768,24 @@ mod tests {
                     assert_eq!((a.rng, a.dif, a.cnt), (b.rng, b.dif, b.cnt));
                 }
             }
+            // 4-symbol CDFs of every shape, including a default's 32768, adapted as they are used,
+            // through `symbol4`.
+            for round in 0..200 {
+                let mut e = [next() & 0x7FFF, next() & 0x7FFF, next() & 0x7FFF];
+                e.sort_unstable_by(|x, y| y.cmp(x));
+                if round % 7 == 0 {
+                    e[0] = 32768;
+                }
+                let mut cdf_a = [e[0] as u16, e[1] as u16, e[2] as u16, (next() % 33) as u16];
+                let mut cdf_b = cdf_a;
+                for step_i in 0..16 {
+                    let sa = a.symbol4(&mut cdf_a);
+                    let sb = ref_symbol(&mut b, &mut cdf_b);
+                    assert_eq!(sa, sb, "symbol4 round={round} adapt={adapt} step={step_i}");
+                    assert_eq!(cdf_a, cdf_b, "symbol4 cdf round={round} adapt={adapt} step={step_i}");
+                    assert_eq!((a.rng, a.dif, a.cnt), (b.rng, b.dif, b.cnt));
+                }
+            }
             // Edge case: entry == 32768 and entry == 0, plus end-of-tile drain.
             let short = &bytes[..5];
             let mut sa = SymbolDecoder::new(short);
