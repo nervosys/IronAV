@@ -403,7 +403,10 @@ impl HevcDecoder {
                 self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start an HEVC decoding thread: {e}")));
             }
         }
-        self.dpb.push(DpbEntry { frame: c.frame, marking: Marking::Short, needed_for_output: c.output });
+        // An unreferenced picture is no reference from the start, so no reference list can hold it, even
+        // in a stream that names it in a reference picture set: its output frame may own its samples.
+        let marking = if c.frame.unreferenced { Marking::Unused } else { Marking::Short };
+        self.dpb.push(DpbEntry { frame: c.frame, marking, needed_for_output: c.output });
         let max_reorder = c.sps.max_num_reorder as usize;
         while self.waiting() > max_reorder {
             self.bump();
@@ -598,7 +601,11 @@ impl HevcDecoder {
         };
         let output = hdr.pic_output;
         self.color = sps.color;
-        let (frame, publisher) = Publisher::new(SharedFrame::new(&self.bufs, &sps, poc, pts, false));
+        let mut shared = SharedFrame::new(&self.bufs, &sps, poc, pts, false);
+        // a sub-layer non-reference picture (TRAIL_N, TSA_N, STSA_N, RADL_N, RASL_N, RSV_VCL_N10..14) of
+        // the highest sub-layer: no picture refers to it
+        shared.unreferenced = nal_type <= 14 && nal_type.is_multiple_of(2) && u32::from(tid) >= sps.max_sub_layers_minus1;
+        let (frame, publisher) = Publisher::new(shared);
         let out = if self.follow && filter::can_follow(&sps, &pps) { Out::Follow(RowFilter::new(publisher, output)) } else { Out::Whole(publisher) };
         let mut work = Work { pic: None, sps: sps.clone(), pps, geo, scaling, poc, carry: Carry::default(), slice_idx: 0, slice_addr_rs: 0, out, pool: self.bufs.clone() };
         if self.threads <= 1 {
