@@ -2125,10 +2125,7 @@ fn av1_unscaled_u8_to_u8(
     if hcopy && vcopy {
         if ix >= 0 && iy >= 0 && ix + w as i32 - 1 <= last_x && iy + h as i32 - 1 <= last_y {
             let (ux, uy) = (ix as usize, iy as usize);
-            for r in 0..h {
-                let srow = &rdata[(uy + r) * rstride + ux..(uy + r) * rstride + ux + w];
-                dst[r * dstride..r * dstride + w].copy_from_slice(srow);
-            }
+            super::rows::copy_rows(dst, dstride, &rdata[uy * rstride + ux..], rstride, w, h);
         } else {
             for r in 0..h {
                 let yy = (iy + r as i32).clamp(0, last_y) as usize;

@@ -23,6 +23,7 @@ pub mod mvpred;
 pub mod obu;
 pub mod qm_tables;
 pub mod quant_tables;
+mod rows;
 pub mod scan_tables;
 pub mod superres;
 pub mod symbol;

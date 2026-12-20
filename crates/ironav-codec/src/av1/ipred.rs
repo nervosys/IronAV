@@ -747,16 +747,9 @@ pub fn predict_intra_u8(p: &mut Plane8, x: usize, y: usize, log2w: u32, log2h: u
     let stride = p.stride;
     if filter.is_none() && (mode == 1 || mode == 2) && angle_delta == 0 {
         if mode == 1 {
-            let a = &above[OFF..OFF + w];
-            for i in 0..h {
-                let row = (y + i) * stride + x;
-                p.data[row..row + w].copy_from_slice(a);
-            }
+            super::rows::copy_rows(&mut p.data[y * stride + x..], stride, &above[OFF..OFF + w], 0, w, h);
         } else {
-            for i in 0..h {
-                let row = (y + i) * stride + x;
-                p.data[row..row + w].fill(left[OFF + i]);
-            }
+            super::rows::fill_rows(&mut p.data[y * stride + x..], stride, w, h, |i| left[OFF + i]);
         }
         return;
     }
@@ -776,10 +769,7 @@ pub fn predict_intra_u8(p: &mut Plane8, x: usize, y: usize, log2w: u32, log2h: u
                 } else {
                     128
                 };
-                for i in 0..h {
-                    let row = (y + i) * stride + x;
-                    p.data[row..row + w].fill(v);
-                }
+                super::rows::fill_rows(&mut p.data[y * stride + x..], stride, w, h, |_| v);
                 return;
             }
             9 => {
@@ -991,14 +981,9 @@ fn directional_u8(
             }
         }
     } else if p_angle == 90 {
-        let a = &above[OFF..OFF + w];
-        for i in 0..h {
-            dst[i * stride..i * stride + w].copy_from_slice(a);
-        }
+        super::rows::copy_rows(dst, stride, &above[OFF..OFF + w], 0, w, h);
     } else {
-        for i in 0..h {
-            dst[i * stride..i * stride + w].fill(left[OFF + i]);
-        }
+        super::rows::fill_rows(dst, stride, w, h, |i| left[OFF + i]);
     }
 }
 

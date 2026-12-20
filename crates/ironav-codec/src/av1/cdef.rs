@@ -907,7 +907,7 @@ unsafe fn direction_u8_avx2(src: &[u8], stride: usize, x0: usize, src_y0: usize)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn filter_interior_u8_avx2(
+unsafe fn filter_interior_u8_avx2<const MASKED: bool>(
     src: &[u8],
     sstride: usize,
     dst: &mut [u8],
@@ -915,6 +915,8 @@ unsafe fn filter_interior_u8_avx2(
     x0: usize,
     src_y0: usize,
     dst_y0: usize,
+    dst_x0: usize,
+    avail: *const u8,
     w: usize,
     h: usize,
     pri: i32,
@@ -928,6 +930,32 @@ unsafe fn filter_interior_u8_avx2(
     let ss = sstride as isize;
     let sp = src.as_ptr();
     let dp = dst.as_mut_ptr();
+    // With `MASKED`, `avail` has `src`'s layout and is 0xFF where a pixel is available: a tap on an
+    // unavailable pixel takes the centre pixel's value instead, which adds nothing to the sum and
+    // cannot move the min or max, as the spec's exclusion of unavailable pixels requires.
+    let ap = avail;
+    #[inline(always)]
+    unsafe fn rows4(base: *const u8, y: usize, ss: isize, x0: usize) -> [*const u8; 4] {
+        let b0 = base.wrapping_offset(y as isize * ss + x0 as isize);
+        [b0, b0.wrapping_offset(ss), b0.wrapping_offset(2 * ss), b0.wrapping_offset(3 * ss)]
+    }
+    #[inline(always)]
+    unsafe fn sel256<const M: bool>(x: __m256i, p: __m256i, m: [*const u8; 4], off: isize) -> __m256i {
+        if !M {
+            return p;
+        }
+        let lo = _mm_unpacklo_epi64(_mm_loadl_epi64(m[0].offset(off).cast()), _mm_loadl_epi64(m[1].offset(off).cast()));
+        let hi = _mm_unpacklo_epi64(_mm_loadl_epi64(m[2].offset(off).cast()), _mm_loadl_epi64(m[3].offset(off).cast()));
+        _mm256_blendv_epi8(x, p, _mm256_set_m128i(hi, lo))
+    }
+    #[inline(always)]
+    unsafe fn sel128<const M: bool>(x: __m128i, p: __m128i, m: [*const u8; 4], off: isize) -> __m128i {
+        if !M {
+            return p;
+        }
+        let ld = |r: *const u8| (r.offset(off) as *const i32).read_unaligned();
+        _mm_blendv_epi8(x, p, _mm_setr_epi32(ld(m[0]), ld(m[1]), ld(m[2]), ld(m[3])))
+    }
 
     let d0 = DIRS[dir];
     let d1 = DIRS[(dir + 6) & 7];
@@ -997,6 +1025,7 @@ unsafe fn filter_interior_u8_avx2(
             let b1 = b0.offset(ss);
             let b2 = b1.offset(ss);
             let b3 = b2.offset(ss);
+            let mr = rows4(ap, src_y0 + y_off, ss, x0);
             let x = load4x8(b0, b1, b2, b3, 0);
             let mut mx = x;
             let mut mn = x;
@@ -1007,7 +1036,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut p01_p = zero;
                 let mut p01_n = zero;
                 for &off in &off_p[..2] {
-                    let p = load4x8(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                     let (mp, mn_) = constrain_u8_256(p, x, vpri, vpri_adj, vpri_mask, zero);
@@ -1017,7 +1046,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut p23_p = zero;
                 let mut p23_n = zero;
                 for &off in &off_p[2..] {
-                    let p = load4x8(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                     let (mp, mn_) = constrain_u8_256(p, x, vpri, vpri_adj, vpri_mask, zero);
@@ -1039,7 +1068,7 @@ unsafe fn filter_interior_u8_avx2(
                 }
             } else {
                 for &off in &off_p {
-                    let p = load4x8(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                 }
@@ -1049,7 +1078,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut s03_p = zero;
                 let mut s03_n = zero;
                 for &off in &off_s[..4] {
-                    let s = load4x8(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                     let (mp, mn_) = constrain_u8_256(s, x, vsec, vsec_adj, vsec_mask, zero);
@@ -1059,7 +1088,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut s47_p = zero;
                 let mut s47_n = zero;
                 for &off in &off_s[4..] {
-                    let s = load4x8(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                     let (mp, mn_) = constrain_u8_256(s, x, vsec, vsec_adj, vsec_mask, zero);
@@ -1070,7 +1099,7 @@ unsafe fn filter_interior_u8_avx2(
                 neg_sum = _mm256_add_epi8(neg_sum, _mm256_add_epi8(_mm256_add_epi8(s03_n, s03_n), s47_n));
             } else {
                 for &off in &off_s {
-                    let s = load4x8(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                 }
@@ -1092,10 +1121,10 @@ unsafe fn filter_interior_u8_avx2(
             let p_hi = _mm_packus_epi16(_mm256_castsi256_si128(r_hi), _mm256_extracti128_si256::<1>(r_hi));
             let c_hi = _mm_min_epu8(_mm_max_epu8(p_hi, _mm256_extracti128_si256::<1>(mn)), _mm256_extracti128_si256::<1>(mx));
 
-            _mm_storel_epi64(dp.add((dst_y0 + y_off) * dstride + x0).cast(), c_lo);
-            _mm_storel_epi64(dp.add((dst_y0 + y_off + 1) * dstride + x0).cast(), _mm_srli_si128::<8>(c_lo));
-            _mm_storel_epi64(dp.add((dst_y0 + y_off + 2) * dstride + x0).cast(), c_hi);
-            _mm_storel_epi64(dp.add((dst_y0 + y_off + 3) * dstride + x0).cast(), _mm_srli_si128::<8>(c_hi));
+            _mm_storel_epi64(dp.add((dst_y0 + y_off) * dstride + dst_x0).cast(), c_lo);
+            _mm_storel_epi64(dp.add((dst_y0 + y_off + 1) * dstride + dst_x0).cast(), _mm_srli_si128::<8>(c_lo));
+            _mm_storel_epi64(dp.add((dst_y0 + y_off + 2) * dstride + dst_x0).cast(), c_hi);
+            _mm_storel_epi64(dp.add((dst_y0 + y_off + 3) * dstride + dst_x0).cast(), _mm_srli_si128::<8>(c_hi));
         }
         return;
     }
@@ -1133,6 +1162,7 @@ unsafe fn filter_interior_u8_avx2(
         let b1 = b0.offset(ss);
         let b2 = b1.offset(ss);
         let b3 = b2.offset(ss);
+        let mr = rows4(ap, src_y0, ss, x0);
 
         if w == 4 {
             #[inline(always)]
@@ -1152,7 +1182,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut p01_p = zero128;
                 let mut p01_n = zero128;
                 for &off in &off_p[..2] {
-                    let p = load4x4_128(b0, b1, b2, b3, off);
+                    let p = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, p);
                     mn = _mm_min_epu8(mn, p);
                     let (mp, mn_) = constrain_u8_128(p, x, vpri, vpri_adj, vpri_mask, zero128);
@@ -1162,7 +1192,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut p23_p = zero128;
                 let mut p23_n = zero128;
                 for &off in &off_p[2..] {
-                    let p = load4x4_128(b0, b1, b2, b3, off);
+                    let p = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, p);
                     mn = _mm_min_epu8(mn, p);
                     let (mp, mn_) = constrain_u8_128(p, x, vpri, vpri_adj, vpri_mask, zero128);
@@ -1182,7 +1212,7 @@ unsafe fn filter_interior_u8_avx2(
                 }
             } else {
                 for &off in &off_p {
-                    let p = load4x4_128(b0, b1, b2, b3, off);
+                    let p = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, p);
                     mn = _mm_min_epu8(mn, p);
                 }
@@ -1191,7 +1221,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut s03_p = zero128;
                 let mut s03_n = zero128;
                 for &off in &off_s[..4] {
-                    let s = load4x4_128(b0, b1, b2, b3, off);
+                    let s = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, s);
                     mn = _mm_min_epu8(mn, s);
                     let (mp, mn_) = constrain_u8_128(s, x, vsec, vsec_adj, vsec_mask, zero128);
@@ -1201,7 +1231,7 @@ unsafe fn filter_interior_u8_avx2(
                 let mut s47_p = zero128;
                 let mut s47_n = zero128;
                 for &off in &off_s[4..] {
-                    let s = load4x4_128(b0, b1, b2, b3, off);
+                    let s = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, s);
                     mn = _mm_min_epu8(mn, s);
                     let (mp, mn_) = constrain_u8_128(s, x, vsec, vsec_adj, vsec_mask, zero128);
@@ -1212,7 +1242,7 @@ unsafe fn filter_interior_u8_avx2(
                 neg_sum = _mm_add_epi8(neg_sum, _mm_add_epi8(_mm_add_epi8(s03_n, s03_n), s47_n));
             } else {
                 for &off in &off_s {
-                    let s = load4x4_128(b0, b1, b2, b3, off);
+                    let s = sel128::<MASKED>(x, load4x4_128(b0, b1, b2, b3, off), mr, off);
                     mx = _mm_max_epu8(mx, s);
                     mn = _mm_min_epu8(mn, s);
                 }
@@ -1222,10 +1252,10 @@ unsafe fn filter_interior_u8_avx2(
             let res = _mm256_add_epi16(_mm256_cvtepu8_epi16(x), delta);
             let packed = _mm_packus_epi16(_mm256_castsi256_si128(res), _mm256_extracti128_si256::<1>(res));
             let clamped = _mm_min_epu8(_mm_max_epu8(packed, mn), mx);
-            (dp.add(dst_y0 * dstride + x0) as *mut i32).write_unaligned(_mm_cvtsi128_si32(clamped));
-            (dp.add((dst_y0 + 1) * dstride + x0) as *mut i32).write_unaligned(_mm_extract_epi32::<1>(clamped));
-            (dp.add((dst_y0 + 2) * dstride + x0) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(clamped));
-            (dp.add((dst_y0 + 3) * dstride + x0) as *mut i32).write_unaligned(_mm_extract_epi32::<3>(clamped));
+            (dp.add(dst_y0 * dstride + dst_x0) as *mut i32).write_unaligned(_mm_cvtsi128_si32(clamped));
+            (dp.add((dst_y0 + 1) * dstride + dst_x0) as *mut i32).write_unaligned(_mm_extract_epi32::<1>(clamped));
+            (dp.add((dst_y0 + 2) * dstride + dst_x0) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(clamped));
+            (dp.add((dst_y0 + 3) * dstride + dst_x0) as *mut i32).write_unaligned(_mm_extract_epi32::<3>(clamped));
         } else {
             // w == 8 && h == 4 (4:2:2 chroma): 1 YMM pass!
             let zero = zero256;
@@ -1256,7 +1286,7 @@ unsafe fn filter_interior_u8_avx2(
             if pri != 0 {
                 let (mut p01_p, mut p01_n) = (zero, zero);
                 for &off in &off_p[..2] {
-                    let p = load4x8_2(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                     let (mp, mn_) = c256(p, x, vpri256, vpri_adj, vpri_m256, zero);
@@ -1265,7 +1295,7 @@ unsafe fn filter_interior_u8_avx2(
                 }
                 let (mut p23_p, mut p23_n) = (zero, zero);
                 for &off in &off_p[2..] {
-                    let p = load4x8_2(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                     let (mp, mn_) = c256(p, x, vpri256, vpri_adj, vpri_m256, zero);
@@ -1285,7 +1315,7 @@ unsafe fn filter_interior_u8_avx2(
                 }
             } else {
                 for &off in &off_p {
-                    let p = load4x8_2(b0, b1, b2, b3, off);
+                    let p = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, p);
                     mn = _mm256_min_epu8(mn, p);
                 }
@@ -1293,7 +1323,7 @@ unsafe fn filter_interior_u8_avx2(
             if sec != 0 {
                 let (mut s03_p, mut s03_n) = (zero, zero);
                 for &off in &off_s[..4] {
-                    let s = load4x8_2(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                     let (mp, mn_) = c256(s, x, vsec256, vsec_adj, vsec_m256, zero);
@@ -1302,7 +1332,7 @@ unsafe fn filter_interior_u8_avx2(
                 }
                 let (mut s47_p, mut s47_n) = (zero, zero);
                 for &off in &off_s[4..] {
-                    let s = load4x8_2(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                     let (mp, mn_) = c256(s, x, vsec256, vsec_adj, vsec_m256, zero);
@@ -1313,7 +1343,7 @@ unsafe fn filter_interior_u8_avx2(
                 neg_sum = _mm256_add_epi8(neg_sum, _mm256_add_epi8(_mm256_add_epi8(s03_n, s03_n), s47_n));
             } else {
                 for &off in &off_s {
-                    let s = load4x8_2(b0, b1, b2, b3, off);
+                    let s = sel256::<MASKED>(x, load4x8_2(b0, b1, b2, b3, off), mr, off);
                     mx = _mm256_max_epu8(mx, s);
                     mn = _mm256_min_epu8(mn, s);
                 }
@@ -1333,10 +1363,10 @@ unsafe fn filter_interior_u8_avx2(
             let p_hi = _mm_packus_epi16(_mm256_castsi256_si128(r_hi), _mm256_extracti128_si256::<1>(r_hi));
             let c_hi = _mm_min_epu8(_mm_max_epu8(p_hi, _mm256_extracti128_si256::<1>(mn)), _mm256_extracti128_si256::<1>(mx));
 
-            _mm_storel_epi64(dp.add(dst_y0 * dstride + x0).cast(), c_lo);
-            _mm_storel_epi64(dp.add((dst_y0 + 1) * dstride + x0).cast(), _mm_srli_si128::<8>(c_lo));
-            _mm_storel_epi64(dp.add((dst_y0 + 2) * dstride + x0).cast(), c_hi);
-            _mm_storel_epi64(dp.add((dst_y0 + 3) * dstride + x0).cast(), _mm_srli_si128::<8>(c_hi));
+            _mm_storel_epi64(dp.add(dst_y0 * dstride + dst_x0).cast(), c_lo);
+            _mm_storel_epi64(dp.add((dst_y0 + 1) * dstride + dst_x0).cast(), _mm_srli_si128::<8>(c_lo));
+            _mm_storel_epi64(dp.add((dst_y0 + 2) * dstride + dst_x0).cast(), c_hi);
+            _mm_storel_epi64(dp.add((dst_y0 + 3) * dstride + dst_x0).cast(), _mm_srli_si128::<8>(c_hi));
         }
     }
 }
@@ -1367,12 +1397,40 @@ fn filter_u8(
     #[cfg(target_arch = "x86_64")]
     if has_avx2 && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) && x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
         // SAFETY: AVX2 checked once; all offsets in [-2..=2] lie inside `src`.
-        unsafe { filter_interior_u8_avx2(src, sstride, dst, dstride, x0, src_y0, dst_y0, w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
+        unsafe { filter_interior_u8_avx2::<false>(src, sstride, dst, dstride, x0, src_y0, dst_y0, x0, std::ptr::null(), w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
+        return;
+    }
+    let (mr, mc) = (mi_rows as isize, mi_cols as isize);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) {
+        // A block at the picture's edge: the same kernel over a copy of its window, with a mask
+        // of the pixels inside the picture.
+        const WS: usize = 16;
+        let mut win = [0u8; 12 * WS];
+        let mut avail = [0u8; 12 * WS];
+        for i in 0..h + 4 {
+            let yy = (y0 + i) as isize - 2;
+            let cr = (yy << sy) >> 2;
+            if cr < 0 || cr >= mr {
+                continue;
+            }
+            let srow = &src[(src_y0 + i - 2) * sstride..];
+            for j in 0..w + 4 {
+                let xx = (x0 + j) as isize - 2;
+                let cc = (xx << sx) >> 2;
+                if cc >= 0 && cc < mc {
+                    win[i * WS + j] = srow[xx as usize];
+                    avail[i * WS + j] = 0xFF;
+                }
+            }
+        }
+        // SAFETY: AVX2 checked once; the kernel reads rows `0..h + 4` and columns `0..w + 4` of
+        // the 12-row windows, and writes the block's `w` by `h` pixels of `dst`.
+        unsafe { filter_interior_u8_avx2::<true>(&win, WS, dst, dstride, 2, 2, dst_y0, x0, avail.as_ptr(), w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
         return;
     }
     let _ = has_avx2;
 
-    let (mr, mc) = (mi_rows as isize, mi_cols as isize);
     let mut win = [[0i32; 12]; 12];
     let mut ok = [[false; 12]; 12];
     for (i, (wr, okr)) in win.iter_mut().zip(ok.iter_mut()).enumerate().take(h + 4) {
@@ -1577,13 +1635,47 @@ mod simd_tests {
                             if bd == 8 {
                                 let src8: Vec<u8> = src.data.iter().map(|&v| v as u8).collect();
                                 let mut dst8 = vec![0u8; stride * 32];
-                                unsafe { filter_interior_u8_avx2(&src8, stride, &mut dst8, stride, x0, y0, y0, w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
+                                unsafe { filter_interior_u8_avx2::<false>(&src8, stride, &mut dst8, stride, x0, y0, y0, x0, std::ptr::null(), w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
                                 let want8: Vec<u8> = b_data.iter().map(|&v| v as u8).collect();
                                 assert_eq!(dst8, want8, "u8 avx2 sx={sx} dir={dir} pri={pri} sec={sec}");
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Blocks at every edge of a small picture: the masked AVX2 path against the scalar one.
+    #[test]
+    fn cdef_u8_edge_blocks_match_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 0x0BAD_F00Du32;
+        let mut next = |m: u32| -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % m
+        };
+        let (mi_rows, mi_cols) = (6usize, 8usize);
+        for (sx, sy) in [(0usize, 0usize), (1, 1), (0, 1)] {
+            let (pw, ph) = ((mi_cols * 4) >> sx, (mi_rows * 4) >> sy);
+            // Two rows above the picture, as `cdef_in` has.
+            let sstride = pw + 8;
+            for round in 0..40 {
+                let smooth = round % 2 == 0;
+                let src: Vec<u8> = (0..sstride * (ph + 4)).map(|i| if smooth { (100 + (i % 7) as u32 + next(6)) as u8 } else { next(256) as u8 }).collect();
+                let (pri, sec, damping, dir) = (next(16) as i32, [0, 1, 2, 4][next(4) as usize], 3 + next(4) as i32, next(8) as usize);
+                let mut a = vec![0u8; pw * ph];
+                let mut b = vec![0u8; pw * ph];
+                for r in (0..mi_rows).step_by(2) {
+                    for c in (0..mi_cols).step_by(2) {
+                        let geo = (sx, sy, mi_rows, mi_cols);
+                        filter_u8(&src, sstride, &mut a, pw, 0, geo, r, c, (pri, sec, damping, dir), true);
+                        filter_u8(&src, sstride, &mut b, pw, 0, geo, r, c, (pri, sec, damping, dir), false);
+                    }
+                }
+                assert_eq!(a, b, "sx={sx} sy={sy} round={round} pri={pri} sec={sec} damping={damping} dir={dir}");
             }
         }
     }

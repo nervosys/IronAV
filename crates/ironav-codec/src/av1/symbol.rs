@@ -7,6 +7,18 @@ use super::cdf_tables::*;
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
 
+/// `(icdf * r) >> 15` in each lane, for `icdf` a multiple of 64 up to 32768 and `r` the range
+/// with its low byte cleared: the spec's `((rng >> 8) * (f >> 6)) >> 1`, as one `pmulhuw` of
+/// `icdf << 1` by `r`. The shift wraps a default CDF's 32768 to 0, whose exact product is `r`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn scale_icdf(icdf: std::arch::x86_64::__m128i, r: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let p = _mm_mulhi_epu16(_mm_slli_epi16::<1>(icdf), r);
+    let full = _mm_and_si128(_mm_cmpeq_epi16(icdf, _mm_set1_epi16(0x8000u16 as i16)), r);
+    _mm_or_si128(p, full)
+}
+
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
     pos: usize,
@@ -191,8 +203,7 @@ impl<'a> SymbolDecoder<'a> {
         let mask_lo3 = _mm_set_epi16(0, 0, 0, 0, 0, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16);
         let icdf = _mm_and_si128(v, mask_lo3);
         let r = _mm_set1_epi16((self.rng & 0xFF00) as i16);
-        // `((icdf * r) >> 15)` exact for all `icdf <= 32768`: avoids `< 0x8000` pre-scan.
-        let prod = _mm_or_si128(_mm_slli_epi16::<1>(_mm_mulhi_epu16(icdf, r)), _mm_srli_epi16::<15>(_mm_mullo_epi16(icdf, r)));
+        let prod = scale_icdf(icdf, r);
         let cur = _mm_add_epi16(prod, _mm_set_epi16(0, 0, 0, 0, 0, 4, 8, 12));
         let vval = _mm_set1_epi16((self.dif >> 48) as i16);
         let cmp = _mm_cmpeq_epi16(_mm_subs_epu16(cur, vval), _mm_setzero_si128());
@@ -229,7 +240,7 @@ impl<'a> SymbolDecoder<'a> {
         let mask_lo7 = _mm_set_epi16(0, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16, 0xFFC0u16 as i16);
         let icdf = _mm_and_si128(v, mask_lo7);
         let r = _mm_set1_epi16((self.rng & 0xFF00) as i16);
-        let prod = _mm_or_si128(_mm_slli_epi16::<1>(_mm_mulhi_epu16(icdf, r)), _mm_srli_epi16::<15>(_mm_mullo_epi16(icdf, r)));
+        let prod = scale_icdf(icdf, r);
         let cur = _mm_add_epi16(prod, _mm_set_epi16(0, 4, 8, 12, 16, 20, 24, 28));
         let vval = _mm_set1_epi16((self.dif >> 48) as i16);
         let cmp = _mm_cmpeq_epi16(_mm_subs_epu16(cur, vval), _mm_setzero_si128());
@@ -279,7 +290,7 @@ impl<'a> SymbolDecoder<'a> {
         let base_min = _mm_set_epi16(-28, -24, -20, -16, -12, -8, -4, 0);
         let min0 = _mm_max_epi16(_mm_add_epi16(_mm_set1_epi16((4 * m) as i16), base_min), zero);
         let ic0 = _mm_and_si128(v0, mask_ffc0);
-        let prod0 = _mm_or_si128(_mm_slli_epi16::<1>(_mm_mulhi_epu16(ic0, r)), _mm_srli_epi16::<15>(_mm_mullo_epi16(ic0, r)));
+        let prod0 = scale_icdf(ic0, r);
         let cur0 = _mm_add_epi16(prod0, min0);
         let mut c_arr = [0u16; 16];
         _mm_storeu_si128(c_arr.as_mut_ptr().cast(), cur0);
@@ -290,7 +301,7 @@ impl<'a> SymbolDecoder<'a> {
             let v1 = _mm_loadu_si128(buf.as_ptr().add(8).cast());
             let min1 = _mm_max_epi16(_mm_add_epi16(_mm_set1_epi16((4 * (m as i32 - 8)) as i16), base_min), zero);
             let ic1 = _mm_and_si128(v1, mask_ffc0);
-            let prod1 = _mm_or_si128(_mm_slli_epi16::<1>(_mm_mulhi_epu16(ic1, r)), _mm_srli_epi16::<15>(_mm_mullo_epi16(ic1, r)));
+            let prod1 = scale_icdf(ic1, r);
             let cur1 = _mm_add_epi16(prod1, min1);
             _mm_storeu_si128(c_arr.as_mut_ptr().add(8).cast(), cur1);
             let m1 = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_subs_epu16(cur1, vval), zero)) as u32;
