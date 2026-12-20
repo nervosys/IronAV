@@ -43,6 +43,7 @@ impl PlanePool {
     /// set to `fill`; a new one is all `fill`. That saves setting a whole frame (a memset of about
     /// 3 MB at 1080p) that decoding overwrites anyway. Should a damaged stream leave macroblocks
     /// undecoded, they show the older frame's samples rather than `fill`.
+    #[cfg_attr(not(feature = "h264"), allow(dead_code))]
     pub(crate) fn take_overwritten(&self, bytes: usize, fill: u8) -> Vec<u8> {
         if bytes == 0 {
             return Vec::new();
