@@ -544,7 +544,7 @@ impl H264Decoder {
         });
         frame.pts = p.pts;
         self.dpb.release(p.pic);
-        self.out.push(SharedFrame::Video(frame.into()));
+        self.out.push(SharedFrame::Video(SharedVideoFrame::with_recycler(frame, self.bufs.planes.clone())));
     }
 
     fn finish_picture(&mut self) {

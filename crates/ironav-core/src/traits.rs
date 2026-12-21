@@ -134,7 +134,7 @@ pub trait Decoder: Send {
     /// [`Decoder::decode`] for frames whose samples may be shared with the decoder
     /// ([`SharedVideoFrame`]): a decoder that keeps a picture as a reference can then return it without
     /// copying it. A frame's planes go back to the decoder when the last frame sharing them is
-    /// dropped, so these frames need no [`Decoder::recycle`]. A decoder that does not share returns its
+    /// dropped (see also [`PlaneRecycler`](crate::PlaneRecycler)), so these frames need no [`Decoder::recycle`]. A decoder that does not share returns its
     /// frames as `decode` does (owned, and not recycled).
     fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
         Ok(self.decode(packet)?.into_iter().map(SharedFrame::from).collect())

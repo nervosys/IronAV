@@ -622,11 +622,35 @@ pub trait PlaneSource: Send + Sync {
     fn plane(&self, index: usize) -> &[u8];
 }
 
+/// Takes back the planes of a [`SharedVideoFrame`] made with [`SharedVideoFrame::with_recycler`]
+/// once no frame holds them, so that a decoder can write later pictures into them (as
+/// [`Decoder::recycle`] does for owned frames).
+pub trait PlaneRecycler: Send + Sync {
+    fn recycle(&self, planes: Vec<Vec<u8>>);
+}
+
+/// Planes of a shared frame's own, and where they go when no frame holds them any more.
+struct OwnedPlanes {
+    planes: Vec<Vec<u8>>,
+    recycler: Option<std::sync::Arc<dyn PlaneRecycler>>,
+}
+
+impl Drop for OwnedPlanes {
+    fn drop(&mut self) {
+        if let Some(r) = &self.recycler {
+            let planes = std::mem::take(&mut self.planes);
+            if !planes.is_empty() {
+                r.recycle(planes);
+            }
+        }
+    }
+}
+
 /// Where a shared frame's planes are.
 #[derive(Clone)]
 enum Planes {
     /// Planes of its own (a frame made from a [`VideoFrame`]), whole.
-    Owned(std::sync::Arc<Vec<Vec<u8>>>),
+    Owned(std::sync::Arc<OwnedPlanes>),
     /// Ranges of planes a decoder lends.
     Lent(std::sync::Arc<dyn PlaneSource>, Vec<std::ops::Range<usize>>),
 }
@@ -655,9 +679,15 @@ impl SharedVideoFrame {
         SharedVideoFrame { width, height, pix_fmt, pts, planes: Planes::Lent(source, ranges) }
     }
 
+    /// A frame with planes of its own that go to `recycler` when no frame holds them any more, unless
+    /// [`SharedVideoFrame::into_video_frame`] takes them.
+    pub fn with_recycler(v: VideoFrame, recycler: std::sync::Arc<dyn PlaneRecycler>) -> Self {
+        SharedVideoFrame { width: v.width, height: v.height, pix_fmt: v.pix_fmt, pts: v.pts, planes: Planes::Owned(std::sync::Arc::new(OwnedPlanes { planes: v.planes, recycler: Some(recycler) })) }
+    }
+
     pub fn plane_count(&self) -> usize {
         match &self.planes {
-            Planes::Owned(p) => p.len(),
+            Planes::Owned(p) => p.planes.len(),
             Planes::Lent(_, r) => r.len(),
         }
     }
@@ -665,7 +695,7 @@ impl SharedVideoFrame {
     /// The samples of plane `index`.
     pub fn plane(&self, index: usize) -> &[u8] {
         match &self.planes {
-            Planes::Owned(p) => &p[index],
+            Planes::Owned(p) => &p.planes[index],
             Planes::Lent(s, r) => &s.plane(index)[r[index].clone()],
         }
     }
@@ -677,7 +707,10 @@ impl SharedVideoFrame {
     /// The frame with planes of its own: a copy, unless it is the only holder of planes it owns.
     pub fn into_video_frame(self) -> VideoFrame {
         let planes = match self.planes {
-            Planes::Owned(p) => std::sync::Arc::try_unwrap(p).unwrap_or_else(|p| (*p).clone()),
+            Planes::Owned(p) => match std::sync::Arc::try_unwrap(p) {
+                Ok(mut p) => std::mem::take(&mut p.planes),
+                Err(p) => p.planes.clone(),
+            },
             Planes::Lent(s, r) => r.iter().enumerate().map(|(i, r)| s.plane(i)[r.clone()].to_vec()).collect(),
         };
         VideoFrame { width: self.width, height: self.height, pix_fmt: self.pix_fmt, pts: self.pts, planes }
@@ -686,7 +719,7 @@ impl SharedVideoFrame {
 
 impl From<VideoFrame> for SharedVideoFrame {
     fn from(v: VideoFrame) -> Self {
-        SharedVideoFrame { width: v.width, height: v.height, pix_fmt: v.pix_fmt, pts: v.pts, planes: Planes::Owned(std::sync::Arc::new(v.planes)) }
+        SharedVideoFrame { width: v.width, height: v.height, pix_fmt: v.pix_fmt, pts: v.pts, planes: Planes::Owned(std::sync::Arc::new(OwnedPlanes { planes: v.planes, recycler: None })) }
     }
 }
 
@@ -767,6 +800,30 @@ mod tests {
         assert_eq!(v.planes, vec![(0..8).collect::<Vec<u8>>(), vec![9, 9], vec![8, 8]]);
         // the frame let go of the source
         assert_eq!(Arc::strong_count(&src), 1);
+    }
+
+    #[derive(Default)]
+    struct Bin(std::sync::Mutex<Vec<Vec<Vec<u8>>>>);
+
+    impl PlaneRecycler for Bin {
+        fn recycle(&self, planes: Vec<Vec<u8>>) {
+            self.0.lock().unwrap().push(planes);
+        }
+    }
+
+    #[test]
+    fn recycled_planes_go_back_when_the_last_frame_goes() {
+        let bin = Arc::new(Bin::default());
+        let s = SharedVideoFrame::with_recycler(owned(), bin.clone());
+        let t = s.clone();
+        drop(s);
+        assert!(bin.0.lock().unwrap().is_empty(), "a clone still holds them");
+        drop(t);
+        assert_eq!(*bin.0.lock().unwrap(), vec![owned().planes]);
+        // planes taken out are the caller's, not the recycler's
+        let v = SharedVideoFrame::with_recycler(owned(), bin.clone()).into_video_frame();
+        assert_eq!(v.planes, owned().planes);
+        assert_eq!(bin.0.lock().unwrap().len(), 1);
     }
 
     #[test]
