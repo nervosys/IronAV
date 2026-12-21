@@ -160,8 +160,42 @@ pub(crate) const COMPOUND_AVERAGE: u8 = 2;
 pub(crate) const COMPOUND_INTRA: u8 = 3;
 pub(crate) const COMPOUND_DISTANCE: u8 = 4;
 
-/// The mode info of the block being decoded.
+/// Which half of the work `decode_tile` does (see `FrameDec::pass`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Pass {
+    /// Parse and reconstruct each block as it is read.
+    #[default]
+    Fused,
+    /// Read the symbols only: mode info, motion vectors, CDF updates and coefficients, recording
+    /// what reconstruction needs in `FrameDec::recs`. Writes no pixels.
+    Parse,
+    /// Replay the parse pass's records: predict and reconstruct (`FrameDec::reconstruct`).
+    Recon,
+}
+
+/// What the parse pass records for `FrameDec::reconstruct_sb_row`: each block's mode info in
+/// decode order, and each coded transform block's end of its nonzero coefficients in `coef`, end
+/// of block and type, with the dequantized nonzero coefficients themselves (position, value).
 #[derive(Default)]
+pub(crate) struct BlockRecs {
+    blocks: Vec<Block>,
+    tx: Vec<(u32, u16, u8)>,
+    coef: Vec<(u16, i32)>,
+    /// The palette color maps of the blocks with a palette, both planes', 2 x 64 x 64 each.
+    cmap: Vec<u8>,
+}
+
+impl BlockRecs {
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.tx.clear();
+        self.coef.clear();
+        self.cmap.clear();
+    }
+}
+
+/// The mode info of the block being decoded.
+#[derive(Default, Clone)]
 pub(crate) struct Block {
     pub row: usize,
     pub col: usize,
@@ -358,6 +392,7 @@ pub(crate) struct FrameScratch {
     color_map: [Vec<u8>; 2],
     dq: Vec<i32>,
     res: Vec<i32>,
+    recs: BlockRecs,
     tpl: Vec<Tpl>,
     pred: [Vec<i32>; 2],
     pred16: [Vec<i16>; 2],
@@ -689,6 +724,19 @@ pub struct FrameDec {
     pub(crate) mask: Vec<u8>,
     /// Cached per-reference `ready_y` watermark to skip atomic loads on 99.9% of inter blocks.
     pub(crate) ref_done_y: [usize; 8],
+    /// Whether `decode_tile` reconstructs as it parses or only parses (and records for
+    /// `reconstruct`).
+    pub(crate) pass: Pass,
+    /// The parse pass's records, and `reconstruct`'s read positions in them.
+    recs: BlockRecs,
+    rec_tx: usize,
+    rec_coef: usize,
+    rec_block: usize,
+    rec_cmap: usize,
+    rec_sb: (usize, usize),
+    /// The first plane row the planes hold, by plane: 0, but while `reconstruct_sb_row` writes
+    /// into a published picture, the rows from just above the superblock row on (`pix_org`).
+    pub(crate) row_base: [usize; 3],
 }
 
 const DEC_STRIDE: usize = 35;
@@ -958,6 +1006,18 @@ impl FrameDec {
             tmp: take_scratch(&mut sc.tmp, 128 * (128 * 2 + 16 + 8), 0),
             mask: take_scratch(&mut sc.mask, 128 * 128, 0),
             ref_done_y: [0; 8],
+            pass: Pass::Fused,
+            recs: {
+                let mut r = std::mem::take(&mut sc.recs);
+                r.clear();
+                r
+            },
+            rec_tx: 0,
+            rec_coef: 0,
+            rec_block: 0,
+            rec_cmap: 0,
+            rec_sb: (0, 0),
+            row_base: [0; 3],
             seq,
             h,
         }
@@ -991,6 +1051,7 @@ impl FrameDec {
         sc.color_map = self.color_map;
         sc.dq = self.dq;
         sc.res = self.res;
+        sc.recs = self.recs;
         if let Ok(tpl) = Arc::try_unwrap(self.tpl) {
             sc.tpl = tpl;
         }
@@ -1265,6 +1326,14 @@ impl FrameDec {
             tmp: vec![0; 128 * (128 * 2 + 16 + 8)],
             mask: vec![0; 128 * 128],
             ref_done_y: [0; 8],
+            pass: Pass::Fused,
+            recs: BlockRecs::default(),
+            rec_tx: 0,
+            rec_coef: 0,
+            rec_block: 0,
+            rec_cmap: 0,
+            rec_sb: (0, 0),
+            row_base: [0; 3],
             seq,
             h,
         }
@@ -1288,7 +1357,7 @@ impl FrameDec {
     #[inline]
     pub(crate) fn pix_org(&self, plane: usize) -> (usize, usize) {
         let (sx, sy) = self.sub(plane);
-        ((self.org[1] * 4) >> sx, (self.org[0] * 4) >> sy)
+        ((self.org[1] * 4) >> sx, ((self.org[0] * 4) >> sy) + self.row_base[plane])
     }
 
     #[inline]
@@ -1597,10 +1666,72 @@ impl FrameDec {
         if !self.h.frame_is_intra() && !self.saved_mvs.is_empty() {
             self.save_mvs();
         }
-        if self.b.is_inter {
+        if self.pass == Pass::Parse {
+            self.record_block();
+        } else if self.b.is_inter {
             self.predict_inter_block();
         }
-        self.residual(t)
+        self.residual(Some(t))
+    }
+
+    /// Records the block just parsed for `reconstruct`: its mode info and, with a palette, its
+    /// color maps (`palette_tokens` rewrites them for every block).
+    fn record_block(&mut self) {
+        self.recs.blocks.push(self.b.clone());
+        if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
+            self.recs.cmap.extend_from_slice(&self.color_map[0][..64 * 64]);
+            self.recs.cmap.extend_from_slice(&self.color_map[1][..64 * 64]);
+        }
+    }
+
+    /// Starts the second pass of a `Pass::Parse` decode: `reconstruct_sb_row` then predicts and
+    /// reconstructs the blocks the parse pass recorded, in decode order, exactly as a fused decode
+    /// would have.
+    pub(crate) fn begin_reconstruct(&mut self) {
+        self.pass = Pass::Recon;
+        (self.rec_tx, self.rec_coef, self.rec_block, self.rec_cmap) = (0, 0, 0, 0);
+        self.rec_sb = (usize::MAX, usize::MAX);
+    }
+
+    /// Reconstructs the next superblock row. Returns the luma rows reconstructed so far (the
+    /// row's bottom), or `None` when every block is done. Inter prediction waits on the
+    /// references' rows as usual. Reconstruction writes only from the row above the superblock
+    /// row down and reads nothing above it.
+    pub(crate) fn reconstruct_sb_row(&mut self) -> Result<Option<usize>> {
+        let mask = !(self.sb4 - 1);
+        let Some(first) = self.recs.blocks.get(self.rec_block) else {
+            return Ok(None);
+        };
+        let sb_row = first.row & mask;
+        while let Some(b) = self.recs.blocks.get(self.rec_block) {
+            if b.row & mask != sb_row {
+                break;
+            }
+            self.b = b.clone();
+            self.rec_block += 1;
+            let cur = (sb_row, self.b.col & mask);
+            if cur != self.rec_sb {
+                self.clear_block_decoded(cur.0, cur.1);
+                self.rec_sb = cur;
+            }
+            if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
+                let maps = &self.recs.cmap[self.rec_cmap..self.rec_cmap + 2 * 64 * 64];
+                self.color_map[0][..64 * 64].copy_from_slice(&maps[..64 * 64]);
+                self.color_map[1][..64 * 64].copy_from_slice(&maps[64 * 64..]);
+                self.rec_cmap += 2 * 64 * 64;
+            }
+            if self.b.is_inter {
+                self.predict_inter_block();
+            }
+            self.residual(None)?;
+        }
+        Ok(Some(((sb_row + self.sb4) * 4).min(self.h.mi_rows * 4)))
+    }
+
+    /// Ends the second pass.
+    pub(crate) fn end_reconstruct(&mut self) {
+        self.pass = Pass::Fused;
+        self.row_base = [0; 3];
     }
 
     pub(crate) fn seg_feature(&self, seg: usize, f: usize) -> bool {
@@ -2201,7 +2332,9 @@ impl FrameDec {
         uv
     }
 
-    fn residual(&mut self, t: &mut Tile) -> Result<()> {
+    /// Visits the block's transform blocks: reading their coefficients from `t`, or with `None`
+    /// (`Pass::Recon`) from the parse pass's records.
+    fn residual(&mut self, mut t: Option<&mut Tile>) -> Result<()> {
         let (r, c, bs) = (self.b.row, self.b.col, self.b.size);
         let (bw, bh) = (4usize << MI_W_LOG2[bs], 4usize << MI_H_LOG2[bs]);
         let (wc, hc) = ((bw >> 6).max(1), (bh >> 6).max(1));
@@ -2217,12 +2350,12 @@ impl FrameDec {
                     let (n4w, n4h) = (NUM_4X4_W[psz] as usize, NUM_4X4_H[psz] as usize);
                     let (base_x, base_y) = ((c >> ssx) * 4, (r >> ssy) * 4);
                     if self.b.is_inter && !self.b.lossless && plane == 0 {
-                        self.transform_tree(t, base_x + cx * 64, base_y + cy * 64, n4w * 4, n4h * 4)?;
+                        self.transform_tree(t.as_deref_mut(), base_x + cx * 64, base_y + cy * 64, n4w * 4, n4h * 4)?;
                         continue;
                     }
                     for y in (0..n4h).step_by(step_y) {
                         for x in (0..n4w).step_by(step_x) {
-                            self.transform_block(t, plane, base_x, base_y, tx, x + ((cx << 4) >> ssx), y + ((cy << 4) >> ssy))?;
+                            self.transform_block(t.as_deref_mut(), plane, base_x, base_y, tx, x + ((cx << 4) >> ssx), y + ((cy << 4) >> ssy))?;
                         }
                     }
                 }
@@ -2231,7 +2364,7 @@ impl FrameDec {
         Ok(())
     }
 
-    fn transform_tree(&mut self, t: &mut Tile, x: usize, y: usize, w: usize, h: usize) -> Result<()> {
+    fn transform_tree(&mut self, mut t: Option<&mut Tile>, x: usize, y: usize, w: usize, h: usize) -> Result<()> {
         if x >= self.h.mi_cols * 4 || y >= self.h.mi_rows * 4 {
             return Ok(());
         }
@@ -2240,15 +2373,15 @@ impl FrameDec {
             return self.transform_block(t, 0, x, y, tx, 0, 0);
         }
         if w > h {
-            self.transform_tree(t, x, y, w / 2, h)?;
+            self.transform_tree(t.as_deref_mut(), x, y, w / 2, h)?;
             self.transform_tree(t, x + w / 2, y, w / 2, h)
         } else if w < h {
-            self.transform_tree(t, x, y, w, h / 2)?;
+            self.transform_tree(t.as_deref_mut(), x, y, w, h / 2)?;
             self.transform_tree(t, x, y + h / 2, w, h / 2)
         } else {
-            self.transform_tree(t, x, y, w / 2, h / 2)?;
-            self.transform_tree(t, x + w / 2, y, w / 2, h / 2)?;
-            self.transform_tree(t, x, y + h / 2, w / 2, h / 2)?;
+            self.transform_tree(t.as_deref_mut(), x, y, w / 2, h / 2)?;
+            self.transform_tree(t.as_deref_mut(), x + w / 2, y, w / 2, h / 2)?;
+            self.transform_tree(t.as_deref_mut(), x, y + h / 2, w / 2, h / 2)?;
             self.transform_tree(t, x + w / 2, y + h / 2, w / 2, h / 2)
         }
     }
@@ -2294,7 +2427,7 @@ impl FrameDec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn transform_block(&mut self, t: &mut Tile, plane: usize, base_x: usize, base_y: usize, tx: usize, x: usize, y: usize) -> Result<()> {
+    fn transform_block(&mut self, t: Option<&mut Tile>, plane: usize, base_x: usize, base_y: usize, tx: usize, x: usize, y: usize) -> Result<()> {
         let (sx, sy) = (base_x + 4 * x, base_y + 4 * y);
         let (ssx, ssy) = self.sub(plane);
         let (max_x, max_y) = ((self.h.mi_cols * 4) >> ssx, (self.h.mi_rows * 4) >> ssy);
@@ -2311,7 +2444,7 @@ impl FrameDec {
         // the block's position in the window's plane
         let (x0, y0) = self.pix_org(plane);
         let (px, py) = (sx - x0, sy - y0);
-        if self.b.is_inter {
+        if self.b.is_inter || self.pass == Pass::Parse {
         } else if self.b.pal_size[pt] > 0 {
             let (w, h) = (1usize << log2w, 1usize << log2h);
             let map = &self.color_map[pt];
@@ -2379,8 +2512,13 @@ impl FrameDec {
             self.b.max_luma_h = sy + step_y * 4;
         }
         if !self.b.skip {
-            let (eob, tx_type) = self.coeffs(t, plane, sx, sy, tx)?;
-            if eob > 0 {
+            let (eob, tx_type) = match t {
+                Some(t) => self.coeffs(t, plane, sx, sy, tx)?,
+                None => self.replay_coeffs(),
+            };
+            if self.pass == Pass::Parse {
+                self.record_coeffs(eob, tx_type);
+            } else if eob > 0 {
                 let lossless = self.b.lossless;
                 if self.use_u8 {
                     let p = &mut self.planes8[plane];
@@ -2423,23 +2561,57 @@ impl FrameDec {
                 }
             }
         }
-        let ls = self.lf_stride[plane];
-        let (lr0, lc0) = ((row >> ssy) - (self.org[0] >> ssy), (col >> ssx) - (self.org[1] >> ssx));
-        let tx_u8 = tx as u8;
-        let lf = &mut self.lf_tx[plane];
-        let lf_len = lf.len();
-        for i in 0..step_y {
-            let start = (lr0 + i) * ls + lc0;
-            let end = (start + step_x).min(lf_len);
-            if start < end {
-                lf[start..end].fill(tx_u8);
+        if self.pass != Pass::Recon {
+            let ls = self.lf_stride[plane];
+            let (lr0, lc0) = ((row >> ssy) - (self.org[0] >> ssy), (col >> ssx) - (self.org[1] >> ssx));
+            let tx_u8 = tx as u8;
+            let lf = &mut self.lf_tx[plane];
+            let lf_len = lf.len();
+            for i in 0..step_y {
+                let start = (lr0 + i) * ls + lc0;
+                let end = (start + step_x).min(lf_len);
+                if start < end {
+                    lf[start..end].fill(tx_u8);
+                }
             }
         }
-        let dmask = ((1u64 << step_x) - 1) << (dc + 1);
-        for rm in &mut self.decoded[plane][dr + 1..dr + 1 + step_y] {
-            *rm |= dmask;
+        if self.pass != Pass::Parse {
+            let dmask = ((1u64 << step_x) - 1) << (dc + 1);
+            for rm in &mut self.decoded[plane][dr + 1..dr + 1 + step_y] {
+                *rm |= dmask;
+            }
         }
         Ok(())
+    }
+
+    /// A dequantized coefficient: into `dq`, or with `Pass::Parse` into the records (`dq` then
+    /// stays zero).
+    #[inline(always)]
+    fn put_coef(&mut self, pos: usize, v: i32) {
+        if self.pass == Pass::Parse {
+            self.recs.coef.push((pos as u16, v));
+        } else {
+            self.dq[pos] = v;
+        }
+    }
+
+    /// Records a parsed transform block for `reconstruct_sb_row` (its coefficients are already
+    /// recorded, by `put_coef`).
+    fn record_coeffs(&mut self, eob: usize, tx_type: u8) {
+        self.recs.tx.push((self.recs.coef.len() as u32, eob as u16, tx_type));
+    }
+
+    /// Puts the next recorded transform block's coefficients into `dq`, as `coeffs` would have,
+    /// and returns its end of block and type.
+    fn replay_coeffs(&mut self) -> (usize, u8) {
+        let (end, eob, tx_type) = self.recs.tx[self.rec_tx];
+        self.rec_tx += 1;
+        let end = end as usize;
+        for &(pos, v) in &self.recs.coef[self.rec_coef..end] {
+            self.dq[pos as usize] = v;
+        }
+        self.rec_coef = end;
+        (eob as usize, tx_type)
     }
 
     /// get_tx_set: 0 DCT only, 1 and 2 the intra sets, 3 to 5 the inter sets.
@@ -2654,7 +2826,7 @@ impl FrameDec {
                 q = (q * w[0] as u32 + 16) >> 5;
             }
             let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
-            self.dq[0] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+            self.put_coef(0, (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32);
         } else {
             let scan = scan_for(tx, tt);
             let adj = ADJUSTED_TX_SIZE[tx];
@@ -2717,23 +2889,24 @@ impl FrameDec {
                         ((mag + 1) >> 1).min(4) as usize + ctx_off[row.min(4)][col.min(4)] as usize
                     };
                     let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
-                    if level != 0 {
-                        if level > 2 {
-                            let bmag = levels[lidx + 1] + levels[lidx + LVL_STRIDE] + levels[lidx + LVL_STRIDE + 1];
-                            let bctx = ((bmag + 1) >> 1).min(6) as usize
-                                + if pos == 0 { 0 } else if row < 2 && col < 2 { 7 } else { 14 };
-                            for _ in 0..4 {
-                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
-                                level += k;
-                                if k < 3 {
-                                    break;
-                                }
+                    if level > 2 {
+                        let bmag = levels[lidx + 1] + levels[lidx + LVL_STRIDE] + levels[lidx + LVL_STRIDE + 1];
+                        let bctx = ((bmag + 1) >> 1).min(6) as usize
+                            + if pos == 0 { 0 } else if row < 2 && col < 2 { 7 } else { 14 };
+                        for _ in 0..4 {
+                            let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                            level += k;
+                            if k < 3 {
+                                break;
                             }
                         }
-                        levels[lidx] = level as u8;
-                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
-                        nz_len += 1;
                     }
+                    // Recorded without a branch on `level != 0`, which mispredicts about as often
+                    // as zero and nonzero coefficients alternate; a zero is overwritten by the next
+                    // entry, and writes the 0 already in `levels`.
+                    levels[lidx] = level as u8;
+                    nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                    nz_len += (level != 0) as usize;
                 }
             } else {
                 for ci in (0..eob - 1).rev() {
@@ -2743,21 +2916,19 @@ impl FrameDec {
                     let lidx = row * LVL_STRIDE + col;
                     let ctx = base_ctx_padded(levels, ctx_off, class, row, col, lidx);
                     let mut level = t.sd.symbol4(&mut base_cdfs[ctx]) as u32;
-                    if level != 0 {
-                        if level > 2 {
-                            let bctx = br_ctx_padded(levels, class, row, col, lidx);
-                            for _ in 0..4 {
-                                let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
-                                level += k;
-                                if k < 3 {
-                                    break;
-                                }
+                    if level > 2 {
+                        let bctx = br_ctx_padded(levels, class, row, col, lidx);
+                        for _ in 0..4 {
+                            let k = t.sd.symbol4(&mut br_cdfs[bctx]) as u32;
+                            level += k;
+                            if k < 3 {
+                                break;
                             }
                         }
-                        levels[lidx] = level as u8;
-                        nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
-                        nz_len += 1;
                     }
+                    levels[lidx] = level as u8;
+                    nz[nz_len].write((pos as u32) | ((lidx as u32) << 10) | (level << 21));
+                    nz_len += (level != 0) as usize;
                 }
             }
 
@@ -2792,7 +2963,7 @@ impl FrameDec {
                         q = (q * w[0] as u32 + 16) >> 5;
                     }
                     let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
-                    self.dq[0] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+                    self.put_coef(0, (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32);
                 }
             }
             // Handle all nonzero AC coefficients (no `ci == 0` / `pos == 0` branches!).
@@ -2810,7 +2981,7 @@ impl FrameDec {
                     cul += level;
                     let q = (acq * w[pos] as u32 + 16) >> 5;
                     let d = (((level as u64 * q as u64) & 0xFFFFFF) >> dq_shift) as i64;
-                    self.dq[pos] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+                    self.put_coef(pos, (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32);
                 }
             } else {
                 let acq64 = acq as u64;
@@ -2826,7 +2997,7 @@ impl FrameDec {
                     level &= 0xFFFFF;
                     cul += level;
                     let d = (((level as u64 * acq64) & 0xFFFFFF) >> dq_shift) as i64;
-                    self.dq[pos] = (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32;
+                    self.put_coef(pos, (if sign { -d } else { d }).clamp(-lim, lim - 1) as i32);
                 }
             }
             cul = cul.min(63);
