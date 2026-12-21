@@ -245,14 +245,19 @@ impl Published {
             // Non-reference 8-bit picture: pull planes directly from the caller's recycled `PlanePool`
             // so `RowPub::finish` can hand them straight back as `VideoFrame` with ZERO memcpy and
             // skip allocating the 718 KB `ColMb` array!
-            let take_u8 = |len: usize, fill: u8| {
-                let mut v = pool.planes.take(len);
-                v.resize(len, fill);
-                v
+            // Decoding writes every sample, except the chroma of a monochrome picture, which must be grey.
+            let take_chroma = |len: usize| {
+                if cf == 0 {
+                    let mut v = pool.planes.take(len);
+                    v.resize(len, 128);
+                    v
+                } else {
+                    pool.planes.take_overwritten(len, 0)
+                }
             };
-            let a = take_u8(lens[0], 0);
-            let b = take_u8(lens[1], if cf == 0 { 128 } else { 0 });
-            let c = take_u8(lens[2], if cf == 0 { 128 } else { 0 });
+            let a = pool.planes.take_overwritten(lens[0], 0);
+            let b = take_chroma(lens[1]);
+            let c = take_chroma(lens[2]);
             ([Cells::new(Vec::new()), Cells::new(Vec::new()), Cells::new(Vec::new())], [Cells::new(a), Cells::new(b), Cells::new(c)], Vec::new())
         } else if is_u8 {
             let SharedSpare { mut planes8, mbs, .. } = pool.take_shared(lens, nmb, true).unwrap_or_else(|| SharedSpare {

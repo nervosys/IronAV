@@ -341,6 +341,8 @@ pub struct Sps {
     pub max_dec_pic_buffering: u32,
     pub max_num_reorder: u32,
     pub max_latency_increase_plus1: u32,
+    /// sps_max_sub_layers_minus1: the highest TemporalId of the sequence.
+    pub max_sub_layers_minus1: u32,
     pub log2_min_cb: u32,
     pub log2_ctb: u32,
     pub log2_min_tb: u32,
@@ -514,6 +516,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         max_dec_pic_buffering: mdpb,
         max_num_reorder: mreorder,
         max_latency_increase_plus1: mlat,
+        max_sub_layers_minus1,
         log2_min_cb,
         log2_ctb,
         log2_min_tb,

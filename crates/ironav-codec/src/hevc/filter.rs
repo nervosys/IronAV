@@ -45,6 +45,10 @@ pub(super) struct RowFilter {
     /// Output plane buffers filled row by row as each CTB row finishes loop filtering, while its
     /// samples are still hot in L2 cache.
     out_planes: Option<Vec<Vec<u8>>>,
+    /// The output frame takes the picture's own planes (`Publisher::hand_over_planes`) rather than
+    /// copies, which is possible for an unreferenced picture with chroma and without cropping, whose
+    /// samples are 8-bit or, on a little-endian target, little-endian 16-bit, as output planes are.
+    handover: bool,
     has_avx2: bool,
 }
 
@@ -63,6 +67,7 @@ impl RowFilter {
             above8: Default::default(),
             want_output,
             out_planes: None,
+            handover: false,
             has_avx2,
         }
     }
@@ -78,6 +83,10 @@ impl RowFilter {
             return;
         }
         let f = self.out.pic();
+        if f.unreferenced && (f.is_u8() || cfg!(target_endian = "little")) && f.chroma_format != 0 && f.crop == [0; 4] {
+            self.handover = true;
+            return;
+        }
         let [cl, cr, ct, cb] = f.crop;
         let (w, h) = (f.width - cl - cr, f.height - ct - cb);
         let wide = f.bit_depth > 8;
@@ -248,6 +257,18 @@ impl RowFilter {
             }
         }
         let prev = self.out.rows();
+        if self.handover && prev < sps.height {
+            let planes = self.out.hand_over_planes().into();
+            let f = self.out.pic();
+            let layout = match f.chroma_format {
+                1 => ironav_core::PixelFormat::Yuv420p,
+                2 => ironav_core::PixelFormat::Yuv422p,
+                _ => ironav_core::PixelFormat::Yuv444p,
+            };
+            let pix_fmt = layout.with_depth(f.bit_depth as u8).expect("8, 10 or 12 bits");
+            let frame = ironav_core::VideoFrame { width: f.width as u32, height: f.height as u32, pix_fmt, pts: f.pts, planes };
+            self.out.set_output(frame);
+        }
         self.out.advance(sps.height, &pic.frame.mv, pic.mv_row_mask, &pic.pred_mode, pic.w4);
         self.pack_rows(prev, self.out.rows());
     }

@@ -37,6 +37,39 @@ impl PlanePool {
             None => Vec::with_capacity(bytes),
         }
     }
+
+    /// A buffer of exactly `bytes` bytes for a picture that will write every one of them. A pooled
+    /// buffer keeps the samples of the frame it last held, and only bytes past its old length are
+    /// set to `fill`; a new one is all `fill`. That saves setting a whole frame (a memset of about
+    /// 3 MB at 1080p) that decoding overwrites anyway. Should a damaged stream leave macroblocks
+    /// undecoded, they show the older frame's samples rather than `fill`.
+    #[cfg_attr(not(feature = "h264"), allow(dead_code))]
+    pub(crate) fn take_overwritten(&self, bytes: usize, fill: u8) -> Vec<u8> {
+        if bytes == 0 {
+            return Vec::new();
+        }
+        let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The smallest pooled buffer that already holds `bytes` initialized bytes, else the smallest with room.
+        let best = pool
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, p)| p.len() >= bytes)
+            .min_by_key(|(_, p)| p.capacity())
+            .or_else(|| pool.iter().enumerate().rev().filter(|(_, p)| p.capacity() >= bytes).min_by_key(|(_, p)| p.capacity()))
+            .map(|(i, _)| i);
+        let mut plane = match best {
+            Some(i) => pool.swap_remove(i),
+            None => Vec::with_capacity(bytes),
+        };
+        drop(pool);
+        if plane.len() >= bytes {
+            plane.truncate(bytes);
+        } else {
+            plane.resize(bytes, fill);
+        }
+        plane
+    }
 }
 
 /// Copies a window of 8-bit decoded samples directly into `out` (emptied first, grown only if needed).
@@ -179,6 +212,31 @@ mod tests {
             assert_eq!(copy_u16_window(vec![9; 500], &src, 8, (1, 2), (5, 4), wide), fresh);
             assert_eq!(copy_u16_window(vec![9; 3], &src, 8, (1, 2), (5, 4), wide), fresh);
         }
+    }
+
+    #[test]
+    fn overwritten_planes_keep_old_samples_and_fill_only_new_bytes() {
+        let pool = PlanePool::default();
+        let mut short = vec![5u8; 60];
+        short.reserve(100);
+        let (short_at, full_at) = (short.as_ptr(), {
+            let full = vec![7u8; 100];
+            let at = full.as_ptr();
+            pool.give(vec![full]);
+            at
+        });
+        pool.give(vec![short]);
+        // A buffer that already holds 80 bytes wins over a smaller-capacity one that doesn't.
+        let a = pool.take_overwritten(80, 1);
+        assert_eq!((a.as_ptr(), a.len()), (full_at, 80));
+        assert!(a.iter().all(|&v| v == 7));
+        // Only the bytes past the old length get the fill.
+        let b = pool.take_overwritten(90, 1);
+        assert_eq!((b.as_ptr(), b.len()), (short_at, 90));
+        assert!(b[..60].iter().all(|&v| v == 5) && b[60..].iter().all(|&v| v == 1));
+        let c = pool.take_overwritten(10, 2);
+        assert_eq!(c, vec![2; 10]);
+        assert!(pool.take_overwritten(0, 2).is_empty());
     }
 
     #[test]

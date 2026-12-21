@@ -8,7 +8,7 @@ use crate::plane_copy::PlanePool;
 use ironav_core::VideoFrame;
 use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// A buffer whose front part is read by several threads while one thread writes past it.
@@ -44,9 +44,65 @@ impl<T: Copy> Cells<T> {
     }
 }
 
+/// 16-bit samples in a byte buffer, read and written like `Cells<u16>`. Kept as bytes so that the
+/// buffer can become an output frame's plane of samples (`Publisher::hand_over_planes`), which is a
+/// `Vec<u8>`: a `Vec<u16>` cannot be one, as it is freed with a different alignment.
+struct Words(Cells<u8>);
+
+impl Words {
+    /// Panics unless `b` holds whole samples at an address they can be read from. (An empty buffer,
+    /// as an 8-bit picture has, may be anywhere: no sample is read from it.)
+    fn new(b: Vec<u8>) -> Self {
+        assert!(b.is_empty() || (b.len().is_multiple_of(2) && b.as_ptr().align_offset(2) == 0), "16-bit planes need aligned whole samples");
+        Words(Cells::new(b))
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.into_vec()
+    }
+
+    /// SAFETY: as `Cells::prefix`, for samples.
+    unsafe fn prefix(&self, n: usize) -> &[u16] {
+        let b = &self.0 .0[..2 * n];
+        if b.is_empty() {
+            return &[];
+        }
+        // SAFETY: `b` holds `n` samples and is aligned for them (`new`); the caller excludes writes.
+        unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), n) }
+    }
+
+    /// SAFETY: as `Cells::tail`, for samples.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn tail(&self, from: usize) -> &mut [u16] {
+        let b = &self.0 .0[2 * from..];
+        if b.is_empty() {
+            return &mut [];
+        }
+        // SAFETY: as in `prefix`; the caller excludes other access, and `UnsafeCell` allows the write.
+        unsafe { std::slice::from_raw_parts_mut(b.as_ptr().cast_mut().cast(), b.len() / 2) }
+    }
+}
+
+/// A plane of `n` 16-bit samples of value `v`, in native byte order.
+fn sample_bytes(n: usize, v: u16) -> Vec<u8> {
+    if v == 0 {
+        // demand-zero pages, which the workers fault in in parallel
+        vec![0; 2 * n]
+    } else {
+        v.to_ne_bytes().repeat(n)
+    }
+}
+
+fn fill_samples(b: &mut [u8], v: u16) {
+    for s in b.as_chunks_mut::<2>().0 {
+        s.copy_from_slice(&v.to_ne_bytes());
+    }
+}
+
 /// The buffers of a published picture, for a new one to reuse.
 struct Spare {
-    planes: [Vec<u16>; 3],
+    /// 16-bit samples, as bytes (`Words`).
+    planes: [Vec<u8>; 3],
     planes8: [Vec<u8>; 3],
     mv: Vec<MvField>,
 }
@@ -78,22 +134,46 @@ impl BufPool {
 
     fn take_shared(&self, lens: [usize; 3], mv: usize, use_u8: bool) -> Option<Spare> {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let idx = s.iter().rposition(|b| {
-            b.mv.len() == mv
-                && if use_u8 {
-                    b.planes8.iter().zip(lens).all(|(p, n)| p.len() == n)
-                } else {
-                    b.planes.iter().zip(lens).all(|(p, n)| p.len() == n)
+        let idx = s
+            .iter()
+            .rposition(|b| {
+                b.mv.len() == mv
+                    && if use_u8 {
+                        b.planes8.iter().zip(lens).all(|(p, n)| p.len() == n)
+                    } else {
+                        b.planes.iter().zip(lens).all(|(p, n)| p.len() == 2 * n)
+                    }
+            })
+            // The planes of a picture that handed them to its output frame come back as output planes
+            // (`Decoder::recycle`), so the spares of such pictures have none: take them from there.
+            .or_else(|| s.iter().rposition(|b| b.mv.len() == mv))?;
+        let mut spare = s.swap_remove(idx);
+        drop(s);
+        if use_u8 {
+            for (p, n) in spare.planes8.iter_mut().zip(lens) {
+                if p.len() != n {
+                    *p = self.planes.take_overwritten(n, 0);
                 }
-        })?;
-        Some(s.swap_remove(idx))
+            }
+        } else {
+            for (p, n) in spare.planes.iter_mut().zip(lens) {
+                if p.len() != 2 * n {
+                    *p = self.planes.take_overwritten(2 * n, 0);
+                    if p.as_ptr().align_offset(2) != 0 {
+                        // (no allocator hands out a buffer this large at an odd address)
+                        *p = sample_bytes(n, 0);
+                    }
+                }
+            }
+        }
+        Some(spare)
     }
 }
 
 /// A picture as other pictures and the output see it: its samples and motion field, and how many of its
 /// luma rows are final.
 pub struct SharedFrame {
-    planes: [Cells<u16>; 3],
+    planes: [Words; 3],
     planes8: [Cells<u8>; 3],
     mv: Cells<MvField>,
     pub width: usize,
@@ -121,6 +201,12 @@ pub struct SharedFrame {
     /// The output frame, built by the thread that decoded the picture.
     output: Mutex<Option<VideoFrame>>,
     pool: Arc<BufPool>,
+    /// A sub-layer non-reference picture of the highest sub-layer, which no picture refers to (ITU-T
+    /// H.265 3.150): the decoded picture buffer marks it unused at once, keeping it out of every
+    /// reference list, so nothing but its output frame reads its samples.
+    pub(super) unreferenced: bool,
+    /// Its planes became the planes of its output frame (`Publisher::hand_over_planes`).
+    handed_over: AtomicBool,
 }
 
 impl SharedFrame {
@@ -146,9 +232,9 @@ impl SharedFrame {
                             p.fill(128u8);
                         }
                     } else {
-                        s.planes[0].fill(mid(sps.bit_depth_luma));
-                        s.planes[1].fill(mid(sps.bit_depth_chroma));
-                        s.planes[2].fill(mid(sps.bit_depth_chroma));
+                        fill_samples(&mut s.planes[0], mid(sps.bit_depth_luma));
+                        fill_samples(&mut s.planes[1], mid(sps.bit_depth_chroma));
+                        fill_samples(&mut s.planes[2], mid(sps.bit_depth_chroma));
                     }
                     s.mv.fill(MvField::default());
                 }
@@ -164,14 +250,14 @@ impl SharedFrame {
                     }
                 } else if grey {
                     Spare {
-                        planes: [vec![mid(sps.bit_depth_luma); lens[0]], vec![mid(sps.bit_depth_chroma); lens[1]], vec![mid(sps.bit_depth_chroma); lens[2]]],
+                        planes: [sample_bytes(lens[0], mid(sps.bit_depth_luma)), sample_bytes(lens[1], mid(sps.bit_depth_chroma)), sample_bytes(lens[2], mid(sps.bit_depth_chroma))],
                         planes8: [Vec::new(), Vec::new(), Vec::new()],
                         mv: vec![MvField::default(); w16 * h16],
                     }
                 } else {
                     // Demand-zero pages so workers fault them in parallel instead of serially on the caller thread.
                     Spare {
-                        planes: [vec![0u16; lens[0]], vec![0u16; lens[1]], vec![0u16; lens[2]]],
+                        planes: [sample_bytes(lens[0], 0), sample_bytes(lens[1], 0), sample_bytes(lens[2], 0)],
                         planes8: [Vec::new(), Vec::new(), Vec::new()],
                         mv: vec![MvField::default(); w16 * h16],
                     }
@@ -181,7 +267,7 @@ impl SharedFrame {
         let [a, b, c] = planes;
         let [a8, b8, c8] = planes8;
         SharedFrame {
-            planes: [Cells::new(a), Cells::new(b), Cells::new(c)],
+            planes: [Words::new(a), Words::new(b), Words::new(c)],
             planes8: [Cells::new(a8), Cells::new(b8), Cells::new(c8)],
             mv: Cells::new(mv),
             width: w,
@@ -203,6 +289,8 @@ impl SharedFrame {
             cv: Condvar::new(),
             output: Mutex::new(None),
             pool: pool.clone(),
+            unreferenced: false,
+            handed_over: AtomicBool::new(false),
         }
     }
 
@@ -380,8 +468,17 @@ impl SharedFrame {
 
 impl Drop for SharedFrame {
     fn drop(&mut self) {
-        let take16 = |c: &mut Cells<u16>| std::mem::replace(c, Cells(Vec::new())).into_vec();
-        let take8 = |c: &mut Cells<u8>| std::mem::replace(c, Cells(Vec::new())).into_vec();
+        let handed_over = *self.handed_over.get_mut();
+        let keep = |v: Vec<u8>| {
+            if handed_over {
+                // the output frame owns this buffer now
+                std::mem::forget(v);
+                return Vec::new();
+            }
+            v
+        };
+        let take16 = |c: &mut Words| keep(std::mem::replace(c, Words(Cells(Vec::new()))).into_bytes());
+        let take8 = |c: &mut Cells<u8>| keep(std::mem::replace(c, Cells(Vec::new())).into_vec());
         let [a, b, c] = &mut self.planes;
         let [a8, b8, c8] = &mut self.planes8;
         let spare = Spare {
@@ -513,6 +610,26 @@ impl Publisher {
     /// Stores the output frame, for the thread that emits it to find.
     pub fn set_output(&self, v: VideoFrame) {
         self.pic.set_output(v);
+    }
+
+    /// Gives the planes of an `unreferenced` picture away, to be the planes of its output frame instead
+    /// of copies of them: 8-bit samples, or 16-bit ones in native byte order. Call it once, when every
+    /// sample is written and before the last rows are published, and store the output frame before
+    /// publishing them: the thread that emits the picture takes the stored frame once the picture is
+    /// complete and then never reads its samples.
+    pub fn hand_over_planes(&mut self) -> [Vec<u8>; 3] {
+        let p = &*self.pic;
+        assert!(p.unreferenced && self.n < p.height);
+        assert!(!p.handed_over.swap(true, Ordering::Relaxed), "planes handed over twice");
+        let u8 = p.is_u8();
+        std::array::from_fn(|c| {
+            let v = if u8 { &p.planes8[c].0 } else { &p.planes[c].0 .0 };
+            // SAFETY: from here on the returned vector is the buffer's only owner: `SharedFrame::drop`
+            // forgets the planes once `handed_over` is set. No other thread reads the samples: no
+            // reference list holds an unreferenced picture, and its output frame is this vector.
+            // `UnsafeCell<u8>` has the layout of `u8`.
+            unsafe { Vec::from_raw_parts(v.as_ptr().cast_mut().cast::<u8>(), v.len(), v.capacity()) }
+        })
     }
 
     fn mark(&self, rows: usize) {
