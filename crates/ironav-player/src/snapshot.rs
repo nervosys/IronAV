@@ -56,24 +56,29 @@ pub fn into_rgb_frame_recycling(v: VideoFrame, decoder: &mut dyn Decoder, info: 
     rgb
 }
 
-/// [`rgb_frame_with`] for a frame whose planes may be shared with its decoder, at full size: 8-bit
-/// 4:2:0 and 4:2:2 SDR pictures are converted where they are, others from a copy.
+/// [`rgb_frame_with`] for a frame whose planes may be shared with its decoder, at full size: 4:2:0
+/// and 4:2:2 SDR pictures (8-bit, or 10-bit a multiple of 16 wide) are converted where they are,
+/// others from a copy.
 pub fn rgb_shared_frame_with(v: &SharedVideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>) -> (u32, u32, Vec<u8>) {
     let (w, h) = (v.width as usize, v.height as usize);
     #[cfg(target_arch = "x86_64")]
-    if matches!(v.pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv422p) && w >= 16 && v.plane_count() == 3 && is_x86_feature_detected!("avx2") {
-        let c = Colorimetry::for_video(v.height, 8, info, hdr);
+    let main10 = matches!(v.pix_fmt, PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10) && w.is_multiple_of(16);
+    if (main10 || matches!(v.pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv422p)) && w >= 16 && v.plane_count() == 3 && is_x86_feature_detected!("avx2") {
+        let c = Colorimetry::for_video(v.height, v.pix_fmt.bit_depth(), info, hdr);
         if !c.is_hdr() && !c.full_range {
-            let k = Fixed::new(c);
+            let k = Fixed::new(Colorimetry { bits: 8, ..c });
             let len = w * h * 3;
             let mut out = Vec::with_capacity(len);
             let planes = [v.plane(0), v.plane(1), v.plane(2)];
-            // SAFETY: AVX2 is present and convert_42x initializes all `len` bytes (including any tail columns).
+            let out_uninit = &mut out.spare_capacity_mut()[..len];
+            // SAFETY: AVX2 is present, 10-bit rows are whole 16-pixel blocks, and convert_42x
+            // initializes all `len` bytes (including any tail columns).
             unsafe {
-                if v.pix_fmt == PixelFormat::Yuv420p {
-                    avx2::convert_42x::<false, true>((w, h), planes, &k, &mut out.spare_capacity_mut()[..len]);
-                } else {
-                    avx2::convert_42x::<false, false>((w, h), planes, &k, &mut out.spare_capacity_mut()[..len]);
+                match v.pix_fmt {
+                    PixelFormat::Yuv420p => avx2::convert_42x::<false, true>((w, h), planes, &k, out_uninit),
+                    PixelFormat::Yuv422p => avx2::convert_42x::<false, false>((w, h), planes, &k, out_uninit),
+                    PixelFormat::Yuv420p10 => avx2::convert_42x::<true, true>((w, h), planes, &k, out_uninit),
+                    _ => avx2::convert_42x::<true, false>((w, h), planes, &k, out_uninit),
                 }
                 out.set_len(len);
             }

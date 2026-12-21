@@ -119,6 +119,12 @@ pub(super) struct BufPool {
 
 const MAX_SPARE: usize = 40;
 
+impl ironav_core::PlaneRecycler for BufPool {
+    fn recycle(&self, planes: Vec<Vec<u8>>) {
+        self.planes.give(planes);
+    }
+}
+
 impl BufPool {
     /// Scratch buffers from a finished picture, including its decoding metadata.
     pub(super) fn take_work(&self) -> Option<CurPic> {
@@ -207,6 +213,9 @@ pub struct SharedFrame {
     pub(super) unreferenced: bool,
     /// Its planes became the planes of its output frame (`Publisher::hand_over_planes`).
     handed_over: AtomicBool,
+    /// The caller takes frames that may share their planes with the decoder
+    /// ([`ironav_core::Decoder::decode_shared`]).
+    pub(super) share: bool,
 }
 
 impl SharedFrame {
@@ -291,6 +300,7 @@ impl SharedFrame {
             pool: pool.clone(),
             unreferenced: false,
             handed_over: AtomicBool::new(false),
+            share: false,
         }
     }
 
@@ -463,6 +473,29 @@ impl SharedFrame {
     /// Where the output frame's planes come from.
     pub(super) fn plane_pool(&self) -> &PlanePool {
         &self.pool.planes
+    }
+
+    /// Whether the output frame can lend this picture's own planes: nothing is cropped but rows at the
+    /// bottom, so each plane's rows are its leading samples, one after another, and 16-bit samples
+    /// are in the little-endian order output frames use.
+    pub(super) fn lends_planes(&self) -> bool {
+        let [cl, cr, ct, _] = self.crop;
+        self.share && (self.is_u8() || cfg!(target_endian = "little")) && self.chroma_format != 0 && cl == 0 && cr == 0 && ct == 0
+    }
+}
+
+impl ironav_core::PlaneSource for SharedFrame {
+    fn plane(&self, c: usize) -> &[u8] {
+        let d = self.wait(self.height);
+        let n = self.plane_rows(c, d) * if c == 0 { self.width } else { self.cwidth };
+        // SAFETY: as in `plane`: rows below `done` are final and never written again
+        unsafe {
+            if self.is_u8() {
+                self.planes8[c].prefix(n)
+            } else {
+                self.planes[c].0.prefix(2 * n)
+            }
+        }
     }
 }
 
