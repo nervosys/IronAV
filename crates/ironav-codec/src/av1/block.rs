@@ -577,6 +577,24 @@ impl Picture {
     }
 }
 
+impl ironav_core::PlaneSource for Picture {
+    /// The whole of 8-bit plane `index`, rows `stride` apart. Lent only once every row is final
+    /// (`lend_picture` waits for the whole picture), after which nothing writes to it.
+    fn plane(&self, index: usize) -> &[u8] {
+        let p = &self.planes8[index];
+        // SAFETY: see above; a lent picture is complete, so its rows are immutable.
+        unsafe { p.prefix(p.rows()) }
+    }
+}
+
+impl ironav_core::PlaneRecycler for Av1BufPool {
+    fn recycle(&self, planes: Vec<Vec<u8>>) {
+        for p in planes {
+            self.give_plane8(p);
+        }
+    }
+}
+
 impl Drop for Picture {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {

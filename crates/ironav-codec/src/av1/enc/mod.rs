@@ -719,6 +719,51 @@ mod tests {
         }
     }
 
+    /// Frames from `decode_shared` (reference pictures lent where the width allows, including those
+    /// shown again by show_existing_frame) hold the same samples as frames from `decode`, on one
+    /// thread and on several, while the caller keeps every frame.
+    #[test]
+    fn shared_frames_match_owned_frames() {
+        for (w, h) in [(128usize, 64usize), (64, 40), (96, 64)] {
+            let mut enc = Av1Encoder::new(&params(w, h), Some(24), None).unwrap().with_keyint(9).with_altref(4);
+            let mut packets = Vec::new();
+            for t in 0..11 {
+                let mut src = picture_shifted(w, h, 2 * t);
+                src.pts = t as i64;
+                packets.extend(enc.encode(&CoreFrame::Video(src)).unwrap());
+            }
+            packets.extend(enc.flush().unwrap());
+            for threads in [1, 4] {
+                let what = format!("{w}x{h}, {threads} threads");
+                let mut dec = Av1Decoder::with_threads(&[], threads);
+                let mut owned = Vec::new();
+                for p in &packets {
+                    owned.extend(dec.decode(p).unwrap());
+                }
+                owned.extend(dec.flush().unwrap());
+                let mut dec = Av1Decoder::with_threads(&[], threads);
+                let mut shared = Vec::new();
+                for p in &packets {
+                    shared.extend(dec.decode_shared(p).unwrap());
+                }
+                shared.extend(dec.flush_shared().unwrap());
+                assert_eq!(owned.len(), 11, "{what}");
+                assert_eq!(shared.len(), owned.len(), "{what}");
+                for (i, (o, s)) in owned.iter().zip(&shared).enumerate() {
+                    let (CoreFrame::Video(o), ironav_core::SharedFrame::Video(s)) = (o, s) else { panic!("not video") };
+                    assert_eq!((s.width, s.height, s.pix_fmt, s.pts), (o.width, o.height, o.pix_fmt, o.pts), "{what}, frame {i}");
+                    assert_eq!(s.planes(), o.planes.iter().map(Vec::as_slice).collect::<Vec<_>>(), "{what}, frame {i}");
+                }
+                // the frames own what they hold once the decoder is gone
+                drop(dec);
+                for (o, c) in owned.iter().zip(shared.into_iter().map(CoreFrame::from)) {
+                    let (CoreFrame::Video(o), CoreFrame::Video(c)) = (o, c) else { panic!("not video") };
+                    assert_eq!(c.planes, o.planes, "{what}");
+                }
+            }
+        }
+    }
+
     /// With `with_altref`, the packets come one per frame, in display order with each frame's time, and
     /// decode to the source's frames in order: the hidden ALTREFs are shown by show_existing_frame
     /// headers, and the frames between predict from them.

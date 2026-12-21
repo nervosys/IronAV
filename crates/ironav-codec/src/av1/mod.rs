@@ -33,7 +33,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, Packet, PixelFormat, PlaneRecycler, PlaneSource, Result, SharedFrame, SharedVideoFrame, VideoFrame};
 
 use crate::picture_workers::PictureWorkers;
 use crate::plane_copy::{copy_u16_window, copy_u8_window, PlanePool};
@@ -434,7 +434,7 @@ struct SharedSlot {
     data: Mutex<Option<std::result::Result<ReadyPair, String>>>,
     cv: Condvar,
     output_ready: AtomicBool,
-    output: Mutex<Option<Result<Frame>>>,
+    output: Mutex<Option<Result<SharedFrame>>>,
     output_cv: Condvar,
 }
 
@@ -468,7 +468,7 @@ impl SharedSlot {
         self.cv.notify_all();
     }
 
-    fn publish_output(&self, output: Result<Frame>) {
+    fn publish_output(&self, output: Result<SharedFrame>) {
         let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         *g = Some(output);
         self.output_ready.store(true, Ordering::Release);
@@ -515,7 +515,7 @@ impl SharedSlot {
         }
     }
 
-    fn take_output(&self) -> Result<Frame> {
+    fn take_output(&self) -> Result<SharedFrame> {
         let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(res) = g.take() {
@@ -771,6 +771,56 @@ fn pack_frame(p: &Picture, grain: Option<&film_grain::FilmGrain>, pts: i64, buf_
     Ok(Frame::Video(VideoFrame { width: p.width as u32, height: p.height as u32, pix_fmt, pts, planes }))
 }
 
+/// Returns the planes of frames from `pack_frame` (wider than 8 bits) to `out_pool`.
+struct OutPoolRecycler(Arc<Mutex<PlanePool>>);
+
+impl PlaneRecycler for OutPoolRecycler {
+    fn recycle(&self, planes: Vec<Vec<u8>>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).give(planes);
+    }
+}
+
+fn is_u8_format(pix_fmt: PixelFormat) -> bool {
+    matches!(pix_fmt, PixelFormat::Gray8 | PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p)
+}
+
+/// A frame the decoder owns, whose planes go back to the pool they came from (as
+/// `Decoder::recycle` would send them) when the last holder drops them.
+fn owned_frame(frame: Frame, buf_pool: &Arc<Av1BufPool>, out_pool: &Arc<Mutex<PlanePool>>) -> SharedFrame {
+    match frame {
+        Frame::Video(v) if is_u8_format(v.pix_fmt) => SharedFrame::Video(SharedVideoFrame::with_recycler(v, buf_pool.clone())),
+        Frame::Video(v) => SharedFrame::Video(SharedVideoFrame::with_recycler(v, Arc::new(OutPoolRecycler(out_pool.clone())))),
+        other => SharedFrame::from(other),
+    }
+}
+
+/// `pic` as an output frame that reads its planes, when it can: 8-bit YUV or grey without film
+/// grain, with rows exactly as long as the output's (the width a multiple of the superblock).
+/// Waits for the whole picture first: once it is complete nothing writes to it again.
+fn lend_picture(pic: &Arc<Picture>, grain: Option<&film_grain::FilmGrain>, pts: i64) -> Option<SharedFrame> {
+    if grain.is_some() || !pic.is_u8() || pic.rgb {
+        return None;
+    }
+    let pix_fmt = match (pic.mono, pic.ss) {
+        (true, _) => PixelFormat::Gray8,
+        (false, [1, 1]) => PixelFormat::Yuv420p,
+        (false, [1, 0]) => PixelFormat::Yuv422p,
+        (false, [0, 0]) => PixelFormat::Yuv444p,
+        _ => return None,
+    };
+    let (w, h) = (pic.width, pic.height);
+    let (cw, ch) = ((w + pic.ss[0]) >> pic.ss[0], (h + pic.ss[1]) >> pic.ss[1]);
+    let planes = if pic.mono { 1 } else { 3 };
+    let ranges: Vec<_> = (0..planes).map(|pl| if pl == 0 { 0..w * h } else { 0..cw * ch }).collect();
+    let fits = |pl: usize, w: usize, h: usize| pic.planes8[pl].stride == w && pic.planes8[pl].rows() >= h;
+    if !fits(0, w, h) || (!pic.mono && !(fits(1, cw, ch) && fits(2, cw, ch))) {
+        return None;
+    }
+    pic.wait_y(h);
+    let source: Arc<dyn PlaneSource> = pic.clone();
+    Some(SharedFrame::Video(SharedVideoFrame::new(w as u32, h as u32, pix_fmt, pts, source, ranges)))
+}
+
 struct ActiveGuard {
     active: Arc<AtomicUsize>,
 }
@@ -793,6 +843,8 @@ struct FrameJob {
     active_running: Arc<AtomicUsize>,
     buf_pool: Arc<Av1BufPool>,
     out_pool: Arc<Mutex<PlanePool>>,
+    /// Shown reference frames lend their pictures to the output (`decode_shared`).
+    share: bool,
 }
 
 /// Reconstructs a frame the parse pass has read (`Pass::Parse`) into `pic`'s planes, which were
@@ -1032,7 +1084,7 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                     } else {
                         pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool)
                     };
-                    job.slot.publish_output(output);
+                    job.slot.publish_output(output.map(|f| owned_frame(f, &job.buf_pool, &job.out_pool)));
                 }
                 guard.published = true;
                 return Ok(());
@@ -1128,7 +1180,11 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             };
 
             if show_frame {
-                let output = pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool);
+                let lent = if job.share { lend_picture(&pic, grain.as_ref(), job.pts) } else { None };
+                let output = match lent {
+                    Some(frame) => Ok(frame),
+                    None => pack_frame(&pic, grain.as_ref(), job.pts, &job.buf_pool, &job.out_pool).map(|f| owned_frame(f, &job.buf_pool, &job.out_pool)),
+                };
                 job.slot.publish_output(output);
             }
             guard.published = true;
@@ -1150,7 +1206,9 @@ pub struct Av1Decoder {
     refs: [Option<Arc<SharedSlot>>; 8],
     pending: Option<PendingFrame>,
     display: VecDeque<DisplayItem>,
-    out: Vec<Frame>,
+    out: Vec<SharedFrame>,
+    /// Set by `decode_shared`: shown reference frames lend their pictures instead of copies.
+    share: bool,
     /// Maximum frame-parallel worker threads (1 runs synchronously on the caller's thread).
     threads: usize,
     workers: PictureWorkers<Option<Error>>,
@@ -1189,6 +1247,7 @@ impl Av1Decoder {
             pending: None,
             display: VecDeque::new(),
             out: Vec::new(),
+            share: false,
             threads,
             workers: PictureWorkers::new(threads, "ironav-av1", None),
             active_running: Arc::new(AtomicUsize::new(0)),
@@ -1232,10 +1291,7 @@ impl Av1Decoder {
             let item = self.display.pop_front().unwrap();
             let frame = match item {
                 DisplayItem::Coded(slot) => slot.take_output()?,
-                DisplayItem::Existing { slot, pts } => {
-                    let (pic, _) = slot.wait_ready()?;
-                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.buf_pool, &self.out_pool)?
-                }
+                DisplayItem::Existing { slot, pts } => self.existing_output(&slot, pts)?,
             };
             self.out.push(frame);
         }
@@ -1288,6 +1344,7 @@ impl Av1Decoder {
             active_running: self.active_running.clone(),
             buf_pool: self.buf_pool.clone(),
             out_pool: self.out_pool.clone(),
+            share: self.share,
         };
 
         for i in 0..8 {
@@ -1376,6 +1433,18 @@ impl Av1Decoder {
         Ok(())
     }
 
+    /// The output of a `show_existing_frame`: the reference picture lent when sharing, else packed.
+    fn existing_output(&self, slot: &SharedSlot, pts: i64) -> Result<SharedFrame> {
+        let (pic, _) = slot.wait_ready()?;
+        let grain = slot.state.grain.as_ref();
+        if self.share {
+            if let Some(frame) = lend_picture(&pic, grain, pts) {
+                return Ok(frame);
+            }
+        }
+        Ok(owned_frame(pack_frame(&pic, grain, pts, &self.buf_pool, &self.out_pool)?, &self.buf_pool, &self.out_pool))
+    }
+
     fn show_existing(&mut self, h: &FrameHeader, pts: i64) -> Result<()> {
         let slot = self.refs[h.frame_to_show].clone().ok_or_else(|| invalid("show_existing_frame of an empty reference slot"))?;
         if slot.state.frame_type == KEY_FRAME {
@@ -1388,14 +1457,14 @@ impl Av1Decoder {
     }
 }
 
-impl Decoder for Av1Decoder {
-    fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+impl Av1Decoder {
+    fn decode_frames(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
         self.temporal_unit(&packet.data, packet.pts)?;
         self.drain_ready()?;
         Ok(std::mem::take(&mut self.out))
     }
 
-    fn flush(&mut self) -> Result<Vec<Frame>> {
+    fn flush_frames(&mut self) -> Result<Vec<SharedFrame>> {
         while !self.workers.is_empty() {
             self.join_oldest_worker()?;
             self.drain_ready()?;
@@ -1403,14 +1472,31 @@ impl Decoder for Av1Decoder {
         while let Some(item) = self.display.pop_front() {
             let frame = match item {
                 DisplayItem::Coded(slot) => slot.take_output()?,
-                DisplayItem::Existing { slot, pts } => {
-                    let (pic, _) = slot.wait_ready()?;
-                    pack_frame(&pic, slot.state.grain.as_ref(), pts, &self.buf_pool, &self.out_pool)?
-                }
+                DisplayItem::Existing { slot, pts } => self.existing_output(&slot, pts)?,
             };
             self.out.push(frame);
         }
         Ok(std::mem::take(&mut self.out))
+    }
+}
+
+impl Decoder for Av1Decoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
+        Ok(self.decode_frames(packet)?.into_iter().map(Frame::from).collect())
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        Ok(self.flush_frames()?.into_iter().map(Frame::from).collect())
+    }
+
+    fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.decode_frames(packet)
+    }
+
+    fn flush_shared(&mut self) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.flush_frames()
     }
 
     fn reset(&mut self) -> bool {
@@ -1427,8 +1513,7 @@ impl Decoder for Av1Decoder {
 
     fn recycle(&mut self, frame: Frame) {
         if let Frame::Video(v) = frame {
-            let is_u8 = matches!(v.pix_fmt, PixelFormat::Gray8 | PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p);
-            if is_u8 {
+            if is_u8_format(v.pix_fmt) {
                 for p in v.planes {
                     self.buf_pool.give_plane8(p);
                 }
