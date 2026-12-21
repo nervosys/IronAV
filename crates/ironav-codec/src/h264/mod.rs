@@ -465,7 +465,7 @@ impl H264Decoder {
     /// Decodes up to as many pictures at once as there are cores, at most 16. Pictures then come
     /// out a few calls later than with one thread.
     pub fn new() -> Self {
-        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
+        Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(16))
     }
 
     /// Decodes up to `n` pictures at once, each on its own thread; 1 decodes on the caller's thread.
