@@ -280,6 +280,17 @@ impl SharedPic {
         (shared, publ, reused)
     }
 
+    /// Whether a picture of this width and depth can lend its planes to its output frame: 8-bit
+    /// with rows exactly as long as the output's (the width a multiple of 64, the row stride).
+    pub fn would_lend(w: usize, bpp: u32) -> bool {
+        bpp == 8 && w.is_multiple_of(64)
+    }
+
+    /// Whether this picture's planes can be lent to its output frame (see `would_lend`).
+    pub fn lends_planes(&self) -> bool {
+        Self::would_lend(self.w, self.bpp) && self.is_u8() && self.stride[0] == self.w && self.stride[1] == (self.w + self.ss_h as usize) >> self.ss_h as usize
+    }
+
     #[inline(always)]
     pub fn is_u8(&self) -> bool {
         !self.planes8[0].0.is_empty()
@@ -459,6 +470,13 @@ impl SharedPic {
                 self.segmap.write_at(d, &src_seg[ss..ss + w]);
             }
         }
+    }
+}
+
+impl ironav_core::PlaneSource for SharedPic {
+    /// The whole of 8-bit plane `index`, rows `stride` apart (lent only by `lends_planes` pictures).
+    fn plane(&self, index: usize) -> &[u8] {
+        self.full_plane8(index)
     }
 }
 

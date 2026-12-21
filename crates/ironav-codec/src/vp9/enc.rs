@@ -1694,6 +1694,44 @@ mod tests {
         round_trip_keyint(w, h, n, qp, DEFAULT_KEYINT, false).0
     }
 
+    /// Frames from `decode_shared` (lent planes where the width allows) hold the same samples as
+    /// frames from `decode`, on one thread and on several, while the caller keeps every frame.
+    #[test]
+    fn shared_frames_match_owned_frames() {
+        for (w, h) in [(128usize, 64usize), (64, 40), (100, 64)] {
+            let mut enc = Vp9Encoder::new(&params(w, h), Some(28)).unwrap();
+            let pkts: Vec<Packet> = (0..12).map(|t| enc.encode(&Frame::Video(pattern(w, h, t))).unwrap().remove(0)).collect();
+            for threads in [1, 4] {
+                let what = format!("{w}x{h}, {threads} threads");
+                let mut dec = Vp9Decoder::with_threads(threads);
+                let mut owned = Vec::new();
+                for p in &pkts {
+                    owned.extend(dec.decode(p).unwrap());
+                }
+                owned.extend(dec.flush().unwrap());
+                let mut dec = Vp9Decoder::with_threads(threads);
+                let mut shared = Vec::new();
+                for p in &pkts {
+                    shared.extend(dec.decode_shared(p).unwrap());
+                }
+                shared.extend(dec.flush_shared().unwrap());
+                assert_eq!(owned.len(), 12, "{what}");
+                assert_eq!(shared.len(), owned.len(), "{what}");
+                for (i, (o, s)) in owned.iter().zip(&shared).enumerate() {
+                    let (Frame::Video(o), ironav_core::SharedFrame::Video(s)) = (o, s) else { panic!("not video") };
+                    assert_eq!((s.width, s.height, s.pix_fmt, s.pts), (o.width, o.height, o.pix_fmt, o.pts), "{what}, frame {i}");
+                    assert_eq!(s.planes(), o.planes.iter().map(Vec::as_slice).collect::<Vec<_>>(), "{what}, frame {i}");
+                }
+                // the frames own what they hold once the decoder is gone
+                drop(dec);
+                for (o, c) in owned.iter().zip(shared.into_iter().map(Frame::from)) {
+                    let (Frame::Video(o), Frame::Video(c)) = (o, c) else { panic!("not video") };
+                    assert_eq!(c.planes, o.planes, "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn large_transforms_reconstruct_like_the_decoder() {
         round_trip_keyint(64, 64, 8, 28, DEFAULT_KEYINT, true);

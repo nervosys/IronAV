@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, Packet, PixelFormat, PlaneSource, Result, SharedFrame, SharedVideoFrame, VideoFrame};
 
 use crate::picture_workers::PictureWorkers;
 use crate::plane_copy::{append_u16_window, append_u8_window, copy_u16_window, copy_u8_window};
@@ -86,7 +86,9 @@ pub struct Vp9Decoder {
     last_keyframe: bool,
     /// The colour of the latest key or intra-only frame, which is where VP9 states it.
     color: Option<ColorInfo>,
-    out: Vec<OutFrame>,
+    out: Vec<SharedFrame>,
+    /// Set by `decode_shared`: shown pictures that can lend their planes are not packed.
+    share: bool,
     /// Maximum frames decoded in parallel (`1` decodes synchronously on the caller's thread).
     threads: usize,
     running: PictureWorkers<Option<Error>>,
@@ -120,6 +122,7 @@ impl Vp9Decoder {
             last_keyframe: false,
             color: None,
             out: Vec::new(),
+            share: false,
             threads: n,
             running: PictureWorkers::new(n, "vp9", None),
             ready: VecDeque::new(),
@@ -178,14 +181,28 @@ impl Vp9Decoder {
             }
             let p = self.ready.pop_front().unwrap();
             p.pic.wait_complete();
-            let vf = match p.pic.take_output() {
-                Some(mut v) => {
-                    v.pts = p.pts;
-                    v
+            let packed = p.pic.take_output();
+            let vf = if self.share && p.pic.lends_planes() {
+                // the frame reads the picture's own planes; it keeps the picture alive
+                if let Some(v) = packed {
+                    self.bufs.planes.give(v.planes);
                 }
-                None => self.pack_full(&p.pic, p.pts)?,
+                let (w, h) = (p.pic.w, p.pic.h);
+                let (cw, ch) = ((w + p.pic.ss_h as usize) >> p.pic.ss_h as usize, (h + p.pic.ss_v as usize) >> p.pic.ss_v as usize);
+                let pix_fmt = vp9_pix_fmt(p.pic.bpp, p.pic.ss_h, p.pic.ss_v)?;
+                let source: Arc<dyn PlaneSource> = p.pic;
+                SharedVideoFrame::new(w as u32, h as u32, pix_fmt, p.pts, source, vec![0..w * h, 0..cw * ch, 0..cw * ch])
+            } else {
+                let v = match packed {
+                    Some(mut v) => {
+                        v.pts = p.pts;
+                        v
+                    }
+                    None => self.pack_full(&p.pic, p.pts)?,
+                };
+                SharedVideoFrame::with_recycler(v, self.bufs.planes.clone())
             };
-            self.out.push(OutFrame::Video(vf));
+            self.out.push(SharedFrame::Video(vf));
         }
         Ok(())
     }
@@ -272,6 +289,8 @@ impl Vp9Decoder {
             let tiles_arc: Arc<[u8]> = Arc::from(tiles_slice);
             let bufs = self.bufs.clone();
             let show = !h.invisible;
+            // a picture whose planes its frame will lend needs no packed copy
+            let pack = show && !(self.share && SharedPic::would_lend(h.width, h.bpp));
 
             for i in 0..8 {
                 if h.refreshrefmask & (1 << i) != 0 {
@@ -288,7 +307,7 @@ impl Vp9Decoder {
             }
 
             if let Err(e) = self.running.start(move || {
-                decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles_arc, bufs, show)
+                decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles_arc, bufs, pack)
             }) {
                 self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start a VP9 decoding thread: {e}")));
             }
@@ -860,8 +879,8 @@ fn color_of(color_space: u8, full_range: bool) -> Option<ColorInfo> {
     Some(ColorInfo { primaries, transfer, matrix, full_range })
 }
 
-impl Decoder for Vp9Decoder {
-    fn decode(&mut self, packet: &Packet) -> Result<Vec<OutFrame>> {
+impl Vp9Decoder {
+    fn decode_frames(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
         for f in split_superframe(&packet.data) {
             self.decode_frame(f, packet.pts)?;
         }
@@ -875,13 +894,33 @@ impl Decoder for Vp9Decoder {
         Ok(std::mem::take(&mut self.out))
     }
 
-    fn flush(&mut self) -> Result<Vec<OutFrame>> {
+    fn flush_frames(&mut self) -> Result<Vec<SharedFrame>> {
         self.drain_running();
         self.emit_ready(true)?;
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
         Ok(std::mem::take(&mut self.out))
+    }
+}
+
+impl Decoder for Vp9Decoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<OutFrame>> {
+        Ok(self.decode_frames(packet)?.into_iter().map(OutFrame::from).collect())
+    }
+
+    fn flush(&mut self) -> Result<Vec<OutFrame>> {
+        Ok(self.flush_frames()?.into_iter().map(OutFrame::from).collect())
+    }
+
+    fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.decode_frames(packet)
+    }
+
+    fn flush_shared(&mut self) -> Result<Vec<SharedFrame>> {
+        self.share = true;
+        self.flush_frames()
     }
 
     fn color_info(&self) -> Option<ColorInfo> {
