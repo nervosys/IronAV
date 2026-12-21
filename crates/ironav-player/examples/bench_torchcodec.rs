@@ -1,6 +1,6 @@
 //! IronAV's in-process decode worker for `bench/vs_torchcodec.py`.
 
-use ironav_codec::{h264::H264Decoder, hevc::HevcDecoder};
+use ironav_codec::{av1::Av1Decoder, h264::H264Decoder, hevc::HevcDecoder, vp9::Vp9Decoder};
 use ironav_core::{CodecId, Decoder, Frame, PixelFormat, SharedFrame, StreamParams};
 use ironav_formats::open_demuxer_lazy;
 use ironav_player::{into_rgb_frame_recycling, open_video_decoder, request_rgb_output, rgb_shared_frame_with};
@@ -71,6 +71,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut decoder: Box<dyn Decoder> = match (device, stream.codec) {
         ("cpu", CodecId::H264) => Box::new(H264Decoder::with_threads(threads)),
         ("cpu", CodecId::Hevc) => Box::new(HevcDecoder::with_threads(threads)),
+        ("cpu", CodecId::Vp9) => Box::new(Vp9Decoder::with_threads(threads)),
+        ("cpu", CodecId::Av1) => Box::new(Av1Decoder::with_threads(&stream.extradata, threads)),
         ("cuda", CodecId::H264 | CodecId::Hevc | CodecId::Av1) => {
             let (decoder, backend) = open_video_decoder(&stream, "cuda")?;
             if backend != "cuda" {
@@ -78,7 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             decoder
         }
-        ("cpu" | "cuda", _) => return Err("the benchmark supports H.264 and HEVC, and AV1 on CUDA".into()),
+        ("cpu" | "cuda", _) => return Err("the benchmark supports H.264, HEVC, VP9 and AV1 (VP9 not on CUDA)".into()),
         _ => return Err("expected cpu or cuda".into()),
     };
     let mut first = None;
