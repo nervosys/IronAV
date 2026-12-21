@@ -20,7 +20,7 @@ mod tables;
 use ironav_core::{AudioFrame, Decoder, Error, ErrorCode, Frame, Packet, Result, StreamParams};
 use rc::RangeDecoder;
 pub use crate::options::{OpusMode, OpusSignal};
-pub use encoder::{opus_head, OpusEncoder, SILK_PRE_SKIP};
+pub use encoder::{encode_celt_batch_s16_le, opus_head, OpusEncoder, SILK_PRE_SKIP};
 pub use multistream::{new_decoder, MultistreamDecoder, MultistreamEncoder};
 use silk_resampler::SilkResampler;
 use tables::CELT_WINDOW2;
@@ -427,6 +427,50 @@ impl OpusDecoder {
         Ok(())
     }
 
+    /// Decodes one packet directly into interleaved signed 16-bit little-endian PCM bytes in `out`,
+    /// skipping the intermediate `f64` `AudioFrame` and packet-loss concealment ring buffer
+    /// (for offline file transcodes with no packet loss). Applies pre-skip, header gain, optional
+    /// end-trimming (`max_samples`), and matches `pcm.rs` round-half-away-from-zero bit-exactly.
+    /// Returns the number of output samples per channel written.
+    pub fn decode_packet_to_s16_le(&mut self, packet: &[u8], max_samples: Option<usize>, out: &mut Vec<u8>) -> Result<usize> {
+        if packet.is_empty() {
+            return Ok(0);
+        }
+        let frames = frames_of(packet)?;
+        let t = toc(packet[0]);
+        let ch = self.channels;
+        let mut written = 0usize;
+        let limit = max_samples.unwrap_or(usize::MAX);
+        for &(off, len) in frames.iter() {
+            if written >= limit {
+                // Still decode to keep stateful decoder in sync, though `max_samples` is only set on the last packet.
+                break;
+            }
+            if len == 0 {
+                self.conceal(t.duration)?;
+            } else {
+                if self.decode_frame(&t, &packet[off..off + len]).is_err() {
+                    for p in self.planes.iter_mut() {
+                        p[..t.duration].fill(0.0);
+                    }
+                }
+                if self.plc.is_active() {
+                    self.plc.decoded(&mut self.planes, t.duration);
+                }
+                self.last = Some((t.duration, t.mode == Mode::Celt));
+            }
+            let skip = self.skip_left.min(t.duration);
+            self.skip_left -= skip;
+            let avail = t.duration - skip;
+            let take = avail.min(limit - written);
+            if take > 0 {
+                pack_planar_f32_to_s16_le(&self.planes, ch, skip, take, self.gain, out);
+                written += take;
+            }
+        }
+        Ok(written)
+    }
+
     /// Interleaves `n` samples of the planes into `out` from `w`, after the gain and pre-skip;
     /// returns the new end.
     fn put(&mut self, n: usize, out: &mut [f32], mut w: usize) -> usize {
@@ -460,16 +504,19 @@ impl OpusDecoder {
 
     fn decode_frame_to(&mut self, t: &Toc, data: &[u8], out: &mut [Vec<f32>; 2], silk_out: &mut [Vec<f32>; 2], celt_out: &mut [Vec<f32>; 2], red_out: &mut [Vec<f32>; 2]) -> Result<()> {
         let n = t.duration;
-        for o in out.iter_mut() {
-            o[..n].fill(0.0);
-        }
         let mut size = data.len();
         if size < 2 {
+            for o in out.iter_mut() {
+                o[..n].fill(0.0);
+            }
             return Err(bad("frame too short"));
         }
         let mut rc = RangeDecoder::new(data);
 
         if t.mode != Mode::Celt {
+            for o in out.iter_mut() {
+                o[..n].fill(0.0);
+            }
             let sbw = t.bandwidth.min(2);
             if self.up_bandwidth != sbw {
                 self.up = [Some(SilkResampler::new(FS_IN_KHZ[sbw])), Some(SilkResampler::new(FS_IN_KHZ[sbw]))];
@@ -512,7 +559,14 @@ impl OpusDecoder {
         }
 
         let changed = self.prev_mode.is_some_and(|m| m != t.mode);
-        if t.mode != Mode::Silk {
+        if t.mode == Mode::Celt {
+            // Pure CELT overwrites all `n` samples of `out[0..channels]` directly.
+            if changed && !self.prev_red {
+                self.celt.flush();
+            }
+            rc.set_raw(size, size);
+            self.celt.decode_frame(&mut rc, out, t.stereo as usize + 1, n, 0, BAND_END[t.bandwidth])?;
+        } else if t.mode != Mode::Silk {
             // CELT starts again at a change of mode, but carries on from a redundant frame
             if changed && !self.prev_red {
                 self.celt.flush();
@@ -563,6 +617,99 @@ impl OpusDecoder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_planar_f32_to_s16_le_avx2(planes: &[Vec<f32>; 2], ch: usize, start: usize, len: usize, gain: f32, out: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    let base = out.len();
+    out.reserve(len * ch * 2);
+    let dp = out.as_mut_ptr().add(base);
+    let vgain = _mm256_set1_ps(gain);
+    let vm1 = _mm256_set1_ps(-1.0);
+    let vp1 = _mm256_set1_ps(1.0);
+    let vscale = _mm256_set1_ps(32768.0);
+    let vlo = _mm256_set1_ps(-32768.0);
+    let vhi = _mm256_set1_ps(32767.0);
+    // `0.5f32.next_down()` = `0.49999997f32` (`0x3effffff`): exact `roundf` (round-half-away-from-zero)
+    // in `f32` for every `f32` in `[-32768.0, 32768.0]` because `v * 32768.0` is an exact power-of-2
+    // exponent shift and `|x| + 0.49999997f32` rounds to `k + 1` iff `|x| >= k + 0.5`.
+    let vhalf = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let vsign = _mm256_set1_ps(-0.0);
+
+    let cvt8 = |p: *const f32| -> __m256i {
+        let f = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p), vgain), vm1), vp1);
+        let d = _mm256_mul_ps(f, vscale);
+        let s = _mm256_and_ps(d, vsign);
+        let r = _mm256_or_ps(_mm256_floor_ps(_mm256_add_ps(_mm256_andnot_ps(vsign, d), vhalf)), s);
+        _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(r, vlo), vhi))
+    };
+
+    if ch == 2 {
+        let lp = planes[0].as_ptr().add(start);
+        let rp = planes[1].as_ptr().add(start);
+        let mut i = 0;
+        while i + 8 <= len {
+            let l32 = cvt8(lp.add(i));
+            let r32 = cvt8(rp.add(i));
+            // Per 128-bit lane: lo = [L0, R0, L1, R1 | L4, R4, L5, R5], hi = [L2, R2, L3, R3 | L6, R6, L7, R7].
+            // `_mm256_packs_epi32(lo, hi)` produces [L0..R3 | L4..R7] in exact interleaved order!
+            let lo = _mm256_unpacklo_epi32(l32, r32);
+            let hi = _mm256_unpackhi_epi32(l32, r32);
+            let packed = _mm256_packs_epi32(lo, hi);
+            _mm256_storeu_si256(dp.add(i * 4).cast(), packed);
+            i += 8;
+        }
+        out.set_len(base + i * 4);
+        while i < len {
+            let l = ((planes[0][start + i] * gain).clamp(-1.0, 1.0) as f64 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            let r = ((planes[1][start + i] * gain).clamp(-1.0, 1.0) as f64 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+            i += 1;
+        }
+    } else {
+        let lp = planes[0].as_ptr().add(start);
+        let mut i = 0;
+        while i + 16 <= len {
+            let a = cvt8(lp.add(i));
+            let b = cvt8(lp.add(i + 8));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(a, b));
+            _mm256_storeu_si256(dp.add(i * 2).cast(), packed);
+            i += 16;
+        }
+        while i + 8 <= len {
+            let a = cvt8(lp.add(i));
+            let lo = _mm256_castsi256_si128(a);
+            let hi = _mm256_extracti128_si256::<1>(a);
+            _mm_storeu_si128(dp.add(i * 2).cast(), _mm_packs_epi32(lo, hi));
+            i += 8;
+        }
+        out.set_len(base + i * 2);
+        while i < len {
+            let s = ((planes[0][start + i] * gain).clamp(-1.0, 1.0) as f64 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+            i += 1;
+        }
+    }
+}
+
+fn pack_planar_f32_to_s16_le(planes: &[Vec<f32>; 2], ch: usize, start: usize, len: usize, gain: f32, out: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above, `start + len <= planes[c].len()`.
+        unsafe { pack_planar_f32_to_s16_le_avx2(planes, ch, start, len, gain, out) };
+        return;
+    }
+    out.reserve(len * ch * 2);
+    for i in start..start + len {
+        for plane in planes.iter().take(ch) {
+            let s = ((plane[i] * gain).clamp(-1.0, 1.0) as f64 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+        }
     }
 }
 
@@ -692,6 +839,38 @@ mod tests {
 
     /// A hybrid packet whose in-band redundancy takes every byte leaves the CELT frame with no
     /// bytes. Its bit count starts at zero, and the fraction of a bit below it must not overflow.
+    #[test]
+    fn pack_planar_f32_to_s16_le_is_bit_exact_on_boundary_values() {
+        let mut vals = Vec::with_capacity(8192);
+        // Critical midpoints (k + 0.5) / 32768 and their ±1 ULP neighbors across the full [-1, 1] range.
+        for k in 0..=32768i32 {
+            if !(64..=32700).contains(&k) || k % 257 == 0 {
+                let half = (k as f32 + 0.5) / 32768.0;
+                for &v in &[half.next_down(), half, half.next_up(), -half.next_down(), -half, -half.next_up()] {
+                    vals.push(v);
+                }
+            }
+        }
+        for &v in &[-1.5f32, -1.0, -0.0, 0.0, 1.0, 1.5, f32::MIN_POSITIVE, -f32::MIN_POSITIVE] {
+            vals.push(v);
+        }
+        let n = vals.len();
+        let rev: Vec<f32> = vals.iter().rev().copied().collect();
+        let planes = [vals.clone(), rev.clone()];
+        for ch in [1usize, 2] {
+            let mut got = Vec::new();
+            pack_planar_f32_to_s16_le(&planes, ch, 0, n, 1.0, &mut got);
+            let mut want = Vec::with_capacity(n * ch * 2);
+            for i in 0..n {
+                for p in planes.iter().take(ch) {
+                    let s = ((p[i] * 1.0).clamp(-1.0, 1.0) as f64 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    want.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            assert_eq!(got, want, "ch={ch}");
+        }
+    }
+
     #[test]
     fn an_empty_celt_frame_decodes_without_overflow() {
         let mut celt = celt::Celt::new(2, true);

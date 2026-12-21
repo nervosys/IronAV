@@ -131,10 +131,275 @@ pub struct Celt {
     lost: u32,
     tmp: Vec<f32>,
     norm: Vec<f32>,
+    hadamard_tmp: [f32; 256],
+    iy: [i32; 256],
     enc_amp: [[f32; MAX_BANDS]; 2],
 }
 
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<1>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn renormalize(x: &mut [f32], gain: f32) {
+        let n = x.len();
+        let xp = x.as_mut_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            let v = _mm256_loadu_ps(xp.add(i));
+            acc = _mm256_fmadd_ps(v, v, acc);
+            i += 8;
+        }
+        let mut g = 1e-15f32 + hsum256(acc);
+        while i < n {
+            let v = *xp.add(i);
+            g += v * v;
+            i += 1;
+        }
+        let scale = gain / g.sqrt();
+        let vs = _mm256_set1_ps(scale);
+        i = 0;
+        while i + 8 <= n {
+            let v = _mm256_loadu_ps(xp.add(i));
+            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(v, vs));
+            i += 8;
+        }
+        while i < n {
+            *xp.add(i) *= scale;
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_slice(x: &mut [f32], s: f32) {
+        let n = x.len();
+        let xp = x.as_mut_ptr();
+        let vs = _mm256_set1_ps(s);
+        let mut i = 0;
+        while i + 8 <= n {
+            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(_mm256_loadu_ps(xp.add(i)), vs));
+            i += 8;
+        }
+        while i < n {
+            *xp.add(i) *= s;
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32, n: usize) {
+        let xp_ptr = x.as_mut_ptr();
+        let yp_ptr = y.as_mut_ptr();
+        let mut vxp = _mm256_setzero_ps();
+        let mut vside = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            let vx = _mm256_loadu_ps(xp_ptr.add(i));
+            let vy = _mm256_loadu_ps(yp_ptr.add(i));
+            vxp = _mm256_fmadd_ps(vx, vy, vxp);
+            vside = _mm256_fmadd_ps(vy, vy, vside);
+            i += 8;
+        }
+        let mut xp = hsum256(vxp);
+        let mut side = hsum256(vside);
+        while i < n {
+            let vx = *xp_ptr.add(i);
+            let vy = *yp_ptr.add(i);
+            xp += vx * vy;
+            side += vy * vy;
+            i += 1;
+        }
+        xp *= mid;
+        let e0 = mid * mid + side - 2.0 * xp;
+        let e1 = mid * mid + side + 2.0 * xp;
+        if e0 < 6e-4 || e1 < 6e-4 {
+            y[..n].copy_from_slice(&x[..n]);
+            return;
+        }
+        let g0 = 1.0 / e0.sqrt();
+        let g1 = 1.0 / e1.sqrt();
+        let vmid = _mm256_set1_ps(mid);
+        let vg0 = _mm256_set1_ps(g0);
+        let vg1 = _mm256_set1_ps(g1);
+        i = 0;
+        while i + 8 <= n {
+            let v0 = _mm256_mul_ps(vmid, _mm256_loadu_ps(xp_ptr.add(i)));
+            let v1 = _mm256_loadu_ps(yp_ptr.add(i));
+            _mm256_storeu_ps(xp_ptr.add(i), _mm256_mul_ps(vg0, _mm256_sub_ps(v0, v1)));
+            _mm256_storeu_ps(yp_ptr.add(i), _mm256_mul_ps(vg1, _mm256_add_ps(v0, v1)));
+            i += 8;
+        }
+        while i < n {
+            let v0 = mid * *xp_ptr.add(i);
+            let v1 = *yp_ptr.add(i);
+            *xp_ptr.add(i) = g0 * (v0 - v1);
+            *yp_ptr.add(i) = g1 * (v0 + v1);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn unquant_scale(iy: &[i32], x: &mut [f32], n: usize, g: f32) {
+        let ip = iy.as_ptr();
+        let xp = x.as_mut_ptr();
+        let vg = _mm256_set1_ps(g);
+        let mut i = 0;
+        while i + 8 <= n {
+            let v = _mm256_cvtepi32_ps(_mm256_loadu_si256(ip.add(i).cast()));
+            _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(v, vg));
+            i += 8;
+        }
+        while i < n {
+            *xp.add(i) = g * *ip.add(i) as f32;
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_copy(src: &[f32], dst: &mut [f32], n: usize, s: f32) {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm256_set1_ps(s);
+        let mut i = 0;
+        while i + 8 <= n {
+            _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), vs));
+            i += 8;
+        }
+        while i < n {
+            *dp.add(i) = s * *sp.add(i);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn imdct_rev_scale(tmp: &[f32], dst: &mut [f32], n: usize, scale: f32) {
+        let tp = tmp.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm256_set1_ps(scale);
+        let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let mut t = 0;
+        while t + 8 <= n {
+            let v = _mm256_loadu_ps(tp.add(n - t - 8));
+            let r = _mm256_permutevar8x32_ps(v, rev);
+            _mm256_storeu_ps(dp.add(t), _mm256_mul_ps(r, vs));
+            t += 8;
+        }
+        while t < n {
+            *dp.add(t) = scale * *tp.add(n - 1 - t);
+            t += 1;
+        }
+    }
+
+    /// AVX2+FMA CELT post-filter transition over `OVERLAP` (120) samples.
+    /// Caller guarantees `g0[0] == 0.0 || t0 >= 10` and `g1[0] == 0.0 || t1 >= 10`.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn postfilter_transition(buf: &mut [f32], base: usize, t0: usize, t1: usize, g0: [f32; 3], g1: [f32; 3], win: &[f32]) {
+        let bp = buf.as_mut_ptr();
+        let wp = win.as_ptr();
+        let use0 = g0[0] != 0.0;
+        let use1 = g1[0] != 0.0;
+        let v1 = _mm256_set1_ps(1.0);
+        let vg00 = _mm256_set1_ps(g0[0]);
+        let vg01 = _mm256_set1_ps(g0[1]);
+        let vg02 = _mm256_set1_ps(g0[2]);
+        let vg10 = _mm256_set1_ps(g1[0]);
+        let vg11 = _mm256_set1_ps(g1[1]);
+        let vg12 = _mm256_set1_ps(g1[2]);
+        let mut i = 0;
+        while i + 8 <= super::OVERLAP {
+            let w = _mm256_loadu_ps(wp.add(i));
+            let mut acc = _mm256_loadu_ps(bp.add(base + i));
+            if use0 {
+                let d = base + i - t0;
+                let w0 = _mm256_sub_ps(v1, w);
+                let x0 = _mm256_loadu_ps(bp.add(d));
+                let xm1 = _mm256_loadu_ps(bp.add(d - 1));
+                let xp1 = _mm256_loadu_ps(bp.add(d + 1));
+                let xm2 = _mm256_loadu_ps(bp.add(d - 2));
+                let xp2 = _mm256_loadu_ps(bp.add(d + 2));
+                let s0 = _mm256_mul_ps(vg00, x0);
+                let s0 = _mm256_fmadd_ps(vg01, _mm256_add_ps(xm1, xp1), s0);
+                let s0 = _mm256_fmadd_ps(vg02, _mm256_add_ps(xm2, xp2), s0);
+                acc = _mm256_fmadd_ps(w0, s0, acc);
+            }
+            if use1 {
+                let d = base + i - t1;
+                let x0 = _mm256_loadu_ps(bp.add(d));
+                let xm1 = _mm256_loadu_ps(bp.add(d - 1));
+                let xp1 = _mm256_loadu_ps(bp.add(d + 1));
+                let xm2 = _mm256_loadu_ps(bp.add(d - 2));
+                let xp2 = _mm256_loadu_ps(bp.add(d + 2));
+                let s1 = _mm256_mul_ps(vg10, x0);
+                let s1 = _mm256_fmadd_ps(vg11, _mm256_add_ps(xm1, xp1), s1);
+                let s1 = _mm256_fmadd_ps(vg12, _mm256_add_ps(xm2, xp2), s1);
+                acc = _mm256_fmadd_ps(w, s1, acc);
+            }
+            _mm256_storeu_ps(bp.add(base + i), acc);
+            i += 8;
+        }
+    }
+
+    /// AVX2+FMA CELT post-filter comb (safe whenever `period >= 10`, which always holds since `POSTFILTER_MINPERIOD == 15`).
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn postfilter_comb(buf: &mut [f32], base: usize, period: usize, g: [f32; 3], len: usize) {
+        let bp = buf.as_mut_ptr();
+        let d = base - period;
+        let vg0 = _mm256_set1_ps(g[0]);
+        let vg1 = _mm256_set1_ps(g[1]);
+        let vg2 = _mm256_set1_ps(g[2]);
+        let mut i = 0;
+        while i + 8 <= len {
+            let cur = _mm256_loadu_ps(bp.add(base + i));
+            let xm2 = _mm256_loadu_ps(bp.add(d + i - 2));
+            let xm1 = _mm256_loadu_ps(bp.add(d + i - 1));
+            let x0 = _mm256_loadu_ps(bp.add(d + i));
+            let xp1 = _mm256_loadu_ps(bp.add(d + i + 1));
+            let xp2 = _mm256_loadu_ps(bp.add(d + i + 2));
+            let acc = _mm256_fmadd_ps(vg0, x0, cur);
+            let acc = _mm256_fmadd_ps(vg1, _mm256_add_ps(xp1, xm1), acc);
+            let acc = _mm256_fmadd_ps(vg2, _mm256_add_ps(xp2, xm2), acc);
+            _mm256_storeu_ps(bp.add(base + i), acc);
+            i += 8;
+        }
+        while i < len {
+            let di = d + i;
+            *bp.add(base + i) += g[0] * *bp.add(di) + g[1] * (*bp.add(di + 1) + *bp.add(di - 1)) + g[2] * (*bp.add(di + 2) + *bp.add(di - 2));
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 fn renormalize(x: &mut [f32], gain: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 8 && has_avx2_fma() {
+        // SAFETY: AVX2+FMA checked above.
+        unsafe { simd::renormalize(x, gain) };
+        return;
+    }
     let mut g = 1e-15f32;
     for v in x.iter() {
         g += v * v;
@@ -240,6 +505,12 @@ fn collapse_mask(iy: &[i32], n: usize, b: usize) -> u32 {
 }
 
 fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: AVX2+FMA checked above, `x.len() >= n` and `y.len() >= n`.
+        unsafe { simd::stereo_merge(x, y, mid, n) };
+        return;
+    }
     let (mut xp, mut side) = (0f32, 0f32);
     for i in 0..n {
         xp += x[i] * y[i];
@@ -317,31 +588,36 @@ fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 
 /// Turn the index of a pulse vector into the vector, returning its squared norm.
 fn cwrsi(mut n: u32, mut k: u32, mut i: u32, y: &mut [i32]) -> u64 {
     let mut norm = 0u64;
-    let mut at = 0;
-    let row = |r: u32, c: u32| CELT_PVQ_U[PVQ_ROW[r as usize] + c as usize];
+    let mut at = 0usize;
+    let y = &mut y[..n as usize];
     while n > 2 {
+        if k == 0 {
+            y[at..].fill(0);
+            return norm;
+        }
         if k >= n {
             // lots of pulses
-            let p = row(n, k + 1);
+            let n_base = PVQ_ROW[n as usize];
+            let p = CELT_PVQ_U[n_base + (k + 1) as usize];
             let s = -((i >= p) as i32);
             i -= p & s as u32;
             let k0 = k;
-            let q = row(n, n);
+            let q = CELT_PVQ_U[n_base + n as usize];
             let mut p;
             if q > i {
                 k = n;
                 loop {
                     k -= 1;
-                    p = row(k, n);
+                    p = CELT_PVQ_U[PVQ_ROW[k as usize] + n as usize];
                     if p <= i {
                         break;
                     }
                 }
             } else {
-                p = row(n, k);
+                p = CELT_PVQ_U[n_base + k as usize];
                 while p > i {
                     k -= 1;
-                    p = row(n, k);
+                    p = CELT_PVQ_U[n_base + k as usize];
                 }
             }
             i -= p;
@@ -350,21 +626,29 @@ fn cwrsi(mut n: u32, mut k: u32, mut i: u32, y: &mut [i32]) -> u64 {
             y[at] = val;
             at += 1;
         } else {
-            // lots of dimensions
-            let p = row(k, n);
-            let q = row(k + 1, n);
-            if p <= i && i < q {
-                i -= p;
-                y[at] = 0;
-                at += 1;
-            } else {
+            // lots of dimensions: `PVQ_ROW[k]` and `PVQ_ROW[k + 1]` stay fixed across consecutive zeros.
+            let mut rk = PVQ_ROW[k as usize];
+            let mut rk1 = PVQ_ROW[(k + 1) as usize];
+            loop {
+                let p = CELT_PVQ_U[rk + n as usize];
+                let q = CELT_PVQ_U[rk1 + n as usize];
+                if p <= i && i < q {
+                    i -= p;
+                    y[at] = 0;
+                    at += 1;
+                    n -= 1;
+                    if n <= 2 || k >= n {
+                        break;
+                    }
+                    continue;
+                }
                 let s = -((i >= q) as i32);
                 i -= q & s as u32;
                 let k0 = k;
                 let mut p;
                 loop {
                     k -= 1;
-                    p = row(k, n);
+                    p = CELT_PVQ_U[PVQ_ROW[k as usize] + n as usize];
                     if p <= i {
                         break;
                     }
@@ -374,11 +658,30 @@ fn cwrsi(mut n: u32, mut k: u32, mut i: u32, y: &mut [i32]) -> u64 {
                 norm += (val as i64 * val as i64) as u64;
                 y[at] = val;
                 at += 1;
+                n -= 1;
+                if k == 0 {
+                    y[at..].fill(0);
+                    return norm;
+                }
+                if n <= 2 {
+                    break;
+                }
+                if k >= n {
+                    break;
+                }
+                rk = PVQ_ROW[k as usize];
+                rk1 = PVQ_ROW[(k + 1) as usize];
             }
+            continue;
         }
         n -= 1;
     }
     // n == 2
+    if k == 0 {
+        y[at] = 0;
+        y[at + 1] = 0;
+        return norm;
+    }
     let p = 2 * k + 1;
     let s = -((i >= p) as i32);
     i -= p & s as u32;
@@ -403,8 +706,9 @@ fn cwrsi(mut n: u32, mut k: u32, mut i: u32, y: &mut [i32]) -> u64 {
 struct Bands<'a, R: Coder> {
     rc: &'a mut R,
     p: &'a mut Params,
-    hadamard_tmp: [f32; 256],
-    iy: [i32; 256],
+    hadamard_tmp: &'a mut [f32; 256],
+    iy: &'a mut [i32; 256],
+    avx2: bool,
     /// Encoder only: the linear amplitude of the band in each channel before it was normalised.
     amp: [f32; 2],
 }
@@ -419,16 +723,26 @@ impl<R: Coder> Bands<'_, R> {
             enc::pvq_search(&x[..n], k as usize, &mut self.iy[..n]);
             let idx = enc::icwrs(n, &self.iy[..n]);
             self.rc.uint(pvq_v(n as u32, k), idx);
-            return collapse_mask(&self.iy, n, blocks as usize);
+            return collapse_mask(self.iy, n, blocks as usize);
         }
         let idx = self.rc.uint(pvq_v(n as u32, k), 0);
-        let norm = cwrsi(n as u32, k, idx, &mut self.iy);
+        let norm = cwrsi(n as u32, k, idx, self.iy);
         let g = gain / (norm as f32).sqrt();
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 && n >= 8 {
+            // SAFETY: AVX2+FMA checked in `quant_bands`; `n <= 256 == self.iy.len()` and `n <= x.len()`.
+            unsafe { simd::unquant_scale(self.iy, x, n, g) };
+        } else {
+            for i in 0..n {
+                x[i] = g * self.iy[i] as f32;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for i in 0..n {
             x[i] = g * self.iy[i] as f32;
         }
         exp_rotation(x, n, blocks as usize, k, self.p.spread);
-        collapse_mask(&self.iy, n, blocks as usize)
+        collapse_mask(self.iy, n, blocks as usize)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -487,27 +801,47 @@ impl<R: Coder> Bands<'_, R> {
             return 1;
         }
 
-        // The low band this band folds from, copied so it can be reshaped in place.
-        let mut lb = [0f32; 256];
-        let mut have_lb = false;
-        if let Some(l) = lowband {
-            let m = l.len().min(256);
-            lb[..m].copy_from_slice(&l[..m]);
-            have_lb = true;
-        }
+        // The low band this band folds from: lazily initialized on stack only when reshaped in place.
+        let mut lb_owned = std::mem::MaybeUninit::<[f32; 256]>::uninit();
+        let mut lb_slice: Option<&[f32]> = if R::ENC { None } else { lowband };
 
         if !stereo && level == 0 {
             if R::ENC && b0 > 1 {
                 // the encoder's band arrives with the blocks interleaved; the quantiser wants them one after another
-                deinterleave_hadamard(&mut self.hadamard_tmp, x, n_b, b0 as usize, longblocks);
+                deinterleave_hadamard(self.hadamard_tmp, x, n_b, b0 as usize, longblocks);
             }
             let tf_change = self.p.tf_change[band];
             if tf_change > 0 {
                 recombine = tf_change as u32;
             }
+            let mut needs_reshape = recombine > 0 || tf_change < 0;
+            let mut blocks_after = blocks >> recombine;
+            let mut nb_after = n_b << recombine;
+            let mut tf_tmp = tf_change;
+            while (nb_after & 1) == 0 && tf_tmp < 0 {
+                blocks_after <<= 1;
+                nb_after >>= 1;
+                tf_tmp += 1;
+            }
+            if blocks_after > 1 {
+                needs_reshape = true;
+            }
+            let mut lb_len = 0usize;
+            if !R::ENC && needs_reshape {
+                if let Some(l) = lb_slice {
+                    let m = l.len().min(256);
+                    // SAFETY: `m <= 256` and `lb_owned` has capacity for 256 `f32`s.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(l.as_ptr(), lb_owned.as_mut_ptr().cast::<f32>(), m);
+                    }
+                    lb_len = m;
+                }
+            }
             for k in 0..recombine {
-                if have_lb {
-                    haar1(&mut lb, n >> k, 1 << k);
+                if lb_len > 0 {
+                    // SAFETY: `lb_owned[..lb_len]` was initialized above and `n >> k <= lb_len`.
+                    let lb_mut = unsafe { std::slice::from_raw_parts_mut(lb_owned.as_mut_ptr().cast::<f32>(), lb_len) };
+                    haar1(lb_mut, n >> k, 1 << k);
                 }
                 fill = (CELT_BIT_INTERLEAVE[(fill & 0xF) as usize] as u32) | (CELT_BIT_INTERLEAVE[(fill >> 4) as usize] as u32) << 2;
             }
@@ -517,8 +851,10 @@ impl<R: Coder> Bands<'_, R> {
             // Increasing the time resolution
             let mut tf = tf_change;
             while (n_b & 1) == 0 && tf < 0 {
-                if have_lb {
-                    haar1(&mut lb, n_b, blocks as usize);
+                if lb_len > 0 {
+                    // SAFETY: `lb_owned[..lb_len]` was initialized above.
+                    let lb_mut = unsafe { std::slice::from_raw_parts_mut(lb_owned.as_mut_ptr().cast::<f32>(), lb_len) };
+                    haar1(lb_mut, n_b, blocks as usize);
                 }
                 fill |= fill << blocks;
                 blocks <<= 1;
@@ -530,8 +866,14 @@ impl<R: Coder> Bands<'_, R> {
             n_b0 = n_b;
 
             // Reorganize the samples in time order instead of frequency order
-            if b0 > 1 && have_lb {
-                deinterleave_hadamard(&mut self.hadamard_tmp, &mut lb, n_b >> recombine, (b0 << recombine) as usize, longblocks);
+            if b0 > 1 && lb_len > 0 {
+                // SAFETY: `lb_owned[..lb_len]` was initialized above.
+                let lb_mut = unsafe { std::slice::from_raw_parts_mut(lb_owned.as_mut_ptr().cast::<f32>(), lb_len) };
+                deinterleave_hadamard(self.hadamard_tmp, lb_mut, n_b >> recombine, (b0 << recombine) as usize, longblocks);
+            }
+            if lb_len > 0 {
+                // SAFETY: `lb_owned[..lb_len]` was initialized above and `n.min(lb_len) <= lb_len`.
+                lb_slice = Some(unsafe { std::slice::from_raw_parts(lb_owned.as_ptr().cast::<f32>(), n.min(lb_len)) });
             }
         }
 
@@ -657,20 +999,22 @@ impl<R: Coder> Bands<'_, R> {
                 }
                 let sign = 1.0 - 2.0 * sign as f32;
                 // orig_fill is used so that the side can be folded even when itheta == 16384
-                cm = self.quant_band(band, x2, None, n, mbits, blocks, have_lb.then_some(&lb[..]), duration, lowband_out.take(), level, gain, orig_fill);
+                cm = self.quant_band(band, x2, None, n, mbits, blocks, lb_slice, duration, lowband_out.take(), level, gain, orig_fill);
                 // N=2 bands are not split, so cm is 0 or 1 (a fold collapse) and needs no mixing with the other channel
-                y2[0] = -sign * x2[1];
-                y2[1] = sign * x2[0];
-                xa[0] *= mid;
-                xa[1] *= mid;
-                xb[0] *= side;
-                xb[1] *= side;
-                let t = xa[0];
-                xa[0] = t - xb[0];
-                xb[0] += t;
-                let t = xa[1];
-                xa[1] = t - xb[1];
-                xb[1] += t;
+                if !R::ENC {
+                    y2[0] = -sign * x2[1];
+                    y2[1] = sign * x2[0];
+                    xa[0] *= mid;
+                    xa[1] *= mid;
+                    xb[0] *= side;
+                    xb[1] *= side;
+                    let t = xa[0];
+                    xa[0] = t - xb[0];
+                    xb[0] += t;
+                    let t = xa[1];
+                    xa[1] = t - xb[1];
+                    xb[1] += t;
+                }
             } else {
                 // "Normal" split code
                 let mut delta = delta;
@@ -689,13 +1033,13 @@ impl<R: Coder> Bands<'_, R> {
                 let mut sbits = b - mbits;
                 self.p.remaining2 -= qalloc;
 
-                let next_lowband2: Option<&[f32]> = if have_lb && !stereo { Some(&lb[n..]) } else { None };
+                let next_lowband2: Option<&[f32]> = if !stereo { lb_slice.and_then(|l| l.get(n..)) } else { None };
                 // Only stereo needs to pass on lowband_out; otherwise it is handled at the end
                 let out1 = if stereo { lowband_out.take() } else { None };
                 if !stereo {
                     next_level = level + 1;
                 }
-                let lowband1: Option<&[f32]> = if have_lb { Some(&lb[..]) } else { None };
+                let lowband1: Option<&[f32]> = lb_slice;
 
                 let mut rebalance = self.p.remaining2;
                 if mbits >= sbits {
@@ -756,22 +1100,25 @@ impl<R: Coder> Bands<'_, R> {
                 let cm_mask = (1u32 << blocks) - 1;
                 fill &= cm_mask;
                 if fill != 0 {
-                    if !have_lb {
-                        // Noise
-                        for i in 0..n {
-                            x[i] = ((self.p.rng() as i32) >> 20) as f32;
-                        }
+                    if R::ENC {
                         cm = cm_mask;
-                    } else {
+                    } else if let Some(lb) = lb_slice {
                         // Folded spectrum
                         for i in 0..n {
                             // About 48 dB below the "normal" folding level
                             x[i] = lb[i] + if self.p.rng() & 0x8000 != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 };
                         }
                         cm = fill;
+                        renormalize(&mut x[..n], gain);
+                    } else {
+                        // Noise
+                        for i in 0..n {
+                            x[i] = ((self.p.rng() as i32) >> 20) as f32;
+                        }
+                        cm = cm_mask;
+                        renormalize(&mut x[..n], gain);
                     }
-                    renormalize(&mut x[..n], gain);
-                } else {
+                } else if !R::ENC {
                     x[..n].fill(0.0);
                 }
             }
@@ -779,30 +1126,52 @@ impl<R: Coder> Bands<'_, R> {
 
         // What is left to do after any split: only mono bands at the top level.
         if !stereo && level == 0 {
-            // Undo the sample reorganization going from time order to frequency order
-            if b0 > 1 {
-                interleave_hadamard(&mut self.hadamard_tmp, x, n_b >> recombine, (b0 << recombine) as usize, longblocks);
-            }
-            // Undo time-freq changes that we did earlier
-            n_b = n_b0;
-            blocks = b0;
-            for _ in 0..time_divide {
-                blocks >>= 1;
-                n_b <<= 1;
-                cm |= cm >> blocks;
-                haar1(x, n_b, blocks as usize);
-            }
-            for k in 0..recombine {
-                cm = CELT_BIT_DEINTERLEAVE[cm as usize & 0xFF] as u32;
-                haar1(x, n0 >> k, 1 << k);
-            }
-            blocks <<= recombine;
-            // Scale output for later folding
-            if let Some(lo) = lowband_out {
-                let nn = (n0 as f32).sqrt();
-                for i in 0..n0 {
-                    lo[i] = nn * x[i];
+            if !R::ENC {
+                // Undo the sample reorganization going from time order to frequency order
+                if b0 > 1 {
+                    interleave_hadamard(self.hadamard_tmp, x, n_b >> recombine, (b0 << recombine) as usize, longblocks);
                 }
+                // Undo time-freq changes that we did earlier
+                n_b = n_b0;
+                blocks = b0;
+                for _ in 0..time_divide {
+                    blocks >>= 1;
+                    n_b <<= 1;
+                    cm |= cm >> blocks;
+                    haar1(x, n_b, blocks as usize);
+                }
+                for k in 0..recombine {
+                    cm = CELT_BIT_DEINTERLEAVE[cm as usize & 0xFF] as u32;
+                    haar1(x, n0 >> k, 1 << k);
+                }
+                blocks <<= recombine;
+                // Scale output for later folding
+                if let Some(lo) = lowband_out {
+                    let nn = (n0 as f32).sqrt();
+                    #[cfg(target_arch = "x86_64")]
+                    if self.avx2 && n0 >= 8 {
+                        // SAFETY: AVX2+FMA checked in `quant_bands`; `lo.len() >= n0` and `x.len() >= n0`.
+                        unsafe { simd::scale_copy(x, lo, n0, nn) };
+                    } else {
+                        for i in 0..n0 {
+                            lo[i] = nn * x[i];
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for i in 0..n0 {
+                        lo[i] = nn * x[i];
+                    }
+                }
+            } else {
+                blocks = b0;
+                for _ in 0..time_divide {
+                    blocks >>= 1;
+                    cm |= cm >> blocks;
+                }
+                for _ in 0..recombine {
+                    cm = CELT_BIT_DEINTERLEAVE[cm as usize & 0xFF] as u32;
+                }
+                blocks <<= recombine;
             }
             cm &= (1u32 << blocks) - 1;
         }
@@ -847,6 +1216,8 @@ impl Celt {
             lost: 0,
             tmp: vec![0.0; MAX_FRAME],
             norm: vec![0.0; 2 * 8 * 100],
+            hadamard_tmp: [0.0; 256],
+            iy: [0; 256],
             enc_amp: [[0.0; MAX_BANDS]; 2],
         };
         c.flush();
@@ -1301,9 +1672,14 @@ impl Celt {
         let start = self.p.start_band;
         let end = self.p.end_band;
         let blocks = self.p.blocks;
-        self.norm.fill(0.0);
+        if !R::ENC {
+            self.norm.fill(0.0);
+        }
         let [b0, b1] = &mut self.block;
-        let mut bands = Bands { rc, p: &mut self.p, hadamard_tmp: [0.0; 256], iy: [0; 256], amp: [0.0; 2] };
+        let avx2 = has_avx2_fma();
+        let mut bands = Bands { rc, p: &mut self.p, hadamard_tmp: &mut self.hadamard_tmp, iy: &mut self.iy, avx2, amp: [0.0; 2] };
+        let mut overlap1 = std::mem::MaybeUninit::<[f32; 256]>::uninit();
+        let mut overlap2 = std::mem::MaybeUninit::<[f32; 256]>::uninit();
 
         for i in start..end {
             let mut cm = [(1u32 << blocks) - 1; 2];
@@ -1370,31 +1746,56 @@ impl Celt {
                 }
             }
 
-            let low_at = if effective_lowband != -1 { Some((effective_lowband as usize) << size) } else { None };
-            let mut low1 = [0f32; 256];
-            let mut low2 = [0f32; 256];
-            if let Some(l) = low_at {
+            let low_at = if !R::ENC && effective_lowband != -1 { Some((effective_lowband as usize) << size) } else { None };
+            // In normal full-band CELT `l + band_size <= band_offset`, so `n1_prev` and `n1_cur`
+            // are strictly disjoint (zero-copy). Only hybrid `i == start + 1` overlaps slightly
+            // (`band_offset..band_offset + 2 << size`), in which case we copy just `band_size` floats.
+            let overlaps = low_at.is_some_and(|l| l + band_size > band_offset);
+            if let (true, Some(l)) = (overlaps, low_at) {
                 let n = band_size.min(256);
-                low1[..n].copy_from_slice(&self.norm[l..l + n]);
-                low2[..n].copy_from_slice(&self.norm[800 + l..800 + l + n]);
+                // SAFETY: `n <= 256` and source slice is in bounds of `self.norm`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.norm.as_ptr().add(l), overlap1.as_mut_ptr().cast::<f32>(), n);
+                    if ch == 2 {
+                        std::ptr::copy_nonoverlapping(self.norm.as_ptr().add(800 + l), overlap2.as_mut_ptr().cast::<f32>(), n);
+                    }
+                }
             }
-            // an encoder never resynthesises, so it has nothing to fold from
-            let l1 = if R::ENC { None } else { low_at.map(|_| &low1[..band_size]) };
-            let l2 = if R::ENC { None } else { low_at.map(|_| &low2[..band_size]) };
+            let (n1, n2) = self.norm.split_at_mut(800);
+            let (n1_prev, n1_cur) = n1.split_at_mut(band_offset);
+            let (n2_prev, n2_cur) = n2.split_at_mut(band_offset);
+            let l1 = low_at.map(|l| {
+                if overlaps {
+                    // SAFETY: `overlap1[..band_size]` initialized above (`band_size <= 256`).
+                    unsafe { std::slice::from_raw_parts(overlap1.as_ptr().cast::<f32>(), band_size) }
+                } else {
+                    &n1_prev[l..l + band_size]
+                }
+            });
+            let l2 = low_at.map(|l| {
+                if overlaps && ch == 2 {
+                    // SAFETY: `overlap2[..band_size]` initialized above (`band_size <= 256`).
+                    unsafe { std::slice::from_raw_parts(overlap2.as_ptr().cast::<f32>(), band_size) }
+                } else if overlaps {
+                    // SAFETY: `overlap1[..band_size]` initialized above.
+                    unsafe { std::slice::from_raw_parts(overlap1.as_ptr().cast::<f32>(), band_size) }
+                } else {
+                    &n2_prev[l..l + band_size]
+                }
+            });
+            let out1 = if R::ENC { None } else { Some(&mut n1_cur[..band_size]) };
+            let out2 = if R::ENC { None } else { Some(&mut n2_cur[..band_size]) };
             bands.amp = [self.enc_amp[0][i], self.enc_amp[1][i]];
 
-            let (n1, n2) = self.norm.split_at_mut(800);
-            let out1 = &mut n1[band_offset..band_offset + band_size];
-            let out2 = &mut n2[band_offset..band_offset + band_size];
             let x = &mut b0.coeffs[band_offset..band_offset + band_size];
 
             if bands.p.dual_stereo {
                 let y = &mut b1.coeffs[band_offset..band_offset + band_size];
-                cm[0] = bands.quant_band(i, x, None, band_size, b >> 1, blocks, l1, size, Some(out1), 0, 1.0, cm[0]);
-                cm[1] = bands.quant_band(i, y, None, band_size, b >> 1, blocks, l2, size, Some(out2), 0, 1.0, cm[1]);
+                cm[0] = bands.quant_band(i, x, None, band_size, b >> 1, blocks, l1, size, out1, 0, 1.0, cm[0]);
+                cm[1] = bands.quant_band(i, y, None, band_size, b >> 1, blocks, l2, size, out2, 0, 1.0, cm[1]);
             } else {
                 let y = if ch == 2 { Some(&mut b1.coeffs[band_offset..band_offset + band_size]) } else { None };
-                cm[0] = bands.quant_band(i, x, y, band_size, b, blocks, l1, size, Some(out1), 0, 1.0, cm[0] | cm[1]);
+                cm[0] = bands.quant_band(i, x, y, band_size, b, blocks, l1, size, out1, 0, 1.0, cm[0] | cm[1]);
                 cm[1] = cm[0];
             }
 
@@ -1414,11 +1815,21 @@ impl Celt {
     fn denormalize(&mut self, ch: usize) {
         let p = &self.p;
         let block = &mut self.block[ch];
+        let avx2 = has_avx2_fma();
         for i in p.start_band..p.end_band {
             let off = (CELT_FREQ_BANDS[i] as usize) << p.size;
+            let len = (CELT_FREQ_RANGE[i] as usize) << p.size;
             let log_norm = block.energy[i] + CELT_MEAN_ENERGY[i];
             let norm = log_norm.min(32.0).exp2();
-            for v in block.coeffs[off..off + ((CELT_FREQ_RANGE[i] as usize) << p.size)].iter_mut() {
+            let dst = &mut block.coeffs[off..off + len];
+            #[cfg(target_arch = "x86_64")]
+            if avx2 && len >= 8 {
+                // SAFETY: AVX2+FMA checked above.
+                unsafe { simd::scale_slice(dst, norm) };
+                continue;
+            }
+            let _ = avx2;
+            for v in dst.iter_mut() {
                 *v *= norm;
             }
         }
@@ -1505,7 +1916,7 @@ impl Celt {
             p.apply_phase_inv = self.apply_phase_inv;
         }
         for i in 0..channels {
-            self.block[i].coeffs.fill(0.0);
+            self.block[i].coeffs[..frame_size].fill(0.0);
             self.block[i].collapse_masks = [0; MAX_BANDS];
         }
 
@@ -1588,7 +1999,7 @@ impl Celt {
         if silence {
             for b in self.block.iter_mut() {
                 b.energy = [ENERGY_SILENCE; MAX_BANDS];
-                b.coeffs.fill(0.0);
+                b.coeffs[..frame_size].fill(0.0);
             }
         }
 
@@ -1675,6 +2086,7 @@ impl Celt {
     fn synthesize(&mut self, out: &mut [Vec<f32>; 2], frame_size: usize, imdct_idx: usize, downmix: bool) {
         let blocks = self.p.blocks as usize;
         let blocksize = self.p.blocksize;
+        let avx2 = has_avx2_fma();
         for i in 0..self.output_channels {
             // iMDCT and overlap-add
             for j in 0..blocks {
@@ -1684,6 +2096,16 @@ impl Celt {
                     let n = blocksize;
                     let tmp = &mut self.tmp[..n];
                     self.dct[imdct_idx].run(&block.coeffs[j..], blocks, tmp);
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 && n >= 8 {
+                        // SAFETY: AVX2+FMA checked above; `dst + OVERLAP / 2 + n <= block.buf.len()`.
+                        unsafe { simd::imdct_rev_scale(tmp, &mut block.buf[dst + OVERLAP / 2..dst + OVERLAP / 2 + n], n, IMDCT_SCALE) };
+                    } else {
+                        for t in 0..n {
+                            block.buf[dst + OVERLAP / 2 + t] = IMDCT_SCALE * tmp[n - 1 - t];
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
                     for t in 0..n {
                         block.buf[dst + OVERLAP / 2 + t] = IMDCT_SCALE * tmp[n - 1 - t];
                     }
@@ -1693,12 +2115,8 @@ impl Celt {
                         let (ii, jj) = (t, len - 1 - t);
                         let s0 = block.buf[dst + ii];
                         let s1 = block.buf[dst + len + jj];
-                        let wi = window(ii + len - len); // win[i] with i in -len..0 -> window[len + i]
+                        let wi = window(ii);
                         let wj = window(len + jj);
-                        let wi = {
-                            let _ = wi;
-                            window(ii)
-                        };
                         block.buf[dst + ii] = s0 * wj - s1 * wi;
                         block.buf[dst + len + jj] = s0 * wi + s1 * wj;
                     }
@@ -1714,13 +2132,15 @@ impl Celt {
             // de-emphasis
             let block = &mut self.block[i];
             let mut coeff = block.emph_coeff;
-            let o = &mut out[i];
-            for t in 0..frame_size {
-                coeff = block.buf[1024 - frame_size + t] + coeff * EMPH_COEFF;
-                o[t] = coeff;
+            let src = &block.buf[1024 - frame_size..1024];
+            let dst = &mut out[i][..frame_size];
+            for (o, &s) in dst.iter_mut().zip(src.iter()) {
+                coeff = s + coeff * EMPH_COEFF;
+                *o = coeff;
             }
             block.emph_coeff = if coeff.is_normal() { coeff } else { 0.0 };
         }
+        let _ = avx2;
     }
 
     fn postfilter(&mut self, ch: usize, frame_size: usize) {
@@ -1749,6 +2169,12 @@ impl Celt {
 }
 
 fn postfilter_comb(buf: &mut [f32], base: usize, period: usize, g: [f32; 3], len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && period >= 10 && has_avx2_fma() {
+        // SAFETY: AVX2+FMA checked above; `period >= 10` ensures no RAW overlap within 8-wide vectors.
+        unsafe { simd::postfilter_comb(buf, base, period, g, len) };
+        return;
+    }
     let mut x4 = buf[base - period - 2];
     let mut x3 = buf[base - period - 1];
     let mut x2 = buf[base - period];
@@ -1767,6 +2193,12 @@ fn postfilter_transition(block: &mut Block, base: usize) {
     let t0 = block.pf_period_old as usize;
     let t1 = block.pf_period as usize;
     if block.pf_gains[0] == 0.0 && block.pf_gains_old[0] == 0.0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if (block.pf_gains_old[0] == 0.0 || t0 >= 10) && (block.pf_gains[0] == 0.0 || t1 >= 10) && has_avx2_fma() {
+        // SAFETY: AVX2+FMA checked above; `t >= 10` ensures zero RAW overlap within 8-wide vectors.
+        unsafe { simd::postfilter_transition(&mut block.buf, base, t0, t1, block.pf_gains_old, block.pf_gains, &CELT_WINDOW2) };
         return;
     }
     let [g00, g01, g02] = block.pf_gains_old;

@@ -40,6 +40,24 @@ pub fn predict(
     left: &[u16],
     bd: u32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+    predict_with(mode, log2m4, dst, stride, top, left, bd, has_avx2);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn predict_with(
+    mode: u8,
+    log2m4: usize,
+    dst: &mut [u16],
+    stride: usize,
+    top: &[u16],
+    left: &[u16],
+    bd: u32,
+    has_avx2: bool,
+) {
     assert!(log2m4 <= 3 && (8..=12).contains(&bd));
     let n = 4usize << log2m4;
     assert!(top.len() > 2 * n && left.len() >= n);
@@ -95,6 +113,13 @@ pub fn predict(
             return;
         }
         TM_VP8_PRED => {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && n >= 8 && dst.len() >= (n - 1) * stride + n {
+                // SAFETY: AVX2 checked above; bounds of dst, top[..=n], left[..n] checked above.
+                unsafe { tm_avx2(dst, stride, n, top, left, max as i16) };
+                return;
+            }
+            let _ = has_avx2;
             let tl = top[0] as i32;
             let trow = &top[1..=n];
             for y in 0..n {
@@ -165,6 +190,207 @@ pub fn predict(
 fn fill(dst: &mut [u16], s: usize, n: usize, v: i32) {
     for y in 0..n {
         dst[y * s..y * s + n].fill(v as u16);
+    }
+}
+
+#[inline]
+fn fill_u8(dst: &mut [u8], s: usize, n: usize, v: u8) {
+    for y in 0..n {
+        dst[y * s..y * s + n].fill(v);
+    }
+}
+
+/// Native 8-bit intra prediction directly into a `u8` plane.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_u8_with(
+    mode: u8,
+    log2m4: usize,
+    dst: &mut [u8],
+    stride: usize,
+    top: &[u8],
+    left: &[u8],
+    has_avx2: bool,
+) {
+    debug_assert!(log2m4 <= 3);
+    let n = 4usize << log2m4;
+    debug_assert!(top.len() > 2 * n && left.len() >= n);
+    let ni = n as i32;
+    let shift = log2m4 as i32 + 3;
+
+    match mode {
+        VERT_PRED => {
+            let src = &top[1..=n];
+            for y in 0..n {
+                dst[y * stride..y * stride + n].copy_from_slice(src);
+            }
+            return;
+        }
+        HOR_PRED => {
+            for y in 0..n {
+                dst[y * stride..y * stride + n].fill(left[y]);
+            }
+            return;
+        }
+        DC_PRED => {
+            let mut sum = 0i32;
+            for i in 0..n {
+                sum += left[i] as i32 + top[1 + i] as i32;
+            }
+            fill_u8(dst, stride, n, ((sum + ni) >> shift) as u8);
+            return;
+        }
+        LEFT_DC_PRED => {
+            let sum: i32 = left[..n].iter().map(|&v| v as i32).sum();
+            fill_u8(dst, stride, n, ((sum + ni / 2) >> (shift - 1)) as u8);
+            return;
+        }
+        TOP_DC_PRED => {
+            let sum: i32 = top[1..=n].iter().map(|&v| v as i32).sum();
+            fill_u8(dst, stride, n, ((sum + ni / 2) >> (shift - 1)) as u8);
+            return;
+        }
+        DC_128_PRED => {
+            fill_u8(dst, stride, n, 128);
+            return;
+        }
+        DC_127_PRED => {
+            fill_u8(dst, stride, n, 127);
+            return;
+        }
+        DC_129_PRED => {
+            fill_u8(dst, stride, n, 129);
+            return;
+        }
+        TM_VP8_PRED => {
+            #[cfg(target_arch = "x86_64")]
+            if n >= 8 && dst.len() >= (n - 1) * stride + n {
+                if has_avx2 && n >= 16 {
+                    // SAFETY: AVX2 checked above; bounds checked above.
+                    unsafe { tm_u8_avx2(dst, stride, n, top, left) };
+                    return;
+                }
+                if n == 8 {
+                    // SAFETY: SSE2 is baseline on x86_64; bounds checked above.
+                    unsafe { tm_u8_sse2_8(dst, stride, top, left) };
+                    return;
+                }
+            }
+            let _ = has_avx2;
+            let tl = top[0] as i32;
+            let trow = &top[1..=n];
+            for y in 0..n {
+                let l = left[y] as i32 - tl;
+                let drow = &mut dst[y * stride..y * stride + n];
+                for x in 0..n {
+                    drow[x] = (trow[x] as i32 + l).clamp(0, 255) as u8;
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let mut top16 = [0u16; 2 * MAX_N + 1];
+    for (d, &s) in top16[..2 * n + 1].iter_mut().zip(&top[..2 * n + 1]) {
+        *d = s as u16;
+    }
+    let mut left16 = [0u16; MAX_N];
+    for (d, &s) in left16[..n].iter_mut().zip(&left[..n]) {
+        *d = s as u16;
+    }
+    let mut tmp = [0u16; MAX_N * MAX_N];
+    predict_with(mode, log2m4, &mut tmp[..n * n], n, &top16, &left16, 8, false);
+    for y in 0..n {
+        let drow = &mut dst[y * stride..y * stride + n];
+        let srow = &tmp[y * n..y * n + n];
+        for x in 0..n {
+            drow[x] = srow[x] as u8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn tm_u8_sse2_8(dst: &mut [u8], stride: usize, top: &[u8], left: &[u8]) {
+    use std::arch::x86_64::*;
+    let tl = top[0] as i16;
+    let zero = _mm_setzero_si128();
+    let vt = _mm_unpacklo_epi8(_mm_loadl_epi64(top.as_ptr().add(1).cast()), zero);
+    let dp = dst.as_mut_ptr();
+    for y in 0..8 {
+        let vl = _mm_set1_epi16((left[y] as i16).wrapping_sub(tl));
+        let sum = _mm_add_epi16(vt, vl);
+        _mm_storel_epi64(dp.add(y * stride).cast(), _mm_packus_epi16(sum, sum));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tm_u8_avx2(dst: &mut [u8], stride: usize, n: usize, top: &[u8], left: &[u8]) {
+    use std::arch::x86_64::*;
+    let tl = top[0] as i16;
+    let tp = top.as_ptr().add(1);
+    let dp = dst.as_mut_ptr();
+    if n == 16 {
+        let vt = _mm256_cvtepu8_epi16(_mm_loadu_si128(tp.cast()));
+        for y in 0..16 {
+            let vl = _mm256_set1_epi16((left[y] as i16).wrapping_sub(tl));
+            let s = _mm256_add_epi16(vt, vl);
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s, s));
+            _mm_storeu_si128(dp.add(y * stride).cast(), _mm256_castsi256_si128(p));
+        }
+    } else {
+        // n == 32
+        let vt0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(tp.cast()));
+        let vt1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(tp.add(16).cast()));
+        for y in 0..32 {
+            let vl = _mm256_set1_epi16((left[y] as i16).wrapping_sub(tl));
+            let s0 = _mm256_add_epi16(vt0, vl);
+            let s1 = _mm256_add_epi16(vt1, vl);
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
+            _mm256_storeu_si256(dp.add(y * stride).cast(), p);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tm_avx2(dst: &mut [u16], stride: usize, n: usize, top: &[u16], left: &[u16], maxv: i16) {
+    use std::arch::x86_64::*;
+    let tl = top[0] as i16;
+    let tp = top.as_ptr().add(1);
+    let dp = dst.as_mut_ptr();
+    if n == 8 {
+        let vt = _mm_loadu_si128(tp.cast());
+        let zero = _mm_setzero_si128();
+        let vmax = _mm_set1_epi16(maxv);
+        for y in 0..8 {
+            let vl = _mm_set1_epi16((left[y] as i16).wrapping_sub(tl));
+            let res = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(vt, vl), zero), vmax);
+            _mm_storeu_si128(dp.add(y * stride).cast(), res);
+        }
+        return;
+    }
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi16(maxv);
+    if n == 16 {
+        let vt = _mm256_loadu_si256(tp.cast());
+        for y in 0..16 {
+            let vl = _mm256_set1_epi16((left[y] as i16).wrapping_sub(tl));
+            let res = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(vt, vl), zero), vmax);
+            _mm256_storeu_si256(dp.add(y * stride).cast(), res);
+        }
+    } else {
+        // n == 32
+        let vt0 = _mm256_loadu_si256(tp.cast());
+        let vt1 = _mm256_loadu_si256(tp.add(16).cast());
+        for y in 0..32 {
+            let vl = _mm256_set1_epi16((left[y] as i16).wrapping_sub(tl));
+            let r0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(vt0, vl), zero), vmax);
+            let r1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(vt1, vl), zero), vmax);
+            let rp = dp.add(y * stride);
+            _mm256_storeu_si256(rp.cast(), r0);
+            _mm256_storeu_si256(rp.add(16).cast(), r1);
+        }
     }
 }
 
@@ -473,5 +699,33 @@ mod tests {
         assert!(run(DC_128_PRED, 0, &top, &left, 10).iter().all(|&v| v == 512));
         assert!(run(DC_127_PRED, 0, &top, &left, 10).iter().all(|&v| v == 511));
         assert!(run(DC_129_PRED, 0, &top, &left, 10).iter().all(|&v| v == 513));
+    }
+
+    #[test]
+    fn u8_matches_u16_all_modes_and_sizes() {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        let mut state = 0x1234_9876u32;
+        let mut next = || -> u8 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        for log2 in 0..4 {
+            let n = 4 << log2;
+            let top8: Vec<u8> = (0..2 * n + 1).map(|_| next()).collect();
+            let left8: Vec<u8> = (0..n).map(|_| next()).collect();
+            let top16: Vec<u16> = top8.iter().map(|&v| v as u16).collect();
+            let left16: Vec<u16> = left8.iter().map(|&v| v as u16).collect();
+            for mode in 0..=14u8 {
+                let mut d8 = vec![0u8; n * n];
+                let mut d16 = vec![0u16; n * n];
+                predict_u8_with(mode, log2, &mut d8, n, &top8, &left8, has_avx2);
+                predict_with(mode, log2, &mut d16, n, &top16, &left16, 8, false);
+                let exp: Vec<u8> = d16.iter().map(|&v| v as u8).collect();
+                assert_eq!(d8, exp, "mode={mode} log2={log2}");
+            }
+        }
     }
 }

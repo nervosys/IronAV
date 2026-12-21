@@ -17,7 +17,7 @@
 
 use super::celt::enc::{FRAME, LOOKAHEAD};
 use super::silk_resampler;
-use super::celt::prefilter::Prefilter;
+use super::celt::prefilter::{self, CombStep, PitchHysteresis, Prefilter, MAX_PERIOD};
 use super::celt::Celt;
 use super::rc::{Coder, RangeEncoder};
 use super::silk_enc::{self, SilkEncoder, SilkStereo};
@@ -1126,6 +1126,321 @@ impl Encoder for OpusEncoder {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn deinterleave_s16_le_avx2(pcm_s16: &[u8], channels: usize, n: usize, out: &mut [Vec<f32>]) {
+    use std::arch::x86_64::*;
+
+    let scale = _mm256_set1_ps(1.0 / 32768.0);
+    let src = pcm_s16.as_ptr();
+    if channels == 2 {
+        let lp = out[0].as_mut_ptr();
+        let rp = out[1].as_mut_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            // 8 stereo frames = 16 i16 = 32 bytes: [L0, R0, L1, R1, ..., L7, R7]
+            let v = _mm256_loadu_si256(src.add(i * 4).cast());
+            let l32 = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(v));
+            let r32 = _mm256_srai_epi32::<16>(v);
+            _mm256_storeu_ps(lp.add(i), _mm256_mul_ps(_mm256_cvtepi32_ps(l32), scale));
+            _mm256_storeu_ps(rp.add(i), _mm256_mul_ps(_mm256_cvtepi32_ps(r32), scale));
+            i += 8;
+        }
+        while i < n {
+            let off = i * 4;
+            *lp.add(i) = i16::from_le_bytes([*src.add(off), *src.add(off + 1)]) as f32 * (1.0 / 32768.0);
+            *rp.add(i) = i16::from_le_bytes([*src.add(off + 2), *src.add(off + 3)]) as f32 * (1.0 / 32768.0);
+            i += 1;
+        }
+    } else {
+        let lp = out[0].as_mut_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            let v16 = _mm_loadu_si128(src.add(i * 2).cast());
+            let v32 = _mm256_cvtepi16_epi32(v16);
+            _mm256_storeu_ps(lp.add(i), _mm256_mul_ps(_mm256_cvtepi32_ps(v32), scale));
+            i += 8;
+        }
+        while i < n {
+            let off = i * 2;
+            *lp.add(i) = i16::from_le_bytes([*src.add(off), *src.add(off + 1)]) as f32 * (1.0 / 32768.0);
+            i += 1;
+        }
+    }
+}
+
+fn deinterleave_s16_le_to_planar_f32(pcm_s16: &[u8], channels: usize) -> Vec<Vec<f32>> {
+    let n = pcm_s16.len() / (channels * 2);
+    let mut out = vec![vec![0.0f32; n]; channels];
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above, `pcm_s16.len() >= n * channels * 2`, `out[c].len() == n`.
+        unsafe { deinterleave_s16_le_avx2(pcm_s16, channels, n, &mut out) };
+        return out;
+    }
+    let scale = 1.0f32 / 32768.0;
+    if channels == 2 {
+        let (l, r) = out.split_at_mut(1);
+        let (l, r) = (&mut l[0], &mut r[0]);
+        for (i, chunk) in pcm_s16.as_chunks::<4>().0.iter().enumerate() {
+            l[i] = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * scale;
+            r[i] = i16::from_le_bytes([chunk[2], chunk[3]]) as f32 * scale;
+        }
+    } else {
+        let l = &mut out[0];
+        for (i, chunk) in pcm_s16.as_chunks::<2>().0.iter().enumerate() {
+            l[i] = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * scale;
+        }
+    }
+    out
+}
+
+/// Encodes interleaved 16-bit little-endian PCM directly to CELT Opus packets in parallel:
+/// SIMD S16LE deinterleave, optional parallel polyphase resample to 48 kHz, linear pre-emphasis,
+/// parallel pitch search + sequential hysteresis + parallel comb pre-filter, and 50-frame
+/// GOP-parallel CELT encoding. Produces bit-exact packets matching [`OpusEncoder`] at 48 kHz.
+pub fn encode_celt_batch_s16_le(pcm_s16: &[u8], in_rate: u32, channels: usize, bitrate: u32, frame_ms: f64) -> Result<Vec<Packet>> {
+    if !(1..=2).contains(&channels) {
+        return Err(Error::new(ErrorCode::UnsupportedCodec, format!("the Opus encoder takes mono or stereo audio, not {channels} channels")));
+    }
+    let (size, per_packet): (i32, usize) = match frame_ms {
+        2.5 => (0, 1),
+        5.0 => (1, 1),
+        10.0 => (2, 1),
+        20.0 => (3, 1),
+        40.0 => (3, 2),
+        60.0 => (3, 3),
+        _ => return Err(Error::invalid_arg(format!("Opus packets are 2.5, 5, 10, 20, 40 or 60 ms, not {frame_ms}")).alternatives(["2.5", "5", "10", "20", "40", "60"])),
+    };
+    let n_in = pcm_s16.len() / (channels * 2);
+    if n_in == 0 {
+        return Ok(Vec::new());
+    }
+
+    let planar = deinterleave_s16_le_to_planar_f32(pcm_s16, channels);
+    let planar = if in_rate != RATE {
+        #[cfg(feature = "resample")]
+        {
+            crate::resample::resample_planar_f32(&planar, in_rate, RATE)
+        }
+        #[cfg(not(feature = "resample"))]
+        {
+            return Err(Error::new(ErrorCode::UnsupportedCodec, format!("the Opus encoder takes 48000 Hz audio, not {in_rate} Hz"))
+                .hint("resample the audio to 48000 Hz first"));
+        }
+    } else {
+        planar
+    };
+    let total_in = planar[0].len();
+    if total_in == 0 {
+        return Ok(Vec::new());
+    }
+
+    let frame = FRAME >> (3 - size);
+    let packet_samples = frame * per_packet;
+    let frame_bytes = OpusEncoder::frame_bytes(bitrate, frame, channels);
+    let packets_wanted = (total_in + PRE_SKIP).div_ceil(packet_samples);
+    let total_frames = packets_wanted * per_packet;
+    let total_samples = total_frames * frame;
+
+    // Linear pre-emphasis into `unfiltered[c]` with `MAX_PERIOD` leading zeros (prefilter history).
+    let mut unfiltered = vec![vec![0.0f32; MAX_PERIOD + total_samples]; channels];
+    for c in 0..channels {
+        let src = &planar[c];
+        let dst = &mut unfiltered[c][MAX_PERIOD..];
+        let mut prev = 0.0f32;
+        for (d, &x) in dst[..total_in].iter_mut().zip(src.iter()) {
+            *d = x - EMPH_COEFF * prev;
+            prev = x;
+        }
+        if total_in < total_samples {
+            dst[total_in] = -EMPH_COEFF * prev;
+        }
+    }
+    drop(planar);
+
+    let threads = crate::pool::threads().max(1);
+
+    // Stage A: Parallel pitch search across all frames (read-only over `unfiltered`).
+    let can_pitch = frame_bytes - 1 > 12 * channels;
+    let mut raw_pitch = vec![(0usize, 0.0f32); total_frames];
+    let mut frame_zero = vec![false; total_frames];
+    let raw_ptr = raw_pitch.as_mut_ptr() as usize;
+    let zero_ptr = frame_zero.as_mut_ptr() as usize;
+    let run_stage_a = |f0: usize, f1: usize| {
+        for f in f0..f1 {
+            let start = MAX_PERIOD + f * frame;
+            let end = start + frame;
+            let is_zero = unfiltered.iter().all(|u| u[start..end].iter().all(|&v| v == 0.0));
+            let res = if !is_zero && can_pitch {
+                let hist_start = f * frame;
+                let hist_end = end;
+                let refs: [&[f32]; 2] = [
+                    &unfiltered[0][hist_start..hist_end],
+                    unfiltered.get(1).map_or(&[][..], |u| &u[hist_start..hist_end]),
+                ];
+                prefilter::search_raw(&refs[..channels], frame)
+            } else {
+                (0, 0.0)
+            };
+            // SAFETY: each worker writes disjoint indices `f in f0..f1`.
+            unsafe {
+                *(zero_ptr as *mut bool).add(f) = is_zero;
+                *(raw_ptr as *mut (usize, f32)).add(f) = res;
+            }
+        }
+    };
+    if threads <= 1 || total_frames < 8 {
+        run_stage_a(0, total_frames);
+    } else {
+        let workers = threads.min(total_frames / 4).max(1);
+        let chunk = total_frames.div_ceil(workers);
+        crate::pool::run(workers, |wid| {
+            let f0 = wid * chunk;
+            let f1 = (f0 + chunk).min(total_frames);
+            if f0 < f1 {
+                run_stage_a(f0, f1);
+            }
+        });
+    }
+
+    // Stage B: Sequential pitch hysteresis (~5 ns/frame).
+    let mut hyst = PitchHysteresis::default();
+    let mut comb_steps = Vec::with_capacity(total_frames);
+    for f in 0..total_frames {
+        let (rp, rg) = raw_pitch[f];
+        let enabled = !frame_zero[f] && can_pitch;
+        comb_steps.push(hyst.step(rp, rg, enabled, frame_bytes - 1));
+    }
+
+    // Stage C: Parallel comb pre-filter into `filtered[c]` (leading `LOOKAHEAD` zeros).
+    let mut filtered = vec![vec![0.0f32; LOOKAHEAD + total_samples]; channels];
+    let filt_ptrs: Vec<usize> = filtered.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+    let run_stage_c = |f0: usize, f1: usize| {
+        for f in f0..f1 {
+            let step: CombStep = comb_steps[f];
+            let base = MAX_PERIOD + f * frame;
+            let out_off = LOOKAHEAD + f * frame;
+            for c in 0..channels {
+                // SAFETY: each worker writes disjoint slice `[out_off..out_off + frame]`.
+                let dst = unsafe { std::slice::from_raw_parts_mut((filt_ptrs[c] as *mut f32).add(out_off), frame) };
+                prefilter::comb(dst, &unfiltered[c], base, step.t, step.g, step.tapset);
+            }
+        }
+    };
+    if threads <= 1 || total_frames < 16 {
+        run_stage_c(0, total_frames);
+    } else {
+        let workers = threads.min(total_frames / 8).max(1);
+        let chunk = total_frames.div_ceil(workers);
+        crate::pool::run(workers, |wid| {
+            let f0 = wid * chunk;
+            let f1 = (f0 + chunk).min(total_frames);
+            if f0 < f1 {
+                run_stage_c(f0, f1);
+            }
+        });
+    }
+
+    // Stage D: 50-frame GOP-parallel CELT encoding.
+    let gop = INTRA_PERIOD as usize;
+    let n_gops = total_frames.div_ceil(gop);
+    let toc_byte = ((28 + size as u8) << 3) | (((channels == 2) as u8) << 2);
+    let mut encoded: Vec<Vec<u8>> = (0..total_frames).map(|_| Vec::new()).collect();
+    let enc_ptr = encoded.as_mut_ptr() as usize;
+    let err_slot = std::sync::Mutex::new(None::<Error>);
+
+    let run_gop_range = |g0: usize, g1: usize| {
+        let mut celt = Celt::new(channels, true);
+        let mut rc = RangeEncoder::new(frame_bytes - 1);
+        for g in g0..g1 {
+            let f_start = g * gop;
+            let f_end = (f_start + gop).min(total_frames);
+            for f in f_start..f_end {
+                let silent = frame_zero[f]
+                    && filtered.iter().all(|fl| fl[f * frame..f * frame + LOOKAHEAD].iter().all(|&v| v == 0.0));
+                let sz = if silent { 3 } else { frame_bytes };
+                let intra = f % gop == 0;
+                let pitch = if silent { None } else { comb_steps[f].params };
+                rc.reset(sz - 1);
+                let n = frame + LOOKAHEAD;
+                let off = f * frame;
+                let refs: [&[f32]; 2] = [
+                    &filtered[0][off..off + n],
+                    filtered.get(1).map_or(&[][..], |fl| &fl[off..off + n]),
+                ];
+                celt.encode_frame(&mut rc, &refs[..channels], size, silent, intra, pitch, 0);
+                if rc.finish_in_place().is_err() {
+                    *err_slot.lock().unwrap() = Some(Error::new(ErrorCode::Internal, "Opus: a frame did not fit its packet"));
+                    return;
+                }
+                let mut pkt = vec![0u8; sz];
+                pkt[0] = toc_byte;
+                pkt[1..sz].copy_from_slice(rc.bytes());
+                // SAFETY: each worker owns disjoint GOPs `g in g0..g1`, hence disjoint `f`.
+                unsafe {
+                    *(enc_ptr as *mut Vec<u8>).add(f) = pkt;
+                }
+            }
+        }
+    };
+
+    if threads <= 1 || n_gops <= 1 {
+        run_gop_range(0, n_gops);
+    } else {
+        let workers = threads.min(n_gops);
+        let chunk = n_gops.div_ceil(workers);
+        crate::pool::run(workers, |wid| {
+            let g0 = wid * chunk;
+            let g1 = (g0 + chunk).min(n_gops);
+            if g0 < g1 {
+                run_gop_range(g0, g1);
+            }
+        });
+    }
+    if let Some(e) = err_slot.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    // Assemble packets with exact timestamps and final-packet duration.
+    let mut packets = Vec::with_capacity(packets_wanted);
+    let last_duration = (total_in + PRE_SKIP - (packets_wanted - 1) * packet_samples) as i64;
+    if per_packet == 1 {
+        for (idx, data) in encoded.into_iter().enumerate() {
+            let duration = if idx + 1 == packets_wanted { last_duration } else { packet_samples as i64 };
+            packets.push(Packet { stream: 0, pts: (idx * packet_samples) as i64, duration, data });
+        }
+    } else {
+        for idx in 0..packets_wanted {
+            let base = idx * per_packet;
+            let body = |k: usize| encoded[base + k].len().saturating_sub(1);
+            let vbr = (1..per_packet).any(|k| body(k) != body(0));
+            let mut data = Vec::with_capacity(2 + 2 * (per_packet - 1) + per_packet * (frame_bytes - 1));
+            data.push(encoded[base][0] | 3);
+            data.push(((vbr as u8) << 7) | per_packet as u8);
+            if vbr {
+                for k in 0..per_packet - 1 {
+                    let l = body(k);
+                    if l < 252 {
+                        data.push(l as u8);
+                    } else {
+                        let b0 = 252 + (l - 252) % 4;
+                        data.push(b0 as u8);
+                        data.push(((l - b0) / 4) as u8);
+                    }
+                }
+            }
+            for k in 0..per_packet {
+                let b = body(k);
+                data.extend_from_slice(&encoded[base + k][1..1 + b]);
+            }
+            let duration = if idx + 1 == packets_wanted { last_duration } else { packet_samples as i64 };
+            packets.push(Packet { stream: 0, pts: (idx * packet_samples) as i64, duration, data });
+        }
+    }
+    Ok(packets)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1191,6 +1506,36 @@ pub(super) mod tests {
         let (snr, bytes) = round_trip(2, 128_000, 1.0);
         eprintln!("stereo: {snr:.1} dB, {bytes} bytes");
         assert!(snr > 15.0, "{snr}");
+    }
+
+    #[test]
+    fn batch_celt_matches_sequential_bit_exactly() {
+        for (ch, ms, bitrate) in [(1, 20.0, 64_000), (2, 20.0, 128_000), (2, 40.0, 128_000)] {
+            // 3.1 seconds = 155 frames -> spans 4 independent 50-frame GOPs.
+            let n = 48_000 * 3 + 4_800;
+            let input_f64 = music(n, ch);
+            let mut pcm_bytes = Vec::with_capacity(input_f64.len() * 2);
+            let mut input_quant = Vec::with_capacity(input_f64.len());
+            for &v in &input_f64 {
+                let s = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                input_quant.push(s as f64 / 32768.0);
+            }
+            let mut enc = OpusEncoder::new(48_000, ch, bitrate).unwrap().with_frame_ms(ms).unwrap();
+            let mut seq = Vec::new();
+            for chunk in input_quant.chunks(1024 * ch) {
+                let f = Frame::Audio(AudioFrame { sample_rate: 48_000, channels: ch as u16, pts: 0, samples: chunk.to_vec() });
+                seq.extend(enc.encode(&f).unwrap());
+            }
+            seq.extend(enc.flush().unwrap());
+            let batch = encode_celt_batch_s16_le(&pcm_bytes, 48_000, ch, bitrate, ms).unwrap();
+            assert_eq!(batch.len(), seq.len(), "ch={ch} ms={ms}");
+            for (i, (a, b)) in batch.iter().zip(&seq).enumerate() {
+                assert_eq!(a.pts, b.pts, "pts mismatch at {i} (ch={ch} ms={ms})");
+                assert_eq!(a.duration, b.duration, "duration mismatch at {i} (ch={ch} ms={ms})");
+                assert_eq!(a.data, b.data, "packet data mismatch at {i} (ch={ch} ms={ms})");
+            }
+        }
     }
 }
 

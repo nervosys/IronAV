@@ -47,20 +47,46 @@ pub fn looks_like_ogg(magic: &[u8]) -> bool {
 }
 
 /// Ogg's CRC-32: polynomial 0x04C11DB7, not reflected, zero initial value, no final xor.
-pub(crate) fn crc(data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
+/// Accelerated with MSB-first slice-by-8 tables.
+pub(crate) fn crc_update(mut c: u32, data: &[u8]) -> u32 {
+    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        let mut tables = [[0u32; 256]; 8];
+        for i in 0..256 {
             let mut r = (i as u32) << 24;
             for _ in 0..8 {
                 r = if r & 0x8000_0000 != 0 { (r << 1) ^ 0x04C1_1DB7 } else { r << 1 };
             }
-            *e = r;
+            tables[0][i] = r;
         }
-        t
+        for k in 1..8 {
+            for i in 0..256 {
+                let prev = tables[k - 1][i];
+                tables[k][i] = (prev << 8) ^ tables[0][(prev >> 24) as usize];
+            }
+        }
+        tables
     });
-    data.iter().fold(0u32, |c, &b| (c << 8) ^ t[((c >> 24) as u8 ^ b) as usize])
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let d = c ^ u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        c = t[7][(d >> 24) as usize]
+            ^ t[6][((d >> 16) & 0xFF) as usize]
+            ^ t[5][((d >> 8) & 0xFF) as usize]
+            ^ t[4][(d & 0xFF) as usize]
+            ^ t[3][chunk[4] as usize]
+            ^ t[2][chunk[5] as usize]
+            ^ t[1][chunk[6] as usize]
+            ^ t[0][chunk[7] as usize];
+    }
+    for &b in rem {
+        c = (c << 8) ^ t[0][((c >> 24) as u8 ^ b) as usize];
+    }
+    c
+}
+
+pub(crate) fn crc(data: &[u8]) -> u32 {
+    crc_update(0, data)
 }
 
 /// Shorten the last packet so the stream ends at the final page's granule position (the sample
@@ -151,7 +177,7 @@ pub fn open<R: Read>(mut r: R) -> Result<Mp4Demuxer<Cursor<Vec<u8>>>> {
         return Err(Error::new(ErrorCode::UnsupportedFormat, "Ogg: files over 1 GiB are not supported (the file is read into memory)"));
     }
 
-    let mut data: Vec<u8> = Vec::new(); // unwrapped packet bytes of every stream
+    let mut data: Vec<u8> = Vec::with_capacity(file.len()); // unwrapped packet bytes of every stream
     let mut streams: Vec<Logical> = Vec::new();
     // the stream each serial number is in now: None for a codec that is not read
     let mut current: HashMap<u32, Option<usize>> = HashMap::new();
@@ -175,10 +201,10 @@ pub fn open<R: Read>(mut r: R) -> Result<Mp4Demuxer<Cursor<Vec<u8>>>> {
         if end > file.len() {
             break; // a truncated last page
         }
-        let mut page = file[at..end].to_vec();
+        let page = &file[at..end];
         let want = u32::from_le_bytes(page[22..26].try_into().unwrap());
-        page[22..26].fill(0);
-        if crc(&page) != want {
+        let got = crc_update(crc_update(crc_update(0, &page[..22]), &[0u8; 4]), &page[26..]);
+        if got != want {
             return Err(bad(format!("the page at byte {at} fails its checksum")));
         }
         at = end;

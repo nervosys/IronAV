@@ -1,21 +1,32 @@
-//! A few worker threads kept alive between calls, for the live H.264 encoder: it shares each
-//! picture's work among threads a dozen times over, and starting a thread for each share costs a
-//! good part of a frame time on some systems.
+//! A few worker threads kept alive between calls, supporting multiple concurrent callers
+//! (e.g. frame-parallel decoders fanning out tiles or postfilters simultaneously without spawning
+//! transient OS threads).
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
-/// The threads the machine runs at once.
+/// The threads the machine runs at once (overridable via `IRONAV_POOL_THREADS`).
 pub fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    *N.get_or_init(|| {
+        std::env::var("IRONAV_POOL_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Cache-line-isolated atomic counter to prevent cross-CCD false sharing between `next` and `done`.
+#[repr(align(64))]
+struct AlignedAtomic(AtomicUsize);
 
 /// One call of `run`: `n` shares of work, taken in turn by whichever thread is free.
 struct Job {
@@ -23,8 +34,8 @@ struct Job {
     /// started is done, and no thread calls it for a share it has not started.
     f: *const (dyn Fn(usize) + Sync),
     n: usize,
-    next: AtomicUsize,
-    done: AtomicUsize,
+    next: AlignedAtomic,
+    done: AlignedAtomic,
     finished: Mutex<bool>,
     finish: Condvar,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
@@ -39,7 +50,7 @@ impl Job {
     /// Takes shares until none are left.
     fn work(&self) {
         loop {
-            let i = self.next.fetch_add(1, Ordering::AcqRel);
+            let i = self.next.0.fetch_add(1, Ordering::AcqRel);
             if i >= self.n {
                 return;
             }
@@ -48,7 +59,7 @@ impl Job {
             if let Err(p) = catch_unwind(AssertUnwindSafe(|| f(i))) {
                 lock(&self.panic).get_or_insert(p);
             }
-            if self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            if self.done.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
                 *lock(&self.finished) = true;
                 self.finish.notify_all();
             }
@@ -57,32 +68,31 @@ impl Job {
 }
 
 struct Pool {
-    /// A count of jobs posted, and the latest.
-    state: Mutex<(u64, Option<Arc<Job>>)>,
+    /// FIFO queue of active jobs; multiple concurrent callers enqueue simultaneously.
+    queue: Mutex<VecDeque<Arc<Job>>>,
     wake: Condvar,
-    /// Held while a job runs: a second caller meanwhile uses threads of its own.
-    busy: Mutex<()>,
 }
 
 fn pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool { state: Mutex::new((0, None)), wake: Condvar::new(), busy: Mutex::new(()) }));
+        let pool: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() }));
         for _ in 1..threads() {
             let spawned = std::thread::Builder::new().name("ironav-pool".into()).spawn(move || {
-                let mut seen = 0;
                 loop {
                     let job = {
-                        let mut st = lock(&pool.state);
-                        while st.0 == seen {
-                            st = pool.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+                        let mut q = lock(&pool.queue);
+                        loop {
+                            while q.front().is_some_and(|j| j.next.0.load(Ordering::Relaxed) >= j.n) {
+                                q.pop_front();
+                            }
+                            if let Some(j) = q.front() {
+                                break Arc::clone(j);
+                            }
+                            q = pool.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
                         }
-                        seen = st.0;
-                        st.1.clone()
                     };
-                    if let Some(job) = job {
-                        job.work();
-                    }
+                    job.work();
                 }
             });
             if spawned.is_err() {
@@ -93,24 +103,37 @@ fn pool() -> &'static Pool {
     })
 }
 
-/// Waits, when dropped, for every share of a job to finish, and takes the job out of the pool.
+/// Waits, when dropped, for every share of a job to finish, and removes it from the pool queue.
 struct WaitForJob<'a> {
-    job: &'a Job,
+    job: &'a Arc<Job>,
     pool: &'static Pool,
 }
 
 impl Drop for WaitForJob<'_> {
     fn drop(&mut self) {
-        let mut fin = lock(&self.job.finished);
-        while !*fin {
-            fin = self.job.finish.wait(fin).unwrap_or_else(PoisonError::into_inner);
+        if self.job.done.0.load(Ordering::Acquire) < self.job.n {
+            for _ in 0..64 {
+                std::hint::spin_loop();
+                if self.job.done.0.load(Ordering::Acquire) >= self.job.n {
+                    break;
+                }
+            }
         }
-        drop(fin);
-        lock(&self.pool.state).1 = None;
+        if self.job.done.0.load(Ordering::Acquire) < self.job.n {
+            let mut fin = lock(&self.job.finished);
+            while !*fin {
+                fin = self.job.finish.wait(fin).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        let mut q = lock(&self.pool.queue);
+        if let Some(pos) = q.iter().position(|j| Arc::ptr_eq(j, self.job)) {
+            q.remove(pos);
+        }
     }
 }
 
 /// Calls `f(0)` to `f(n - 1)`, on up to `threads()` threads at once, and returns when all are done.
+/// Multiple callers may call `run` concurrently without spawning extra OS threads.
 /// A panic in `f` is raised here once the others have finished.
 pub fn run(n: usize, f: impl Fn(usize) + Sync) {
     if n <= 1 {
@@ -118,24 +141,21 @@ pub fn run(n: usize, f: impl Fn(usize) + Sync) {
         return;
     }
     let pool = pool();
-    let Ok(_busy) = pool.busy.try_lock() else {
-        // another thread is using the pool: start threads for this call
-        std::thread::scope(|s| {
-            for i in 0..n {
-                let f = &f;
-                s.spawn(move || f(i));
-            }
-        });
-        return;
-    };
     let fr: &(dyn Fn(usize) + Sync) = &f;
-    // SAFETY: see `Job::f`; the job is dropped from the pool and waited for below.
+    // SAFETY: see `Job::f`; the job is waited to completion and removed from the queue before return.
     let fp: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(fr) };
-    let job = Arc::new(Job { f: fp, n, next: AtomicUsize::new(0), done: AtomicUsize::new(0), finished: Mutex::new(false), finish: Condvar::new(), panic: Mutex::new(None) });
+    let job = Arc::new(Job {
+        f: fp,
+        n,
+        next: AlignedAtomic(AtomicUsize::new(0)),
+        done: AlignedAtomic(AtomicUsize::new(0)),
+        finished: Mutex::new(false),
+        finish: Condvar::new(),
+        panic: Mutex::new(None),
+    });
     {
-        let mut st = lock(&pool.state);
-        st.0 += 1;
-        st.1 = Some(job.clone());
+        let mut q = lock(&pool.queue);
+        q.push_back(Arc::clone(&job));
     }
     if n >= threads() {
         pool.wake.notify_all();

@@ -40,7 +40,6 @@ fn coeffs_b<const COUNT: bool>(
     if !first_more {
         return 0;
     }
-    cache[..n_coeffs].fill(0);
     let mut i = 0usize;
     let mut band = 0usize;
     let mut band_left = bc[0] as i32;

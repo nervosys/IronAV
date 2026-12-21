@@ -20,8 +20,8 @@ mod idct;
 mod tables;
 
 use ironav_core::{Decoder, Error, ErrorCode, FieldOrder, Frame, Packet, PixelFormat, Result, VideoFrame};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use tables::{Cid, CIDS};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -56,74 +56,113 @@ fn header_prefix(d: &[u8]) -> Option<bool> {
 
 /// 64-bit register-cached MSB-first bit reader over a row; reads past the end see zeros.
 struct Bits<'a> {
-    d: &'a [u8],
-    off: usize,
+    ptr: *const u8,
+    end: *const u8,
     buf: u64,
     avail: i32,
-    pos: usize,
-    total_bits: usize,
+    _marker: std::marker::PhantomData<&'a [u8]>,
 }
 
 impl<'a> Bits<'a> {
     #[inline]
     fn new(d: &'a [u8]) -> Self {
-        let mut b = Self { d, off: 0, buf: 0, avail: 0, pos: 0, total_bits: d.len() * 8 };
-        b.refill();
+        let ptr = d.as_ptr();
+        // SAFETY: `d.len()` stays within the slice allocation.
+        let end = unsafe { ptr.add(d.len()) };
+        let mut b = Self { ptr, end, buf: 0, avail: 0, _marker: std::marker::PhantomData };
+        if d.len() >= 8 {
+            // SAFETY: `d.len() >= 8`.
+            b.buf = u64::from_be_bytes(unsafe { *(ptr as *const [u8; 8]) });
+            b.ptr = unsafe { ptr.add(8) };
+            b.avail = 64;
+        } else {
+            b.refill_tail();
+        }
         b
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        if self.avail >= 32 {
-            return;
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        while self.ptr < self.end && self.avail <= 56 {
+            // SAFETY: `self.ptr < self.end` and `0 <= 56 - self.avail <= 56`.
+            let byte = unsafe { *self.ptr } as u64;
+            self.buf |= byte << (56 - self.avail);
+            self.avail += 8;
+            self.ptr = unsafe { self.ptr.add(1) };
         }
-        let rem = self.d.len().saturating_sub(self.off);
-        if rem >= 4 {
-            let w = u32::from_be_bytes(self.d[self.off..self.off + 4].try_into().unwrap()) as u64;
-            self.buf |= w << (32 - self.avail);
-            self.off += 4;
-            self.avail += 32;
-        } else {
-            while self.off < self.d.len() && self.avail <= 56 {
-                self.buf |= (self.d[self.off] as u64) << (56 - self.avail);
-                self.off += 1;
-                self.avail += 8;
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.avail <= 32 && self.ptr < self.end {
+            let rem = self.end as usize - self.ptr as usize;
+            if rem >= 4 {
+                // SAFETY: `rem >= 4` and `0 <= self.avail <= 32`.
+                let w = u32::from_be_bytes(unsafe { *(self.ptr as *const [u8; 4]) }) as u64;
+                self.buf |= w << (32 - self.avail);
+                self.avail += 32;
+                self.ptr = unsafe { self.ptr.add(4) };
+            } else {
+                self.refill_tail();
             }
         }
     }
 
     /// The next `n` bits (1 to 32) without consuming them.
-    #[inline]
+    #[inline(always)]
     fn show(&mut self, n: u32) -> u32 {
         self.refill();
         (self.buf >> (64 - n)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self, n: u32) {
         self.buf = if n >= 64 { 0 } else { self.buf << n };
-        self.avail = (self.avail - n as i32).max(0);
-        self.pos += n as usize;
+        self.avail -= n as i32;
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&mut self, n: u32) -> u32 {
         let v = self.show(n);
         self.skip(n);
         v
     }
 
-    #[inline]
+    /// Reads 1 sign bit as `0` or `-1`, assuming caller just refilled and consumed `<= 31` bits.
+    #[inline(always)]
+    fn sign_mask_unchecked(&mut self) -> i32 {
+        let s = ((self.buf as i64) >> 63) as i32;
+        self.buf <<= 1;
+        self.avail -= 1;
+        s
+    }
+
+    #[inline(always)]
     fn overrun(&self) -> bool {
-        self.pos > self.total_bits
+        self.avail < 0 && self.ptr >= self.end
+    }
+
+    #[cfg(test)]
+    fn pos(&self, total_bytes: usize) -> usize {
+        (total_bytes as isize * 8 - (self.avail as isize + (self.end as isize - self.ptr as isize) * 8)) as usize
     }
 }
 
-/// A 2-level L1-cache-resident prefix code table (`L1_BITS = 9`, 2 KiB primary table).
+/// A 2-level L1-cache-resident prefix code table (`L1_BITS = 10`, 4 KiB primary table).
 /// Direct entry: `(sym << 8) | len` (`e & 0x80 == 0`).
 /// Subtable entry: `(sub_off << 8) | 0x80 | sub_bits` (`e & 0x80 != 0`).
 /// Zero entry: invalid code.
-const VLC_L1_BITS: u32 = 9;
+const VLC_L1_BITS: u32 = 10;
+const AC_EOB_SYM: u32 = 1 << 16;
+
+#[inline]
+fn pack_ac_sym(cid: &Cid, i: usize) -> u32 {
+    if i == cid.eob_index {
+        AC_EOB_SYM
+    } else {
+        (cid.ac_info[2 * i] as u32) | ((cid.ac_info[2 * i + 1] as u32) << 8)
+    }
+}
 
 struct Vlc {
     bits: u32,
@@ -171,9 +210,11 @@ impl Vlc {
         Self { bits, table }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, br: &mut Bits) -> Result<u32> {
-        let e = self.table[br.show(self.bits) as usize];
+        let idx = br.show(self.bits) as usize;
+        // SAFETY: `self.table.len() >= (1 << self.bits)` and `idx < (1 << self.bits)`.
+        let e = unsafe { *self.table.get_unchecked(idx) };
         if e == 0 {
             return Err(bad("an invalid code"));
         }
@@ -184,7 +225,9 @@ impl Vlc {
         br.skip(self.bits);
         let sub_bits = e & 0x7F;
         let sub_off = (e >> 8) as usize;
-        let e2 = self.table[sub_off + br.show(sub_bits) as usize];
+        let idx2 = sub_off + br.show(sub_bits) as usize;
+        // SAFETY: `Vlc::new` resized `table` to cover `sub_off + (1 << sub_bits)`.
+        let e2 = unsafe { *self.table.get_unchecked(idx2) };
         if e2 == 0 {
             return Err(bad("an invalid code"));
         }
@@ -208,7 +251,9 @@ impl Tables {
         Self {
             cid,
             bit_depth,
-            ac: Vlc::new((0..257).map(|i| (cid.ac_codes[i] as u32, cid.ac_bits[i] as u32, i as u32))),
+            // Pack `(flags << 8) | level` directly into AC VLC symbols (with `AC_EOB_SYM` for EOB)
+            // so `decode_block` avoids a second table indirection on every nonzero AC coefficient.
+            ac: Vlc::new((0..257).map(|i| (cid.ac_codes[i] as u32, cid.ac_bits[i] as u32, pack_ac_sym(cid, i)))),
             dc: Vlc::new((0..n_dc).map(|i| (cid.dc_codes[i] as u32, cid.dc_bits[i] as u32, i as u32))),
             run: Vlc::new((0..62).map(|i| (cid.run_codes[i] as u32, cid.run_bits[i] as u32, cid.run[i] as u32))),
         }
@@ -224,6 +269,23 @@ struct BlockMode {
     dc_shift: u32,
 }
 
+/// Inline stack storage for up to 256 macroblock row scan offsets (4096 px tall) without heap alloc.
+#[allow(clippy::large_enum_variant)]
+enum ScanOffsets {
+    Inline { buf: [u32; 256], len: usize },
+    Heap(Vec<u32>),
+}
+
+impl ScanOffsets {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            ScanOffsets::Inline { buf, len } => &buf[..*len],
+            ScanOffsets::Heap(v) => v,
+        }
+    }
+}
+
 /// One coding unit's header (a frame's, or an interlaced frame's field's).
 struct Header {
     width: usize,
@@ -236,7 +298,7 @@ struct Header {
     cur_field: bool,
     mb_width: usize,
     data_offset: usize,
-    scan: Vec<u32>,
+    scan: ScanOffsets,
     mode: BlockMode,
 }
 
@@ -255,14 +317,16 @@ impl Header {
 struct PlanePool {
     fmt: Option<(u32, u32, PixelFormat)>,
     frames: Vec<Vec<Vec<u8>>>,
+    cap: usize,
 }
 
 impl PlanePool {
-    fn new() -> Self {
-        Self { fmt: None, frames: Vec::new() }
+    fn new(cap: usize) -> Self {
+        Self { fmt: None, frames: Vec::new(), cap }
     }
 
-    fn take(&mut self, w: usize, h: usize, pix_fmt: PixelFormat) -> Vec<Vec<u8>> {
+    #[allow(clippy::uninit_vec)]
+    fn take(&mut self, w: usize, h: usize, pix_fmt: PixelFormat, full_coverage: bool) -> Vec<Vec<u8>> {
         let key = (w as u32, h as u32, pix_fmt);
         if self.fmt != Some(key) {
             self.frames.clear();
@@ -271,16 +335,35 @@ impl PlanePool {
         let layout = pix_fmt.planes(w, h);
         if let Some(mut planes) = self.frames.pop() {
             if planes.len() == layout.len() && planes.iter().zip(&layout).all(|(p, &(pw, ph, b))| p.len() == pw * ph * b) {
+                if !full_coverage {
+                    for p in &mut planes {
+                        p.fill(0);
+                    }
+                }
                 return planes;
             }
             planes.clear();
         }
-        layout.iter().map(|&(pw, ph, b)| vec![0u8; pw * ph * b]).collect()
+        if full_coverage {
+            layout
+                .iter()
+                .map(|&(pw, ph, b)| {
+                    let len = pw * ph * b;
+                    let mut v = Vec::with_capacity(len);
+                    // SAFETY: `full_coverage` guarantees all rows covering `h` are decoded and
+                    // written before returning `Ok(VideoFrame)`.
+                    unsafe { v.set_len(len) };
+                    v
+                })
+                .collect()
+        } else {
+            layout.iter().map(|&(pw, ph, b)| vec![0u8; pw * ph * b]).collect()
+        }
     }
 
     fn recycle(&mut self, v: VideoFrame) {
         let key = (v.width, v.height, v.pix_fmt);
-        if self.fmt == Some(key) && self.frames.len() < 8 {
+        if self.fmt == Some(key) && self.frames.len() < self.cap {
             self.frames.push(v.planes);
         }
     }
@@ -296,18 +379,251 @@ struct OutputPlanes {
     use_avx2: bool,
 }
 
-/// Decodes DNxHD and DNxHR packets (one frame each) to video frames.
+/// Parses the header at the start of `buf`. A `strict` parse needs the whole coding unit and reads its
+/// row index; otherwise the first 640 bytes are enough, for the format alone.
+fn parse_header_with(buf: &[u8], first_field: bool, strict: bool, cur_field: &mut bool, tables: &mut Option<Arc<Tables>>) -> Result<Header> {
+    if buf.len() < 0x280 {
+        return Err(bad(format!("the buffer is too small ({} < 640)", buf.len())));
+    }
+    let hr = header_prefix(buf).ok_or_else(|| bad("an unknown header"))?;
+    let interlaced = buf[5] & 2 != 0;
+    if interlaced {
+        *cur_field = if first_field { buf[5] & 1 != 0 } else { !*cur_field };
+    } else {
+        *cur_field = false;
+    }
+    let mbaff = (buf[6] >> 5) & 1 != 0;
+    let mut height = u16::from_be_bytes([buf[0x18], buf[0x19]]) as usize;
+    let mut width = u16::from_be_bytes([buf[0x1a], buf[0x1b]]) as usize;
+    let bit_depth = match buf[0x21] >> 5 {
+        1 => 8,
+        2 => 10,
+        3 => 12,
+        n => return Err(bad(format!("an unknown bit depth indicator ({n})"))),
+    };
+    let cid_no = u32::from_be_bytes([buf[0x28], buf[0x29], buf[0x2a], buf[0x2b]]);
+    if tables.as_ref().map(|t| (t.cid.cid, t.bit_depth)) != Some((cid_no, bit_depth)) {
+        let cid = CIDS.iter().find(|c| c.cid == cid_no).ok_or_else(|| unsupported(&format!("unsupported compression ID {cid_no}")))?;
+        if cid.bit_depth != bit_depth && cid.bit_depth != 0 {
+            return Err(bad(format!("the bit depth {bit_depth} does not match the compression ID's {}", cid.bit_depth)));
+        }
+        *tables = Some(Arc::new(Tables::new(cid, bit_depth)));
+    }
+    let cid = tables.as_ref().unwrap().cid;
+    let act = buf[0x2c] & 1 != 0;
+    let is_444 = (buf[0x2c] >> 6) & 1 != 0;
+    let mode = if is_444 {
+        match bit_depth {
+            8 => return Err(unsupported("4:4:4 at 8 bits")),
+            10 => BlockMode { index_bits: 6, level_bias: 32, level_shift: 6, dc_shift: 0 },
+            _ => BlockMode { index_bits: 6, level_bias: 32, level_shift: 4, dc_shift: 2 },
+        }
+    } else {
+        match bit_depth {
+            12 => BlockMode { index_bits: 6, level_bias: 8, level_shift: 4, dc_shift: 2 },
+            // HQX has its own block decoder at 10 bits
+            10 if cid_no == 1271 => BlockMode { index_bits: 6, level_bias: 32, level_shift: 6, dc_shift: 0 },
+            10 => BlockMode { index_bits: 6, level_bias: 8, level_shift: 4, dc_shift: 0 },
+            _ => BlockMode { index_bits: 4, level_bias: 32, level_shift: 6, dc_shift: 0 },
+        }
+    };
+    if strict && is_444 && !act {
+        return Err(unsupported("4:4:4 without the colour transform is RGB, which has no pixel format here"));
+    }
+    // fixed-size profiles fix the width (1440 and 960 are 1920 and 1280 scaled)
+    if cid.width != 0 && width != cid.width as usize {
+        width = cid.width as usize;
+    }
+    if strict && buf.len() < cid.coding_unit_size as usize {
+        return Err(bad(format!("an incorrect frame size ({} < {})", buf.len(), cid.coding_unit_size)));
+    }
+    let mb_width = width.div_ceil(16);
+    let mb_height = u16::from_be_bytes([buf[0x16c], buf[0x16d]]) as usize;
+    if height.div_ceil(16) == mb_height && interlaced {
+        height <<= 1;
+    }
+    let data_offset = if mb_height > 68 && hr {
+        0x170 + (mb_height << 2)
+    } else if mb_height > 68 {
+        return Err(bad(format!("the macroblock height is too big: {mb_height}")));
+    } else {
+        0x280
+    };
+    if (mb_height << interlaced as usize) > height.div_ceil(16) || mb_height == 0 || width == 0 || height == 0 {
+        return Err(bad(format!("an invalid macroblock height: {mb_height}")));
+    }
+    if strict && buf.len() < data_offset {
+        return Err(bad(format!("the buffer is too small ({} < {data_offset})", buf.len())));
+    }
+    let scan = if !strict {
+        ScanOffsets::Inline { buf: [0u32; 256], len: 0 }
+    } else if mb_height <= 256 {
+        let mut sbuf = [0u32; 256];
+        for (i, slot) in sbuf[..mb_height].iter_mut().enumerate() {
+            let at = 0x170 + 4 * i;
+            let v = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+            if buf.len() - data_offset < v as usize {
+                return Err(bad(format!("an invalid macroblock scan index ({v} vs {})", buf.len() - data_offset)));
+            }
+            *slot = v;
+        }
+        ScanOffsets::Inline { buf: sbuf, len: mb_height }
+    } else {
+        let mut svec = Vec::with_capacity(mb_height);
+        for i in 0..mb_height {
+            let at = 0x170 + 4 * i;
+            let v = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+            if buf.len() - data_offset < v as usize {
+                return Err(bad(format!("an invalid macroblock scan index ({v} vs {})", buf.len() - data_offset)));
+            }
+            svec.push(v);
+        }
+        ScanOffsets::Heap(svec)
+    };
+    Ok(Header { width, height, bit_depth, is_444, act, mbaff, interlaced, cur_field: *cur_field, mb_width, data_offset, scan, mode })
+}
+
+fn decode_unit_with(
+    t: &Tables,
+    legacy_hqx: bool,
+    h: &Header,
+    buf: &[u8],
+    views: OutputPlanes,
+    row_parallel: bool,
+) -> Result<bool> {
+    let (luma_weight, chroma_weight) = match CIDS.iter().find(|c| c.cid == 1241) {
+        Some(c) if legacy_hqx && t.cid.cid == 1271 => (c.luma_weight, c.chroma_weight),
+        _ => (t.cid.luma_weight, t.cid.chroma_weight),
+    };
+    let body = &buf[h.data_offset..];
+    let scan = h.scan.as_slice();
+    let nrows = scan.len();
+    let workers = if row_parallel { crate::pool::threads().min(nrows).max(1) } else { 1 };
+    if workers <= 1 || nrows < 4 {
+        let mut all_act = true;
+        for (rownb, &offset) in scan.iter().enumerate() {
+            all_act &= decode_row(h, t, luma_weight, chroma_weight, &body[offset as usize..], rownb, views)?;
+        }
+        return Ok(all_act);
+    }
+    let next_row = AtomicUsize::new(0);
+    let all_act = AtomicBool::new(true);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    crate::pool::run(workers, |_| {
+        let mut local_act = true;
+        loop {
+            let rownb = next_row.fetch_add(1, Ordering::Relaxed);
+            if rownb >= nrows {
+                break;
+            }
+            let offset = scan[rownb] as usize;
+            match decode_row(h, t, luma_weight, chroma_weight, &body[offset..], rownb, views) {
+                Ok(act) => local_act &= act,
+                Err(e) => {
+                    first_err.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+                    return;
+                }
+            }
+        }
+        if !local_act {
+            all_act.store(false, Ordering::Relaxed);
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(e);
+    }
+    Ok(all_act.load(Ordering::Relaxed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_inner(
+    mut hdr: Header,
+    tables: Arc<Tables>,
+    legacy_hqx: bool,
+    data: &[u8],
+    pts: i64,
+    pool: &Mutex<PlanePool>,
+    row_parallel: bool,
+) -> Result<(VideoFrame, FieldOrder)> {
+    let (w, h, bd, is_444) = (hdr.width, hdr.height, hdr.bit_depth, hdr.is_444);
+    let pix_fmt = hdr.pix_fmt();
+    let layout = pix_fmt.planes(w, h);
+    let full_coverage = (hdr.scan.as_slice().len() << hdr.interlaced as usize) == h.div_ceil(16);
+    let mut out = pool.lock().unwrap_or_else(PoisonError::into_inner).take(w, h, pix_fmt, full_coverage);
+    let padded_rows = h.div_ceil(16) * 16;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    let views = OutputPlanes {
+        ptrs: [out[0].as_mut_ptr() as usize, out[1].as_mut_ptr() as usize, out[2].as_mut_ptr() as usize],
+        dims: [(layout[0].0, layout[0].1), (layout[1].0, layout[1].1), (layout[2].0, layout[2].1)],
+        padded_rows,
+        bps: if bd == 8 { 1 } else { 2 },
+        use_avx2,
+    };
+    let top_first = !hdr.cur_field;
+    let mut all_act = true;
+    let mut buf = data;
+    let mut first_field = true;
+    let interlaced = hdr.interlaced;
+    let mut cur_field = hdr.cur_field;
+    let mut cur_tables = Some(tables);
+    loop {
+        let t = cur_tables.as_ref().ok_or_else(|| bad("no tables"))?;
+        all_act &= decode_unit_with(t, legacy_hqx, &hdr, buf, views, row_parallel)?;
+        if first_field && hdr.interlaced {
+            let cus = t.cid.coding_unit_size as usize;
+            if cus == 0 || cus > buf.len() {
+                return Err(bad("an interlaced picture without a second field"));
+            }
+            buf = &buf[cus..];
+            first_field = false;
+            let next = parse_header_with(buf, false, true, &mut cur_field, &mut cur_tables)?;
+            if (next.width, next.height, next.bit_depth, next.is_444) != (w, h, bd, is_444) {
+                return Err(bad("the fields differ in format"));
+            }
+            hdr = next;
+            continue;
+        }
+        break;
+    }
+    if hdr.act && !all_act {
+        return Err(unsupported("macroblocks with and without the colour transform (RGB) are not supported"));
+    }
+    let order = match (interlaced, top_first) {
+        (false, _) => FieldOrder::Progressive,
+        (true, true) => FieldOrder::TopFirst,
+        (true, false) => FieldOrder::BottomFirst,
+    };
+    Ok((VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts, planes: out }, order))
+}
+
+/// Decodes DNxHD and DNxHR packets (one frame each) to video frames using zero-copy row-parallel
+/// decoding across the persistent codec thread pool (matching `FF_THREAD_SLICE` with 1-frame
+/// memory footprint and instant first-frame latency).
 pub struct DnxhdDecoder {
     legacy_hqx: bool,
-    tables: Option<Tables>,
+    tables: Option<Arc<Tables>>,
     cur_field: bool,
     orders: Vec<FieldOrder>,
-    pool: PlanePool,
+    pool: Mutex<PlanePool>,
 }
 
 impl DnxhdDecoder {
     pub fn new() -> Self {
-        Self { legacy_hqx: false, tables: None, cur_field: false, orders: Vec::new(), pool: PlanePool::new() }
+        Self {
+            legacy_hqx: false,
+            tables: None,
+            cur_field: false,
+            orders: Vec::new(),
+            pool: Mutex::new(PlanePool::new(4)),
+        }
+    }
+
+    /// Synchronous low-delay decoder: outputs each picture on the call that receives its packet.
+    pub fn low_delay() -> Self {
+        Self::new()
     }
 
     /// A decoder that dequantises DNxHR HQX (compression ID 1271) with the weights of CID 1241, as
@@ -321,177 +637,16 @@ impl DnxhdDecoder {
     /// Parses the header at the start of `buf`. A `strict` parse needs the whole coding unit and reads its
     /// row index; otherwise the first 640 bytes are enough, for the format alone.
     fn parse_header(&mut self, buf: &[u8], first_field: bool, strict: bool) -> Result<Header> {
-        if buf.len() < 0x280 {
-            return Err(bad(format!("the buffer is too small ({} < 640)", buf.len())));
-        }
-        let hr = header_prefix(buf).ok_or_else(|| bad("an unknown header"))?;
-        let interlaced = buf[5] & 2 != 0;
-        if interlaced {
-            self.cur_field = if first_field { buf[5] & 1 != 0 } else { !self.cur_field };
-        } else {
-            self.cur_field = false;
-        }
-        let mbaff = (buf[6] >> 5) & 1 != 0;
-        let mut height = u16::from_be_bytes([buf[0x18], buf[0x19]]) as usize;
-        let mut width = u16::from_be_bytes([buf[0x1a], buf[0x1b]]) as usize;
-        let bit_depth = match buf[0x21] >> 5 {
-            1 => 8,
-            2 => 10,
-            3 => 12,
-            n => return Err(bad(format!("an unknown bit depth indicator ({n})"))),
-        };
-        let cid_no = u32::from_be_bytes([buf[0x28], buf[0x29], buf[0x2a], buf[0x2b]]);
-        if self.tables.as_ref().map(|t| (t.cid.cid, t.bit_depth)) != Some((cid_no, bit_depth)) {
-            let cid = CIDS.iter().find(|c| c.cid == cid_no).ok_or_else(|| unsupported(&format!("unsupported compression ID {cid_no}")))?;
-            if cid.bit_depth != bit_depth && cid.bit_depth != 0 {
-                return Err(bad(format!("the bit depth {bit_depth} does not match the compression ID's {}", cid.bit_depth)));
-            }
-            self.tables = Some(Tables::new(cid, bit_depth));
-        }
-        let cid = self.tables.as_ref().unwrap().cid;
-        let act = buf[0x2c] & 1 != 0;
-        let is_444 = (buf[0x2c] >> 6) & 1 != 0;
-        let mode = if is_444 {
-            match bit_depth {
-                8 => return Err(unsupported("4:4:4 at 8 bits")),
-                10 => BlockMode { index_bits: 6, level_bias: 32, level_shift: 6, dc_shift: 0 },
-                _ => BlockMode { index_bits: 6, level_bias: 32, level_shift: 4, dc_shift: 2 },
-            }
-        } else {
-            match bit_depth {
-                12 => BlockMode { index_bits: 6, level_bias: 8, level_shift: 4, dc_shift: 2 },
-                // HQX has its own block decoder at 10 bits
-                10 if cid_no == 1271 => BlockMode { index_bits: 6, level_bias: 32, level_shift: 6, dc_shift: 0 },
-                10 => BlockMode { index_bits: 6, level_bias: 8, level_shift: 4, dc_shift: 0 },
-                _ => BlockMode { index_bits: 4, level_bias: 32, level_shift: 6, dc_shift: 0 },
-            }
-        };
-        if strict && is_444 && !act {
-            return Err(unsupported("4:4:4 without the colour transform is RGB, which has no pixel format here"));
-        }
-        // fixed-size profiles fix the width (1440 and 960 are 1920 and 1280 scaled)
-        if cid.width != 0 && width != cid.width as usize {
-            width = cid.width as usize;
-        }
-        if strict && buf.len() < cid.coding_unit_size as usize {
-            return Err(bad(format!("an incorrect frame size ({} < {})", buf.len(), cid.coding_unit_size)));
-        }
-        let mb_width = width.div_ceil(16);
-        let mb_height = u16::from_be_bytes([buf[0x16c], buf[0x16d]]) as usize;
-        if height.div_ceil(16) == mb_height && interlaced {
-            height <<= 1;
-        }
-        let data_offset = if mb_height > 68 && hr {
-            0x170 + (mb_height << 2)
-        } else if mb_height > 68 {
-            return Err(bad(format!("the macroblock height is too big: {mb_height}")));
-        } else {
-            0x280
-        };
-        if (mb_height << interlaced as usize) > height.div_ceil(16) || mb_height == 0 || width == 0 || height == 0 {
-            return Err(bad(format!("an invalid macroblock height: {mb_height}")));
-        }
-        if strict && buf.len() < data_offset {
-            return Err(bad(format!("the buffer is too small ({} < {data_offset})", buf.len())));
-        }
-        let mut scan = Vec::with_capacity(mb_height);
-        for i in (0..mb_height).filter(|_| strict) {
-            let at = 0x170 + 4 * i;
-            let v = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-            if buf.len() - data_offset < v as usize {
-                return Err(bad(format!("an invalid macroblock scan index ({v} vs {})", buf.len() - data_offset)));
-            }
-            scan.push(v);
-        }
-        Ok(Header { width, height, bit_depth, is_444, act, mbaff, interlaced, cur_field: self.cur_field, mb_width, data_offset, scan, mode })
+        parse_header_with(buf, first_field, strict, &mut self.cur_field, &mut self.tables)
     }
 
-    /// Decodes one frame.
+    /// Decodes one frame synchronously.
     pub fn decode_frame(&mut self, data: &[u8], pts: i64) -> Result<VideoFrame> {
-        let mut hdr = self.parse_header(data, true, true)?;
-        let (w, h, bd, is_444) = (hdr.width, hdr.height, hdr.bit_depth, hdr.is_444);
-        let pix_fmt = hdr.pix_fmt();
-        let layout = pix_fmt.planes(w, h);
-        let mut out = self.pool.take(w, h, pix_fmt);
-        let padded_rows = h.div_ceil(16) * 16;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
-        let views = OutputPlanes {
-            ptrs: [out[0].as_mut_ptr() as usize, out[1].as_mut_ptr() as usize, out[2].as_mut_ptr() as usize],
-            dims: [(layout[0].0, layout[0].1), (layout[1].0, layout[1].1), (layout[2].0, layout[2].1)],
-            padded_rows,
-            bps: if bd == 8 { 1 } else { 2 },
-            use_avx2,
-        };
-        let top_first = !hdr.cur_field;
-        let all_act = AtomicBool::new(true);
-        let mut buf = data;
-        let mut first_field = true;
-        let interlaced = hdr.interlaced;
-        loop {
-            self.decode_unit(&hdr, buf, views, &all_act)?;
-            if first_field && hdr.interlaced {
-                let cus = self.tables.as_ref().unwrap().cid.coding_unit_size as usize;
-                if cus == 0 || cus > buf.len() {
-                    return Err(bad("an interlaced picture without a second field"));
-                }
-                buf = &buf[cus..];
-                first_field = false;
-                let next = self.parse_header(buf, false, true)?;
-                if (next.width, next.height, next.bit_depth, next.is_444) != (w, h, bd, is_444) {
-                    return Err(bad("the fields differ in format"));
-                }
-                hdr = next;
-                continue;
-            }
-            break;
-        }
-        if hdr.act && !all_act.load(Ordering::Relaxed) {
-            return Err(unsupported("macroblocks with and without the colour transform (RGB) are not supported"));
-        }
-        self.orders = vec![match (interlaced, top_first) {
-            (false, _) => FieldOrder::Progressive,
-            (true, true) => FieldOrder::TopFirst,
-            (true, false) => FieldOrder::BottomFirst,
-        }];
-        Ok(VideoFrame { width: w as u32, height: h as u32, pix_fmt, pts, planes: out })
-    }
-
-    /// Decodes the macroblock rows of one coding unit (`buf` starts at its header).
-    fn decode_unit(&self, h: &Header, buf: &[u8], views: OutputPlanes, all_act: &AtomicBool) -> Result<()> {
-        let t = self.tables.as_ref().ok_or_else(|| bad("no tables"))?;
-        let (luma_weight, chroma_weight) = match CIDS.iter().find(|c| c.cid == 1241) {
-            Some(c) if self.legacy_hqx && t.cid.cid == 1271 => (c.luma_weight, c.chroma_weight),
-            _ => (t.cid.luma_weight, t.cid.chroma_weight),
-        };
-        let body = &buf[h.data_offset..];
-        let nrows = h.scan.len();
-        let workers = crate::pool::threads().min(nrows).max(1);
-        if workers <= 1 || nrows < 4 {
-            for (rownb, &offset) in h.scan.iter().enumerate() {
-                decode_row(h, t, luma_weight, chroma_weight, &body[offset as usize..], rownb, views, all_act)?;
-            }
-            return Ok(());
-        }
-        let rows_per_worker = nrows.div_ceil(workers);
-        let first_err: Mutex<Option<Error>> = Mutex::new(None);
-        crate::pool::run(workers, |wid| {
-            let r0 = wid * rows_per_worker;
-            let r1 = (r0 + rows_per_worker).min(nrows);
-            for rownb in r0..r1 {
-                let offset = h.scan[rownb] as usize;
-                if let Err(e) = decode_row(h, t, luma_weight, chroma_weight, &body[offset..], rownb, views, all_act) {
-                    first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                    return;
-                }
-            }
-        });
-        if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return Err(e);
-        }
-        Ok(())
+        let hdr = self.parse_header(data, true, true)?;
+        let tables = Arc::clone(self.tables.as_ref().unwrap());
+        let (frame, order) = decode_frame_inner(hdr, tables, self.legacy_hqx, data, pts, &self.pool, true)?;
+        self.orders = vec![order];
+        Ok(frame)
     }
 }
 
@@ -504,13 +659,16 @@ fn decode_row(
     row_data: &[u8],
     rownb: usize,
     views: OutputPlanes,
-    all_act: &AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut br = Bits::new(row_data);
     let mut last_dc = [1i32 << (h.bit_depth + 2); 3];
     let (mut qscale, mut luma_scale, mut chroma_scale) = (-1i32, [0i32; 64], [0i32; 64]);
+    let (mut luma_bias, mut chroma_bias) = ([0i32; 64], [0i32; 64]);
     let n_blocks = 8 + 4 * h.is_444 as usize;
     let mut blocks = [[0i16; 64]; 12];
+    let mut has_ac = [false; 12];
+    let mut local_all_act = true;
+    let mode = h.mode;
     for x in 0..h.mb_width {
         let (interlaced_mb, q) = if h.mbaff {
             let i = br.get(1) != 0;
@@ -519,17 +677,26 @@ fn decode_row(
             (false, br.get(11) as i32)
         };
         if br.get(1) == 0 {
-            all_act.store(false, Ordering::Relaxed);
+            local_all_act = false;
         }
         if q != qscale {
+            let lb_all = mode.level_bias < 32;
             for i in 0..64 {
-                luma_scale[i] = q * luma_weight[i] as i32;
-                chroma_scale[i] = q * chroma_weight[i] as i32;
+                let lw = luma_weight[i] as i32;
+                let cw = chroma_weight[i] as i32;
+                let ls = q * lw;
+                let cs = q * cw;
+                luma_scale[i] = ls;
+                chroma_scale[i] = cs;
+                luma_bias[i] = (ls >> 1).wrapping_add(if lb_all || lw != mode.level_bias { mode.level_bias } else { 0 });
+                chroma_bias[i] = (cs >> 1).wrapping_add(if lb_all || cw != mode.level_bias { mode.level_bias } else { 0 });
             }
             qscale = q;
         }
         for (n, block) in blocks.iter_mut().enumerate().take(n_blocks) {
-            block.fill(0);
+            if has_ac[n] {
+                idct::clear_block(block, views.use_avx2);
+            }
             let comp = if !h.is_444 {
                 if n & 2 != 0 {
                     1 + (n & 1)
@@ -539,15 +706,15 @@ fn decode_row(
             } else {
                 (n >> 1) % 3
             };
-            let (scale, weight) = if comp != 0 { (&chroma_scale, chroma_weight) } else { (&luma_scale, luma_weight) };
-            decode_block(&mut br, t, h.mode, scale, weight, &mut last_dc[comp], block)?;
+            let (scale, bias) = if comp != 0 { (&chroma_scale, &chroma_bias) } else { (&luma_scale, &luma_bias) };
+            has_ac[n] = decode_block(&mut br, t, mode, scale, bias, &mut last_dc[comp], block)?;
         }
         if br.overrun() {
             return Err(bad("a macroblock row runs past the picture"));
         }
-        put_macroblock(h, &mut blocks, interlaced_mb, views, x, rownb)?;
+        put_macroblock(h, &mut blocks, &mut has_ac, interlaced_mb, views, x, rownb)?;
     }
-    Ok(())
+    Ok(local_all_act)
 }
 
 impl Default for DnxhdDecoder {
@@ -557,7 +724,7 @@ impl Default for DnxhdDecoder {
 }
 
 #[inline]
-fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weight: &[u8; 64], last_dc: &mut i32, block: &mut [i16; 64]) -> Result<()> {
+fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], bias: &[i32; 64], last_dc: &mut i32, block: &mut [i16; 64]) -> Result<bool> {
     let len = t.dc.get(br)?;
     if len > 0 {
         let v = br.get(len) as i32;
@@ -566,16 +733,15 @@ fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weig
     }
     block[0] = *last_dc as i16;
     let mut i = 0usize;
-    let eob = t.cid.eob_index;
-    let ac_info = t.cid.ac_info;
+    let mut any_ac = false;
     loop {
-        let index = t.ac.get(br)? as usize;
-        if index == eob {
+        let packed = t.ac.get(br)?;
+        if packed == AC_EOB_SYM {
             break;
         }
-        let mut level = ac_info[2 * index] as i32;
-        let flags = ac_info[2 * index + 1];
-        let sign = -(br.get(1) as i32);
+        let mut level = (packed & 0xFF) as i32;
+        let flags = packed >> 8;
+        let sign = br.sign_mask_unchecked();
         if flags & 1 != 0 {
             level += (br.get(m.index_bits) << 7) as i32;
         }
@@ -586,23 +752,22 @@ fn decode_block(br: &mut Bits, t: &Tables, m: BlockMode, scale: &[i32; 64], weig
         if i > 63 {
             return Err(bad("a block's coefficients run past its end"));
         }
-        let j = ZIGZAG[i] as usize;
-        let s = scale[i];
-        level = level.wrapping_mul(s).wrapping_add(s >> 1);
-        if m.level_bias < 32 || weight[i] as i32 != m.level_bias {
-            level = level.wrapping_add(m.level_bias);
+        // SAFETY: `i <= 63`, and all `ZIGZAG[0..64]` entries are in `0..64`.
+        unsafe {
+            let j = *ZIGZAG.get_unchecked(i) as usize;
+            let level = level.wrapping_mul(*scale.get_unchecked(i)).wrapping_add(*bias.get_unchecked(i)) >> m.level_shift;
+            *block.get_unchecked_mut(j) = ((level ^ sign) - sign) as i16;
         }
-        level >>= m.level_shift;
-        block[j] = ((level ^ sign) - sign) as i16;
-        if br.overrun() {
-            return Err(bad("a block runs past its row"));
-        }
+        any_ac = true;
     }
-    Ok(())
+    if br.overrun() {
+        return Err(bad("a block runs past its row"));
+    }
+    Ok(any_ac)
 }
 
 #[inline]
-fn put_block_direct(views: OutputPlanes, plane: usize, bx: usize, by: usize, row_step: usize, block: &mut [i16; 64], bd: u32) -> Result<()> {
+fn put_block_direct(views: OutputPlanes, plane: usize, bx: usize, by: usize, row_step: usize, block: &mut [i16; 64], has_ac: bool, bd: u32) -> Result<()> {
     if by + 7 * row_step >= views.padded_rows {
         return Err(unsupported("a macroblock outside the picture"));
     }
@@ -616,7 +781,12 @@ fn put_block_direct(views: OutputPlanes, plane: usize, bx: usize, by: usize, row
     if bx + 8 <= pw && by + 7 * row_step < ph {
         // SAFETY: `bx + 8 <= pw` and `by + 7 * row_step < ph`; each macroblock row owns strictly disjoint rows.
         unsafe {
-            idct::put_bytes(block, bd, ptr.add(by * line_bytes + bx * bps), row_step * line_bytes, views.use_avx2);
+            let dst = ptr.add(by * line_bytes + bx * bps);
+            if has_ac {
+                idct::put_bytes(block, bd, dst, row_step * line_bytes, views.use_avx2);
+            } else {
+                idct::put_dc_bytes(block[0], bd, dst, row_step * line_bytes, views.use_avx2);
+            }
         }
         return Ok(());
     }
@@ -646,7 +816,7 @@ fn put_block_direct(views: OutputPlanes, plane: usize, bx: usize, by: usize, row
     Ok(())
 }
 
-fn put_macroblock(h: &Header, b: &mut [[i16; 64]; 12], interlaced_mb: bool, views: OutputPlanes, x: usize, y: usize) -> Result<()> {
+fn put_macroblock(h: &Header, b: &mut [[i16; 64]; 12], has_ac: &mut [bool; 12], interlaced_mb: bool, views: OutputPlanes, x: usize, y: usize) -> Result<()> {
     let field_mul = if h.interlaced { 2usize } else { 1usize };
     let base_y = (y * 16) * field_mul + usize::from(h.interlaced && h.cur_field);
     let row_step = field_mul << usize::from(interlaced_mb);
@@ -654,28 +824,91 @@ fn put_macroblock(h: &Header, b: &mut [[i16; 64]; 12], interlaced_mb: bool, view
     let x_l = x << 4;
     let x_c = x << (3 + h.is_444 as usize);
     let bd = h.bit_depth;
+    let cw = if h.is_444 { 16 } else { 8 };
+    // Interior progressive macroblock fast path (~98% of MBs): write all 8/12 blocks directly without per-block clipping checks.
+    if !h.interlaced && !interlaced_mb && x_l + 16 <= views.dims[0].0 && base_y + 16 <= views.dims[0].1 && x_c + cw <= views.dims[1].0 && base_y + 16 <= views.dims[1].1 {
+        let bps = views.bps;
+        let l_stride = views.dims[0].0 * bps;
+        let c_stride = views.dims[1].0 * bps;
+        let p0 = views.ptrs[0] as *mut u8;
+        let p1 = views.ptrs[1] as *mut u8;
+        let p2 = views.ptrs[2] as *mut u8;
+        let avx2 = views.use_avx2;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: AVX2 verified and full 16x16 luma + chroma bounds checked above.
+            unsafe {
+                let l_top = p0.add(base_y * l_stride + x_l * bps);
+                let c1_top = p1.add(base_y * c_stride + x_c * bps);
+                let c2_top = p2.add(base_y * c_stride + x_c * bps);
+                idct::put_mb_interior_avx2(b, has_ac, bd, h.is_444, l_top, l_stride, c1_top, c2_top, c_stride);
+            }
+            *has_ac = [false; 12];
+            return Ok(());
+        }
+        #[inline(always)]
+        unsafe fn put_one(blk: &mut [i16; 64], ac: bool, bd: u32, dst: *mut u8, stride: usize, avx2: bool) {
+            if ac {
+                unsafe { idct::put_bytes(blk, bd, dst, stride, avx2) };
+            } else {
+                unsafe { idct::put_dc_bytes(blk[0], bd, dst, stride, avx2) };
+            }
+        }
+        unsafe {
+            let l_top = p0.add(base_y * l_stride + x_l * bps);
+            let l_bot = l_top.add(8 * l_stride);
+            let c1_top = p1.add(base_y * c_stride + x_c * bps);
+            let c1_bot = c1_top.add(8 * c_stride);
+            let c2_top = p2.add(base_y * c_stride + x_c * bps);
+            let c2_bot = c2_top.add(8 * c_stride);
+            if !h.is_444 {
+                put_one(&mut b[0], has_ac[0], bd, l_top, l_stride, avx2);
+                put_one(&mut b[1], has_ac[1], bd, l_top.add(8 * bps), l_stride, avx2);
+                put_one(&mut b[4], has_ac[4], bd, l_bot, l_stride, avx2);
+                put_one(&mut b[5], has_ac[5], bd, l_bot.add(8 * bps), l_stride, avx2);
+                put_one(&mut b[2], has_ac[2], bd, c1_top, c_stride, avx2);
+                put_one(&mut b[3], has_ac[3], bd, c2_top, c_stride, avx2);
+                put_one(&mut b[6], has_ac[6], bd, c1_bot, c_stride, avx2);
+                put_one(&mut b[7], has_ac[7], bd, c2_bot, c_stride, avx2);
+            } else {
+                put_one(&mut b[0], has_ac[0], bd, l_top, l_stride, avx2);
+                put_one(&mut b[1], has_ac[1], bd, l_top.add(8 * bps), l_stride, avx2);
+                put_one(&mut b[6], has_ac[6], bd, l_bot, l_stride, avx2);
+                put_one(&mut b[7], has_ac[7], bd, l_bot.add(8 * bps), l_stride, avx2);
+                put_one(&mut b[2], has_ac[2], bd, c1_top, c_stride, avx2);
+                put_one(&mut b[3], has_ac[3], bd, c1_top.add(8 * bps), c_stride, avx2);
+                put_one(&mut b[8], has_ac[8], bd, c1_bot, c_stride, avx2);
+                put_one(&mut b[9], has_ac[9], bd, c1_bot.add(8 * bps), c_stride, avx2);
+                put_one(&mut b[4], has_ac[4], bd, c2_top, c_stride, avx2);
+                put_one(&mut b[5], has_ac[5], bd, c2_top.add(8 * bps), c_stride, avx2);
+                put_one(&mut b[10], has_ac[10], bd, c2_bot, c_stride, avx2);
+                put_one(&mut b[11], has_ac[11], bd, c2_bot.add(8 * bps), c_stride, avx2);
+            }
+        }
+        return Ok(());
+    }
     if !h.is_444 {
-        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], bd)?;
-        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], bd)?;
-        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[4], bd)?;
-        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[5], bd)?;
-        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], bd)?;
-        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[3], bd)?;
-        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[6], bd)?;
-        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[7], bd)?;
+        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], has_ac[0], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], has_ac[1], bd)?;
+        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[4], has_ac[4], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[5], has_ac[5], bd)?;
+        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], has_ac[2], bd)?;
+        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[3], has_ac[3], bd)?;
+        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[6], has_ac[6], bd)?;
+        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[7], has_ac[7], bd)?;
     } else {
-        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], bd)?;
-        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], bd)?;
-        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[6], bd)?;
-        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[7], bd)?;
-        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], bd)?;
-        put_block_direct(views, 1, x_c + 8, base_y, row_step, &mut b[3], bd)?;
-        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[8], bd)?;
-        put_block_direct(views, 1, x_c + 8, base_y + y_off, row_step, &mut b[9], bd)?;
-        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[4], bd)?;
-        put_block_direct(views, 2, x_c + 8, base_y, row_step, &mut b[5], bd)?;
-        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[10], bd)?;
-        put_block_direct(views, 2, x_c + 8, base_y + y_off, row_step, &mut b[11], bd)?;
+        put_block_direct(views, 0, x_l, base_y, row_step, &mut b[0], has_ac[0], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y, row_step, &mut b[1], has_ac[1], bd)?;
+        put_block_direct(views, 0, x_l, base_y + y_off, row_step, &mut b[6], has_ac[6], bd)?;
+        put_block_direct(views, 0, x_l + 8, base_y + y_off, row_step, &mut b[7], has_ac[7], bd)?;
+        put_block_direct(views, 1, x_c, base_y, row_step, &mut b[2], has_ac[2], bd)?;
+        put_block_direct(views, 1, x_c + 8, base_y, row_step, &mut b[3], has_ac[3], bd)?;
+        put_block_direct(views, 1, x_c, base_y + y_off, row_step, &mut b[8], has_ac[8], bd)?;
+        put_block_direct(views, 1, x_c + 8, base_y + y_off, row_step, &mut b[9], has_ac[9], bd)?;
+        put_block_direct(views, 2, x_c, base_y, row_step, &mut b[4], has_ac[4], bd)?;
+        put_block_direct(views, 2, x_c + 8, base_y, row_step, &mut b[5], has_ac[5], bd)?;
+        put_block_direct(views, 2, x_c, base_y + y_off, row_step, &mut b[10], has_ac[10], bd)?;
+        put_block_direct(views, 2, x_c + 8, base_y + y_off, row_step, &mut b[11], has_ac[11], bd)?;
     }
     Ok(())
 }
@@ -685,7 +918,13 @@ impl Decoder for DnxhdDecoder {
         Ok(vec![Frame::Video(self.decode_frame(&packet.data, packet.pts)?)])
     }
 
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        self.orders.clear();
+        Ok(Vec::new())
+    }
+
     fn reset(&mut self) -> bool {
+        self.orders.clear();
         true
     }
 
@@ -695,7 +934,7 @@ impl Decoder for DnxhdDecoder {
 
     fn recycle(&mut self, frame: Frame) {
         if let Frame::Video(v) = frame {
-            self.pool.recycle(v);
+            self.pool.lock().unwrap_or_else(PoisonError::into_inner).recycle(v);
         }
     }
 }

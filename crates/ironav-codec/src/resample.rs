@@ -13,6 +13,186 @@ pub use stream::StreamResampler;
 use ironav_core::{AudioFrame, Error, Filter, Frame, Result, StreamParams};
 use std::f64::consts::PI;
 
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    #[cfg(feature = "filters")]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum256_pd(v: __m256d) -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let s = _mm_add_pd(lo, hi);
+        let s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+        _mm_cvtsd_f64(s)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum256_ps(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<1>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    #[cfg(feature = "filters")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len();
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut s0 = _mm256_setzero_pd();
+        let mut s1 = _mm256_setzero_pd();
+        let mut i = 0;
+        while i + 8 <= n {
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), s0);
+            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i + 4)), _mm256_loadu_pd(bp.add(i + 4)), s1);
+            i += 8;
+        }
+        while i + 4 <= n {
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), s0);
+            i += 4;
+        }
+        let mut sum = hsum256_pd(_mm256_add_pd(s0, s1));
+        while i < n {
+            sum += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        sum
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut s2 = _mm256_setzero_ps();
+        let mut s3 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 32 <= n {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 16)), _mm256_loadu_ps(bp.add(i + 16)), s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 24)), _mm256_loadu_ps(bp.add(i + 24)), s3);
+            i += 32;
+        }
+        while i + 8 <= n {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s0);
+            i += 8;
+        }
+        let mut sum = hsum256_ps(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+        while i < n {
+            sum += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[inline]
+pub(crate) fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(feature = "filters")]
+#[inline]
+fn dot_f64(a: &[f64], b: &[f64], avx2: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: AVX2+FMA checked by caller, `a.len() == b.len()`.
+        return unsafe { simd::dot_f64(a, b) };
+    }
+    let _ = avx2;
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[inline]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32], avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: AVX2+FMA checked by caller, `a.len() == b.len()`.
+        return unsafe { simd::dot_f32(a, b) };
+    }
+    let _ = avx2;
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Stateless parallel planar `f32` batch resampler matching [`Resample`] and [`StreamResampler`]'s
+/// exact Kaiser-windowed polyphase sinc filter.
+pub fn resample_planar_f32(input: &[Vec<f32>], in_rate: u32, out_rate: u32) -> Vec<Vec<f32>> {
+    if in_rate == out_rate || input.is_empty() || input[0].is_empty() {
+        return input.to_vec();
+    }
+    let channels = input.len();
+    let total_in = input[0].len();
+    let (l, m, half, table_f64) = design(in_rate, out_rate);
+    let taps = 2 * half;
+    let table: Vec<f32> = table_f64.iter().map(|&c| c as f32).collect();
+    let total_out = (total_in as u64 * l as u64).div_ceil(m as u64) as usize;
+    let lead = half - 1;
+    let mut padded: Vec<Vec<f32>> = Vec::with_capacity(channels);
+    for ch in input {
+        let mut buf = vec![0f32; total_in + taps];
+        buf[lead..lead + total_in].copy_from_slice(ch);
+        padded.push(buf);
+    }
+
+    let mut out: Vec<Vec<f32>> = (0..channels).map(|_| vec![0f32; total_out]).collect();
+    let avx2 = has_avx2_fma();
+    let step_i = m / l;
+    let step_p = m % l;
+
+    let run_range = |j0: usize, j1: usize, out_ptrs: &[usize]| {
+        let pos0 = j0 as u64 * m as u64;
+        let mut i0 = (pos0 / l as u64) as usize;
+        let mut p = (pos0 % l as u64) as usize;
+        for j in j0..j1 {
+            let row = &table[p * taps..(p + 1) * taps];
+            for c in 0..channels {
+                let v = dot_f32(&padded[c][i0..i0 + taps], row, avx2);
+                // SAFETY: each worker writes strictly disjoint `[j0..j1)` slices of `out[c]`.
+                unsafe { *(out_ptrs[c] as *mut f32).add(j) = v };
+            }
+            i0 += step_i;
+            p += step_p;
+            if p >= l {
+                p -= l;
+                i0 += 1;
+            }
+        }
+    };
+
+    let out_ptrs: Vec<usize> = out.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+    let threads = crate::pool::threads().max(1);
+    if threads <= 1 || total_out < 16_384 {
+        run_range(0, total_out, &out_ptrs);
+    } else {
+        let workers = threads.min(total_out / 4096).max(1);
+        let chunk = total_out.div_ceil(workers);
+        crate::pool::run(workers, |wid| {
+            let j0 = wid * chunk;
+            let j1 = (j0 + chunk).min(total_out);
+            if j0 < j1 {
+                run_range(j0, j1, &out_ptrs);
+            }
+        });
+    }
+    out
+}
+
 /// Input samples on each side of the centre in the passband, before widening for a lower cut-off.
 const HALF_WIDTH: f64 = 16.0;
 const KAISER_BETA: f64 = 9.0;
@@ -116,23 +296,36 @@ impl State {
         }
         self.received += (input.len() / ch) as i64;
         let mut out = Vec::new();
+        let avx2 = has_avx2_fma();
+        let have = self.base + self.hist[0].len() as i64;
+        let half = self.half();
+        let l = self.l as i64;
+        let m = self.m as i64;
+        let step_i = m / l;
+        let step_p = (m % l) as usize;
+        let pos0 = self.next * m;
+        let mut i0 = pos0 / l;
+        let mut p = (pos0 % l) as usize;
         loop {
-            if limit.is_some_and(|l| self.next >= l) {
+            if limit.is_some_and(|lim| self.next >= lim) {
                 break;
             }
-            let pos = self.next * self.m as i64;
-            let (i0, p) = (pos / self.l as i64, (pos % self.l as i64) as usize);
             // the window covers input i0 - half + 1 ..= i0 + half; it must all have arrived
-            let last = i0 + self.half();
-            if last >= self.base + self.hist[0].len() as i64 {
+            if i0 + half >= have {
                 break;
             }
-            let first = (i0 - self.half() + 1 - self.base) as usize;
+            let first = (i0 - half + 1 - self.base) as usize;
             let row = &self.table[p * self.taps..(p + 1) * self.taps];
             for h in &self.hist {
-                out.push(h[first..first + self.taps].iter().zip(row).map(|(a, b)| a * b).sum());
+                out.push(dot_f64(&h[first..first + self.taps], row, avx2));
             }
             self.next += 1;
+            i0 += step_i;
+            p += step_p;
+            if p >= self.l {
+                p -= self.l;
+                i0 += 1;
+            }
         }
         // forget what no later output reaches
         let pos = self.next * self.m as i64;

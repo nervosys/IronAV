@@ -8,6 +8,10 @@ pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     /// `Ok(None)` signals end of input.
     fn read_packet(&mut self) -> Result<Option<Packet>>;
+    /// Optional: return a consumed packet's backing buffer so the demuxer can reuse it for large
+    /// packets (e.g. ProRes / DNxHR frames) instead of allocating and freeing multi-hundred-KiB
+    /// buffers on every frame.
+    fn recycle_packet(&mut self, _buf: Vec<u8>) {}
     /// Tell the demuxer this stream's packets will not be used, so it need not read them.
     /// Optional: a demuxer that ignores this still works, the engine drops the packets itself.
     fn discard(&mut self, _stream: usize) {}

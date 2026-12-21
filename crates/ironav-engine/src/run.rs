@@ -1,4 +1,4 @@
-use crate::job::{Job, OpusJob, ProResProfile};
+use crate::job::{FilterCall, Job, OpusJob, OpusMode as JobOpusMode, ProResProfile};
 use crate::plan::{plan_with_demuxers, rate_control, Action, Plan};
 use ironav_codec::h264::H264Encoder;
 use ironav_codec::hevc::HevcEncoder;
@@ -9,6 +9,7 @@ use ironav_codec::vp8::Vp8Encoder;
 use ironav_codec::vp9::Vp9Encoder;
 use ironav_codec::av1::enc::Av1Encoder;
 use ironav_codec::flac::{decode_batch_to_pcm_s16_le, FlacEncoder};
+use ironav_codec::opus::{encode_celt_batch_s16_le, OpusDecoder, OpusEncoder};
 use ironav_codec::{build_filter, new_encoder_with_opts, VideoOptions};
 use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, StreamParams, VideoFrame};
 use ironav_hwaccel::{new_video_decoder, new_video_encoder, new_video_transcoder, Direction, HardwareTranscoder, RateControl};
@@ -71,15 +72,27 @@ pub struct Report {
     pub plan: Plan,
 }
 
-/// Zero-f64, parallel fast paths for lossless audio transcodes without filters.
+/// Zero-f64, parallel fast paths for common audio transcodes.
 enum FastAudio {
     /// Batch FLAC frames and decode directly to interleaved 16-bit LE PCM in parallel.
     FlacToPcmS16 { default_bps: u32, channels: u16, batch: Vec<Packet> },
     /// Feed interleaved 16-bit LE PCM directly into the 16-bit FLAC encoder.
     PcmS16ToFlac { encoder: FlacEncoder },
+    /// Decode family-0 Opus mono/stereo packets directly into interleaved S16LE PCM without f64 AudioFrames.
+    OpusToPcmS16 { decoder: Box<OpusDecoder>, end_trim: bool, pts: i64, buf_pts: i64, buf_samples: i64, pcm_buf: Vec<u8> },
+    /// Buffer S16LE PCM and encode CELT Opus in parallel (with optional parallel 48 kHz resample).
+    PcmS16ToOpus { in_rate: u32, channels: usize, bitrate: u32, frame_ms: f64, pcm_bytes: Vec<u8> },
+}
+
+fn single_resample_to_48k(filters: &[FilterCall]) -> bool {
+    filters.len() == 1
+        && filters[0].name == "resample"
+        && filters[0].args.len() == 1
+        && filters[0].args.get("rate").and_then(|v| v.as_f64()) == Some(48_000.0)
 }
 
 const FLAC_DECODE_BATCH: usize = 64;
+const OPUS_PCM_BATCH_BYTES: usize = 128 * 1024;
 
 struct Runtime {
     action: Action,
@@ -254,23 +267,62 @@ fn execute(
             } else {
                 None
             };
-            let fast = if direct.is_none() && st.filters.is_empty() {
+            let fast = if direct.is_none() {
                 match (&src.params, &dst.params) {
                     (
                         StreamParams::Audio { sample_rate: sr_in, channels: ch_in },
                         StreamParams::Audio { sample_rate: sr_out, channels: ch_out },
-                    ) if sr_in == sr_out && ch_in == ch_out => {
-                        if src.codec == CodecId::Flac && dst.codec == CodecId::PcmS16Le {
+                    ) if ch_in == ch_out => {
+                        if st.filters.is_empty() && sr_in == sr_out && src.codec == CodecId::Flac && dst.codec == CodecId::PcmS16Le {
                             crate::policy::current().check_decode(src)?;
                             Some(FastAudio::FlacToPcmS16 {
                                 default_bps: src.bits.unwrap_or(16) as u32,
                                 channels: *ch_in,
                                 batch: Vec::with_capacity(FLAC_DECODE_BATCH),
                             })
-                        } else if src.codec == CodecId::PcmS16Le && dst.codec == CodecId::Flac && dst.bits.unwrap_or(16) == 16 {
+                        } else if st.filters.is_empty() && sr_in == sr_out && src.codec == CodecId::PcmS16Le && dst.codec == CodecId::Flac && dst.bits.unwrap_or(16) == 16 {
                             crate::policy::current().check_decode(src)?;
                             Some(FastAudio::PcmS16ToFlac {
                                 encoder: FlacEncoder::new(*sr_out, *ch_out, Some(16))?,
+                            })
+                        } else if st.filters.is_empty()
+                            && src.codec == CodecId::Opus
+                            && dst.codec == CodecId::PcmS16Le
+                            && *sr_in == 48_000
+                            && *sr_out == 48_000
+                            && (1..=2).contains(ch_in)
+                            && src.extradata.get(18).copied().unwrap_or(0) == 0
+                        {
+                            crate::policy::current().check_decode(src)?;
+                            let end_trim = src.time_base.num == 1 && src.time_base.den == 48_000;
+                            Some(FastAudio::OpusToPcmS16 {
+                                decoder: Box::new(OpusDecoder::new(&src.extradata, &src.params)?),
+                                end_trim,
+                                pts: 0,
+                                buf_pts: 0,
+                                buf_samples: 0,
+                                pcm_buf: Vec::with_capacity(OPUS_PCM_BATCH_BYTES + 4096),
+                            })
+                        } else if src.codec == CodecId::PcmS16Le
+                            && dst.codec == CodecId::Opus
+                            && *sr_out == 48_000
+                            && (1..=2).contains(ch_in)
+                            && ((st.filters.is_empty() && *sr_in == 48_000) || single_resample_to_48k(&st.filters))
+                            && src.duration_secs().is_none_or(|d| d <= 1800.0)
+                            && st.opus.as_ref().is_none_or(|o| o.mode.unwrap_or(JobOpusMode::Celt) == JobOpusMode::Celt && !o.dtx)
+                        {
+                            crate::policy::current().check_decode(src)?;
+                            let ch = *ch_in as usize;
+                            let bitrate = st.bitrate_kbps.map_or(OpusEncoder::default_bitrate(ch), |k| k * 1000);
+                            let frame_ms = st.opus.as_ref().and_then(|o| o.frame_ms).unwrap_or(20.0);
+                            // Validate `frame_ms` eagerly so invalid arguments fail before reading packets.
+                            let _ = OpusEncoder::new(48_000, ch, bitrate)?.with_frame_ms(frame_ms)?;
+                            Some(FastAudio::PcmS16ToOpus {
+                                in_rate: *sr_in,
+                                channels: ch,
+                                bitrate,
+                                frame_ms,
+                                pcm_bytes: Vec::new(),
                             })
                         } else {
                             None
@@ -628,6 +680,29 @@ fn process(
                     let out = encoder.encode_pcm_s16_le(&p.data)?;
                     emit!(rt, out);
                 }
+                FastAudio::OpusToPcmS16 { decoder, end_trim, pts, buf_pts, buf_samples, pcm_buf } => {
+                    let max_samples = (*end_trim && p.duration > 0).then_some(p.duration as usize);
+                    let written = decoder.decode_packet_to_s16_le(&p.data, max_samples, pcm_buf)?;
+                    if written > 0 {
+                        if *buf_samples == 0 {
+                            *buf_pts = *pts;
+                        }
+                        *pts += written as i64;
+                        *buf_samples += written as i64;
+                        rt.rep.frames += 1;
+                        if pcm_buf.len() >= OPUS_PCM_BATCH_BYTES {
+                            let data = std::mem::replace(pcm_buf, Vec::with_capacity(OPUS_PCM_BATCH_BYTES + 4096));
+                            let pkt_pts = *buf_pts;
+                            let dur = *buf_samples;
+                            *buf_samples = 0;
+                            emit!(rt, std::iter::once(Packet { stream: 0, pts: pkt_pts, duration: dur, data }));
+                        }
+                    }
+                }
+                FastAudio::PcmS16ToOpus { pcm_bytes, .. } => {
+                    rt.rep.frames += 1;
+                    pcm_bytes.extend_from_slice(&p.data);
+                }
             },
             Action::Transcode => {
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
@@ -666,6 +741,22 @@ fn process(
                     FastAudio::PcmS16ToFlac { encoder } => {
                         let out = encoder.flush()?;
                         emit!(rt, out);
+                    }
+                    FastAudio::OpusToPcmS16 { buf_pts, buf_samples, pcm_buf, .. } => {
+                        if !pcm_buf.is_empty() {
+                            let data = std::mem::take(pcm_buf);
+                            let pkt_pts = *buf_pts;
+                            let dur = *buf_samples;
+                            *buf_samples = 0;
+                            emit!(rt, std::iter::once(Packet { stream: 0, pts: pkt_pts, duration: dur, data }));
+                        }
+                    }
+                    FastAudio::PcmS16ToOpus { in_rate, channels, bitrate, frame_ms, pcm_bytes } => {
+                        if !pcm_bytes.is_empty() {
+                            let out = encode_celt_batch_s16_le(pcm_bytes, *in_rate, *channels, *bitrate, *frame_ms)?;
+                            pcm_bytes.clear();
+                            emit!(rt, out);
+                        }
                     }
                 }
                 continue;

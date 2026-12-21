@@ -4363,6 +4363,23 @@ mod tests {
         assert_perm(&COL_SCAN_16X16);
         assert_perm(&ROW_SCAN_16X16);
         assert_perm(&DEFAULT_SCAN_32X32);
+
+        // Verify topological order of SCANS_NB (every nb[i] is in scan[0..=i]).
+        for tx in 0..4 {
+            for tp in 0..4 {
+                let scan = SCANS[tx][tp];
+                let nb = SCANS_NB[tx][tp];
+                let mut seen = vec![false; scan.len()];
+                for i in 0..scan.len() - 1 {
+                    seen[scan[i] as usize] = true;
+                    assert!(seen[nb[i][0] as usize], "tx={tx} tp={tp} i={i} nb0={}", nb[i][0]);
+                    assert!(seen[nb[i][1] as usize], "tx={tx} tp={tp} i={i} nb1={}", nb[i][1]);
+                }
+            }
+        }
+        // Verify eob sub-block bounds for fast inverse DCT pruning.
+        assert!(DEFAULT_SCAN_16X16[..38].iter().all(|&rc| (rc / 16) < 8 && (rc % 16) < 8));
+        assert!(DEFAULT_SCAN_32X32[..34].iter().all(|&rc| (rc / 32) < 8 && (rc % 32) < 8));
     }
 
     #[test]

@@ -15,7 +15,8 @@ mod idct;
 pub use enc::ProResEncoder;
 
 use ironav_core::{Decoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, VideoFrame};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 pub use crate::options::Profile;
 
@@ -24,6 +25,87 @@ const FIRST_DC_CB: u8 = 0xB8;
 const DC_CB: [u8; 7] = [0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70];
 const RUN_CB: [u8; 16] = [0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C];
 const LEVEL_CB: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C];
+
+/// Unique codebooks referenced by `RUN_CB` and `LEVEL_CB` (7 entries -> L1-resident LUTs).
+const AC_CBS: [u8; 7] = [0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C];
+const RUN_CB_IDX: [u8; 16] = [2, 2, 1, 1, 0, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 6];
+const LEVEL_CB_IDX: [u8; 10] = [0, 3, 1, 2, 0, 4, 4, 4, 4, 6];
+
+/// Decodes one ProRes codeword from a left-aligned 32-bit peek word at compile time.
+/// Returns `(bits, val)` if `bits <= max_bits`, or `(0, 0)` to fall back to `codeword()`.
+const fn decode_cb_const(cb: u8, buf: u32, max_bits: u32) -> (u32, u32) {
+    let switch = (cb & 3) as i32;
+    let rice = (cb >> 5) as u32;
+    let exp = ((cb >> 2) & 7) as i32;
+    let q = (buf | 1).leading_zeros();
+    if q as i32 > switch {
+        let bits = exp - switch + 2 * q as i32;
+        if bits < 1 || bits > max_bits as i32 {
+            return (0, 0);
+        }
+        let bits = bits as u32;
+        let val = (buf >> (32 - bits)).wrapping_sub(1 << exp).wrapping_add(((switch + 1) as u32) << rice);
+        (bits, val)
+    } else if rice != 0 {
+        let bits = q + 1 + rice;
+        if bits > max_bits {
+            return (0, 0);
+        }
+        let val = (q << rice) + ((buf >> (32 - bits)) & ((1 << rice) - 1));
+        (bits, val)
+    } else {
+        let bits = q + 1;
+        if bits > max_bits {
+            return (0, 0);
+        }
+        (bits, q)
+    }
+}
+
+/// 8-bit prefix LUT for AC runs (`(val << 4) | bits`, `0` = slow fallback). 7 * 512 B = 3.5 KiB.
+const RUN_LUT: [[u16; 256]; 7] = {
+    let mut t = [[0u16; 256]; 7];
+    let mut c = 0;
+    while c < 7 {
+        let cb = AC_CBS[c];
+        let mut i = 0u32;
+        while i < 256 {
+            let (bits, val) = decode_cb_const(cb, i << 24, 8);
+            if bits != 0 {
+                t[c][i as usize] = ((val as u16) << 4) | (bits as u16);
+            }
+            i += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
+/// 9-bit fused prefix LUT for AC `level` + 1-bit `sign`!
+/// Entry layout: `(skip_bits << 24) | (level << 16) | (signed_coeff as u16 as u32)`, `0` = slow fallback.
+/// 7 * 2 KiB = 14 KiB (L1-resident).
+const LEVEL_SIGN_LUT: [[u32; 512]; 7] = {
+    let mut t = [[0u32; 512]; 7];
+    let mut c = 0;
+    while c < 7 {
+        let cb = AC_CBS[c];
+        let mut i = 0u32;
+        while i < 512 {
+            let (bits, val) = decode_cb_const(cb, i << 23, 8);
+            if bits != 0 {
+                let level = val + 1;
+                if level < 256 {
+                    let sign_bit = (i >> (8 - bits)) & 1;
+                    let signed = if sign_bit != 0 { -(level as i32) } else { level as i32 } as i16;
+                    t[c][i as usize] = ((bits + 1) << 24) | (level << 16) | (signed as u16 as u32);
+                }
+            }
+            i += 1;
+        }
+        c += 1;
+    }
+    t
+};
 /// Raster index of each coefficient in scan order.
 const SCAN: [u8; 64] = [
     0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27, 4, 5, 12, 20, 13, 6, 7, 14, 21, 28, 29, 22, 15, 23, 30, 31, 32, 33,
@@ -86,89 +168,112 @@ fn be32(d: &[u8], at: usize) -> Result<usize> {
 
 /// 64-bit register-cached MSB-first bit reader over a slice plane; reads past the end see zeros.
 struct Bits<'a> {
-    d: &'a [u8],
-    off: usize,
+    ptr: *const u8,
+    end: *const u8,
     buf: u64,
     avail: i32,
-    pos: usize,
-    total_bits: i64,
+    _marker: std::marker::PhantomData<&'a [u8]>,
 }
 
 impl<'a> Bits<'a> {
     #[inline]
     fn new(d: &'a [u8]) -> Self {
-        let mut b = Self { d, off: 0, buf: 0, avail: 0, pos: 0, total_bits: (d.len() as i64) * 8 };
-        b.refill();
+        let ptr = d.as_ptr();
+        // SAFETY: `d.len()` stays within the slice allocation.
+        let end = unsafe { ptr.add(d.len()) };
+        let mut b = Self { ptr, end, buf: 0, avail: 0, _marker: std::marker::PhantomData };
+        if d.len() >= 8 {
+            // SAFETY: `d.len() >= 8`.
+            b.buf = u64::from_be_bytes(unsafe { *(ptr as *const [u8; 8]) });
+            b.ptr = unsafe { ptr.add(8) };
+            b.avail = 64;
+        } else {
+            b.refill_tail();
+        }
         b
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        if self.avail >= 32 {
-            return;
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        while self.ptr < self.end && self.avail <= 56 {
+            // SAFETY: `self.ptr < self.end` and `0 <= 56 - self.avail <= 56`.
+            let byte = unsafe { *self.ptr } as u64;
+            self.buf |= byte << (56 - self.avail);
+            self.avail += 8;
+            self.ptr = unsafe { self.ptr.add(1) };
         }
-        let rem = self.d.len().saturating_sub(self.off);
-        if rem >= 4 {
-            let w = u32::from_be_bytes(self.d[self.off..self.off + 4].try_into().unwrap()) as u64;
-            self.buf |= w << (32 - self.avail);
-            self.off += 4;
-            self.avail += 32;
-        } else {
-            while self.off < self.d.len() && self.avail <= 56 {
-                self.buf |= (self.d[self.off] as u64) << (56 - self.avail);
-                self.off += 1;
-                self.avail += 8;
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.avail <= 32 && self.ptr < self.end {
+            let rem = self.end as usize - self.ptr as usize;
+            if rem >= 4 {
+                // SAFETY: `rem >= 4` and `0 <= self.avail <= 32`.
+                let w = u32::from_be_bytes(unsafe { *(self.ptr as *const [u8; 4]) }) as u64;
+                self.buf |= w << (32 - self.avail);
+                self.avail += 32;
+                self.ptr = unsafe { self.ptr.add(4) };
+            } else {
+                self.refill_tail();
             }
         }
     }
 
     /// Next 32 bits left-aligned in a `u32` without consuming.
-    #[inline]
+    #[inline(always)]
     fn show32(&mut self) -> u32 {
         self.refill();
         (self.buf >> 32) as u32
     }
 
     /// Next `n` bits (1 to 32) without consuming.
-    #[inline]
+    #[inline(always)]
     fn show(&mut self, n: u32) -> u32 {
         self.refill();
         (self.buf >> (64 - n)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self, n: u32) {
         self.buf = if n >= 64 { 0 } else { self.buf << n };
-        self.avail = (self.avail - n as i32).max(0);
-        self.pos += n as usize;
+        self.avail -= n as i32;
     }
 
-    #[inline]
-    fn left(&self) -> i64 {
-        self.total_bits - self.pos as i64
+    #[inline(always)]
+    fn left(&self) -> isize {
+        self.avail as isize + (self.end as isize - self.ptr as isize) * 8
     }
 
-    #[inline]
+    #[inline(always)]
     fn bit(&mut self) -> u32 {
         self.refill();
         let b = (self.buf >> 63) as u32;
         self.buf <<= 1;
-        self.avail = (self.avail - 1).max(0);
-        self.pos += 1;
+        self.avail -= 1;
         b
+    }
+
+    /// Reads 1 sign bit (`0` or `u32::MAX`) assuming caller already refilled for `<= 31` preceding bits.
+    #[inline(always)]
+    fn sign_mask_unchecked(&mut self) -> u32 {
+        let s = ((self.buf as i64) >> 63) as i32 as u32;
+        self.buf <<= 1;
+        self.avail -= 1;
+        s
     }
 }
 
 /// One Rice or exp-Golomb codeword with the codebook `cb` (FFmpeg's DECODE_CODEWORD).
-#[inline]
+#[inline(always)]
 fn codeword(br: &mut Bits, cb: u8) -> Result<u32> {
     let buf = br.show32();
-    let switch = (cb & 3) as i64;
+    let switch = (cb & 3) as i32;
     let rice = (cb >> 5) as u32;
-    let exp = ((cb >> 2) & 7) as i64;
-    let q = if buf == 0 { 31 } else { buf.leading_zeros() };
-    if q as i64 > switch {
-        let bits = exp - switch + 2 * q as i64;
+    let exp = ((cb >> 2) & 7) as i32;
+    let q = (buf | 1).leading_zeros();
+    if q as i32 > switch {
+        let bits = exp - switch + 2 * q as i32;
         if !(1..=31).contains(&bits) {
             return Err(bad("a codeword runs past its slice"));
         }
@@ -186,7 +291,7 @@ fn codeword(br: &mut Bits, cb: u8) -> Result<u32> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn tosigned(x: i32) -> i32 {
     (x >> 1) ^ -(x & 1)
 }
@@ -208,29 +313,61 @@ fn decode_dcs(br: &mut Bits, blocks: &mut [i16]) -> Result<()> {
 }
 
 /// The AC coefficients: runs and levels, interleaved over the blocks in scan order.
-fn decode_acs(br: &mut Bits, blocks: &mut [i16]) -> Result<()> {
+/// Returns a bitmask of which blocks (`0..n <= 32`) received at least one nonzero AC coefficient.
+fn decode_acs(br: &mut Bits, blocks: &mut [i16]) -> Result<u32> {
     let n = blocks.len() / 64;
     let log2 = n.ilog2();
     let (mut run, mut level) = (4u32, 2u32);
     let max = 64u32 << log2;
     let mask = n as u32 - 1;
     let mut pos = mask;
+    let mut has_ac = 0u32;
+    let bp = blocks.as_mut_ptr();
     loop {
-        let left = br.left();
-        if left <= 0 || (left < 32 && br.show(left as u32) == 0) {
-            break;
+        if (br.end as usize - br.ptr as usize) < 4 {
+            let left = br.left();
+            if left <= 0 || (left < 32 && br.show(left as u32) == 0) {
+                break;
+            }
         }
-        run = codeword(br, RUN_CB[run.min(15) as usize])?;
+        br.refill();
+        let r_idx = RUN_CB_IDX[run.min(15) as usize] as usize;
+        // SAFETY: `r_idx < 7` and `(br.buf >> 56) < 256`.
+        let re = unsafe { *RUN_LUT.get_unchecked(r_idx).get_unchecked((br.buf >> 56) as usize) };
+        if re != 0 {
+            run = (re >> 4) as u32;
+            br.skip((re & 0xF) as u32);
+        } else {
+            run = codeword(br, RUN_CB[run.min(15) as usize])?;
+        }
         pos = pos.wrapping_add(run).wrapping_add(1);
         if pos >= max {
             return Err(bad("an AC run runs past its slice"));
         }
-        level = codeword(br, LEVEL_CB[level.min(9) as usize])?.wrapping_add(1);
-        let sign = if br.bit() == 1 { u32::MAX } else { 0 };
-        let v = (level ^ sign).wrapping_sub(sign);
-        blocks[((pos & mask) as usize) << 6 | SCAN[(pos >> log2) as usize] as usize] = v as i16;
+        br.refill();
+        let l_idx = LEVEL_CB_IDX[level.min(9) as usize] as usize;
+        // SAFETY: `l_idx < 7` and `(br.buf >> 55) < 512`.
+        let le = unsafe { *LEVEL_SIGN_LUT.get_unchecked(l_idx).get_unchecked((br.buf >> 55) as usize) };
+        let v = if le != 0 {
+            level = (le >> 16) & 0xFF;
+            br.skip(le >> 24);
+            le as i16
+        } else {
+            level = codeword(br, LEVEL_CB[level.min(9) as usize])?.wrapping_add(1);
+            // `codeword` called `show32` (so `avail >= 32` or `ptr == end`) and consumed `<= 31` bits,
+            // leaving at least 1 valid bit in `br.buf` for the sign bit without another refill.
+            let sign = br.sign_mask_unchecked();
+            (level ^ sign).wrapping_sub(sign) as i16
+        };
+        let blk = (pos & mask) as usize;
+        let scan_idx = (pos >> log2) as usize;
+        has_ac |= 1u32 << blk;
+        // SAFETY: `pos < max == 64 << log2` -> `scan_idx < 64`, `blk < n`, so `(blk << 6) | SCAN[scan_idx] < n * 64 == blocks.len()`.
+        unsafe {
+            *bp.add((blk << 6) | (*SCAN.get_unchecked(scan_idx) as usize)) = v;
+        }
     }
-    Ok(())
+    Ok(has_ac)
 }
 
 /// An alpha slice plane (FFmpeg's `unpack_alpha`): `out.len()` samples of `num_bits` bits (8 or 16)
@@ -279,7 +416,7 @@ fn unpack_alpha(d: &[u8], out: &mut [u16], num_bits: u32, precision: u32) {
     }
 }
 
-fn decode_coeffs(d: &[u8], blocks: &mut [i16]) -> Result<()> {
+fn decode_coeffs(d: &[u8], blocks: &mut [i16]) -> Result<u32> {
     let mut br = Bits::new(d);
     decode_dcs(&mut br, blocks)?;
     decode_acs(&mut br, blocks)
@@ -339,15 +476,36 @@ impl FrameHeader {
 
 /// `m` times the quantiser `q`, in the 16-bit words the transform takes.
 #[inline]
-fn scaled(m: &[u8; 64], q: i32) -> [i16; 64] {
+fn scaled(m: &[u8; 64], q: i32, use_avx2: bool) -> [i16; 64] {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        #[target_feature(enable = "avx2")]
+        unsafe fn scaled_avx2(m: &[u8; 64], q: i16) -> [i16; 64] {
+            use std::arch::x86_64::*;
+            let vq = _mm256_set1_epi16(q);
+            let mut out = [0i16; 64];
+            let mp = m.as_ptr();
+            let op = out.as_mut_ptr();
+            for i in 0..4 {
+                let v = _mm256_cvtepu8_epi16(_mm_loadu_si128(mp.add(i * 16).cast()));
+                _mm256_storeu_si256(op.add(i * 16).cast(), _mm256_mullo_epi16(v, vq));
+            }
+            out
+        }
+        // SAFETY: caller checked AVX2.
+        return unsafe { scaled_avx2(m, q as i16) };
+    }
+    let _ = use_avx2;
     std::array::from_fn(|i| (m[i] as i32 * q) as i16)
 }
 
-/// Write inverse-transformed blocks directly into a plane's little-endian `u16` byte buffer.
+/// Write inverse-transformed blocks directly into a plane's little-endian `u16` byte buffer,
+/// clearing any block with AC coefficients (`has_ac` bit set) immediately while L1-hot.
 /// `plane_ptr` points to the start of the plane (`pw * ph * 2` bytes).
 #[allow(clippy::too_many_arguments)]
 unsafe fn put_blocks_direct(
     blocks: &mut [i16],
+    has_ac: u32,
     offs: &[(usize, usize)],
     qm: &[i16; 64],
     twelve: bool,
@@ -360,34 +518,63 @@ unsafe fn put_blocks_direct(
 ) {
     let per = offs.len();
     let stride_bytes = pw * 2;
-    let mut edge = [0u16; 64];
-    for k in 0..blocks.len() / (64 * per) {
+    let n_mbs = blocks.len() / (64 * per);
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && !twelve && (mb.0 + n_mbs) * mbw_px <= pw && (mb.1 + 1) * 16 <= ph {
+        let is_luma = per == 4;
+        // SAFETY: AVX2 checked, interior bounds checked, `blocks.len() == n_mbs * per * 64`.
+        let dst_base = unsafe { plane_ptr.add((mb.1 * 16) * stride_bytes + (mb.0 * mbw_px) * 2) };
+        unsafe { idct::put_slice_interior_10_avx2(blocks, has_ac, n_mbs, is_luma, qm, dst_base, stride_bytes) };
+        return;
+    }
+    for k in 0..n_mbs {
         for (t, &(dx, dy)) in offs.iter().enumerate() {
-            let b = (k * per + t) * 64;
+            let blk_i = k * per + t;
+            let b = blk_i * 64;
             let block: &mut [i16; 64] = (&mut blocks[b..b + 64]).try_into().unwrap();
+            let block_has_ac = (has_ac & (1u32 << blk_i)) != 0;
             let (x, y) = ((mb.0 + k) * mbw_px + dx, mb.1 * 16 + dy);
-            if x >= pw || y >= ph {
-                continue;
-            }
-            if x + 8 <= pw && y + 8 <= ph {
-                // SAFETY: `x + 8 <= pw` and `y + 8 <= ph`, and each macroblock row writes disjoint rows.
-                unsafe {
-                    idct::put_le_bytes(block, qm, twelve, plane_ptr.add(y * stride_bytes + x * 2), stride_bytes, use_avx2);
-                }
-            } else {
-                idct::put(block, qm, twelve, &mut edge, 8);
-                let rw = (pw - x).min(8);
-                let rh = (ph - y).min(8);
-                for ry in 0..rh {
-                    let dst_row = unsafe { plane_ptr.add((y + ry) * stride_bytes + x * 2) };
-                    for rx in 0..rw {
-                        let le = edge[ry * 8 + rx].to_le_bytes();
-                        unsafe {
-                            *dst_row.add(rx * 2) = le[0];
-                            *dst_row.add(rx * 2 + 1) = le[1];
+            if x < pw && y < ph {
+                if x + 8 <= pw && y + 8 <= ph {
+                    // SAFETY: `x + 8 <= pw` and `y + 8 <= ph`, and each macroblock row writes disjoint rows.
+                    let dst = unsafe { plane_ptr.add(y * stride_bytes + x * 2) };
+                    if block_has_ac {
+                        unsafe { idct::put_le_bytes(block, qm, twelve, dst, stride_bytes, use_avx2) };
+                    } else {
+                        unsafe { idct::put_dc_le_bytes(block[0], qm[0], twelve, dst, stride_bytes, use_avx2) };
+                    }
+                } else if !block_has_ac {
+                    let le = idct::dc_sample(block[0], qm[0], twelve).to_le_bytes();
+                    let rw = (pw - x).min(8);
+                    let rh = (ph - y).min(8);
+                    for ry in 0..rh {
+                        let dst_row = unsafe { plane_ptr.add((y + ry) * stride_bytes + x * 2) };
+                        for rx in 0..rw {
+                            unsafe {
+                                *dst_row.add(rx * 2) = le[0];
+                                *dst_row.add(rx * 2 + 1) = le[1];
+                            }
+                        }
+                    }
+                } else {
+                    let mut edge = [0u16; 64];
+                    idct::put(block, qm, twelve, &mut edge, 8);
+                    let rw = (pw - x).min(8);
+                    let rh = (ph - y).min(8);
+                    for ry in 0..rh {
+                        let dst_row = unsafe { plane_ptr.add((y + ry) * stride_bytes + x * 2) };
+                        for rx in 0..rw {
+                            let le = edge[ry * 8 + rx].to_le_bytes();
+                            unsafe {
+                                *dst_row.add(rx * 2) = le[0];
+                                *dst_row.add(rx * 2 + 1) = le[1];
+                            }
                         }
                     }
                 }
+            }
+            if block_has_ac {
+                idct::clear_block(block, use_avx2);
             }
         }
     }
@@ -400,14 +587,32 @@ struct PlaneViews {
     dims: [(usize, usize); 4],
 }
 
+/// Per-worker scratch and cached quantisation matrices for ProRes slice decoding.
+struct SliceScratch {
+    blocks: [i16; 32 * 64],
+    alpha: [u16; 8 * 16 * 16],
+    last_q: i32,
+    ql: [i16; 64],
+    qc: [i16; 64],
+}
+
+impl SliceScratch {
+    fn new() -> Self {
+        Self { blocks: [0; 32 * 64], alpha: [0; 8 * 16 * 16], last_q: -1, ql: [0; 64], qc: [0; 64] }
+    }
+}
+
+std::thread_local! {
+    static PRORES_SCRATCH: std::cell::RefCell<Option<Box<SliceScratch>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_slice_into(
     d: &[u8],
     h: &FrameHeader,
     (x, y, n): (usize, usize, usize),
     views: PlaneViews,
-    blocks_buf: &mut [i16; 32 * 64],
-    alpha_buf: &mut [u16; 8 * 16 * 16],
+    scratch: &mut SliceScratch,
     use_avx2: bool,
 ) -> Result<()> {
     let hdr = (d[0] >> 3) as usize;
@@ -427,29 +632,38 @@ fn decode_slice_into(
     let (yb, rest) = body.split_at(ys);
     let (ub, rest) = rest.split_at(us);
     let (vb, ab) = rest.split_at(vs);
-    let (ql, qc) = (scaled(&h.luma, q), scaled(&h.chroma, q));
+    if q != scratch.last_q {
+        scratch.ql = scaled(&h.luma, q, use_avx2);
+        scratch.qc = scaled(&h.chroma, q, use_avx2);
+        scratch.last_q = q;
+    }
 
     let luma_len = n * 4 * 64;
-    blocks_buf[..luma_len].fill(0);
-    decode_coeffs(yb, &mut blocks_buf[..luma_len])?;
+    let luma_ac = decode_coeffs(yb, &mut scratch.blocks[..luma_len])?;
     // SAFETY: macroblock rows `(y)` write strictly disjoint `[y*16 .. (y+1)*16)` row ranges.
+    // `put_blocks_direct` clears every block whose bit in `luma_ac` is set, keeping all AC slots 0.
     unsafe {
-        put_blocks_direct(&mut blocks_buf[..luma_len], &LUMA_BLOCKS, &ql, h.c444, views.ptrs[0] as *mut u8, views.dims[0].0, views.dims[0].1, (x, y), 16, use_avx2);
+        put_blocks_direct(&mut scratch.blocks[..luma_len], luma_ac, &LUMA_BLOCKS, &scratch.ql, h.c444, views.ptrs[0] as *mut u8, views.dims[0].0, views.dims[0].1, (x, y), 16, use_avx2);
     }
 
     let per = block_offsets(1, h.c444).len();
     let chroma_len = n * per * 64;
     for (p, data) in [(1usize, ub), (2usize, vb)] {
-        blocks_buf[..chroma_len].fill(0);
-        if !data.is_empty() {
-            decode_coeffs(data, &mut blocks_buf[..chroma_len])?;
-        }
+        let chroma_ac = if !data.is_empty() {
+            decode_coeffs(data, &mut scratch.blocks[..chroma_len])?
+        } else {
+            for b in 0..n * per {
+                scratch.blocks[b * 64] = 0;
+            }
+            0
+        };
         // SAFETY: macroblock rows `(y)` write strictly disjoint `[y*16 .. (y+1)*16)` row ranges.
         unsafe {
             put_blocks_direct(
-                &mut blocks_buf[..chroma_len],
+                &mut scratch.blocks[..chroma_len],
+                chroma_ac,
                 block_offsets(p, h.c444),
-                &qc,
+                &scratch.qc,
                 h.c444,
                 views.ptrs[p] as *mut u8,
                 views.dims[p].0,
@@ -463,8 +677,8 @@ fn decode_slice_into(
 
     if h.alpha != 0 && !ab.is_empty() {
         let a_len = n * 16 * 16;
-        alpha_buf[..a_len].fill(0);
-        unpack_alpha(ab, &mut alpha_buf[..a_len], if h.alpha == 2 { 16 } else { 8 }, if h.c444 { 12 } else { 10 });
+        scratch.alpha[..a_len].fill(0);
+        unpack_alpha(ab, &mut scratch.alpha[..a_len], if h.alpha == 2 { 16 } else { 8 }, if h.c444 { 12 } else { 10 });
         let (aw, ah) = views.dims[3];
         let aptr = views.ptrs[3] as *mut u8;
         let stride_bytes = aw * 2;
@@ -476,7 +690,7 @@ fn decode_slice_into(
                 if yy >= ah {
                     break;
                 }
-                let src_row = &alpha_buf[row * n * 16..row * n * 16 + copy_w];
+                let src_row = &scratch.alpha[row * n * 16..row * n * 16 + copy_w];
                 // SAFETY: row `yy` belongs exclusively to macroblock row `y`, `x0 + copy_w <= aw`.
                 let dst_row = unsafe { aptr.add(yy * stride_bytes + x0 * 2) };
                 for (rx, &val) in src_row.iter().enumerate() {
@@ -495,13 +709,15 @@ fn decode_slice_into(
 struct PlanePool {
     fmt: Option<(u32, u32, PixelFormat)>,
     frames: Vec<Vec<Vec<u8>>>,
+    cap: usize,
 }
 
 impl PlanePool {
-    fn new() -> Self {
-        Self { fmt: None, frames: Vec::new() }
+    fn new(cap: usize) -> Self {
+        Self { fmt: None, frames: Vec::new(), cap }
     }
 
+    #[allow(clippy::uninit_vec)]
     fn take(&mut self, w: usize, h: usize, pix_fmt: PixelFormat) -> Vec<Vec<u8>> {
         let key = (w as u32, h as u32, pix_fmt);
         if self.fmt != Some(key) {
@@ -515,18 +731,29 @@ impl PlanePool {
             }
             planes.clear();
         }
-        layout.iter().map(|&(pw, ph, b)| vec![0u8; pw * ph * b]).collect()
+        layout
+            .iter()
+            .map(|&(pw, ph, b)| {
+                let len = pw * ph * b;
+                let mut v = Vec::with_capacity(len);
+                // SAFETY: `decode_frame_inner` overwrites every sample in planes 0..3 before
+                // returning `Ok(VideoFrame)` (and explicitly zeroes plane 3 when alpha is present).
+                unsafe { v.set_len(len) };
+                v
+            })
+            .collect()
     }
 
     fn recycle(&mut self, v: VideoFrame) {
         let key = (v.width, v.height, v.pix_fmt);
-        if self.fmt == Some(key) && self.frames.len() < 8 {
+        if self.fmt == Some(key) && self.frames.len() < self.cap {
             self.frames.push(v.planes);
         }
     }
 }
 
-fn decode_frame_with_pool(d: &[u8], pts: i64, pool: Option<&mut PlanePool>) -> Result<VideoFrame> {
+/// Pre-validated picture header offsets parsed synchronously before dispatching work.
+fn parse_picture_header(d: &[u8]) -> Result<(FrameHeader, usize, usize, usize, usize)> {
     if d.len() < 28 || &d[4..8] != FRAME_ID {
         return Err(bad("the packet is not a frame (no 'icpf' atom)"));
     }
@@ -545,23 +772,45 @@ fn decode_frame_with_pool(d: &[u8], pts: i64, pool: Option<&mut PlanePool>) -> R
     if lw > 3 || lh != 0 {
         return Err(bad("an unsupported slice size"));
     }
-    let list = slices(mbw, mbh);
-    let index = hdr;
-    if pic.len() < index + 2 * list.len() {
-        return Err(bad("the slice table is truncated"));
-    }
+    let pic_off = 8 + h.size;
+    Ok((h, mbw, mbh, pic_off, hdr))
+}
 
-    // Pre-validate every slice boundary and group by macroblock row for lock-free row parallelism.
-    let slices_per_row = list.len() / mbh;
-    let mut slice_ranges: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(list.len());
-    let mut at = index + 2 * list.len();
-    for (i, &(x, y, n)) in list.iter().enumerate() {
-        let len = be16(pic, index + 2 * i)?;
-        if len < 6 || at + len > pic.len() {
-            return Err(bad("a slice runs past the picture"));
+/// Computes the `(x, n)` slice layout of a single macroblock row into a caller buffer, returning
+/// the filled slice count (zero heap allocation for all widths up to 16K).
+fn fill_row_slice_layout(mbw: usize, buf: &mut [(usize, usize)]) -> usize {
+    let mut count = 0;
+    let mut x = 0;
+    while x < mbw {
+        let mut n = 8;
+        while mbw - x < n {
+            n >>= 1;
         }
-        slice_ranges.push((at, at + len, x, y, n));
-        at += len;
+        buf[count] = (x, n);
+        count += 1;
+        x += n;
+    }
+    count
+}
+
+fn decode_frame_with_header(d: &[u8], parsed: (FrameHeader, usize, usize, usize, usize), pts: i64, pool: Option<&Mutex<PlanePool>>, row_parallel: bool) -> Result<VideoFrame> {
+    let (h, mbw, mbh, pic_off, hdr) = parsed;
+    let pic = &d[pic_off..];
+    let mut row_layout_stack = [(0usize, 0usize); 256];
+    let mut row_layout_vec = Vec::new();
+    let row_layout: &[(usize, usize)] = if mbw.div_ceil(8) + 4 <= row_layout_stack.len() {
+        let n = fill_row_slice_layout(mbw, &mut row_layout_stack);
+        &row_layout_stack[..n]
+    } else {
+        row_layout_vec.resize(mbw.div_ceil(8) + 4, (0, 0));
+        let n = fill_row_slice_layout(mbw, &mut row_layout_vec);
+        &row_layout_vec[..n]
+    };
+    let slices_per_row = row_layout.len();
+    let total_slices = slices_per_row * mbh;
+    let index = hdr;
+    if pic.len() < index + 2 * total_slices {
+        return Err(bad("the slice table is truncated"));
     }
 
     let pix_fmt = match (h.c444, h.alpha != 0) {
@@ -572,7 +821,7 @@ fn decode_frame_with_pool(d: &[u8], pts: i64, pool: Option<&mut PlanePool>) -> R
     };
     let layout = pix_fmt.planes(h.width, h.height);
     let mut out = match pool {
-        Some(p) => p.take(h.width, h.height, pix_fmt),
+        Some(p) => p.lock().unwrap_or_else(PoisonError::into_inner).take(h.width, h.height, pix_fmt),
         None => layout.iter().map(|&(pw, ph, b)| vec![0u8; pw * ph * b]).collect(),
     };
     if h.alpha != 0 {
@@ -592,35 +841,78 @@ fn decode_frame_with_pool(d: &[u8], pts: i64, pool: Option<&mut PlanePool>) -> R
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    let workers = crate::pool::threads().min(mbh).max(1);
+    let workers = if row_parallel { crate::pool::threads().min(mbh).max(1) } else { 1 };
     if workers <= 1 || mbh < 4 {
-        let mut blocks_buf = [0i16; 32 * 64];
-        let mut alpha_buf = [0u16; 8 * 16 * 16];
-        for &(s0, s1, x, y, n) in &slice_ranges {
-            decode_slice_into(&pic[s0..s1], &h, (x, y, n), views, &mut blocks_buf, &mut alpha_buf, use_avx2)?;
-        }
-    } else {
-        let rows_per_worker = mbh.div_ceil(workers);
-        let first_err: Mutex<Option<Error>> = Mutex::new(None);
-        crate::pool::run(workers, |wid| {
-            let r0 = wid * rows_per_worker;
-            let r1 = (r0 + rows_per_worker).min(mbh);
-            if r0 >= r1 {
-                return;
-            }
-            let mut blocks_buf = [0i16; 32 * 64];
-            let mut alpha_buf = [0u16; 8 * 16 * 16];
-            for row in r0..r1 {
-                let base = row * slices_per_row;
-                for &(s0, s1, x, y, n) in &slice_ranges[base..base + slices_per_row] {
-                    if let Err(e) = decode_slice_into(&pic[s0..s1], &h, (x, y, n), views, &mut blocks_buf, &mut alpha_buf, use_avx2) {
-                        first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
-                        return;
+        let mut at = index + 2 * total_slices;
+        PRORES_SCRATCH.with(|cell| -> Result<()> {
+            let mut opt = cell.borrow_mut();
+            let scratch = opt.get_or_insert_with(|| Box::new(SliceScratch::new()));
+            scratch.last_q = -1;
+            let mut idx = 0usize;
+            for y in 0..mbh {
+                for &(x, n) in row_layout {
+                    let len = be16(pic, index + 2 * idx)?;
+                    if len < 6 || at + len > pic.len() {
+                        return Err(bad("a slice runs past the picture"));
                     }
+                    decode_slice_into(&pic[at..at + len], &h, (x, y, n), views, scratch, use_avx2)?;
+                    at += len;
+                    idx += 1;
                 }
             }
+            Ok(())
+        })?;
+    } else {
+        // Pre-scan per-row byte start offsets on the stack (zero heap alloc up to 512 MB rows / 8K).
+        let mut row_starts_stack = [0usize; 512];
+        let mut row_starts_vec = Vec::new();
+        let row_starts: &mut [usize] = if mbh <= row_starts_stack.len() {
+            &mut row_starts_stack[..mbh]
+        } else {
+            row_starts_vec.resize(mbh, 0);
+            &mut row_starts_vec[..mbh]
+        };
+        let mut at = index + 2 * total_slices;
+        let mut idx = 0usize;
+        for row_start in row_starts.iter_mut() {
+            *row_start = at;
+            for _ in 0..slices_per_row {
+                let len = be16(pic, index + 2 * idx)?;
+                if len < 6 || at + len > pic.len() {
+                    return Err(bad("a slice runs past the picture"));
+                }
+                at += len;
+                idx += 1;
+            }
+        }
+        let row_starts: &[usize] = row_starts;
+        let next_row = AtomicUsize::new(0);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        crate::pool::run(workers, |_| {
+            PRORES_SCRATCH.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let scratch = opt.get_or_insert_with(|| Box::new(SliceScratch::new()));
+                scratch.last_q = -1;
+                loop {
+                    let y = next_row.fetch_add(1, Ordering::Relaxed);
+                    if y >= mbh {
+                        break;
+                    }
+                    let mut s_at = row_starts[y];
+                    let base_idx = y * slices_per_row;
+                    for (s, &(x, n)) in row_layout.iter().enumerate() {
+                        let off = index + 2 * (base_idx + s);
+                        let len = u16::from_be_bytes([pic[off], pic[off + 1]]) as usize;
+                        if let Err(e) = decode_slice_into(&pic[s_at..s_at + len], &h, (x, y, n), views, scratch, use_avx2) {
+                            first_err.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+                            return;
+                        }
+                        s_at += len;
+                    }
+                }
+            });
         });
-        if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        if let Some(e) = first_err.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return Err(e);
         }
     }
@@ -628,19 +920,31 @@ fn decode_frame_with_pool(d: &[u8], pts: i64, pool: Option<&mut PlanePool>) -> R
     Ok(VideoFrame { width: h.width as u32, height: h.height as u32, pix_fmt, pts, planes: out })
 }
 
-/// Decodes one ProRes frame (the packet, from its `icpf` atom on) to 10-bit 4:2:2 or 12-bit 4:4:4.
-pub fn decode_frame(d: &[u8], pts: i64) -> Result<VideoFrame> {
-    decode_frame_with_pool(d, pts, None)
+fn decode_frame_inner(d: &[u8], pts: i64, pool: Option<&Mutex<PlanePool>>, row_parallel: bool) -> Result<VideoFrame> {
+    let parsed = parse_picture_header(d)?;
+    decode_frame_with_header(d, parsed, pts, pool, row_parallel)
 }
 
-/// Decodes ProRes packets (one frame each) to video frames.
+/// Decodes one ProRes frame (the packet, from its `icpf` atom on) to 10-bit 4:2:2 or 12-bit 4:4:4.
+pub fn decode_frame(d: &[u8], pts: i64) -> Result<VideoFrame> {
+    decode_frame_inner(d, pts, None, true)
+}
+
+/// Decodes ProRes packets (one frame each) to video frames using zero-copy row-parallel decoding
+/// across the persistent codec thread pool (matching `FF_THREAD_SLICE` with 1-frame memory footprint
+/// and instant first-frame latency).
 pub struct ProResDecoder {
-    pool: PlanePool,
+    pool: Mutex<PlanePool>,
 }
 
 impl ProResDecoder {
     pub fn new() -> Self {
-        Self { pool: PlanePool::new() }
+        Self { pool: Mutex::new(PlanePool::new(4)) }
+    }
+
+    /// Synchronous low-delay decoder: outputs each picture on the call that receives its packet.
+    pub fn low_delay() -> Self {
+        Self::new()
     }
 }
 
@@ -652,12 +956,20 @@ impl Default for ProResDecoder {
 
 impl Decoder for ProResDecoder {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<Frame>> {
-        Ok(vec![Frame::Video(decode_frame_with_pool(&packet.data, packet.pts, Some(&mut self.pool))?)])
+        Ok(vec![Frame::Video(decode_frame_inner(&packet.data, packet.pts, Some(&self.pool), true)?)])
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        Ok(Vec::new())
+    }
+
+    fn reset(&mut self) -> bool {
+        true
     }
 
     fn recycle(&mut self, frame: Frame) {
         if let Frame::Video(v) = frame {
-            self.pool.recycle(v);
+            self.pool.lock().unwrap_or_else(PoisonError::into_inner).recycle(v);
         }
     }
 }

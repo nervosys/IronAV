@@ -43,7 +43,7 @@ impl FrameDec {
         if self.seg_feature(seg, SEG_LVL_SKIP) || self.seg_feature(seg, SEG_LVL_REF_FRAME) || self.seg_feature(seg, SEG_LVL_GLOBALMV) || !self.h.skip_mode_present || MI_W_LOG2[bs] == 0 || MI_H_LOG2[bs] == 0 {
             return;
         }
-        let ctx = self.above().map_or(0, |m| m.skip_mode as usize) + self.left().map_or(0, |m| m.skip_mode as usize);
+        let ctx = self.above().map_or(0, |m| m.skip_mode() as usize) + self.left().map_or(0, |m| m.skip_mode() as usize);
         self.b.skip_mode = t.sd.symbol(&mut t.cdf.skip_mode[ctx]) == 1;
     }
 
@@ -401,7 +401,7 @@ impl FrameDec {
     fn interp_ctx(&self, dir: usize) -> usize {
         let rf = self.b.ref_frame[0];
         let ty = |m: Option<&Mi>| match m {
-            Some(m) if m.ref_frame[0] == rf || m.ref_frame[1] == rf => m.interp[dir] as usize,
+            Some(m) if m.ref_frame[0] == rf || m.ref_frame[1] == rf => m.interp()[dir] as usize,
             _ => 3,
         };
         let (l, a) = (ty(self.left()), ty(self.above()));
@@ -419,7 +419,7 @@ impl FrameDec {
 
     fn comp_group_ctx(&self) -> usize {
         let f = |m: Option<&Mi>| match m {
-            Some(m) if m.ref_frame[1] > 0 => m.comp_group_idx as usize,
+            Some(m) if m.ref_frame[1] > 0 => m.comp_group_idx() as usize,
             Some(m) if m.ref_frame[0] == ALTREF_FRAME => 3,
             _ => 0,
         };
@@ -431,7 +431,7 @@ impl FrameDec {
         let fwd = rel_dist(&self.seq, h.order_hints[self.b.ref_frame[0] as usize], h.order_hint).abs();
         let bck = rel_dist(&self.seq, h.order_hints[self.b.ref_frame[1] as usize], h.order_hint).abs();
         let f = |m: Option<&Mi>| match m {
-            Some(m) if m.ref_frame[1] > 0 => m.compound_idx as usize,
+            Some(m) if m.ref_frame[1] > 0 => m.compound_idx() as usize,
             Some(m) if m.ref_frame[0] == ALTREF_FRAME => 1,
             _ => 0,
         };
@@ -508,11 +508,11 @@ impl FrameDec {
                 return 64;
             }
             let m = self.mi_at(row - 1, col);
-            if m.skip && m.is_inter {
-                return 4 << MI_W_LOG2[m.size as usize];
+            if m.skip() && m.is_inter() {
+                return 4 << MI_W_LOG2[m.size() as usize];
             }
         }
-        1 << TX_W_LOG2[self.mi_at(row - 1, col).tx as usize]
+        1 << TX_W_LOG2[self.mi_at(row - 1, col).tx() as usize]
     }
 
     fn left_tx_h(&self, row: usize, col: usize) -> usize {
@@ -521,11 +521,11 @@ impl FrameDec {
                 return 64;
             }
             let m = self.mi_at(row, col - 1);
-            if m.skip && m.is_inter {
-                return 4 << MI_H_LOG2[m.size as usize];
+            if m.skip() && m.is_inter() {
+                return 4 << MI_H_LOG2[m.size() as usize];
             }
         }
-        1 << TX_H_LOG2[self.mi_at(row, col - 1).tx as usize]
+        1 << TX_H_LOG2[self.mi_at(row, col - 1).tx() as usize]
     }
 
     fn read_var_tx_size(&mut self, t: &mut Tile, row: usize, col: usize, tx: usize, depth: usize) {
@@ -556,7 +556,7 @@ impl FrameDec {
             for y in row..(row + h4).min(self.h.mi_rows) {
                 for x in col..(col + w4).min(self.h.mi_cols) {
                     let i = self.mi_idx(y, x);
-                    self.mi[i].tx = tx as u8;
+                    self.mi[i].set_tx(tx as u8);
                 }
             }
             self.b.tx = tx;

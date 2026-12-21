@@ -154,10 +154,16 @@ pub struct Dec<'a> {
     intra_split: bool,
     ctb_x: usize,
     ctb_y: usize,
-    coef: Vec<i32>,
+    coef: Vec<i16>,
     pub(super) mc: super::inter::McScratch,
     pub(super) bd_y: u32,
     pub(super) bd_c: u32,
+    /// Native 8-bit `u8` decoding directly into `RowFilter`'s `SharedFrame::planes8`.
+    pub(super) use_u8: bool,
+    /// Hoisted once per slice to eliminate per-block CPUID checks in MC/intra/ITX.
+    pub(super) has_avx2: bool,
+    /// Per-reference published row high-water cache (eliminates repeated atomic loads).
+    pub(super) ref_done: [[usize; 16]; 2],
 }
 
 const CTX_IDX_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 0];
@@ -210,6 +216,10 @@ impl<'a> Dec<'a> {
         }
         let mut mc = std::mem::take(&mut pic.mc);
         mc.ensure();
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
         Ok(Dec {
             sps: ctx.sps,
             pps: ctx.pps,
@@ -244,11 +254,15 @@ impl<'a> Dec<'a> {
             mc,
             bd_y: ctx.sps.bit_depth_luma,
             bd_c: ctx.sps.bit_depth_chroma,
+            use_u8: false,
+            has_avx2,
+            ref_done: [[0; 16]; 2],
         })
     }
 
     /// Has `follow` receive reconstructed samples directly and filter each CTB row as it completes.
     pub(super) fn with_row_filter(mut self, rf: &'a mut RowFilter) -> Self {
+        self.use_u8 = self.bd_y == 8 && self.bd_c == 8 && rf.is_u8();
         self.follow = Some(rf);
         self
     }
@@ -347,6 +361,11 @@ impl<'a> Dec<'a> {
                 }
             }
             let (x0, y0) = (self.ctb_x << sps.log2_ctb, self.ctb_y << sps.log2_ctb);
+            // In row-following mode, `CurPic::reusing_with_planes` skips whole-picture zeroing of
+            // `edges`/`nz`; clear just this CTB (256 B) right here while hot in L1 cache.
+            if self.follow.is_some() {
+                self.pic.clear_ctb_edges_nz(sps, rs);
+            }
             // Every completed CTB overwrites all of its luma and chroma samples (via inter, intra
             // or PCM coding units). Grey the CTB only if decoding fails part-way through, so stale
             // samples from a reused buffer cannot leak into damaged pictures.
@@ -544,7 +563,12 @@ impl<'a> Dec<'a> {
         }
         Self::fill4(&mut self.pic.skip, w4, x0, y0, size, size, skip as u8);
         Self::fill4(&mut self.pic.ct_depth, w4, x0, y0, size, size, depth as u8);
-        Self::fill4(&mut self.pic.nofilter, w4, x0, y0, size, size, self.cu_bypass as u8);
+        if self.pps.transquant_bypass || self.sps.pcm {
+            Self::fill4(&mut self.pic.nofilter, w4, x0, y0, size, size, self.cu_bypass as u8);
+            if self.cu_bypass {
+                self.pic.nofilter_dirty = true;
+            }
+        }
         self.mark_edges(x0, y0, size, size, EDGE_TU_V | EDGE_TU_H);
         self.part_mode = PartMode::P2Nx2N;
         self.intra_split = false;
@@ -583,6 +607,7 @@ impl<'a> Dec<'a> {
             Self::fill4(&mut self.pic.ipm, w4, x0, y0, size, size, 1);
             if sps.pcm_loop_filter_disabled {
                 Self::fill4(&mut self.pic.nofilter, w4, x0, y0, size, size, 1);
+                self.pic.nofilter_dirty = true;
             }
         } else if rqt_root_cbf {
             self.max_trafo_depth = if self.cu_pred_mode == PRED_INTRA { sps.max_th_depth_intra + self.intra_split as u32 } else { sps.max_th_depth_inter };
@@ -744,6 +769,31 @@ impl<'a> Dec<'a> {
         let mut r = BitReader::new(&data[start..]);
         let n = 1usize << log2;
         let (bl, bc) = (sps.pcm_bit_depth_luma, sps.pcm_bit_depth_chroma);
+        if self.use_u8 {
+            let (p, stride, row0) = plane8_mut_target(&mut self.follow, 0);
+            for y in 0..n {
+                for x in 0..n {
+                    let v = r.bits(bl)? << (8 - bl);
+                    p[(y0 + y - row0) * stride + x0 + x] = v as u8;
+                }
+            }
+            if sps.chroma_format_idc != 0 {
+                let (sx, sy) = sps.chroma_shift();
+                let (cw, ch) = (n >> sx, n >> sy);
+                for c in 1..3 {
+                    let (p, stride, row0) = plane8_mut_target(&mut self.follow, c);
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let v = r.bits(bc)? << (8 - bc);
+                            p[((y0 >> sy) + y - row0) * stride + (x0 >> sx) + x] = v as u8;
+                        }
+                    }
+                }
+            }
+            let used = r.pos().div_ceil(8);
+            self.cab.restart_at(start + used);
+            return Ok(());
+        }
         {
             let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, 0);
             for y in 0..n {
@@ -900,12 +950,10 @@ impl<'a> Dec<'a> {
     fn intra_predict(&mut self, c: usize, x: usize, y: usize, log2: u32, mode: u32) {
         let n = 1usize << log2;
         let (sx, sy) = if c == 0 { (0, 0) } else { self.sps.chroma_shift() };
-        let bd = if c == 0 { self.bd_y } else { self.bd_c };
         let (xl, yl) = (x << sx, y << sy);
         let (ux, uy) = (4usize >> sx, 4usize >> sy);
-        let mut line = [0u16; 129];
-        let mut av = [false; 129];
         let constrained = self.pps.constrained_intra_pred;
+        let has_avx2 = self.has_avx2;
         let (geo, sps, slice_addr_rs, ctb_slice_addr, pred_mode, w4) = (
             self.geo,
             self.sps,
@@ -922,6 +970,43 @@ impl<'a> Dec<'a> {
         };
         let ctb_h_c = (1usize << sps.log2_ctb) >> sy;
         let above_from_saved = self.follow.is_some() && y > 0 && (y & (ctb_h_c - 1)) == 0;
+        let len = 4 * n + 1;
+        let filter = c == 0 || sps.chroma_format_idc == 3;
+        if self.use_u8 {
+            let mut line = [0u8; 129];
+            let mut av = [false; 129];
+            let (p, stride, row0, above) = self.follow.as_mut().expect("use_u8 requires row filter").plane8_tail_and_above(c);
+            let mut r = 0;
+            while r < 2 * n {
+                if ok((x as i32 - 1) << sx, ((y + r) << sy) as i32) {
+                    for k in r..(r + uy).min(2 * n) {
+                        line[2 * n - 1 - k] = p[(y + k - row0) * stride + x - 1];
+                        av[2 * n - 1 - k] = true;
+                    }
+                }
+                r += uy;
+            }
+            if ok((x as i32 - 1) << sx, (y as i32 - 1) << sy) {
+                line[2 * n] = if above_from_saved { above[x - 1] } else { p[(y - 1 - row0) * stride + x - 1] };
+                av[2 * n] = true;
+            }
+            let mut i = 0;
+            while i < 2 * n {
+                if ok(((x + i) << sx) as i32, (y as i32 - 1) << sy) {
+                    for k in i..(i + ux).min(2 * n) {
+                        line[2 * n + 1 + k] = if above_from_saved { above[x + k] } else { p[(y - 1 - row0) * stride + x + k] };
+                        av[2 * n + 1 + k] = true;
+                    }
+                }
+                i += ux;
+            }
+            intra::substitute_u8(&mut line[..len], &av[..len]);
+            intra::predict_strided_u8(&line[..len], log2, mode, filter, c == 0, c == 0 && sps.strong_intra_smoothing, &mut p[(y - row0) * stride + x..], stride, has_avx2);
+            return;
+        }
+        let bd = if c == 0 { self.bd_y } else { self.bd_c };
+        let mut line = [0u16; 129];
+        let mut av = [false; 129];
         let (p, stride, row0, above): (&mut [u16], usize, usize, &[u16]) = match self.follow.as_mut() {
             Some(rf) => rf.plane_tail_and_above(c),
             None => {
@@ -954,10 +1039,8 @@ impl<'a> Dec<'a> {
             }
             i += ux;
         }
-        let len = 4 * n + 1;
         intra::substitute(&mut line[..len], &av[..len], bd);
-        let filter = c == 0 || sps.chroma_format_idc == 3;
-        intra::predict_strided(&line[..len], log2, mode, filter, c == 0, c == 0 && sps.strong_intra_smoothing, bd, &mut p[(y - row0) * stride + x..], stride);
+        intra::predict_strided_with(&line[..len], log2, mode, filter, c == 0, c == 0 && sps.strong_intra_smoothing, bd, &mut p[(y - row0) * stride + x..], stride, has_avx2);
     }
 
     // ---------------------------------------------------------------- residual
@@ -974,37 +1057,62 @@ impl<'a> Dec<'a> {
         } else {
             0
         };
-        let (skip, max_x, max_y) = self.residual_coding(log2, c, scan_idx)?;
         let bd = if c == 0 { self.bd_y } else { self.bd_c };
+        let qp = if !self.cu_bypass { self.block_qp(c) } else { 0 };
+        let scaling = if !self.cu_bypass {
+            self.scaling.map(|s| s.get(log2, if intra { c } else { 3 + c }))
+        } else {
+            None
+        };
+        let (skip, max_x, max_y) = self.residual_coding(log2, c, scan_idx, bd, qp, scaling)?;
         let maxv = (1i32 << bd) - 1;
         let dst_tx = intra && c == 0 && log2 == 2;
-        if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
-            let qp = self.block_qp(c);
-            let m: Option<&[u8]> = self.scaling.map(|s| s.get(log2, if intra { c } else { 3 + c }));
-            transform::dequantise(&mut self.coef, log2, qp, bd, m, 0, 0);
-            let shift = 20 - bd;
-            let rnd = 1i32 << (shift - 1);
-            let t = ((64 * self.coef[0] + 64) >> 7).clamp(-32768, 32767);
-            let dc = (64 * t + rnd) >> shift;
-            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
-            add_dc_block(&mut p[(y - row0) * stride + x..], stride, n, dc, maxv);
+        let has_avx2 = self.has_avx2;
+        if self.use_u8 {
+            if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
+                let t = ((64 * self.coef[0] as i32 + 64) >> 7).clamp(-32768, 32767);
+                let dc = (64 * t + 2048) >> 12;
+                let (p, stride, row0) = plane8_mut_target(&mut self.follow, c);
+                add_dc_block_u8(&mut p[(y - row0) * stride + x..], stride, n, dc, has_avx2);
+                return Ok(());
+            }
+            let (p, stride, row0) = plane8_mut_target(&mut self.follow, c);
+            if !self.cu_bypass && !skip {
+                transform::inverse_add_i16_u8(&self.coef, log2, dst_tx, max_x, max_y, &mut p[(y - row0) * stride + x..], stride, has_avx2);
+                return Ok(());
+            }
+            let mut tmp = [0i32; 32 * 32];
+            for (d, &v) in tmp[..n * n].iter_mut().zip(&self.coef[..n * n]) {
+                *d = v as i32;
+            }
+            if !self.cu_bypass {
+                transform::skip(&mut tmp[..n * n], log2, 8);
+            }
+            add_residual_block_u8(&mut p[(y - row0) * stride + x..], stride, &tmp[..n * n], n);
             return Ok(());
         }
-        if !self.cu_bypass {
-            let qp = self.block_qp(c);
-            let m: Option<&[u8]> = match self.scaling {
-                Some(s) if !(skip && log2 > 2) => Some(s.get(log2, if intra { c } else { 3 + c })),
-                _ => None,
-            };
-            transform::dequantise(&mut self.coef, log2, qp, bd, m, max_x, max_y);
-            if skip {
-                transform::skip(&mut self.coef, log2, bd);
-            } else {
-                transform::inverse(&mut self.coef, log2, dst_tx, bd, max_x, max_y);
-            }
+        if !self.cu_bypass && !skip && !dst_tx && max_x == 0 && max_y == 0 {
+            let shift = 20 - bd;
+            let rnd = 1i32 << (shift - 1);
+            let t = ((64 * self.coef[0] as i32 + 64) >> 7).clamp(-32768, 32767);
+            let dc = (64 * t + rnd) >> shift;
+            let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
+            add_dc_block_with(&mut p[(y - row0) * stride + x..], stride, n, dc, maxv, has_avx2);
+            return Ok(());
         }
         let (p, stride, row0) = plane_mut_target(&mut self.follow, self.pic, c);
-        add_residual_block(&mut p[(y - row0) * stride + x..], stride, &self.coef[..n * n], n, maxv);
+        if !self.cu_bypass && !skip {
+            transform::inverse_add_i16_with(&self.coef, log2, dst_tx, bd, max_x, max_y, &mut p[(y - row0) * stride + x..], stride, has_avx2);
+            return Ok(());
+        }
+        let mut tmp = [0i32; 32 * 32];
+        for (d, &v) in tmp[..n * n].iter_mut().zip(&self.coef[..n * n]) {
+            *d = v as i32;
+        }
+        if !self.cu_bypass {
+            transform::skip(&mut tmp[..n * n], log2, bd);
+        }
+        add_residual_block(&mut p[(y - row0) * stride + x..], stride, &tmp[..n * n], n, maxv);
         Ok(())
     }
 
@@ -1030,12 +1138,23 @@ impl<'a> Dec<'a> {
         qpc + off_c
     }
 
-    /// residual_coding() (7.3.8.11): fills `self.coef` with the coefficient levels of an `n` x `n`
-    /// block and returns (transform_skip, max_x, max_y).
-    fn residual_coding(&mut self, log2: u32, c: usize, scan_idx: usize) -> Result<(bool, usize, usize)> {
+    /// residual_coding() (7.3.8.11): fills `self.coef` with dequantised `i16` coefficients (or raw
+    /// levels when `cu_bypass`) of an `n` x `n` block and returns (transform_skip, max_x, max_y).
+    fn residual_coding(&mut self, log2: u32, c: usize, scan_idx: usize, bd: u32, qp: i32, scaling: Option<&[u8]>) -> Result<(bool, usize, usize)> {
         let n = 1usize << log2;
         let luma = c == 0;
         let skip = self.pps.transform_skip && !self.cu_bypass && log2 <= 2 && self.cab.decision(TRANSFORM_SKIP_FLAG_OFFSET + if luma { 0 } else { 1 }) == 1;
+        let deq_m = if skip && log2 > 2 { None } else { scaling };
+        let deq_shift = bd + log2 + 10 - 15;
+        let deq_scale = transform::LEVEL_SCALE[(qp % 6) as usize];
+        let deq_up = (qp / 6) as u32;
+        let flat_exp = deq_shift as i32 - deq_up as i32 - 4;
+        let flat_mul = deq_scale << (-flat_exp).max(0);
+        let flat_sh = flat_exp.max(0) as u32;
+        let flat_rnd = (1i32 << flat_sh) >> 1;
+        let mat_scale = (deq_scale as i64) << deq_up;
+        let mat_rnd = 1i64 << (deq_shift - 1);
+        let cu_bypass = self.cu_bypass;
         let (ctx_off, ctx_shift) = if luma { (3 * (log2 as usize - 2) + ((log2 as usize - 1) >> 2), (log2 as usize + 1) >> 2) } else { (15, log2 as usize - 2) };
         let cmax = (log2 as usize) * 2 - 1;
         let mut px = 0;
@@ -1238,8 +1357,15 @@ impl<'a> Dec<'a> {
                 let neg = if k < nsigns { (signs >> (31 - k)) & 1 == 1 } else { sum_abs & 1 == 1 };
                 let pos = sig[k] as usize;
                 let (xc, yc) = ((xs << 2) + pos_scan[pos].0 as usize, (ys << 2) + pos_scan[pos].1 as usize);
-                let v = if neg { -abs } else { abs };
-                self.coef[yc * n + xc] = v.clamp(-32768, 32767);
+                let v = (if neg { -abs } else { abs }).clamp(-32768, 32767);
+                let idx = yc * n + xc;
+                self.coef[idx] = if cu_bypass {
+                    v as i16
+                } else if let Some(m) = deq_m {
+                    (((v as i64 * m[idx] as i64 * mat_scale + mat_rnd) >> deq_shift).clamp(-32768, 32767)) as i16
+                } else {
+                    (((v * flat_mul + flat_rnd) >> flat_sh).clamp(-32768, 32767)) as i16
+                };
                 max_x = max_x.max(xc);
                 max_y = max_y.max(yc);
             }
@@ -1273,18 +1399,65 @@ pub(super) fn plane_mut_target<'b>(
     }
 }
 
+/// Mutable access to the 8-bit `RowFilter` destination plane for component `c`.
+#[inline(always)]
+pub(super) fn plane8_mut_target<'b>(
+    follow: &'b mut Option<&mut RowFilter>,
+    c: usize,
+) -> (&'b mut [u8], usize, usize) {
+    follow.as_mut().expect("use_u8 requires row filter").plane8_tail(c)
+}
+
 /// Adds a constant DC residual `dc` to an `n` x `n` block in `dst` (row stride `stride`), clamping
 /// samples to `0..=maxv`.
-fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+fn add_dc_block_with(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32, has_avx2: bool) {
     if dc == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if maxv <= 4095 && is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was detected just above and `maxv <= 4095` keeps `p + dc` within `i16`.
+    if maxv <= 4095 && has_avx2 {
+        // SAFETY: caller verified AVX2 and `maxv <= 4095` keeps `p + dc` within `i16`.
         return unsafe { x86::add_dc_block(dst, stride, n, dc, maxv) };
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = has_avx2;
     add_dc_block_scalar(dst, stride, n, dc, maxv);
+}
+
+#[cfg(test)]
+fn add_dc_block(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+    add_dc_block_with(dst, stride, n, dc, maxv, has_avx2);
+}
+
+/// Adds a constant DC residual `dc` to an 8-bit `n` x `n` block using saturating `vpaddusb`/`vpsubusb`.
+fn add_dc_block_u8(dst: &mut [u8], stride: usize, n: usize, dc: i32, has_avx2: bool) {
+    if dc == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 {
+        return unsafe { x86::add_dc_block_u8(dst, stride, n, dc) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = has_avx2;
+    for yy in 0..n {
+        for d in &mut dst[yy * stride..yy * stride + n] {
+            *d = (*d as i32 + dc).clamp(0, 255) as u8;
+        }
+    }
+}
+
+fn add_residual_block_u8(dst: &mut [u8], stride: usize, coef: &[i32], n: usize) {
+    for yy in 0..n {
+        let row = &mut dst[yy * stride..yy * stride + n];
+        for (d, &r) in row.iter_mut().zip(&coef[yy * n..yy * n + n]) {
+            *d = (*d as i32 + r).clamp(0, 255) as u8;
+        }
+    }
 }
 
 fn add_dc_block_scalar(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i32) {
@@ -1366,6 +1539,73 @@ mod x86 {
                 }
             }
             _ => super::add_dc_block_scalar(dst, stride, n, dc, maxv),
+        }
+    }
+
+    /// 32-wide saturating `vpaddusb`/`vpsubusb` DC residual add directly on `u8` plane.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_dc_block_u8(dst: &mut [u8], stride: usize, n: usize, dc: i32) {
+        if n == 0 {
+            return;
+        }
+        assert!(dst.len() >= (n - 1) * stride + n);
+        let dp = dst.as_mut_ptr();
+        if dc > 0 {
+            let v = dc.min(255) as u8 as i8;
+            let v256 = _mm256_set1_epi8(v);
+            let v128 = _mm256_castsi256_si128(v256);
+            match n {
+                32 => for r in 0..32 {
+                    let p = dp.add(r * stride);
+                    _mm256_storeu_si256(p.cast(), _mm256_adds_epu8(_mm256_loadu_si256(p.cast()), v256));
+                },
+                16 => for r in 0..16 {
+                    let p = dp.add(r * stride);
+                    _mm_storeu_si128(p.cast(), _mm_adds_epu8(_mm_loadu_si128(p.cast()), v128));
+                },
+                8 => for r in 0..8 {
+                    let p = dp.add(r * stride);
+                    _mm_storel_epi64(p.cast(), _mm_adds_epu8(_mm_loadl_epi64(p.cast()), v128));
+                },
+                4 => for r in 0..4 {
+                    let p = dp.add(r * stride);
+                    let cur = _mm_cvtsi32_si128(p.cast::<i32>().read_unaligned());
+                    p.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(_mm_adds_epu8(cur, v128)));
+                },
+                _ => for yy in 0..n {
+                    for d in &mut dst[yy * stride..yy * stride + n] {
+                        *d = (*d as i32 + dc).clamp(0, 255) as u8;
+                    }
+                },
+            }
+        } else {
+            let v = (-dc).min(255) as u8 as i8;
+            let v256 = _mm256_set1_epi8(v);
+            let v128 = _mm256_castsi256_si128(v256);
+            match n {
+                32 => for r in 0..32 {
+                    let p = dp.add(r * stride);
+                    _mm256_storeu_si256(p.cast(), _mm256_subs_epu8(_mm256_loadu_si256(p.cast()), v256));
+                },
+                16 => for r in 0..16 {
+                    let p = dp.add(r * stride);
+                    _mm_storeu_si128(p.cast(), _mm_subs_epu8(_mm_loadu_si128(p.cast()), v128));
+                },
+                8 => for r in 0..8 {
+                    let p = dp.add(r * stride);
+                    _mm_storel_epi64(p.cast(), _mm_subs_epu8(_mm_loadl_epi64(p.cast()), v128));
+                },
+                4 => for r in 0..4 {
+                    let p = dp.add(r * stride);
+                    let cur = _mm_cvtsi32_si128(p.cast::<i32>().read_unaligned());
+                    p.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(_mm_subs_epu8(cur, v128)));
+                },
+                _ => for yy in 0..n {
+                    for d in &mut dst[yy * stride..yy * stride + n] {
+                        *d = (*d as i32 + dc).clamp(0, 255) as u8;
+                    }
+                },
+            }
         }
     }
 

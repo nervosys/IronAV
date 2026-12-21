@@ -389,8 +389,9 @@ pub fn provider_supports(backend: Backend, codec: CodecId, direction: Direction)
     PROVIDERS.iter().any(|p| p.backend == backend && p.direction == direction && p.codecs.contains(&codec))
 }
 
-fn lib_dirs() -> Vec<PathBuf> {
-    match Platform::current() {
+fn lib_dirs() -> &'static [PathBuf] {
+    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| match Platform::current() {
         Platform::Windows => {
             let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
             vec![Path::new(&root).join("System32")]
@@ -413,7 +414,7 @@ fn lib_dirs() -> Vec<PathBuf> {
             let from_env = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             from_env.split(':').filter(|d| !d.is_empty()).chain(fixed).map(PathBuf::from).collect()
         }
-    }
+    })
 }
 
 fn find_lib(names: &[&str]) -> Option<PathBuf> {

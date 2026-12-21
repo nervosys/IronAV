@@ -42,11 +42,16 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
                 jobs.push((p, k * BAND_MI, band));
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_sse41 = false;
+
         for_each_par(jobs, threads, |(p, mi0, mut band)| {
             let (sx, sy) = geo(p);
             for row in (mi0..(mi0 + BAND_MI).min(f.h.mi_rows)).step_by(1 << sy) {
                 for col in (0..f.h.mi_cols).step_by(1 << sx) {
-                    edge(f, &mut band, p, 0, row, col, sx, sy);
+                    edge(f, &mut band, p, 0, row, col, sx, sy, has_sse41);
                 }
             }
         });
@@ -73,7 +78,7 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
             let (sx, sy) = geo(p);
             for row in (0..f.h.mi_rows).step_by(1 << sy) {
                 for col in (col0..col1).step_by(1 << sx) {
-                    edge_raw(f, sp.ptr, sp.len, sp.stride, 0, p, 1, row, col, sx, sy);
+                    edge_raw(f, sp.ptr, sp.len, sp.stride, 0, p, 1, row, col, sx, sy, has_sse41);
                 }
             }
         });
@@ -81,10 +86,125 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
     f.planes = planes;
 }
 
+/// Streams deblocking on one 64-row band of native `u8` planes: vertical edges over `vert_mi`
+/// (shifted 2 MI rows ahead so Pass 1 never reads un-vertically-filtered pixels), then horizontal
+/// edges over `horiz_mi`. `planes[p]` starts at plane row `row0s[p]` (`<=` every accessed row).
+pub(crate) fn deblock_band_u8(
+    f: &FrameDec,
+    planes: &mut [&mut [u8]; 3],
+    strides: [usize; 3],
+    row0s: [usize; 3],
+    vert_mi: std::ops::Range<usize>,
+    horiz_mi: std::ops::Range<usize>,
+) {
+    let on = |p: usize| p == 0 || f.h.lf_level[p + 1] != 0;
+    #[cfg(target_arch = "x86_64")]
+    let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_sse41 = false;
+
+    for p in 0..f.num_planes {
+        if !on(p) {
+            continue;
+        }
+        let (sx, sy) = if p == 0 { (0, 0) } else { (f.ss[0], f.ss[1]) };
+        let stride = strides[p];
+        let row0 = row0s[p];
+        let ptr = planes[p].as_mut_ptr();
+        let len = planes[p].len();
+        // Align start to multiple of `1 << sy`.
+        let vstart = (vert_mi.start + sy) & !sy;
+        for row in (vstart..vert_mi.end).step_by(1 << sy) {
+            for col in (0..f.h.mi_cols).step_by(1 << sx) {
+                edge_raw_u8(f, ptr, len, stride, row0, p, 0, row, col, sx, sy, has_sse41);
+            }
+        }
+        let hstart = (horiz_mi.start + sy) & !sy;
+        for row in (hstart..horiz_mi.end).step_by(1 << sy) {
+            for col in (0..f.h.mi_cols).step_by(1 << sx) {
+                edge_raw_u8(f, ptr, len, stride, row0, p, 1, row, col, sx, sy, has_sse41);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_raw_u8(
+    f: &FrameDec,
+    ptr: *mut u8,
+    len: usize,
+    stride: usize,
+    row0: usize,
+    plane: usize,
+    pass: usize,
+    row: usize,
+    col: usize,
+    sx: usize,
+    sy: usize,
+    has_sse41: bool,
+) {
+    let (x, y) = (col * 4, row * 4);
+    if x >= f.h.width as usize || y >= f.h.height as usize || (pass == 0 && x == 0) || (pass == 1 && y == 0) {
+        return;
+    }
+    let (xp, yp) = (x >> sx, y >> sy);
+    let (row, col) = (row | sy, col | sx);
+    let (prow, pcol) = if pass == 0 { (row, col - (1 << sx)) } else { (row - (1 << sy), col) };
+    let ls = f.lf_stride[plane];
+    let tx = f.lf_tx[plane][(row >> sy) * ls + (col >> sx)] as usize;
+    let ptx = f.lf_tx[plane][(prow >> sy) * ls + (pcol >> sx)] as usize;
+    let (tl, ptl) = if pass == 0 { (TX_W_LOG2[tx], TX_W_LOG2[ptx]) } else { (TX_H_LOG2[tx], TX_H_LOG2[ptx]) };
+    let pos = if pass == 0 { xp } else { yp };
+    if pos & ((1 << tl) - 1) != 0 {
+        return;
+    }
+    let (m, pm) = (&f.mi[row * f.mi_stride + col], &f.mi[prow * f.mi_stride + pcol]);
+    let psz = plane_block(m.size() as usize, sx, sy);
+    let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
+    if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
+        return;
+    }
+    let size = (1usize << tl.min(ptl)).min(if plane == 0 { 16 } else { 8 });
+    let mut lvl = level(f, row, col, plane, pass);
+    if lvl == 0 {
+        lvl = level(f, prow, pcol, plane, pass);
+    }
+    if lvl == 0 {
+        return;
+    }
+    let sh = f.h.lf_sharpness as i32;
+    let shift = if sh > 4 { 2 } else if sh > 0 { 1 } else { 0 };
+    let limit = if sh > 0 { (lvl >> shift).clamp(1, 9 - sh) } else { (lvl >> shift).max(1) };
+    let lim = [limit, 2 * (lvl + 2) + limit, lvl >> 4];
+
+    #[cfg(target_arch = "x86_64")]
+    if has_sse41 {
+        let n: usize = if size == 4 { 2 } else if plane > 0 { 3 } else if size == 8 { 4 } else { 7 };
+        if pass == 1 {
+            let base = (yp - row0) * stride + xp;
+            if base >= n * stride && base + (n - 1) * stride + 3 < len {
+                // SAFETY: SSE4.1 checked once per band; all reads/writes are inside `[0, len)`.
+                unsafe { filter4_horiz_u8_sse41(ptr, base, stride, size, plane > 0, lim) };
+                return;
+            }
+        } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
+            // SAFETY: SSE4.1 checked once per band; 4 rows x `2*n` cols around `xp` are in-bounds.
+            unsafe { filter4_vert_u8_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim) };
+            return;
+        }
+    }
+    let _ = has_sse41;
+
+    for i in 0..4 {
+        let (px, py) = if pass == 0 { (xp, yp + i) } else { (xp + i, yp) };
+        filter_raw_u8(ptr, len, stride, row0, px, py, pass == 0, size, plane > 0, lim);
+    }
+}
+
 /// edge_loop_filter: the edge on the left (pass 0) or top (pass 1) of the 4x4 at (`row`, `col`).
 #[allow(clippy::too_many_arguments)]
-fn edge(f: &FrameDec, p: &mut Band, plane: usize, pass: usize, row: usize, col: usize, sx: usize, sy: usize) {
-    edge_raw(f, p.data.as_mut_ptr(), p.data.len(), p.stride, p.row0, plane, pass, row, col, sx, sy);
+fn edge(f: &FrameDec, p: &mut Band, plane: usize, pass: usize, row: usize, col: usize, sx: usize, sy: usize, has_sse41: bool) {
+    edge_raw(f, p.data.as_mut_ptr(), p.data.len(), p.stride, p.row0, plane, pass, row, col, sx, sy, has_sse41);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,6 +220,7 @@ fn edge_raw(
     col: usize,
     sx: usize,
     sy: usize,
+    has_sse41: bool,
 ) {
     let (x, y) = (col * 4, row * 4);
     if x >= f.h.width as usize || y >= f.h.height as usize || (pass == 0 && x == 0) || (pass == 1 && y == 0) {
@@ -118,9 +239,9 @@ fn edge_raw(
     }
     // Inside a block, an edge between two skipped inter transform blocks is not filtered.
     let (m, pm) = (&f.mi[row * f.mi_stride + col], &f.mi[prow * f.mi_stride + pcol]);
-    let psz = plane_block(m.size as usize, sx, sy);
+    let psz = plane_block(m.size() as usize, sx, sy);
     let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
-    if pos & ((1 << bl) - 1) != 0 && m.skip && m.ref_frame[0] > 0 && pm.skip && pm.ref_frame[0] > 0 {
+    if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
         return;
     }
     let size = (1usize << tl.min(ptl)).min(if plane == 0 { 16 } else { 8 });
@@ -138,22 +259,23 @@ fn edge_raw(
     let lim = [limit << (bd - 8), (2 * (lvl + 2) + limit) << (bd - 8), (lvl >> 4) << (bd - 8)];
 
     #[cfg(target_arch = "x86_64")]
-    if bd <= 10 && std::arch::is_x86_feature_detected!("sse4.1") {
+    if bd <= 10 && has_sse41 {
         let n: usize = if size == 4 { 2 } else if plane > 0 { 3 } else if size == 8 { 4 } else { 7 };
         if pass == 1 {
             // Horizontal edge: 4 adjacent columns are contiguous in every row -> zero transpose!
             let base = (yp - row0) * stride + xp;
             if base >= n * stride && base + (n - 1) * stride + 3 < len {
-                // SAFETY: SSE4.1 checked above; all reads/writes are within `[0, len)` and strictly inside columns `xp..xp+4`.
+                // SAFETY: SSE4.1 checked once per frame; all reads/writes are within `[0, len)` and strictly inside columns `xp..xp+4`.
                 unsafe { filter4_horiz_sse41(ptr, base, stride, size, plane > 0, lim, bd) };
                 return;
             }
         } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
-            // SAFETY: SSE4.1 checked above; all 4 rows x `2*n` columns around `xp` are in-bounds within this band.
+            // SAFETY: SSE4.1 checked once per frame; all 4 rows x `2*n` columns around `xp` are in-bounds within this band.
             unsafe { filter4_vert_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim, bd) };
             return;
         }
     }
+    let _ = has_sse41;
 
     for i in 0..4 {
         let (px, py) = if pass == 0 { (xp, yp + i) } else { (xp + i, yp) };
@@ -168,7 +290,7 @@ fn level(f: &FrameDec, row: usize, col: usize, plane: usize, pass: usize) -> i32
     let i = if plane == 0 { pass } else { plane + 1 };
     let dlf = f.delta_lf.get(at).map_or(0, |d| if h.delta_lf_multi { d[i] } else { d[0] } as i32);
     let mut lvl = (dlf + h.lf_level[i] as i32).clamp(0, 63);
-    let seg = f.mi[at].seg as usize;
+    let seg = f.mi[at].seg() as usize;
     if h.seg_enabled && h.feature_enabled[seg][1 + i] {
         lvl = (lvl + h.feature_data[seg][1 + i]).clamp(0, 63);
     }
@@ -178,7 +300,8 @@ fn level(f: &FrameDec, row: usize, col: usize, plane: usize, pass: usize) -> i32
         let rf = m.ref_frame[0].max(0) as usize;
         lvl += h.lf_ref_deltas[rf] * scale;
         if rf > 0 {
-            lvl += h.lf_mode_deltas[(m.y_mode != GLOBALMV && m.y_mode != GLOBAL_GLOBALMV) as usize] * scale;
+            let ym = m.y_mode();
+            lvl += h.lf_mode_deltas[(ym != GLOBALMV && ym != GLOBAL_GLOBALMV) as usize] * scale;
         }
         lvl = lvl.clamp(0, 63);
     }
@@ -483,6 +606,331 @@ unsafe fn filter4_vert_sse41(ptr: *mut u16, base: usize, stride: usize, n: usize
     }
 }
 
+/// Native 8-bit SSE4.1 horizontal edge filter for 4 contiguous `u8` pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter4_horiz_u8_sse41(ptr: *mut u8, base: usize, stride: usize, size: usize, chroma: bool, lim: [i32; 3]) -> usize {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    unsafe fn load4(p: *const u8) -> __m128i {
+        _mm_cvtepu8_epi16(_mm_cvtsi32_si128((p as *const i32).read_unaligned()))
+    }
+    #[inline(always)]
+    unsafe fn store4(p: *mut u8, v: __m128i) {
+        (p as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(v, v)));
+    }
+    #[inline(always)]
+    unsafe fn ad(a: __m128i, b: __m128i) -> __m128i {
+        _mm_abs_epi16(_mm_sub_epi16(a, b))
+    }
+    #[inline(always)]
+    unsafe fn le(a: __m128i, b: __m128i) -> __m128i {
+        _mm_cmpeq_epi16(_mm_max_epi16(a, b), b)
+    }
+
+    let len = if size == 4 { 4 } else if chroma { 6 } else if size == 8 { 8 } else { 16 };
+    let q0p = ptr.add(base);
+    let s6 = load4(q0p.sub(2 * stride));
+    let s7 = load4(q0p.sub(stride));
+    let s8 = load4(q0p);
+    let s9 = load4(q0p.add(stride));
+
+    let vlim = _mm_set1_epi16(lim[0] as i16);
+    let vblim = _mm_set1_epi16(lim[1] as i16);
+    let vthr = _mm_set1_epi16(lim[2] as i16);
+
+    let e_lhs = _mm_add_epi16(_mm_slli_epi16(ad(s7, s8), 1), _mm_srai_epi16(ad(s6, s9), 1));
+    let mut active = _mm_and_si128(_mm_and_si128(le(ad(s6, s7), vlim), le(ad(s9, s8), vlim)), le(e_lhs, vblim));
+
+    let (mut s5, mut s10, mut s4, mut s11) = (_mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128());
+    if len >= 6 {
+        s5 = load4(q0p.sub(3 * stride));
+        s10 = load4(q0p.add(2 * stride));
+        active = _mm_and_si128(active, _mm_and_si128(le(ad(s5, s6), vlim), le(ad(s10, s9), vlim)));
+    }
+    if len >= 8 {
+        s4 = load4(q0p.sub(4 * stride));
+        s11 = load4(q0p.add(3 * stride));
+        active = _mm_and_si128(active, _mm_and_si128(le(ad(s4, s5), vlim), le(ad(s11, s10), vlim)));
+    }
+    active = _mm_and_si128(active, _mm_cvtsi64_si128(-1i64));
+    if _mm_movemask_epi8(active) == 0 {
+        return 0;
+    }
+
+    let vone = _mm_set1_epi16(1);
+    let flat_active = if size >= 8 {
+        let mut f = _mm_and_si128(le(ad(s6, s7), vone), le(ad(s9, s8), vone));
+        f = _mm_and_si128(f, _mm_and_si128(le(ad(s5, s7), vone), le(ad(s10, s8), vone)));
+        if len >= 8 {
+            f = _mm_and_si128(f, _mm_and_si128(le(ad(s4, s7), vone), le(ad(s11, s8), vone)));
+        }
+        _mm_and_si128(active, f)
+    } else {
+        _mm_setzero_si128()
+    };
+
+    let mut out = [_mm_setzero_si128(); 16];
+    out[4] = s4;
+    out[5] = s5;
+    out[6] = s6;
+    out[7] = s7;
+    out[8] = s8;
+    out[9] = s9;
+    out[10] = s10;
+    out[11] = s11;
+
+    let mut flat2_active = _mm_setzero_si128();
+    let mut flat2_any = false;
+    if size >= 16 && _mm_movemask_epi8(flat_active) != 0 {
+        let s3 = load4(q0p.sub(5 * stride));
+        let s2 = load4(q0p.sub(6 * stride));
+        let s1 = load4(q0p.sub(7 * stride));
+        let s12 = load4(q0p.add(4 * stride));
+        let s13 = load4(q0p.add(5 * stride));
+        let s14 = load4(q0p.add(6 * stride));
+        out[1] = s1;
+        out[2] = s2;
+        out[3] = s3;
+        out[12] = s12;
+        out[13] = s13;
+        out[14] = s14;
+        let g = _mm_and_si128(
+            _mm_and_si128(le(ad(s3, s7), vone), le(ad(s12, s8), vone)),
+            _mm_and_si128(
+                _mm_and_si128(le(ad(s2, s7), vone), le(ad(s13, s8), vone)),
+                _mm_and_si128(le(ad(s1, s7), vone), le(ad(s14, s8), vone)),
+            ),
+        );
+        flat2_active = _mm_and_si128(flat_active, g);
+        if _mm_movemask_epi8(flat2_active) != 0 {
+            flat2_any = true;
+            let s = [_mm_setzero_si128(), s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, _mm_setzero_si128()];
+            let v8 = _mm_set1_epi16(8);
+            let mut win = _mm_add_epi16(_mm_slli_epi16(s[1], 2), _mm_slli_epi16(s[1], 1));
+            for &sv in &s[2..=8] {
+                win = _mm_add_epi16(win, sv);
+            }
+            for i in -6isize..6 {
+                let idx = (8 + i) as usize;
+                let t = _mm_add_epi16(win, _mm_add_epi16(_mm_add_epi16(s[idx - 1], s[idx]), s[idx + 1]));
+                let sm = _mm_srai_epi16(_mm_add_epi16(t, v8), 4);
+                out[idx] = _mm_blendv_epi8(out[idx], sm, flat2_active);
+                let add_idx = (8 + (i + 7).min(6)) as usize;
+                let sub_idx = (8 + (i - 6).max(-7)) as usize;
+                win = _mm_sub_epi16(_mm_add_epi16(win, s[add_idx]), s[sub_idx]);
+            }
+        }
+    }
+
+    let flat1_mask = _mm_andnot_si128(flat2_active, flat_active);
+    if _mm_movemask_epi8(flat1_mask) != 0 {
+        let v4 = _mm_set1_epi16(4);
+        if chroma {
+            let w0 = _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(s5, 1), s5), _mm_slli_epi16(_mm_add_epi16(s6, s7), 1)), s8);
+            let w1 = _mm_add_epi16(_mm_add_epi16(s5, s9), _mm_slli_epi16(_mm_add_epi16(_mm_add_epi16(s6, s7), s8), 1));
+            let w2 = _mm_add_epi16(_mm_add_epi16(s6, s10), _mm_slli_epi16(_mm_add_epi16(_mm_add_epi16(s7, s8), s9), 1));
+            let w3 = _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(s10, 1), s10), _mm_slli_epi16(_mm_add_epi16(s8, s9), 1)), s7);
+            out[6] = _mm_blendv_epi8(out[6], _mm_srai_epi16(_mm_add_epi16(w0, v4), 3), flat1_mask);
+            out[7] = _mm_blendv_epi8(out[7], _mm_srai_epi16(_mm_add_epi16(w1, v4), 3), flat1_mask);
+            out[8] = _mm_blendv_epi8(out[8], _mm_srai_epi16(_mm_add_epi16(w2, v4), 3), flat1_mask);
+            out[9] = _mm_blendv_epi8(out[9], _mm_srai_epi16(_mm_add_epi16(w3, v4), 3), flat1_mask);
+        } else {
+            let s = [s4, s5, s6, s7, s8, s9, s10, s11];
+            let mut win = _mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(s4, 1), s4), _mm_add_epi16(s5, s6));
+            win = _mm_add_epi16(win, _mm_add_epi16(s7, s8));
+            for c in 1..7 {
+                let sm = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(win, s[c]), v4), 3);
+                out[4 + c] = _mm_blendv_epi8(out[4 + c], sm, flat1_mask);
+                win = _mm_sub_epi16(_mm_add_epi16(win, s[(c + 4).min(7)]), s[c.saturating_sub(3)]);
+            }
+        }
+    }
+
+    let narrow_mask = _mm_andnot_si128(flat_active, active);
+    if _mm_movemask_epi8(narrow_mask) != 0 {
+        let vslim = _mm_set1_epi16(127);
+        let vsmin = _mm_set1_epi16(-128);
+        let v1 = _mm_set1_epi16(1);
+        let v3 = _mm_set1_epi16(3);
+        let v4 = _mm_set1_epi16(4);
+
+        let hev = _mm_or_si128(_mm_cmpgt_epi16(ad(s6, s7), vthr), _mm_cmpgt_epi16(ad(s9, s8), vthr));
+        let d0 = _mm_sub_epi16(s8, s7);
+        let d0_3 = _mm_add_epi16(_mm_slli_epi16(d0, 1), d0);
+        let d1_clip = _mm_min_epi16(_mm_max_epi16(_mm_sub_epi16(s6, s9), vsmin), vslim);
+        let fl = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(d0_3, _mm_and_si128(hev, d1_clip)), vsmin), vslim);
+        let f1 = _mm_srai_epi16(_mm_min_epi16(_mm_add_epi16(fl, v4), vslim), 3);
+        let f2 = _mm_srai_epi16(_mm_min_epi16(_mm_add_epi16(fl, v3), vslim), 3);
+
+        // `store4` uses `packus_epi16`, which clamps `[0, 255]` for free!
+        out[7] = _mm_blendv_epi8(out[7], _mm_add_epi16(s7, f2), narrow_mask);
+        out[8] = _mm_blendv_epi8(out[8], _mm_sub_epi16(s8, f1), narrow_mask);
+
+        let p1q1_mask = _mm_andnot_si128(hev, narrow_mask);
+        if _mm_movemask_epi8(p1q1_mask) != 0 {
+            let fp1 = _mm_srai_epi16(_mm_add_epi16(f1, v1), 1);
+            out[6] = _mm_blendv_epi8(out[6], _mm_add_epi16(s6, fp1), p1q1_mask);
+            out[9] = _mm_blendv_epi8(out[9], _mm_sub_epi16(s9, fp1), p1q1_mask);
+        }
+    }
+
+    let mut wrad = 2usize;
+    if flat2_any {
+        store4(q0p.sub(6 * stride), out[2]);
+        store4(q0p.sub(5 * stride), out[3]);
+        store4(q0p.sub(4 * stride), out[4]);
+        store4(q0p.add(3 * stride), out[11]);
+        store4(q0p.add(4 * stride), out[12]);
+        store4(q0p.add(5 * stride), out[13]);
+        wrad = 6;
+    }
+    if len >= 8 && _mm_movemask_epi8(flat_active) != 0 {
+        store4(q0p.sub(3 * stride), out[5]);
+        store4(q0p.add(2 * stride), out[10]);
+        wrad = wrad.max(3);
+    }
+    store4(q0p.sub(2 * stride), out[6]);
+    store4(q0p.sub(stride), out[7]);
+    store4(q0p, out[8]);
+    store4(q0p.add(stride), out[9]);
+    wrad
+}
+
+/// Native 8-bit SSE4.1 vertical edge filter via 4x4 `u8` register transpose (64-byte stack buffer).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter4_vert_u8_sse41(ptr: *mut u8, base: usize, stride: usize, n: usize, size: usize, chroma: bool, lim: [i32; 3]) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load_t4x4_u8(src: *const u8, stride: usize, dst: *mut u8) {
+        let r0 = _mm_cvtsi32_si128((src as *const i32).read_unaligned());
+        let r1 = _mm_cvtsi32_si128((src.add(stride) as *const i32).read_unaligned());
+        let r2 = _mm_cvtsi32_si128((src.add(2 * stride) as *const i32).read_unaligned());
+        let r3 = _mm_cvtsi32_si128((src.add(3 * stride) as *const i32).read_unaligned());
+        let t0 = _mm_unpacklo_epi8(r0, r1);
+        let t1 = _mm_unpacklo_epi8(r2, r3);
+        _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi16(t0, t1));
+    }
+
+    #[inline(always)]
+    unsafe fn store_t4x4_u8(src: *const u8, dst: *mut u8, stride: usize) {
+        let c = _mm_loadu_si128(src.cast());
+        let t0 = _mm_unpacklo_epi8(c, _mm_srli_si128::<4>(c));
+        let t1 = _mm_unpacklo_epi8(_mm_srli_si128::<8>(c), _mm_srli_si128::<12>(c));
+        let r = _mm_unpacklo_epi16(t0, t1);
+        (dst as *mut i32).write_unaligned(_mm_cvtsi128_si32(r));
+        (dst.add(stride) as *mut i32).write_unaligned(_mm_extract_epi32::<1>(r));
+        (dst.add(2 * stride) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(r));
+        (dst.add(3 * stride) as *mut i32).write_unaligned(_mm_extract_epi32::<3>(r));
+    }
+
+    let mut buf = [0u8; 16 * 4];
+    let bp = buf.as_mut_ptr();
+    let q0 = ptr.add(base);
+    match n {
+        2 => {
+            load_t4x4_u8(q0.sub(2), stride, bp.add(6 * 4));
+        }
+        3 => {
+            load_t4x4_u8(q0.sub(3), stride, bp.add(5 * 4));
+            load_t4x4_u8(q0.sub(1), stride, bp.add(7 * 4));
+        }
+        4 => {
+            load_t4x4_u8(q0.sub(4), stride, bp.add(4 * 4));
+            load_t4x4_u8(q0, stride, bp.add(8 * 4));
+        }
+        _ => {
+            load_t4x4_u8(q0.sub(7), stride, bp.add(4));
+            load_t4x4_u8(q0.sub(3), stride, bp.add(5 * 4));
+            load_t4x4_u8(q0.add(1), stride, bp.add(9 * 4));
+            load_t4x4_u8(q0.add(3), stride, bp.add(11 * 4));
+        }
+    }
+    let wrad = filter4_horiz_u8_sse41(bp, 8 * 4, 4, size, chroma, lim);
+    match wrad {
+        0 => {}
+        2 => {
+            store_t4x4_u8(bp.add(6 * 4), q0.sub(2), stride);
+        }
+        3 => {
+            store_t4x4_u8(bp.add(5 * 4), q0.sub(3), stride);
+            store_t4x4_u8(bp.add(7 * 4), q0.sub(1), stride);
+        }
+        _ => {
+            store_t4x4_u8(bp.add(2 * 4), q0.sub(6), stride);
+            store_t4x4_u8(bp.add(6 * 4), q0.sub(2), stride);
+            store_t4x4_u8(bp.add(10 * 4), q0.add(2), stride);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_raw_u8(ptr: *mut u8, len_buf: usize, stride: usize, row0: usize, x: usize, y: usize, vertical: bool, size: usize, chroma: bool, lim: [i32; 3]) {
+    let step = if vertical { 1 } else { stride as isize };
+    let base = ((y - row0) * stride + x) as isize;
+    let len = if size == 4 { 4 } else if chroma { 6 } else if size == 8 { 8 } else { 16 };
+    let n = match len { 4 => 2, 6 => 3, 8 => 4, _ => 7 };
+    debug_assert!(base - n * step >= 0 && ((base + (n - 1) * step) as usize) < len_buf);
+    let mut s = [0i32; 16];
+    for k in -n..n {
+        s[(8 + k) as usize] = unsafe { *ptr.offset(base + k * step) } as i32;
+    }
+    let ad = |a: usize, b: usize| (s[a] - s[b]).abs();
+    let [limit, blimit, thresh] = lim;
+    let hev = ad(6, 7) > thresh || ad(9, 8) > thresh;
+    let mut mask = ad(6, 7) > limit || ad(9, 8) > limit || ad(7, 8) * 2 + ad(6, 9) / 2 > blimit;
+    if len >= 6 { mask |= ad(5, 6) > limit || ad(10, 9) > limit; }
+    if len >= 8 { mask |= ad(4, 5) > limit || ad(11, 10) > limit; }
+    if mask { return; }
+    let flat_to = |k: usize| ad(7 - k, 7) <= 1 && ad(8 + k, 8) <= 1;
+    let flat = size >= 8 && (1..if len == 6 { 3 } else { 4 }).all(flat_to);
+    let flat2 = size >= 16 && flat && (4..7).all(flat_to);
+    let put = |k: isize, v: i32| unsafe { *ptr.offset(base + k * step) = v as u8; };
+    if size == 4 || !flat {
+        let c = |v: i32| v.clamp(-128, 127);
+        let (ps1, ps0, qs0, qs1) = (s[6] - 128, s[7] - 128, s[8] - 128, s[9] - 128);
+        let mut fl = if hev { c(ps1 - qs1) } else { 0 };
+        fl = c(fl + 3 * (qs0 - ps0));
+        let f1 = c(fl + 4) >> 3;
+        let f2 = c(fl + 3) >> 3;
+        put(0, c(qs0 - f1) + 128);
+        put(-1, c(ps0 + f2) + 128);
+        if !hev {
+            let fl = (f1 + 1) >> 1;
+            put(1, c(qs1 - fl) + 128);
+            put(-2, c(ps1 + fl) + 128);
+        }
+        return;
+    }
+    if size == 16 && flat2 {
+        let mut win = 6 * s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7] + s[8];
+        let mut out = [0i32; 12];
+        for i in -6isize..6 {
+            let idx = (8 + i) as usize;
+            out[(i + 6) as usize] = (win + s[idx - 1] + s[idx] + s[idx + 1] + 8) >> 4;
+            win += s[(8 + (i + 7).min(6)) as usize] - s[(8 + (i - 6).max(-7)) as usize];
+        }
+        for i in -6isize..6 { put(i, out[(i + 6) as usize]); }
+    } else if chroma {
+        put(-2, (3 * s[5] + 2 * (s[6] + s[7]) + s[8] + 4) >> 3);
+        put(-1, (s[5] + 2 * (s[6] + s[7] + s[8]) + s[9] + 4) >> 3);
+        put(0, (s[6] + 2 * (s[7] + s[8] + s[9]) + s[10] + 4) >> 3);
+        put(1, (s[7] + 2 * (s[8] + s[9]) + 3 * s[10] + 4) >> 3);
+    } else {
+        let mut win = 3 * s[4] + s[5] + s[6] + s[7] + s[8];
+        let mut out = [0i32; 6];
+        for i in 0..6usize {
+            out[i] = (win + s[5 + i] + 4) >> 3;
+            win += s[(9 + i).min(11)] - s[4 + i.saturating_sub(2)];
+        }
+        for (i, &v) in out.iter().enumerate() { put(i as isize - 3, v); }
+    }
+}
+
 /// sample_filtering across the edge just before (`x`, `y`); `lim` is limit, blimit and thresh.
 #[allow(clippy::too_many_arguments)]
 fn filter_raw(ptr: *mut u16, len_buf: usize, stride: usize, row0: usize, x: usize, y: usize, vertical: bool, size: usize, chroma: bool, lim: [i32; 3], bd: u32) {
@@ -684,6 +1132,30 @@ mod tests {
                             let n: usize = if size == 4 { 2 } else if chroma { 3 } else if size == 8 { 4 } else { 7 };
                             unsafe { filter4_vert_sse41(vc.as_mut_ptr(), 8 * stride + 12, stride, n, size, chroma, lim, bd) };
                             assert_eq!(va, vc, "sse41 vert mismatch bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            if bd == 8 {
+                                let mut c8: Vec<u8> = b.iter().map(|&x| x as u8).collect();
+                                // Reload original before filtering.
+                                for (dst, &src) in c8.iter_mut().zip(&a) {
+                                    let _ = (dst, src);
+                                }
+                                let mut a8: Vec<u8> = (0..stride * 24).map(|_| next(255) as u8).collect();
+                                let mut a16: Vec<u16> = a8.iter().map(|&x| x as u16).collect();
+                                for i in 0..4 {
+                                    ref_filter(&mut a16, stride, 8 + i, 12, false, size, chroma, lim, 8);
+                                }
+                                unsafe { filter4_horiz_u8_sse41(a8.as_mut_ptr(), 12 * stride + 8, stride, size, chroma, lim) };
+                                let want8: Vec<u8> = a16.iter().map(|&x| x as u8).collect();
+                                assert_eq!(a8, want8, "u8 sse41 horiz mismatch size={size} chroma={chroma} lvl={lvl} trial={trial}");
+
+                                let mut va8: Vec<u8> = (0..stride * 24).map(|_| next(255) as u8).collect();
+                                let mut va16: Vec<u16> = va8.iter().map(|&x| x as u16).collect();
+                                for i in 0..4 {
+                                    ref_filter(&mut va16, stride, 12, 8 + i, true, size, chroma, lim, 8);
+                                }
+                                unsafe { filter4_vert_u8_sse41(va8.as_mut_ptr(), 8 * stride + 12, stride, n, size, chroma, lim) };
+                                let vwant8: Vec<u8> = va16.iter().map(|&x| x as u8).collect();
+                                assert_eq!(va8, vwant8, "u8 sse41 vert mismatch size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            }
                         }
                     }
                 }

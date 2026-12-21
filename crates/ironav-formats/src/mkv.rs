@@ -1827,6 +1827,79 @@ impl<R: Read + Seek + Send> ironav_core::Demuxer for MkvSeqDemuxer<R> {
     }
 }
 
+/// Metadata-only Matroska/WebM open for `probe`: reads EBML/Info/Tracks up to the first Cluster
+/// (plus Chapters/Attachments from SeekHead if present) without reading Cues or scanning Clusters.
+/// Falls back to [`lazy::open_indexed`] when any track needs first-frame inspection or lacks timing.
+pub fn probe(mut file: std::fs::File) -> Result<Box<dyn ironav_core::Demuxer>> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut scan = Scan::with_capacity(file.try_clone()?, len, 16 << 10);
+    scan.stop_at_cluster = true;
+    scan.file()?;
+
+    let eligible = (|| -> Option<(u64, f64, Vec<MkTrack>)> {
+        let first_cluster = scan.first_cluster.filter(|_| !scan.truncated)?;
+        let dur = scan.duration.filter(|&d| d > 0.0 && d.is_finite())?;
+        let body = scan.tracks.take()?;
+        let mk = parse_tracks(&body).ok()?;
+        if mk.is_empty() {
+            return None;
+        }
+        // Any video track without DefaultDuration or needing bitstream frame sniff falls back.
+        for t in &mk {
+            if t.kind == 1 {
+                if let Some(c) = track_video_codec(t) {
+                    if t.default_ns == 0 || c == CodecId::Vp9 || c == CodecId::Mpeg2Video || crate::lossless::is_lossless(c) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some((first_cluster, dur, mk))
+    })();
+
+    let Some((first_cluster, dur, mk)) = eligible else {
+        file.seek(SeekFrom::Start(0))?;
+        return lazy::open_indexed(file);
+    };
+
+    let seg = scan.segment_data;
+    let later: Vec<u64> = scan
+        .seek_entries
+        .iter()
+        .filter(|e| matches!(e.0, CHAPTERS | ATTACHMENTS))
+        .filter_map(|e| seg.checked_add(e.1))
+        .filter(|&a| a > first_cluster && a < len)
+        .collect();
+    for at in later {
+        let _ = scan.level1_at(at);
+    }
+
+    let scale = scan.scale;
+    let segment_ns = Some(dur * scale as f64);
+    let secs = dur * scale as f64 / 1e9;
+    let mut tracks = Vec::new();
+    let mut samples = Vec::new();
+    let mut unsupported = Vec::new();
+    for t in &mk {
+        match build_track(t, tracks.len(), &[], scale, &mut samples, None, segment_ns)? {
+            Some(mut info) => {
+                info.stream.duration = Some((secs / info.stream.time_base.as_f64()).round() as i64);
+                tracks.push(info);
+            }
+            None => unsupported.push(describe_track(t)),
+        }
+    }
+    if tracks.is_empty() {
+        file.seek(SeekFrom::Start(0))?;
+        return lazy::open_indexed(file);
+    }
+    let name = if scan.doc_type == "webm" { "webm" } else { "matroska" };
+    let chapters = scan.chapters.as_deref().and_then(|c| parse_chapters(c).ok()).unwrap_or_default();
+    let attachments = std::mem::take(&mut scan.attachments);
+    Ok(Box::new(Mp4Demuxer::from_parts(scan.r, name, tracks, Vec::new()).with_extras(chapters, attachments, unsupported)))
+}
+
 /// Open a Matroska or WebM file for fast 1-pass sequential reading (no full-file pre-scan).
 /// Falls back to [`open`] whenever tracks need whole-file inspection (subtitles, content encodings,
 /// missing durations, VP9 without private config, etc.).

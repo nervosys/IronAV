@@ -115,7 +115,7 @@ impl Mp4Stream {
             if stsz.is_some_and(|z| be32(z, 8).unwrap_or(0) != 0) {
                 return Err(Error::new(ErrorCode::UnsupportedFormat, "the MP4's 'moov' lists samples, so it is not a fragmented stream's initialization segment").hint("read it as a file"));
             }
-            if let Some(t) = parse_trak(body, self.tracks.len(), &mut samples, movie_ts)? {
+            if let Some(t) = parse_trak(body, self.tracks.len(), &mut samples, movie_ts, false)? {
                 let tkhd = need(body, b"tkhd", "trak")?;
                 self.ids.push(if tkhd.first() == Some(&1) { be32(tkhd, 20)? } else { be32(tkhd, 12)? });
                 self.tracks.push(t);

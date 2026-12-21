@@ -169,6 +169,11 @@ fn decode(file: &Path, legacy_hqx: bool) -> Result<Decoded, String> {
             frames.push((v.pix_fmt, v.planes.concat()));
         }
     }
+    for f in dec.flush().map_err(|e| format!("{e:?}"))? {
+        let Frame::Video(v) = f else { panic!("video expected") };
+        assert_eq!((v.width, v.height), (width, height));
+        frames.push((v.pix_fmt, v.planes.concat()));
+    }
     Ok(Decoded { codec: stream.codec, pix_fmt, size: (width, height), cid, frames, every_packet_is_key: key })
 }
 

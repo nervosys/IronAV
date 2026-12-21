@@ -84,6 +84,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let out = dec.decode(&p).map_err(|e| e.message)?;
+        demux.recycle_packet(p.data);
         take(out, &mut dec, &mut count, &mut first, &mut last);
     }
     let flushed = dec.flush().map_err(|e| e.message)?;
@@ -94,6 +95,9 @@ fn run() -> Result<(), String> {
     // The CPU conversion of one picture, old against new. Full size, then fitted to 1280x720 (what
     // the window's CPU fallback does for a 1080p source on a small window).
     let time = |f: &dyn Fn() -> (u32, u32, Vec<u8>)| -> f64 {
+        if reps == 0 {
+            return 0.0;
+        }
         let _ = f(); // warm up
         let t = Instant::now();
         for _ in 0..reps {

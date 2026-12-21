@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use ironav_core::{Encoder, Error, ErrorCode, Frame, Packet, PixelFormat, Result, StreamParams, VideoFrame};
 
-use crate::av1::block::{FrameDec, Picture};
+use crate::av1::block::{FrameDec, Picture, RowGate, RowPlane8};
 use crate::av1::ipred::Plane;
 use crate::av1::obu::{parse_frame_header, parse_sequence_header, RefInfo, RefState, SequenceHeader};
 use crate::av1::postfilter;
@@ -457,6 +457,8 @@ impl Av1Encoder {
             mvs: std::mem::take(&mut f.saved_mvs),
             seg_ids: Vec::new(),
             planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
+            planes8: [RowPlane8::empty(), RowPlane8::empty(), RowPlane8::empty()],
+            gate: RowGate::new(h),
             pool: None,
         };
         let entry = (Arc::new(pic), state);

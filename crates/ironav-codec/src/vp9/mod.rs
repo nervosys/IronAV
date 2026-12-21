@@ -23,13 +23,15 @@ mod tables;
 
 pub use enc::Vp9Encoder;
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, Packet, PixelFormat, Result, VideoFrame};
 
 use crate::picture_workers::PictureWorkers;
-use crate::plane_copy::{append_u16_window, copy_u16_window, PlanePool};
+use crate::plane_copy::{append_u16_window, append_u8_window, copy_u16_window, copy_u8_window};
 use dec::*;
 use header::*;
 use rac::Rac;
@@ -92,8 +94,14 @@ pub struct Vp9Decoder {
     failed: Option<Error>,
     /// Picture buffers for synchronous tile-column forks.
     pool: Vec<Pic>,
+    /// Reusable per-frame decoder scratch for the synchronous path.
+    scratch: Option<DecScratch>,
     /// Shared buffer pool for frame-parallel `SharedPic`s and output planes.
     bufs: Arc<BufPool>,
+}
+
+std::thread_local! {
+    static WORKER_SCRATCH: std::cell::RefCell<Option<DecScratch>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Vp9Decoder {
@@ -117,6 +125,7 @@ impl Vp9Decoder {
             ready: VecDeque::new(),
             failed: None,
             pool: Vec::new(),
+            scratch: None,
             bufs: Arc::new(BufPool::default()),
         }
     }
@@ -148,11 +157,16 @@ impl Vp9Decoder {
     fn pack_full(&self, p: &SharedPic, pts: i64) -> Result<VideoFrame> {
         let pix_fmt = vp9_pix_fmt(p.bpp, p.ss_h, p.ss_v)?;
         let wide = p.bpp > 8;
+        let use_u8 = !wide && p.is_u8();
         let mut planes = Vec::with_capacity(3);
         for pl in 0..3 {
             let (w, h) = if pl == 0 { (p.w, p.h) } else { ((p.w + p.ss_h as usize) >> p.ss_h as usize, (p.h + p.ss_v as usize) >> p.ss_v as usize) };
             let buf = self.bufs.planes.take((w * h) << usize::from(wide));
-            planes.push(copy_u16_window(buf, p.full_plane(pl), p.stride[pl], (0, 0), (w, h), wide));
+            if use_u8 {
+                planes.push(copy_u8_window(buf, p.full_plane8(pl), p.stride[pl], (0, 0), (w, h)));
+            } else {
+                planes.push(copy_u16_window(buf, p.full_plane(pl), p.stride[pl], (0, 0), (w, h), wide));
+            }
         }
         Ok(VideoFrame { width: p.w as u32, height: p.h as u32, pix_fmt, pts, planes })
     }
@@ -237,7 +251,13 @@ impl Vp9Decoder {
         let tiles_slice = &data[h.uncompressed_size + h.compressed_size..];
 
         if can_parallel {
-            while self.running.len() >= self.threads {
+            let tile_cols = 1usize << h.log2_tile_cols;
+            let max_in_flight = if tile_cols > 1 && h.log2_tile_rows == 0 && h.height >= 128 {
+                (thread_count() / tile_cols).clamp(2, self.threads)
+            } else {
+                self.threads
+            };
+            while self.running.len() >= max_in_flight {
                 self.join_oldest();
             }
             let (shared, publ, reused) = SharedPic::alloc(&self.bufs, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
@@ -250,7 +270,7 @@ impl Vp9Decoder {
             let prev = if h.use_last_frame_mvs { src } else { None };
             let segmap_ref = self.segmap_ref.clone();
             let tiles_arc: Arc<[u8]> = Arc::from(tiles_slice);
-            let plane_pool = self.bufs.planes.clone();
+            let bufs = self.bufs.clone();
             let show = !h.invisible;
 
             for i in 0..8 {
@@ -268,7 +288,7 @@ impl Vp9Decoder {
             }
 
             if let Err(e) = self.running.start(move || {
-                decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles_arc, plane_pool, show)
+                decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles_arc, bufs, show)
             }) {
                 self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start a VP9 decoding thread: {e}")));
             }
@@ -284,7 +304,8 @@ impl Vp9Decoder {
 
         // Synchronous path (low-delay or backward-adapted non-parallelmode frame).
         let (cur, cur_reused) = Pic::from_pool_raw(&mut self.pool, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
-        let mut d = Dec::new(h.clone(), probs, coef, cur);
+        let need_counts = h.refreshctx && !h.parallelmode;
+        let mut d = Dec::new_with_scratch(h.clone(), probs, coef, cur, self.scratch.take(), need_counts);
         d.segmap_ref = self.segmap_ref.clone();
         d.pool = std::mem::take(&mut self.pool);
         if !intra {
@@ -298,16 +319,15 @@ impl Vp9Decoder {
         self.pool = std::mem::take(&mut d.pool);
         res.map_err(|m| Error::new(ErrorCode::InvalidInput, m.to_string()))?;
 
-        if h.refreshctx && !h.parallelmode {
+        if need_counts {
             adapt::adapt_probs(&d, &mut self.st, self.last_keyframe);
         }
         if !nolf_enabled() {
             d.loopfilter(h.lf_sharpness);
         }
 
-        let Dec { cur, refs, prev, .. } = d;
-        drop(refs);
-        drop(prev);
+        let (cur, scratch) = d.into_scratch();
+        self.scratch = Some(scratch);
         let pic = SharedPic::from_pic(cur);
         for i in 0..8 {
             if h.refreshrefmask & (1 << i) != 0 {
@@ -341,26 +361,23 @@ fn decode_frame_worker(
     prev: Option<Arc<SharedPic>>,
     segmap_ref: Option<Arc<SharedPic>>,
     tiles: Arc<[u8]>,
-    plane_pool: Arc<PlanePool>,
+    bufs: Arc<BufPool>,
     show: bool,
 ) -> Option<Error> {
-    if reused {
-        publ.clear_metadata();
-    }
     let pix_fmt = match vp9_pix_fmt(h.bpp, h.ss_h, h.ss_v) {
         Ok(f) => f,
         Err(e) => return Some(e),
     };
     let wide = h.bpp > 8;
+    let use_u8 = publ.pic().is_u8();
     let (w, h_px, ss_h, ss_v) = (h.width, h.height, h.ss_h as usize, h.ss_v as usize);
     let (cw, ch) = ((w + ss_h) >> ss_h, (h_px + ss_v) >> ss_v);
     let mut out_planes = show.then(|| {
-        let v = vec![
-            plane_pool.take((w * h_px) << usize::from(wide)),
-            plane_pool.take((cw * ch) << usize::from(wide)),
-            plane_pool.take((cw * ch) << usize::from(wide)),
-        ];
-        v
+        vec![
+            bufs.planes.take((w * h_px) << usize::from(wide)),
+            bufs.planes.take((cw * ch) << usize::from(wide)),
+            bufs.planes.take((cw * ch) << usize::from(wide)),
+        ]
     });
 
     let tile_rows = 1usize << h.log2_tile_rows;
@@ -399,8 +416,311 @@ fn decode_frame_worker(
     let lf_sharp_bpp = h.bpp;
     let log2_tile_rows = h.log2_tile_rows;
     let log2_tile_cols = h.log2_tile_cols;
+    let sb_cols = h.width.div_ceil(64);
+    let sb_rows = h.height.div_ceil(64);
+    let strides = publ.pic().stride;
+    let pts = publ.pic().pts;
+    let col_ranges: Vec<(usize, usize)> = (0..tile_cols).map(|tc| set_tile_offset(tc, log2_tile_cols, sb_cols)).collect();
 
-    let mut d = Dec::with_publisher(h, probs, coef, publ);
+    let pack_up_to = |publ: &Publisher, out_planes: &mut Option<Vec<Vec<u8>>>, packed_y: &mut usize, packed_cy: &mut usize, to_y: usize| {
+        let Some(planes) = out_planes.as_mut() else { return };
+        let y1 = to_y.min(h_px);
+        if y1 > *packed_y {
+            if use_u8 {
+                let src = publ.plane8_prefix_for_pack(0, y1);
+                append_u8_window(&mut planes[0], src, strides[0], (0, *packed_y), (w, y1 - *packed_y));
+            } else {
+                let src = publ.plane_prefix_for_pack(0, y1);
+                append_u16_window(&mut planes[0], src, strides[0], (0, *packed_y), (w, y1 - *packed_y), wide);
+            }
+            *packed_y = y1;
+        }
+        let cy1 = if y1 >= h_px { ch } else { y1 >> ss_v };
+        if cy1 > *packed_cy {
+            for pl in 1..3 {
+                if use_u8 {
+                    let src = publ.plane8_prefix_for_pack(pl, y1);
+                    append_u8_window(&mut planes[pl], src, strides[pl], (0, *packed_cy), (cw, cy1 - *packed_cy));
+                } else {
+                    let src = publ.plane_prefix_for_pack(pl, y1);
+                    append_u16_window(&mut planes[pl], src, strides[pl], (0, *packed_cy), (cw, cy1 - *packed_cy), wide);
+                }
+            }
+            *packed_cy = cy1;
+        }
+    };
+
+    // Hybrid frame + tile-column parallelism: when a frame has multiple tile columns in a single
+    // tile row (e.g. 1080p/4K VP9 with 4 tile columns), decode all tile columns in parallel into
+    // L2-resident 1-SB-row strips, stream each completed SB row into `SharedPic`, and overlap
+    // row-following LPF + pixel publishing with the remaining tile columns.
+    if tile_cols > 1 && tile_rows == 1 && sb_rows >= 2 && crate::pool::threads() > 1 {
+        struct SharedLflvl(Vec<UnsafeCell<Filt>>);
+        // SAFETY: each tile column writes strictly disjoint SB columns `[sb0..sb1)` in row `sbr`;
+        // LPF reads row `r` only after `row_done[r] == tile_cols` with Acquire ordering.
+        unsafe impl Sync for SharedLflvl {}
+        impl SharedLflvl {
+            fn from_vec(v: Vec<Filt>) -> Self {
+                let mut v = std::mem::ManuallyDrop::new(v);
+                // SAFETY: `UnsafeCell<Filt>` is `#[repr(transparent)]` over `Filt`.
+                SharedLflvl(unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast(), v.len(), v.capacity()) })
+            }
+            fn into_vec(self) -> Vec<Filt> {
+                let mut v = std::mem::ManuallyDrop::new(self.0);
+                // SAFETY: `UnsafeCell<Filt>` is `#[repr(transparent)]` over `Filt`.
+                unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast(), v.len(), v.capacity()) }
+            }
+            #[inline(always)]
+            unsafe fn write(&self, idx: usize, val: Filt) {
+                unsafe { *self.0[idx].get() = val };
+            }
+            #[inline(always)]
+            unsafe fn prefix(&self, len: usize) -> &[Filt] {
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), len) }
+            }
+        }
+        struct RowCommit {
+            publ: Publisher,
+            out_planes: Option<Vec<Vec<u8>>>,
+            packed_y: usize,
+            packed_cy: usize,
+            next_sbr: usize,
+        }
+
+        // Take a read/write handle to the underlying `SharedPic` (kept alive by `commit.publ`).
+        let pic_ref: *const SharedPic = publ.pic() as *const SharedPic;
+        #[derive(Clone, Copy)]
+        struct PicPtr(*const SharedPic);
+        // SAFETY: `commit.publ` keeps `Arc<SharedPic>` alive for the entire `crate::pool::run`
+        // scope, and tile columns write strictly disjoint column ranges past published rows.
+        unsafe impl Send for PicPtr {}
+        unsafe impl Sync for PicPtr {}
+        let pic_ptr = PicPtr(pic_ref);
+        impl PicPtr {
+            #[inline(always)]
+            fn get(&self) -> *const SharedPic {
+                self.0
+            }
+        }
+
+        let shared_lflvl = SharedLflvl::from_vec(bufs.take_lflvl(sb_cols * sb_rows));
+        let row_done_stack: [AtomicUsize; 64] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let row_done_heap: Vec<AtomicUsize> = if sb_rows > 64 {
+            (0..sb_rows).map(|_| AtomicUsize::new(0)).collect()
+        } else {
+            Vec::new()
+        };
+        let row_done: &[AtomicUsize] = if sb_rows <= 64 { &row_done_stack[..sb_rows] } else { &row_done_heap[..] };
+        let commit = Mutex::new(RowCommit { publ, out_planes, packed_y: 0, packed_cy: 0, next_sbr: 0 });
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let tile_racs: Vec<Mutex<Option<Rac>>> = racs.into_iter().map(|mut v| Mutex::new(v.pop())).collect();
+        let w8 = sb_cols * 8;
+        let sbh_c = 64 >> ss_v;
+        let keyintra = h.keyframe || h.intraonly;
+
+        crate::pool::run(tile_cols, |tc| {
+            let rac = tile_racs[tc].lock().unwrap_or_else(PoisonError::into_inner).take().unwrap();
+            let (col_start, col_end) = col_ranges[tc];
+            let mut scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
+            let mut strip = scratch.as_mut().and_then(|s| s.tile_pic.take()).unwrap_or_else(Pic::empty);
+            let need_y = 65 * strides[0];
+            let need_c = (sbh_c + 1) * strides[1];
+            let need_mv = 11 * w8;
+            let need_seg = 8 * w8;
+            let planes_ok = if use_u8 {
+                strip.planes8[0].len() >= need_y && strip.planes8[1].len() >= need_c
+            } else {
+                strip.planes[0].len() >= need_y && strip.planes[1].len() >= need_c
+            };
+            if strip.stride != strides || !planes_ok || strip.mv.len() < need_mv || strip.segmap.len() < need_seg {
+                let (planes, planes8) = if use_u8 {
+                    ([Vec::new(), Vec::new(), Vec::new()], [vec![0u8; need_y], vec![0u8; need_c], vec![0u8; need_c]])
+                } else {
+                    ([vec![0u16; need_y], vec![0u16; need_c], vec![0u16; need_c]], [Vec::new(), Vec::new(), Vec::new()])
+                };
+                strip = Pic {
+                    w,
+                    h: h_px,
+                    ss_h: h.ss_h,
+                    ss_v: h.ss_v,
+                    bpp: lf_sharp_bpp,
+                    planes,
+                    planes8,
+                    stride: strides,
+                    mv: vec![MvRef::default(); need_mv],
+                    segmap: vec![0u8; need_seg],
+                    pts,
+                };
+            } else {
+                strip.w = w;
+                strip.h = h_px;
+                strip.ss_h = h.ss_h;
+                strip.ss_v = h.ss_v;
+                strip.bpp = lf_sharp_bpp;
+                strip.pts = pts;
+            }
+            for r in 0..8 {
+                strip.mv[r * w8 + col_start..r * w8 + col_end].fill(MvRef::default());
+                strip.segmap[r * w8 + col_start..r * w8 + col_end].fill(0);
+            }
+
+            let mut d = Dec::new_with_scratch(h.clone(), probs, coef, strip, scratch, false);
+            d.c = rac;
+            d.refs = refs.clone();
+            d.prev = prev.clone();
+            d.segmap_ref = segmap_ref.clone();
+            d.tile_col_start = col_start;
+            d.above_partition.fill(0);
+            d.above_skip.fill(0);
+            d.above_mode.fill(if keyintra { DC_PRED } else { NEARESTMV });
+            d.above_y_nnz.fill(0);
+            d.above_uv_nnz[0].fill(0);
+            d.above_uv_nnz[1].fill(0);
+            d.above_segpred.fill(0);
+
+            let (x0_y, x1_y) = (col_start * 8, col_end * 8);
+            let (x0_c, x1_c) = (x0_y >> ss_h, x1_y >> ss_h);
+            let mut tile_err = None;
+            for sbr in 0..sb_rows {
+                if sbr > 0 {
+                    for r in 3..11 {
+                        d.cur.mv[r * w8 + col_start..r * w8 + col_end].fill(MvRef::default());
+                    }
+                    for r in 0..8 {
+                        d.cur.segmap[r * w8 + col_start..r * w8 + col_end].fill(0);
+                    }
+                }
+                let row = sbr * 8;
+                d.left_partition = [0; 8];
+                d.left_skip = [0; 8];
+                d.left_mode = [if keyintra { DC_PRED } else { NEARESTMV }; 16];
+                d.left_y_nnz = [0; 16];
+                d.left_uv_nnz = [[0; 16]; 2];
+                d.left_segpred = [0; 8];
+                let mut col = col_start;
+                while col < col_end {
+                    let sb = sbr * sb_cols + (col >> 3);
+                    d.lflvl[sb] = Filt::default();
+                    if let Err(m) = d.decode_sb::<false>(row, col, 0) {
+                        tile_err = Some(Error::new(ErrorCode::InvalidInput, m.to_string()));
+                        break;
+                    }
+                    // SAFETY: `sb` belongs exclusively to tile column `tc` and SB row `sbr`.
+                    unsafe { shared_lflvl.write(sb, d.lflvl[sb]) };
+                    col += 8;
+                }
+                if tile_err.is_some() {
+                    break;
+                }
+
+                // Stream this tile column's SB row into `SharedPic`.
+                let src_y0 = usize::from(sbr > 0);
+                let src_mv_r0 = if sbr > 0 { 3 } else { 0 };
+                // SAFETY: `pic_ptr.get()` is live and `[x0..x1)` / `[col_start..col_end)` are disjoint.
+                let spic = unsafe { &*pic_ptr.get() };
+                unsafe {
+                    if use_u8 {
+                        spic.write_tile_plane8_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes8[0], strides[0], src_y0, 64);
+                        spic.write_tile_plane8_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[1], strides[1], src_y0, sbh_c);
+                        spic.write_tile_plane8_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[2], strides[2], src_y0, sbh_c);
+                    } else {
+                        spic.write_tile_plane_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes[0], strides[0], src_y0, 64);
+                        spic.write_tile_plane_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[1], strides[1], src_y0, sbh_c);
+                        spic.write_tile_plane_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[2], strides[2], src_y0, sbh_c);
+                    }
+                    spic.write_tile_mv_seg_strip(sbr * 8, col_start, col_end, &d.cur.mv, src_mv_r0, &d.cur.segmap, 8);
+                }
+
+                // Roll bottom border rows to row 0 for the next SB row's intra/MV prediction.
+                if sbr + 1 < sb_rows {
+                    let last_y = (src_y0 + 63) * strides[0];
+                    let last_c = (src_y0 + sbh_c - 1) * strides[1];
+                    if use_u8 {
+                        d.cur.planes8[0].copy_within(last_y + x0_y..last_y + x1_y, x0_y);
+                        d.cur.planes8[1].copy_within(last_c + x0_c..last_c + x1_c, x0_c);
+                        d.cur.planes8[2].copy_within(last_c + x0_c..last_c + x1_c, x0_c);
+                    } else {
+                        d.cur.planes[0].copy_within(last_y + x0_y..last_y + x1_y, x0_y);
+                        d.cur.planes[1].copy_within(last_c + x0_c..last_c + x1_c, x0_c);
+                        d.cur.planes[2].copy_within(last_c + x0_c..last_c + x1_c, x0_c);
+                    }
+                    d.cur_plane_row0 = [(sbr + 1) * 64 - 1, (sbr + 1) * sbh_c - 1, (sbr + 1) * sbh_c - 1];
+                    for k in 0..3 {
+                        let s_row = (src_mv_r0 + 5 + k) * w8;
+                        let d_row = k * w8;
+                        d.cur.mv.copy_within(s_row + col_start..s_row + col_end, d_row + col_start);
+                    }
+                    d.cur_mv_off = ((sbr + 1) * 8 - 3) * w8;
+                    d.cur_segmap_off = (sbr + 1) * 8 * w8;
+                }
+
+                if row_done[sbr].fetch_add(1, Ordering::AcqRel) + 1 == tile_cols {
+                    let mut st = commit.lock().unwrap_or_else(PoisonError::into_inner);
+                    while st.next_sbr < sb_rows && row_done[st.next_sbr].load(Ordering::Acquire) == tile_cols {
+                        let r = st.next_sbr;
+                        st.publ.publish_mv((r + 1) * 8);
+                        if r >= 1 {
+                            if do_lf {
+                                // SAFETY: all `tile_cols` finished `r - 1` (and `r`) before `row_done[r] == tile_cols`.
+                                let lf_slice = unsafe { shared_lflvl.prefix(r * sb_cols) };
+                                if use_u8 {
+                                    let (mut tails, row0) = st.publ.plane8_tails_mut_up_to(r * 64);
+                                    lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, &luts, r - 1);
+                                } else {
+                                    let (mut tails, row0) = st.publ.plane_tails_mut_up_to(r * 64);
+                                    lpf::loopfilter_sb_row_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, r - 1);
+                                }
+                            }
+                            let done_y = (r * 64).saturating_sub(16).min(h_px);
+                            st.publ.publish_pixels(done_y);
+                            let RowCommit { publ, out_planes, packed_y, packed_cy, .. } = &mut *st;
+                            pack_up_to(publ, out_planes, packed_y, packed_cy, done_y);
+                        }
+                        st.next_sbr += 1;
+                    }
+                }
+            }
+
+            if let Some(e) = tile_err {
+                first_err.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+            }
+            let (strip_back, mut sc) = d.into_scratch();
+            sc.tile_pic = Some(strip_back);
+            WORKER_SCRATCH.with(|cell| {
+                *cell.borrow_mut() = Some(sc);
+            });
+        });
+
+        if let Some(e) = first_err.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            bufs.give_lflvl(shared_lflvl.into_vec());
+            return Some(e);
+        }
+        let mut st = commit.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if do_lf && sb_rows > 0 {
+            // SAFETY: `crate::pool::run` joined all tile workers.
+            let lf_slice = unsafe { shared_lflvl.prefix(sb_rows * sb_cols) };
+            if use_u8 {
+                let (mut tails, row0) = st.publ.plane8_tails_mut();
+                lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, &luts, sb_rows - 1);
+            } else {
+                let (mut tails, row0) = st.publ.plane_tails_mut();
+                lpf::loopfilter_sb_row_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, sb_rows - 1);
+            }
+        }
+        bufs.give_lflvl(shared_lflvl.into_vec());
+        pack_up_to(&st.publ, &mut st.out_planes, &mut st.packed_y, &mut st.packed_cy, h_px);
+        if let Some(planes) = st.out_planes {
+            st.publ.set_output(VideoFrame { width: w as u32, height: h_px as u32, pix_fmt, pts, planes });
+        }
+        st.publ.publish_pixels(h_px);
+        return None;
+    }
+
+    if reused {
+        publ.clear_metadata();
+    }
+    let scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
+    let mut d = Dec::with_publisher_scratch(h, probs, coef, publ, scratch);
     d.refs = refs;
     d.prev = prev;
     d.segmap_ref = segmap_ref;
@@ -414,31 +734,8 @@ fn decode_frame_worker(
     d.above_uv_nnz[1].fill(0);
     d.above_segpred.fill(0);
 
-    let col_ranges: Vec<(usize, usize)> = (0..tile_cols).map(|tc| set_tile_offset(tc, log2_tile_cols, d.sb_cols)).collect();
     let mut packed_y = 0usize;
     let mut packed_cy = 0usize;
-    let strides = d.cur_stride;
-    let sb_cols = d.sb_cols;
-    let sb_rows = d.sb_rows;
-    let pts = d.publ.as_ref().unwrap().pic().pts;
-
-    let pack_up_to = |publ: &Publisher, out_planes: &mut Option<Vec<Vec<u8>>>, packed_y: &mut usize, packed_cy: &mut usize, to_y: usize| {
-        let Some(planes) = out_planes.as_mut() else { return };
-        let y1 = to_y.min(h_px);
-        if y1 > *packed_y {
-            let src = publ.plane_prefix_for_pack(0, y1);
-            append_u16_window(&mut planes[0], src, strides[0], (0, *packed_y), (w, y1 - *packed_y), wide);
-            *packed_y = y1;
-        }
-        let cy1 = if y1 >= h_px { ch } else { y1 >> ss_v };
-        if cy1 > *packed_cy {
-            for pl in 1..3 {
-                let src = publ.plane_prefix_for_pack(pl, y1);
-                append_u16_window(&mut planes[pl], src, strides[pl], (0, *packed_cy), (cw, cy1 - *packed_cy), wide);
-            }
-            *packed_cy = cy1;
-        }
-    };
 
     for tile_row in 0..tile_rows {
         let (row_start, row_end) = set_tile_offset(tile_row, log2_tile_rows, sb_rows);
@@ -472,8 +769,13 @@ fn decode_frame_worker(
             // Filter SB row `sbr - 1` once SB row `sbr` no longer needs its bottom unfiltered edge.
             if sbr >= 1 {
                 if do_lf {
-                    let (mut tails, row0) = p.plane_tails_mut();
-                    lpf::loopfilter_sb_row_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, sbr - 1);
+                    if use_u8 {
+                        let (mut tails, row0) = p.plane8_tails_mut();
+                        lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, &luts, sbr - 1);
+                    } else {
+                        let (mut tails, row0) = p.plane_tails_mut();
+                        lpf::loopfilter_sb_row_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, sbr - 1);
+                    }
                 }
                 let done_y = (sbr * 64).saturating_sub(16).min(h_px);
                 p.publish_pixels(done_y);
@@ -485,14 +787,23 @@ fn decode_frame_worker(
     // Filter the final SB row, pack remaining output rows, store `VideoFrame`, then mark complete.
     let p = d.publ.as_mut().unwrap();
     if do_lf && sb_rows > 0 {
-        let (mut tails, row0) = p.plane_tails_mut();
-        lpf::loopfilter_sb_row_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, sb_rows - 1);
+        if use_u8 {
+            let (mut tails, row0) = p.plane8_tails_mut();
+            lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, &luts, sb_rows - 1);
+        } else {
+            let (mut tails, row0) = p.plane_tails_mut();
+            lpf::loopfilter_sb_row_on(&mut tails, row0, strides, &d.lflvl, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, sb_rows - 1);
+        }
     }
     pack_up_to(p, &mut out_planes, &mut packed_y, &mut packed_cy, h_px);
     if let Some(planes) = out_planes {
         p.set_output(VideoFrame { width: w as u32, height: h_px as u32, pix_fmt, pts, planes });
     }
     p.publish_pixels(h_px);
+    let (_, scratch) = d.into_scratch();
+    WORKER_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = Some(scratch);
+    });
     None
 }
 

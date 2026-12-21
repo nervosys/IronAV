@@ -879,6 +879,15 @@ fn main() {
     exit(0);
 }
 
+/// Streams `v` as JSON plus a trailing newline directly to a buffered stdout handle.
+fn write_json(v: &Value, pretty: bool) {
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let _ = if pretty { serde_json::to_writer_pretty(&mut out, v) } else { serde_json::to_writer(&mut out, v) };
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
 /// Ends this run's telemetry, then exits with `code`.
 fn exit(code: i32) -> ! {
     ironav_engine::telemetry::finish(code);
@@ -1075,12 +1084,44 @@ fn cli() {
         _ => {}
     }
 
+    if rest.len() == 1 && matches!(rest[0].as_str(), "version" | "--version" | "-V") {
+        const VER: &str = env!("CARGO_PKG_VERSION");
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        if pretty {
+            let _ = write!(out, "{{\n  \"ok\": true,\n  \"result\": {{\n    \"name\": \"ironav\",\n    \"version\": \"{VER}\"\n  }}\n}}\n");
+        } else {
+            let _ = writeln!(out, "{{\"ok\":true,\"result\":{{\"name\":\"ironav\",\"version\":\"{VER}\"}}}}");
+        }
+        let _ = out.flush();
+        exit(0);
+    }
+
     let (envelope, code) = match dispatch(Args { rest }, progress) {
         Ok(v) => (json!({ "ok": true, "result": v }), 0),
         Err(e) => (json!({ "ok": false, "error": e }), e.code.exit_code()),
     };
-    let text = if pretty { serde_json::to_string_pretty(&envelope) } else { serde_json::to_string(&envelope) };
-    println!("{}", text.unwrap_or_default());
+    write_json(&envelope, pretty);
     ironav_engine::sidecar::shutdown_codecmem_workers();
     exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The CLI binary is linked with /DELAYLOAD (see build.rs). A DLL imported through
+    /// two import libraries ends up with a partial delay-import table, and the first
+    /// call to a missing function crashes the process instead of failing a test. This
+    /// runs std's Winsock start-up, a name lookup, a bind and a connect inside the
+    /// same binary, so a broken table shows up here.
+    #[test]
+    fn socket_calls_work_in_the_cli_binary() {
+        use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let resolved: Vec<_> = ("localhost", addr.port()).to_socket_addrs().expect("resolve").collect();
+        assert!(!resolved.is_empty());
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).expect("setsockopt");
+        let (_peer, _) = listener.accept().expect("accept");
+    }
 }
