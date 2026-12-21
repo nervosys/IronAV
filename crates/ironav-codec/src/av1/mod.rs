@@ -976,12 +976,12 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             });
         }
 
-        std::thread_local! {
-            static SCRATCH: std::cell::RefCell<FrameScratch> = std::cell::RefCell::new(FrameScratch::default());
-        }
-        SCRATCH.with(|cell| -> Result<()> {
-            let mut sc = cell.borrow_mut();
-            let mut f = FrameDec::new_reused(job.seq, job.h, &job.buf_pool, &mut sc);
+        // The workers share a pool of scratch, so there are only as many as frames decoding at once
+        // (they wait for their references without one), and each is reused while still warm.
+        let mut scratch = job.buf_pool.take_frame_scratch();
+        let res = (|| -> Result<()> {
+            let sc: &mut FrameScratch = &mut scratch;
+            let mut f = FrameDec::new_reused(job.seq, job.h, &job.buf_pool, sc);
             for (i, rp) in resolved_refs.into_iter().enumerate() {
                 f.refs[i + 1] = rp;
             }
@@ -1018,7 +1018,7 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 Ok(())
             })();
             if let Err(e) = dec_res {
-                f.recycle_into(&job.buf_pool, &mut sc);
+                f.recycle_into(&job.buf_pool, sc);
                 return Err(e);
             }
 
@@ -1050,7 +1050,7 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                     pool: Some(job.buf_pool.clone()),
                 };
                 postfilter_u8_streaming(&f, &pic);
-                f.recycle_into(&job.buf_pool, &mut sc);
+                f.recycle_into(&job.buf_pool, sc);
                 drop(active_guard);
                 if show_frame {
                     let nplanes = if pic.mono { 1 } else { 3 };
@@ -1141,13 +1141,13 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 if two_pass {
                     if let Err(e) = reconstruct_streaming(&mut f, &pic) {
                         pic.mark_ready_y(usize::MAX);
-                        f.recycle_into(&job.buf_pool, &mut sc);
+                        f.recycle_into(&job.buf_pool, sc);
                         return Err(e);
                     }
                 } else {
                     postfilter_u8_streaming(&f, &pic);
                 }
-                f.recycle_into(&job.buf_pool, &mut sc);
+                f.recycle_into(&job.buf_pool, sc);
                 drop(active_guard);
                 pic
             } else {
@@ -1173,7 +1173,7 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                     seg_ids,
                     pool: Some(job.buf_pool.clone()),
                 });
-                f.recycle_into(&job.buf_pool, &mut sc);
+                f.recycle_into(&job.buf_pool, sc);
                 drop(active_guard);
                 job.slot.publish_ref(pic.clone(), final_cdfs);
                 pic
@@ -1189,7 +1189,9 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             }
             guard.published = true;
             Ok(())
-        })
+        })();
+        job.buf_pool.give_frame_scratch(scratch);
+        res
     })();
     match res {
         Ok(()) => None,

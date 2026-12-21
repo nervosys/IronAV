@@ -251,9 +251,19 @@ pub(crate) struct Av1BufPool {
     planes: Mutex<Vec<Vec<u16>>>,
     planes8: Mutex<Vec<Vec<u8>>>,
     mvs: Mutex<Vec<Vec<SavedMv>>>,
+    scratch: Mutex<Vec<FrameScratch>>,
 }
 
 impl Av1BufPool {
+    /// Per-frame decoder scratch: the most recently returned (warmest), or a new one.
+    pub(crate) fn take_frame_scratch(&self) -> FrameScratch {
+        self.scratch.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default()
+    }
+
+    pub(crate) fn give_frame_scratch(&self, sc: FrameScratch) {
+        self.scratch.lock().unwrap_or_else(PoisonError::into_inner).push(sc);
+    }
+
     pub(crate) fn take_plane(&self, w: usize, h: usize) -> Plane {
         let need = w * h;
         if need == 0 {
