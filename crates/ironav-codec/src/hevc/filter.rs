@@ -87,6 +87,10 @@ impl RowFilter {
             self.handover = true;
             return;
         }
+        if f.lends_planes() {
+            // the output frame lends the picture's planes; it is made when the picture is output
+            return;
+        }
         let [cl, cr, ct, cb] = f.crop;
         let (w, h) = (f.width - cl - cr, f.height - ct - cb);
         let wide = f.bit_depth > 8;

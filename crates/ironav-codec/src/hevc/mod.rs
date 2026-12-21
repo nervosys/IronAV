@@ -29,7 +29,7 @@ use crate::h264::bits::{split_annexb, unescape};
 use crate::picture_workers::PictureWorkers;
 use filter::RowFilter;
 use frame::{CurPic, Geometry, SliceInfo};
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, HdrMetadata, Packet, PixelFormat, Result, VideoFrame};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame as OutFrame, HdrMetadata, Packet, PixelFormat, Result, SharedFrame as SharedOut, SharedVideoFrame, VideoFrame};
 use ps::{parse_pps, parse_slice_header, parse_sps, Pps, SliceHeader, SliceType, Sps};
 use shared::{BufPool, Publisher, SharedFrame};
 use slice::{active_scaling_list, Carry, Dec, SliceCtx};
@@ -267,7 +267,9 @@ pub struct HevcDecoder {
     pps: Vec<Option<Arc<Pps>>>,
     cur: Option<Cur>,
     dpb: Vec<DpbEntry>,
-    out: Vec<OutFrame>,
+    out: Vec<SharedOut>,
+    /// The caller has asked for shared frames, so pictures need not be copied out.
+    share: bool,
     prev_tid0_poc: i32,
     first_picture: bool,
     after_eos: bool,
@@ -311,6 +313,7 @@ impl HevcDecoder {
             cur: None,
             dpb: Vec::new(),
             out: Vec::new(),
+            share: false,
             prev_tid0_poc: 0,
             first_picture: true,
             after_eos: false,
@@ -348,8 +351,25 @@ impl HevcDecoder {
                 break;
             }
             let f = self.ready.pop_front().unwrap();
-            let v = f.take_output().unwrap_or_else(|| output(&f));
-            self.out.push(OutFrame::Video(v));
+            let v = match f.take_output() {
+                Some(v) => SharedVideoFrame::with_recycler(v, self.bufs.clone()),
+                None if f.lends_planes() => {
+                    let h = f.height - f.crop[3];
+                    let (sx, sy) = match f.chroma_format {
+                        1 => (1, 1),
+                        2 => (1, 0),
+                        _ => (0, 0),
+                    };
+                    let layout = [PixelFormat::Yuv420p, PixelFormat::Yuv422p, PixelFormat::Yuv444p][f.chroma_format as usize - 1];
+                    let pix_fmt = layout.with_depth(f.bit_depth as u8).expect("8, 10 or 12 bits");
+                    let bytes = if f.bit_depth > 8 { 2 } else { 1 };
+                    let (luma, chroma) = (f.width * h * bytes, (f.width >> sx) * (h >> sy) * bytes);
+                    let (width, pts) = (f.width as u32, f.pts);
+                    SharedVideoFrame::new(width, h as u32, pix_fmt, pts, f, vec![0..luma, 0..chroma, 0..chroma])
+                }
+                None => SharedVideoFrame::with_recycler(output(&f), self.bufs.clone()),
+            };
+            self.out.push(SharedOut::Video(v));
         }
     }
 
@@ -602,6 +622,7 @@ impl HevcDecoder {
         let output = hdr.pic_output;
         self.color = sps.color;
         let mut shared = SharedFrame::new(&self.bufs, &sps, poc, pts, false);
+        shared.share = self.share;
         // a sub-layer non-reference picture (TRAIL_N, TSA_N, STSA_N, RADL_N, RASL_N, RSV_VCL_N10..14) of
         // the highest sub-layer: no picture refers to it
         shared.unreferenced = nal_type <= 14 && nal_type.is_multiple_of(2) && u32::from(tid) >= sps.max_sub_layers_minus1;
@@ -640,8 +661,9 @@ impl HevcDecoder {
     }
 }
 
-impl Decoder for HevcDecoder {
-    fn decode(&mut self, packet: &Packet) -> Result<Vec<OutFrame>> {
+impl HevcDecoder {
+    /// Decodes a packet's pictures; those ready for output are returned.
+    fn decode_frames(&mut self, packet: &Packet) -> Result<Vec<SharedOut>> {
         let mut err = None;
         for nal in split_annexb(&packet.data) {
             // an end of sequence or of bitstream is the 2-byte header alone
@@ -705,7 +727,8 @@ impl Decoder for HevcDecoder {
         Ok(std::mem::take(&mut self.out))
     }
 
-    fn flush(&mut self) -> Result<Vec<OutFrame>> {
+    /// Decodes and outputs every picture still held.
+    fn flush_frames(&mut self) -> Result<Vec<SharedOut>> {
         self.finish_picture();
         while !self.running.is_empty() {
             self.join_oldest();
@@ -716,6 +739,26 @@ impl Decoder for HevcDecoder {
             return Err(e);
         }
         Ok(std::mem::take(&mut self.out))
+    }
+}
+
+impl Decoder for HevcDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<OutFrame>> {
+        Ok(self.decode_frames(packet)?.into_iter().map(OutFrame::from).collect())
+    }
+
+    fn flush(&mut self) -> Result<Vec<OutFrame>> {
+        Ok(self.flush_frames()?.into_iter().map(OutFrame::from).collect())
+    }
+
+    fn decode_shared(&mut self, packet: &Packet) -> Result<Vec<SharedOut>> {
+        self.share = true;
+        self.decode_frames(packet)
+    }
+
+    fn flush_shared(&mut self) -> Result<Vec<SharedOut>> {
+        self.share = true;
+        self.flush_frames()
     }
 
     fn reset(&mut self) -> bool {

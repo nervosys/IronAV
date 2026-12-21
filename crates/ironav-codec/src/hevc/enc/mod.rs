@@ -533,6 +533,47 @@ mod tests {
             .collect()
     }
 
+    /// Frames that share their planes with the decoder hold the same pictures as owned ones, also when
+    /// the caller keeps every one of them while later pictures are decoded, whether the picture is
+    /// cropped at the bottom (shared), at the right (copied) or not at all, and with either filter mode.
+    #[test]
+    fn shared_frames_match_owned_frames() {
+        for (w, h) in [(64u32, 48u32), (64, 44), (60, 48)] {
+            let params = StreamParams::Video { width: w, height: h, pix_fmt: PixelFormat::Yuv420p, frame_rate: Rational::new(25, 1) };
+            let mut enc = HevcEncoder::new(&params, Some(27), None).unwrap().with_bframes(3);
+            let pkts = encode_all(&mut enc, w, h, 14);
+            for (threads, whole) in [(1, false), (4, false), (4, true)] {
+                let make = || if whole { HevcDecoder::with_threads(threads).with_whole_picture_filters() } else { HevcDecoder::with_threads(threads) };
+                let what = format!("{w}x{h}, {threads} threads, whole-picture filters {whole}");
+                let mut dec = make();
+                let mut owned = Vec::new();
+                for p in &pkts {
+                    owned.extend(dec.decode(p).unwrap());
+                }
+                owned.extend(dec.flush().unwrap());
+                let mut dec = make();
+                let mut shared = Vec::new();
+                for p in &pkts {
+                    shared.extend(dec.decode_shared(p).unwrap());
+                }
+                shared.extend(dec.flush_shared().unwrap());
+                assert_eq!(owned.len(), 14, "{what}");
+                assert_eq!(shared.len(), owned.len(), "{what}");
+                for (i, (o, s)) in owned.iter().zip(&shared).enumerate() {
+                    let (OutFrame::Video(o), ironav_core::SharedFrame::Video(s)) = (o, s) else { panic!("not video") };
+                    assert_eq!((s.width, s.height, s.pix_fmt, s.pts), (o.width, o.height, o.pix_fmt, o.pts), "{what}, frame {i}");
+                    assert_eq!(s.planes(), o.planes.iter().map(Vec::as_slice).collect::<Vec<_>>(), "{what}, frame {i}");
+                }
+                // the frames own what they hold once the decoder is gone
+                drop(dec);
+                for (o, c) in owned.iter().zip(shared.into_iter().map(OutFrame::from)) {
+                    let (OutFrame::Video(o), OutFrame::Video(c)) = (o, c) else { panic!("not video") };
+                    assert_eq!(c.planes, o.planes, "{what}");
+                }
+            }
+        }
+    }
+
     /// Decoding several pictures at once (frame threading, the loop filters following the decoding row by
     /// row) gives the same pictures as one thread, for any number of threads, and the same as filtering
     /// each picture whole.

@@ -11,6 +11,12 @@ pub(crate) struct PlanePool(Mutex<Vec<Vec<u8>>>);
 /// Buffers kept at most: enough for worker threads + DPB + output queue in flight.
 const MAX_POOLED_PLANES: usize = 128;
 
+impl ironav_core::PlaneRecycler for PlanePool {
+    fn recycle(&self, planes: Vec<Vec<u8>>) {
+        self.give(planes);
+    }
+}
+
 impl PlanePool {
     pub(crate) fn give(&self, planes: Vec<Vec<u8>>) {
         let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);

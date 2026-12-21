@@ -1,9 +1,9 @@
 //! IronAV's in-process decode worker for `bench/vs_torchcodec.py`.
 
 use ironav_codec::{h264::H264Decoder, hevc::HevcDecoder};
-use ironav_core::{CodecId, Decoder, Frame, PixelFormat, StreamParams};
+use ironav_core::{CodecId, Decoder, Frame, PixelFormat, SharedFrame, StreamParams};
 use ironav_formats::open_demuxer_lazy;
-use ironav_player::{into_rgb_frame_recycling, open_video_decoder, request_rgb_output};
+use ironav_player::{into_rgb_frame_recycling, open_video_decoder, request_rgb_output, rgb_shared_frame_with};
 use serde_json::json;
 use std::hint::black_box;
 use std::path::Path;
@@ -21,10 +21,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (path, threads, mode, device) = match args.as_slice() {
         [path, threads, mode] => (path, threads, mode, "cpu"),
         [path, threads, mode, device] => (path, threads, mode, device.to_str().ok_or("invalid device")?),
-        _ => return Err("usage: bench_torchcodec FILE THREADS MODE [cpu|cuda|cuda-planar]".into()),
+        _ => return Err("usage: bench_torchcodec FILE THREADS MODE [cpu|cpu-shared|cuda|cuda-planar]".into()),
     };
     let planar_readback = device == "cuda-planar";
     let device = if planar_readback { "cuda" } else { device };
+    // frames whose planes the decoder may share (`Decoder::decode_shared`)
+    let share = device == "cpu-shared";
+    let device = if share { "cpu" } else { device };
     let threads = threads
         .to_str()
         .ok_or("invalid thread count")?
@@ -91,12 +94,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let opening = profile.then(|| start.elapsed());
     let mut conversion = Duration::ZERO;
-    let mut consume = |frames: Vec<Frame>, decoder: &mut dyn Decoder| {
+    let mut consume = |frames: Vec<SharedFrame>, decoder: &mut dyn Decoder| {
         for frame in frames {
-            let Frame::Video(video) = frame else { continue };
+            let SharedFrame::Video(video) = frame else { continue };
             let pts = video.pts;
             if planar_output {
-                black_box(&video.planes);
+                black_box(video.planes());
                 first.get_or_insert_with(|| start.elapsed().as_secs_f64());
                 size.get_or_insert([video.width, video.height]);
                 count += 1;
@@ -106,11 +109,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     planar_frames.push(json!({
                         "size": [video.width, video.height],
                         "format": format,
-                        "crc32": video.planes.iter().map(|plane| crc32fast::hash(plane)).collect::<Vec<_>>(),
+                        "crc32": video.planes().iter().map(|plane| crc32fast::hash(plane)).collect::<Vec<_>>(),
                     }));
                 }
-                // done with the frame: its buffers can hold a later one
-                decoder.recycle(Frame::Video(video));
+                // done with the frame: its buffers can hold a later one (shared ones go back when dropped)
+                if let Ok(video) = video.try_into_video_frame() {
+                    decoder.recycle(Frame::Video(video));
+                }
                 continue;
             }
             if device == "cuda" && video.pix_fmt == PixelFormat::Rgb24 {
@@ -119,7 +124,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let color = decoder.color_info().or(container_color);
             let hdr = decoder.hdr_metadata().or(container_hdr);
             let before_conversion = profile.then(Instant::now);
-            let (width, height, rgb) = into_rgb_frame_recycling(video, decoder, color, hdr, None, None);
+            let (width, height, rgb) = if share {
+                let rgb = rgb_shared_frame_with(&video, color, hdr);
+                // frames of a decoder that does not share are owned: reuse their planes
+                if let Ok(video) = video.try_into_video_frame() {
+                    decoder.recycle(Frame::Video(video));
+                }
+                rgb
+            } else {
+                into_rgb_frame_recycling(video.into_video_frame(), decoder, color, hdr, None, None)
+            };
             black_box(&rgb);
             if let Some(before) = before_conversion {
                 conversion += before.elapsed();
@@ -144,10 +158,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     while let Some(packet) = demuxer.read_packet()? {
         if packet.stream == stream.index {
-            consume(decoder.decode(&packet)?, &mut *decoder);
+            let frames = if share { decoder.decode_shared(&packet)? } else { decoder.decode(&packet)?.into_iter().map(SharedFrame::from).collect() };
+            consume(frames, &mut *decoder);
         }
     }
-    consume(decoder.flush()?, &mut *decoder);
+    let frames = if share { decoder.flush_shared()? } else { decoder.flush()?.into_iter().map(SharedFrame::from).collect() };
+    consume(frames, &mut *decoder);
     let elapsed = start.elapsed();
     println!(
         "{}",

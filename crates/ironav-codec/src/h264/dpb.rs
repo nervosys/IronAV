@@ -31,6 +31,24 @@ pub struct DecodedPic {
     pub bit_depth: u32,
     /// Progressive, or the order of the two fields of an interlaced (MBAFF) frame.
     pub order: ironav_core::FieldOrder,
+    /// The caller takes frames that may share their planes with the decoder
+    /// ([`ironav_core::Decoder::decode_shared`]).
+    pub share: bool,
+}
+
+impl DecodedPic {
+    /// Whether the output frame can be this picture's own 8-bit planes, shared: nothing is cropped
+    /// but rows at the bottom, so each plane's rows are its leading samples, one after another.
+    pub fn shares_planes(&self) -> bool {
+        let [cl, cr, ct, _] = self.crop;
+        self.share && self.data.is_u8() && self.cf != 0 && cl == 0 && cr == 0 && ct == 0
+    }
+}
+
+impl ironav_core::PlaneSource for DecodedPic {
+    fn plane(&self, index: usize) -> &[u8] {
+        self.data.plane8(index, self.mb_h)
+    }
 }
 
 /// One entry of a reference picture list.

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p ironav-player --example bench_decode -- [FILE] [--size 1920x1080] [--frames 60]
-//!                                                                   [--hwaccel off|auto] [--convert-reps 10]
+//!                                                                   [--hwaccel off|auto] [--convert-reps 10] [--shared]
 //! ```
 //!
 //! With no FILE it encodes a synthetic clip in-process (the software H.264 encoder, into a temp
@@ -13,10 +13,13 @@
 //! * `convert_ms_per_frame`: the YUV to RGB conversion of one decoded picture on the CPU, for the
 //!   old scalar converter (`reference`) and the current one (`fast`), with the speed-up.
 //!
+//! With `--shared` it decodes through `Decoder::decode_shared`, so reference pictures are lent to
+//! their frames instead of copied out (as FFmpeg's refcounted frames are).
+//!
 //! The GPU path does this conversion in a shader, so the CPU cost it removes is `fast` (or
 //! `reference` before this change) plus the RGB to RGBA pass and the texture upload.
 
-use ironav_core::{CodecId, Frame, Packet, PixelFormat, Rational, StreamInfo, StreamParams, VideoFrame};
+use ironav_core::{CodecId, Frame, Packet, PixelFormat, Rational, SharedFrame, SharedVideoFrame, StreamInfo, StreamParams, VideoFrame};
 use ironav_formats::{create_muxer, open_demuxer};
 use ironav_player::{open_video_decoder, rgb_frame, rgb_frame_reference};
 use serde_json::json;
@@ -41,6 +44,7 @@ fn run() -> Result<(), String> {
     let frames: usize = arg(&args, "--frames").and_then(|s| s.parse().ok()).unwrap_or(60);
     let hwaccel = arg(&args, "--hwaccel").unwrap_or_else(|| "off".into());
     let reps: usize = arg(&args, "--convert-reps").and_then(|s| s.parse().ok()).unwrap_or(10);
+    let shared = args.iter().any(|a| a == "--shared");
 
     let mut synthetic = None;
     let (path, encode_secs) = match file {
@@ -65,32 +69,42 @@ fn run() -> Result<(), String> {
     }
     let (mut dec, decoder) = open_video_decoder(&stream, &hwaccel).map_err(|e| e.message)?;
     let (mut first, mut count) = (None, 0usize);
-    let mut last: Option<VideoFrame> = None;
+    let mut last: Option<SharedVideoFrame> = None;
     let mut decode_secs = 0.0;
-    let take = |frames: Vec<Frame>, dec: &mut Box<dyn ironav_core::Decoder>, count: &mut usize, first: &mut Option<f64>, last: &mut Option<VideoFrame>| {
+    // Owned frames go back to the decoder; shared ones return their planes when dropped.
+    let take = |frames: Vec<SharedFrame>, dec: &mut Box<dyn ironav_core::Decoder>, count: &mut usize, first: &mut Option<f64>, last: &mut Option<SharedVideoFrame>| {
         for f in frames {
-            if let Frame::Video(v) = f {
+            if let SharedFrame::Video(v) = f {
                 *count += 1;
                 first.get_or_insert_with(|| t0.elapsed().as_secs_f64() * 1000.0);
-                if let Some(old) = last.replace(v) {
+                if let Some(Ok(old)) = last.replace(v).map(SharedVideoFrame::try_into_video_frame) {
                     dec.recycle(Frame::Video(old));
                 }
             }
         }
+    };
+    let decode = |dec: &mut Box<dyn ironav_core::Decoder>, p: Option<&Packet>| -> Result<Vec<SharedFrame>, String> {
+        let r = match (p, shared) {
+            (Some(p), true) => dec.decode_shared(p),
+            (None, true) => dec.flush_shared(),
+            (Some(p), false) => dec.decode(p).map(|v| v.into_iter().map(SharedFrame::from).collect()),
+            (None, false) => dec.flush().map(|v| v.into_iter().map(SharedFrame::from).collect()),
+        };
+        r.map_err(|e| e.message)
     };
     let t_decode = Instant::now();
     while let Some(p) = demux.read_packet().map_err(|e| e.message)? {
         if p.stream != stream.index {
             continue;
         }
-        let out = dec.decode(&p).map_err(|e| e.message)?;
+        let out = decode(&mut dec, Some(&p))?;
         demux.recycle_packet(p.data);
         take(out, &mut dec, &mut count, &mut first, &mut last);
     }
-    let flushed = dec.flush().map_err(|e| e.message)?;
+    let flushed = decode(&mut dec, None)?;
     take(flushed, &mut dec, &mut count, &mut first, &mut last);
     decode_secs += t_decode.elapsed().as_secs_f64();
-    let last = last.ok_or("the file decoded no pictures")?;
+    let last = last.ok_or("the file decoded no pictures")?.into_video_frame();
 
     // The CPU conversion of one picture, old against new. Full size, then fitted to 1280x720 (what
     // the window's CPU fallback does for a 1080p source on a small window).
@@ -114,6 +128,7 @@ fn run() -> Result<(), String> {
         "source": if synthetic.is_some() { "synthetic".to_string() } else { path.display().to_string() },
         "codec": stream.codec.name(),
         "decoder": decoder,
+        "shared": shared,
         "size": [last.width, last.height],
         "pixel_format": format!("{:?}", last.pix_fmt),
         "frames_decoded": count,

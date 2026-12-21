@@ -2,7 +2,7 @@
 
 use crate::color::{Colorimetry, ToneMap, YuvToRgb};
 use ironav_codec::resize_frame;
-use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, PixelFormat, Result, VideoFrame, VideoRgbOutput};
+use ironav_core::{ColorInfo, Decoder, Error, ErrorCode, Frame, HdrMetadata, PixelFormat, Result, SharedVideoFrame, VideoFrame, VideoRgbOutput};
 use std::borrow::Cow;
 #[cfg(target_arch = "x86_64")]
 use std::mem::MaybeUninit;
@@ -56,6 +56,38 @@ pub fn into_rgb_frame_recycling(v: VideoFrame, decoder: &mut dyn Decoder, info: 
     rgb
 }
 
+/// [`rgb_frame_with`] for a frame whose planes may be shared with its decoder, at full size: 4:2:0
+/// and 4:2:2 SDR pictures (8-bit, or 10-bit a multiple of 16 wide) are converted where they are,
+/// others from a copy.
+pub fn rgb_shared_frame_with(v: &SharedVideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (v.width as usize, v.height as usize);
+    #[cfg(target_arch = "x86_64")]
+    let main10 = matches!(v.pix_fmt, PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10) && w.is_multiple_of(16);
+    if (main10 || matches!(v.pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv422p)) && w >= 16 && v.plane_count() == 3 && is_x86_feature_detected!("avx2") {
+        let c = Colorimetry::for_video(v.height, v.pix_fmt.bit_depth(), info, hdr);
+        if !c.is_hdr() && !c.full_range {
+            let k = Fixed::new(Colorimetry { bits: 8, ..c });
+            let len = w * h * 3;
+            let mut out = Vec::with_capacity(len);
+            let planes = [v.plane(0), v.plane(1), v.plane(2)];
+            let out_uninit = &mut out.spare_capacity_mut()[..len];
+            // SAFETY: AVX2 is present, 10-bit rows are whole 16-pixel blocks, and convert_42x
+            // initializes all `len` bytes (including any tail columns).
+            unsafe {
+                match v.pix_fmt {
+                    PixelFormat::Yuv420p => avx2::convert_42x::<false, true>((w, h), planes, &k, out_uninit),
+                    PixelFormat::Yuv422p => avx2::convert_42x::<false, false>((w, h), planes, &k, out_uninit),
+                    PixelFormat::Yuv420p10 => avx2::convert_42x::<true, true>((w, h), planes, &k, out_uninit),
+                    _ => avx2::convert_42x::<true, false>((w, h), planes, &k, out_uninit),
+                }
+                out.set_len(len);
+            }
+            return (v.width, v.height, out);
+        }
+    }
+    rgb_frame_with(&v.clone().into_video_frame(), info, hdr, None, None)
+}
+
 /// Whether `v` already holds the RGB24 picture wanted, so that its plane can be the result.
 fn rgb_in_place(v: &VideoFrame, max_w: Option<u32>, max_h: Option<u32>) -> bool {
     v.pix_fmt == PixelFormat::Rgb24 && v.width != 0 && v.height != 0 && fit(v.width, v.height, max_w, max_h).is_none()
@@ -93,9 +125,9 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
         // SAFETY: AVX2 is present, whole 16-pixel blocks cover each row, and convert_42x initializes all `len` bytes.
         unsafe {
             if src.pix_fmt == PixelFormat::Yuv420p10 {
-                avx2::convert_42x::<true, true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+                avx2::convert_42x::<true, true>((w, h), [&src.planes[0][..], &src.planes[1], &src.planes[2]], &k, &mut out.spare_capacity_mut()[..len]);
             } else {
-                avx2::convert_42x::<true, false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+                avx2::convert_42x::<true, false>((w, h), [&src.planes[0][..], &src.planes[1], &src.planes[2]], &k, &mut out.spare_capacity_mut()[..len]);
             }
             out.set_len(len);
         }
@@ -115,9 +147,9 @@ pub fn rgb_frame_with(v: &VideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMe
         // SAFETY: AVX2 is present and convert_42x initializes all `len` bytes (including any tail columns).
         unsafe {
             if src.pix_fmt == PixelFormat::Yuv420p {
-                avx2::convert_42x::<false, true>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+                avx2::convert_42x::<false, true>((w, h), [&src.planes[0][..], &src.planes[1], &src.planes[2]], &k, &mut out.spare_capacity_mut()[..len]);
             } else {
-                avx2::convert_42x::<false, false>(&src, &k, &mut out.spare_capacity_mut()[..len]);
+                avx2::convert_42x::<false, false>((w, h), [&src.planes[0][..], &src.planes[1], &src.planes[2]], &k, &mut out.spare_capacity_mut()[..len]);
             }
             out.set_len(len);
         }
@@ -218,7 +250,7 @@ fn convert_pairs_uninit(k: &Fixed, y: &[u8], u: &[u8], v: &[u8], out: &mut [Mayb
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Fixed, HALF, Q, VideoFrame, convert_pairs_uninit};
+    use super::{Fixed, HALF, Q, convert_pairs_uninit};
     use std::arch::x86_64::*;
     use std::mem::MaybeUninit;
 
@@ -377,15 +409,14 @@ mod avx2 {
     ///
     /// SAFETY: the caller checked AVX2; for `MAIN10 = true`, `w` must be a multiple of 16.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn convert_42x<const MAIN10: bool, const VSUB: bool>(src: &VideoFrame, k: &Fixed, out: &mut [MaybeUninit<u8>]) {
-        let (w, h) = (src.width as usize, src.height as usize);
+    pub(super) unsafe fn convert_42x<const MAIN10: bool, const VSUB: bool>((w, h): (usize, usize), planes: [&[u8]; 3], k: &Fixed, out: &mut [MaybeUninit<u8>]) {
         if w == 0 || h == 0 {
             return;
         }
         let sample_bytes = if MAIN10 { 2 } else { 1 };
         let cw = w.div_ceil(2);
         let ch = if VSUB { h.div_ceil(2) } else { h };
-        let (luma, cb, cr) = (&src.planes[0], &src.planes[1], &src.planes[2]);
+        let [luma, cb, cr] = planes;
         let y_stride = w * sample_bytes;
         let c_stride = cw * sample_bytes;
         let o_stride = w * 3;
