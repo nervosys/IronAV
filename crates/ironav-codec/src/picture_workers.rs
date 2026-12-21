@@ -32,10 +32,11 @@ impl<T> WorkerSlot<T> {
 
 /// A bounded queue of pictures, joined in the order they were submitted. Each worker keeps its
 /// thread, stack, and reusable synchronization slot between pictures and exits when dropped.
+/// A picture goes to the lowest-numbered idle worker, so a decoder that keeps fewer pictures in
+/// flight than `limit` makes only as many threads as it uses, and reuses warm ones.
 pub(crate) struct PictureWorkers<T> {
     running: VecDeque<usize>,
     slots: Vec<Arc<WorkerSlot<T>>>,
-    next: usize,
     limit: usize,
     name: &'static str,
     stack_size: Option<usize>,
@@ -46,7 +47,6 @@ impl<T: Send + 'static> PictureWorkers<T> {
         Self {
             running: VecDeque::with_capacity(limit),
             slots: Vec::with_capacity(limit),
-            next: 0,
             limit,
             name,
             stack_size,
@@ -62,9 +62,9 @@ impl<T: Send + 'static> PictureWorkers<T> {
     }
 
     pub(crate) fn start(&mut self, decode: impl FnOnce() -> T + Send + 'static) -> std::io::Result<()> {
-        // FIFO joins free the same worker that round-robin submission will use next.
         debug_assert!(self.len() < self.limit);
-        let worker = self.next;
+        // a worker that is not running has been joined, so its slot is idle
+        let worker = (0..self.slots.len()).find(|w| !self.running.contains(w)).unwrap_or(self.slots.len());
         if worker == self.slots.len() {
             let slot = Arc::new(WorkerSlot::new());
             let worker_slot = Arc::clone(&slot);
@@ -114,7 +114,6 @@ impl<T: Send + 'static> PictureWorkers<T> {
         drop(g);
 
         self.running.push_back(worker);
-        self.next = (worker + 1) % self.limit;
         Ok(())
     }
 
@@ -164,5 +163,27 @@ impl<T> Drop for PictureWorkers<T> {
             *g = SlotState::Closed;
             slot.cv.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fewer_pictures_in_flight_than_the_limit_make_fewer_threads() {
+        let mut w = PictureWorkers::new(4, "test", None);
+        let mut out = Vec::new();
+        for i in 0..20 {
+            while w.len() >= 2 {
+                out.push(w.join_oldest().unwrap().unwrap());
+            }
+            w.start(move || i).unwrap();
+        }
+        while let Some(r) = w.join_oldest() {
+            out.push(r.unwrap());
+        }
+        assert_eq!(out, (0..20).collect::<Vec<_>>(), "joined in the order submitted");
+        assert_eq!(w.slots.len(), 2, "only as many workers as pictures in flight");
     }
 }
