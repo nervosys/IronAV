@@ -715,6 +715,23 @@ impl SharedVideoFrame {
         };
         VideoFrame { width: self.width, height: self.height, pix_fmt: self.pix_fmt, pts: self.pts, planes }
     }
+
+    /// The frame's planes without a copy, when it is their only holder and nothing recycles them;
+    /// otherwise the frame unchanged. Such frames come from decoders that do not share (see
+    /// [`Decoder::decode_shared`](crate::Decoder::decode_shared)): give them to
+    /// [`Decoder::recycle`](crate::Decoder::recycle) as frames from `decode`, so their planes are
+    /// reused rather than freed.
+    pub fn try_into_video_frame(self) -> std::result::Result<VideoFrame, SharedVideoFrame> {
+        let SharedVideoFrame { width, height, pix_fmt, pts, planes } = self;
+        let planes = match planes {
+            Planes::Owned(p) if p.recycler.is_none() => match std::sync::Arc::try_unwrap(p) {
+                Ok(mut p) => return Ok(VideoFrame { width, height, pix_fmt, pts, planes: std::mem::take(&mut p.planes) }),
+                Err(p) => Planes::Owned(p),
+            },
+            other => other,
+        };
+        Err(SharedVideoFrame { width, height, pix_fmt, pts, planes })
+    }
 }
 
 impl From<VideoFrame> for SharedVideoFrame {
@@ -824,6 +841,26 @@ mod tests {
         let v = SharedVideoFrame::with_recycler(owned(), bin.clone()).into_video_frame();
         assert_eq!(v.planes, owned().planes);
         assert_eq!(bin.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_lone_unrecycled_owned_frames_come_out_as_video_frames() {
+        let v = SharedVideoFrame::from(owned());
+        let ptr = v.plane(0).as_ptr();
+        let back = v.try_into_video_frame().expect("a lone owned frame");
+        assert_eq!(back.planes[0].as_ptr(), ptr, "taken without a copy");
+        let v = SharedVideoFrame::from(owned());
+        let held = v.clone();
+        let v = v.try_into_video_frame().expect_err("another frame holds the planes");
+        drop(held);
+        assert!(v.try_into_video_frame().is_ok());
+        let bin = Arc::new(Bin::default());
+        let kept = SharedVideoFrame::with_recycler(owned(), bin.clone()).try_into_video_frame().expect_err("its planes go to the recycler");
+        assert_eq!(bin.0.lock().unwrap().len(), 0, "still held by the returned frame");
+        drop(kept);
+        assert_eq!(bin.0.lock().unwrap().len(), 1);
+        let src: Arc<dyn PlaneSource> = Arc::new(Lender(vec![vec![0; 4], vec![0; 4]]));
+        assert!(SharedVideoFrame::new(2, 2, PixelFormat::Yuv422p, 0, src, vec![0..4, 0..2]).try_into_video_frame().is_err());
     }
 
     #[test]

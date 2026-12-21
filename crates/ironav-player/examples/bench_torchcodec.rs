@@ -113,8 +113,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }));
                 }
                 // done with the frame: its buffers can hold a later one (shared ones go back when dropped)
-                if !share {
-                    decoder.recycle(Frame::Video(video.into_video_frame()));
+                if let Ok(video) = video.try_into_video_frame() {
+                    decoder.recycle(Frame::Video(video));
                 }
                 continue;
             }
@@ -124,7 +124,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let color = decoder.color_info().or(container_color);
             let hdr = decoder.hdr_metadata().or(container_hdr);
             let before_conversion = profile.then(Instant::now);
-            let (width, height, rgb) = if share { rgb_shared_frame_with(&video, color, hdr) } else { into_rgb_frame_recycling(video.into_video_frame(), decoder, color, hdr, None, None) };
+            let (width, height, rgb) = if share {
+                let rgb = rgb_shared_frame_with(&video, color, hdr);
+                // frames of a decoder that does not share are owned: reuse their planes
+                if let Ok(video) = video.try_into_video_frame() {
+                    decoder.recycle(Frame::Video(video));
+                }
+                rgb
+            } else {
+                into_rgb_frame_recycling(video.into_video_frame(), decoder, color, hdr, None, None)
+            };
             black_box(&rgb);
             if let Some(before) = before_conversion {
                 conversion += before.elapsed();

@@ -71,16 +71,14 @@ fn run() -> Result<(), String> {
     let (mut first, mut count) = (None, 0usize);
     let mut last: Option<SharedVideoFrame> = None;
     let mut decode_secs = 0.0;
-    // Copied frames go back to the decoder; shared ones return their planes when dropped.
+    // Owned frames go back to the decoder; shared ones return their planes when dropped.
     let take = |frames: Vec<SharedFrame>, dec: &mut Box<dyn ironav_core::Decoder>, count: &mut usize, first: &mut Option<f64>, last: &mut Option<SharedVideoFrame>| {
         for f in frames {
             if let SharedFrame::Video(v) = f {
                 *count += 1;
                 first.get_or_insert_with(|| t0.elapsed().as_secs_f64() * 1000.0);
-                if let Some(old) = last.replace(v) {
-                    if !shared {
-                        dec.recycle(Frame::Video(old.into_video_frame()));
-                    }
+                if let Some(Ok(old)) = last.replace(v).map(SharedVideoFrame::try_into_video_frame) {
+                    dec.recycle(Frame::Video(old));
                 }
             }
         }
