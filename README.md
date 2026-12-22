@@ -2079,7 +2079,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability, and [docs/security/com
 `ironav-player` (playback engine) · `ironav-engine` (jobs, planner, pipeline, tool registry) · `ironav-gui` (native, egui) · `ironav-webui` (browser) ·
 `ironav`
 
-Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `ironav` and `ironav-gui` (egui sets that floor), 1.88 for the library crates; IronAV is built and tested with the current stable release
+Build: `cargo build --release` · Test: `cargo test` · Rust 1.95 or newer for `ironav` and `ironav-gui` (egui sets that floor), 1.89 for the library crates; IronAV is built and tested with the current stable release
 Lean build for servers/agents without the graphics or sound stack: `cargo build --release --no-default-features -p ironav`
 
 Codec features: `ironav-codec` puts each codec behind a cargo feature: `aac`, `ac3`, `alac`, `av1`, `flac`, `h263`, `h264`,
