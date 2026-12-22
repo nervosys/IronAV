@@ -998,14 +998,16 @@ mod tests {
             let done = term.draw(|f| { draw_video(f, pic, &mut cache, VideoRenderer::HalfBlock, area); }).unwrap();
             (sent.load(Ordering::Relaxed) - before, done.buffer[(5, 3)].fg)
         };
-        let (first, fg) = draw(&picture(0));
+        // All three stay alive: the cache knows a picture by its address, which a dropped one would hand on.
+        let pictures = [picture(0), picture(3), picture(20)];
+        let (first, fg) = draw(&pictures[0]);
         assert_eq!(fg, Color::Rgb(30, 72, 100));
         // Every level moved by 3: nothing is redrawn, and the screen keeps the colours it shows.
-        let (small, fg) = draw(&picture(3));
+        let (small, fg) = draw(&pictures[1]);
         assert!(small * 20 < first, "a change within the hold sent {small} of {first} bytes");
         assert_eq!(fg, Color::Rgb(30, 72, 100));
         // Moved by 20 from what is on screen: every cell is redrawn.
-        let (large, fg) = draw(&picture(20));
+        let (large, fg) = draw(&pictures[2]);
         assert!(large * 2 > first, "a visible change sent only {large} of {first} bytes");
         assert_eq!(fg, Color::Rgb(50, 92, 120));
     }
