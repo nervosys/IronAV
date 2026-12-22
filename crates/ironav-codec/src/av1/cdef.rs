@@ -1384,68 +1384,22 @@ pub(crate) fn has_avx512_vbmi() -> bool {
     })
 }
 
-/// The 8-bit CDEF of one interior 8x8 block, with all 64 pixels in one ZMM register.
-///
-/// The twelve source rows the taps reach (`src_y0 - 2 ..= src_y0 + 9`) are loaded once, 16 bytes
-/// from column `x0 - 2`, as nine overlapping four-row registers. Each tap is then one `vpermt2b`
-/// from two of them, where the AVX2 kernel gathers every tap from memory again, eight bytes a row.
-/// The arithmetic is that kernel's (see the overflow note there), so the output is identical.
-///
-/// # Safety
-/// The CPU must have AVX-512 F, BW and VBMI. `x0 >= 2`, `src_y0 >= 2`, the bytes up to
-/// `(src_y0 + 9) * sstride + x0 + 14` must lie in `src`, and the block's eight rows of eight
-/// bytes at `(dst_y0, x0)` must lie in `dst`.
+/// The filter shared by the AVX-512 kernels: `tap(dy, dx)` gives the 64 pixels at that offset
+/// from each output pixel (`tap(0, 0)` is the pixels themselves). Returns the filtered pixels.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn filter8x8_u8_avx512(
-    src: &[u8],
-    sstride: usize,
-    dst: &mut [u8],
-    dstride: usize,
-    x0: usize,
-    src_y0: usize,
-    dst_y0: usize,
+unsafe fn cdef_core_avx512<F: Fn(i32, i32) -> std::arch::x86_64::__m512i>(
+    tap: F,
     pri: i32,
     sec: i32,
     pri_adj: i32,
     sec_adj: i32,
     pt: [i32; 2],
     dir: usize,
-) {
+) -> std::arch::x86_64::__m512i {
     use std::arch::x86_64::*;
-    let base = src.as_ptr().add((src_y0 - 2) * sstride + x0 - 2);
-    let mut rows = [_mm_setzero_si128(); 12];
-    for (k, r) in rows.iter_mut().enumerate() {
-        *r = _mm_loadu_si128(base.add(k * sstride).cast());
-    }
-    // `pairs[k]`: rows k, k + 1; `quads[k]`: rows k ..= k + 3, 16 bytes each.
-    let mut pairs = [_mm256_setzero_si256(); 11];
-    for (k, p) in pairs.iter_mut().enumerate() {
-        *p = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(rows[k]), rows[k + 1]);
-    }
-    let mut quads = [_mm512_setzero_si512(); 9];
-    for (k, q) in quads.iter_mut().enumerate() {
-        *q = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(pairs[k]), pairs[k + 2]);
-    }
-    // Output byte `j` is row `j / 8`, column `j % 8`: byte `(row % 4) * 16 + 2 + col` of the
-    // four-row register for rows 0-3 (indices 0-63) or for rows 4-7 (64-127). A tap's column
-    // offset adds to every index.
-    const IDX: [u8; 64] = {
-        let mut t = [0u8; 64];
-        let mut j = 0;
-        while j < 64 {
-            t[j] = (((j >> 3) & 3) * 16 + 2 + (j & 7) + if j >= 32 { 64 } else { 0 }) as u8;
-            j += 1;
-        }
-        t
-    };
-    let idx0 = _mm512_loadu_si512(IDX.as_ptr().cast());
-    let tap = |dy: i32, dx: i32| {
-        let i = _mm512_add_epi8(idx0, _mm512_set1_epi8(dx as i8));
-        _mm512_permutex2var_epi8(quads[(dy + 2) as usize], i, quads[(dy + 6) as usize])
-    };
-
     let d0 = DIRS[dir];
     let d1 = DIRS[(dir + 6) & 7];
     let d2 = DIRS[(dir + 2) & 7];
@@ -1522,7 +1476,72 @@ unsafe fn filter8x8_u8_avx512(
         _mm512_cvtusepi16_epi8(_mm512_max_epi16(_mm512_add_epi16(w(x), d), zero))
     };
     let r = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(half(true)), half(false));
-    let r = _mm512_min_epu8(_mm512_max_epu8(r, mn), mx);
+    _mm512_min_epu8(_mm512_max_epu8(r, mn), mx)
+}
+
+/// The 8-bit CDEF of one interior 8x8 block, with all 64 pixels in one ZMM register.
+///
+/// The twelve source rows the taps reach (`src_y0 - 2 ..= src_y0 + 9`) are loaded once, 16 bytes
+/// from column `x0 - 2`, as nine overlapping four-row registers. Each tap is then one `vpermt2b`
+/// from two of them, where the AVX2 kernel gathers every tap from memory again, eight bytes a row.
+/// The arithmetic is that kernel's (see the overflow note there), so the output is identical.
+///
+/// # Safety
+/// The CPU must have AVX-512 F, BW and VBMI. `x0 >= 2`, `src_y0 >= 2`, the bytes up to
+/// `(src_y0 + 9) * sstride + x0 + 14` must lie in `src`, and the block's eight rows of eight
+/// bytes at `(dst_y0, x0)` must lie in `dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter8x8_u8_avx512(
+    src: &[u8],
+    sstride: usize,
+    dst: &mut [u8],
+    dstride: usize,
+    x0: usize,
+    src_y0: usize,
+    dst_y0: usize,
+    pri: i32,
+    sec: i32,
+    pri_adj: i32,
+    sec_adj: i32,
+    pt: [i32; 2],
+    dir: usize,
+) {
+    use std::arch::x86_64::*;
+    let base = src.as_ptr().add((src_y0 - 2) * sstride + x0 - 2);
+    let mut rows = [_mm_setzero_si128(); 12];
+    for (k, r) in rows.iter_mut().enumerate() {
+        *r = _mm_loadu_si128(base.add(k * sstride).cast());
+    }
+    // `pairs[k]`: rows k, k + 1; `quads[k]`: rows k ..= k + 3, 16 bytes each.
+    let mut pairs = [_mm256_setzero_si256(); 11];
+    for (k, p) in pairs.iter_mut().enumerate() {
+        *p = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(rows[k]), rows[k + 1]);
+    }
+    let mut quads = [_mm512_setzero_si512(); 9];
+    for (k, q) in quads.iter_mut().enumerate() {
+        *q = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(pairs[k]), pairs[k + 2]);
+    }
+    // Output byte `j` is row `j / 8`, column `j % 8`: byte `(row % 4) * 16 + 2 + col` of the
+    // four-row register for rows 0-3 (indices 0-63) or for rows 4-7 (64-127). A tap's column
+    // offset adds to every index.
+    const IDX: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = (((j >> 3) & 3) * 16 + 2 + (j & 7) + if j >= 32 { 64 } else { 0 }) as u8;
+            j += 1;
+        }
+        t
+    };
+    let idx0 = _mm512_loadu_si512(IDX.as_ptr().cast());
+    let tap = |dy: i32, dx: i32| {
+        let i = _mm512_add_epi8(idx0, _mm512_set1_epi8(dx as i8));
+        _mm512_permutex2var_epi8(quads[(dy + 2) as usize], i, quads[(dy + 6) as usize])
+    };
+
+    let r = cdef_core_avx512(tap, pri, sec, pri_adj, sec_adj, pt, dir);
 
     let dp = dst.as_mut_ptr().add(dst_y0 * dstride + x0);
     let lanes = [
@@ -1535,6 +1554,102 @@ unsafe fn filter8x8_u8_avx512(
         _mm_storel_epi64(dp.add(2 * i * dstride).cast(), l);
         _mm_storeh_pd(dp.add((2 * i + 1) * dstride).cast(), _mm_castsi128_pd(l));
     }
+}
+
+/// The 8-bit CDEF of the U and V 4x4 blocks at one position (4:2:0 chroma) in one register.
+///
+/// Each plane's 8x8 window (rows `src_y0 - 2 ..= src_y0 + 5`, columns `x0 - 2 ..= x0 + 5`) fills
+/// one ZMM, and each tap is one `vpermt2b` of the two windows, with U in bytes 0-15 and V in bytes
+/// 16-31. The AVX2 path filters each 4x4 block on its own and gathers every tap from memory.
+///
+/// # Safety
+/// The CPU must have AVX-512 F, BW and VBMI. `x0 >= 2`, `src_y0 >= 2`, the bytes up to
+/// `(src_y0 + 5) * stride + x0 + 6` must lie in each `src`, and four rows of four bytes at
+/// `(dst_y0, x0)` must lie in each `dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter4x4_uv_u8_avx512(
+    src: [&[u8]; 2],
+    sstride: [usize; 2],
+    dst: [&mut [u8]; 2],
+    dstride: [usize; 2],
+    x0: usize,
+    src_y0: usize,
+    dst_y0: usize,
+    pri: i32,
+    sec: i32,
+    pri_adj: i32,
+    sec_adj: i32,
+    pt: [i32; 2],
+    dir: usize,
+) {
+    use std::arch::x86_64::*;
+    let win = |s: &[u8], ss: usize| {
+        let b = s.as_ptr().add((src_y0 - 2) * ss + x0 - 2);
+        let q = |k: usize| (b.add(k * ss) as *const i64).read_unaligned();
+        _mm512_set_epi64(q(7), q(6), q(5), q(4), q(3), q(2), q(1), q(0))
+    };
+    let (wu, wv) = (win(src[0], sstride[0]), win(src[1], sstride[1]));
+    // Output byte `j` is plane `(j / 16) % 2`, row `(j / 4) % 4`, column `j % 4`: byte
+    // `(row + 2) * 8 + col + 2` of that plane's window (V's at 64-127). A tap at `(dy, dx)` adds
+    // `dy * 8 + dx`, which stays inside the window. Bytes 32-63 repeat 0-31 and are unused.
+    const IDX: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = ((((j >> 2) & 3) + 2) * 8 + (j & 3) + 2 + if (j >> 4) & 1 == 1 { 64 } else { 0 }) as u8;
+            j += 1;
+        }
+        t
+    };
+    let idx0 = _mm512_loadu_si512(IDX.as_ptr().cast());
+    let tap = |dy: i32, dx: i32| _mm512_permutex2var_epi8(wu, _mm512_add_epi8(idx0, _mm512_set1_epi8((dy * 8 + dx) as i8)), wv);
+    let r = cdef_core_avx512(tap, pri, sec, pri_adj, sec_adj, pt, dir);
+    let [du, dv] = dst;
+    for (d, ds, l) in [(du, dstride[0], _mm512_castsi512_si128(r)), (dv, dstride[1], _mm512_extracti32x4_epi32::<1>(r))] {
+        let dp = d.as_mut_ptr().add(dst_y0 * ds + x0);
+        let rows: [i32; 4] = std::mem::transmute(l);
+        for (i, v) in rows.into_iter().enumerate() {
+            (dp.add(i * ds) as *mut i32).write_unaligned(v);
+        }
+    }
+}
+
+/// CDEF of the U and V 4x4 blocks at mi (`r`, `c`) with the AVX-512 kernel, when both planes are
+/// 4:2:0 and the blocks are interior. Returns false, having done nothing, otherwise.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn filter_uv_u8_avx512(
+    src: [&[u8]; 2],
+    sstride: [usize; 2],
+    dst: [&mut [u8]; 2],
+    y0_stripe: usize,
+    geo: (usize, usize, usize, usize),
+    r: usize,
+    c: usize,
+    str_: (i32, i32, i32, usize),
+) -> bool {
+    let (sx, sy, mi_rows, mi_cols) = geo;
+    if (sx, sy) != (1, 1) {
+        return false;
+    }
+    let (pri, sec, damping, dir) = str_;
+    let (x0, y0) = ((c * 4) >> 1, (r * 4) >> 1);
+    let (max_x, max_y) = ((mi_cols * 4) >> 1, (mi_rows * 4) >> 1);
+    let src_y0 = (y0 - y0_stripe) + 2;
+    let dst_y0 = y0 - y0_stripe;
+    let fits = |s: &[u8], ss: usize| (src_y0 + 5) * ss + x0 + 6 <= s.len();
+    let dfits = |d: &[u8], ds: usize| (dst_y0 + 3) * ds + x0 + 4 <= d.len();
+    if !(x0 >= 2 && y0 >= 2 && x0 + 6 <= max_x && y0 + 6 <= max_y) || !(fits(src[0], sstride[0]) && fits(src[1], sstride[1]) && dfits(dst[0], sstride[0]) && dfits(dst[1], sstride[1])) {
+        return false;
+    }
+    let pt = PRI_TAPS[(pri & 1) as usize];
+    let (pri_adj, sec_adj) = (constrain_shift(pri, damping), constrain_shift(sec, damping));
+    // SAFETY: the caller checked AVX-512 F/BW/VBMI; the windows and the blocks are in bounds
+    // (checked above).
+    unsafe { filter4x4_uv_u8_avx512(src, sstride, dst, sstride, x0, src_y0, dst_y0, pri, sec, pri_adj, sec_adj, pt, dir) };
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1731,8 +1846,16 @@ pub(crate) fn cdef_stripe_u8(
                     }
                     if do_uv {
                         let dir = if uv_pri == 0 { 0 } else { UV_DIR[ss[0]][ss[1]][ydir] };
+                        let str_uv = (uv_pri, uv_sec, damping - 1, dir);
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx512 && strides[1] == strides[2] && y0s[1] == y0s[2] {
+                            let [_, d1, d2] = &mut *dst;
+                            if filter_uv_u8_avx512([cdef_in[1], cdef_in[2]], [strides[1], strides[2]], [&mut **d1, &mut **d2], y0s[1], geo_c, r, c, str_uv) {
+                                continue;
+                            }
+                        }
                         for pl in 1..3 {
-                            filter_u8(cdef_in[pl], strides[pl], dst[pl], strides[pl], y0s[pl], geo_c, r, c, (uv_pri, uv_sec, damping - 1, dir), has_avx2, has_avx512);
+                            filter_u8(cdef_in[pl], strides[pl], dst[pl], strides[pl], y0s[pl], geo_c, r, c, str_uv, has_avx2, has_avx512);
                         }
                     }
                 }
@@ -1895,6 +2018,56 @@ mod simd_tests {
             assert_eq!(out[0], out[1], "AVX-512 vs AVX2, {ctx}");
             assert_eq!(out[1], out[2], "AVX2 vs scalar, {ctx}");
         }
+    }
+
+    /// 4:2:0 chroma: the joint U/V AVX-512 kernel against the AVX2 and scalar filters per plane.
+    #[test]
+    fn cdef_uv_avx512_matches_avx2_and_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && has_avx512_vbmi()) {
+            return;
+        }
+        let mut state = 0x0C0F_FEE5u32;
+        let mut next = |m: u32| -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % m
+        };
+        let (mi_rows, mi_cols) = (12usize, 16usize);
+        let (pw, ph) = ((mi_cols * 4) >> 1, (mi_rows * 4) >> 1);
+        let sstride = pw;
+        let geo = (1, 1, mi_rows, mi_cols);
+        let mut joint = 0;
+        for round in 0..400 {
+            let smooth = round % 3 != 0;
+            let mut plane = || -> Vec<u8> { (0..sstride * (ph + 4)).map(|i| if smooth { (90 + (i % 11) as u32 + next(9 + round % 40)) as u8 } else { next(256) as u8 }).collect() };
+            let (u, v) = (plane(), plane());
+            let pri = [0, 1, 2, 3, 5, 8, 15, next(16) as i32][next(8) as usize];
+            let (sec, damping, dir) = ([0, 1, 2, 4][next(4) as usize], 2 + next(4) as i32, next(8) as usize);
+            if pri == 0 && sec == 0 {
+                continue;
+            }
+            let str_ = (pri, sec, damping, dir);
+            let mut out = [[vec![0u8; pw * ph], vec![0u8; pw * ph]], [vec![0u8; pw * ph], vec![0u8; pw * ph]], [vec![0u8; pw * ph], vec![0u8; pw * ph]]];
+            for r in (0..mi_rows).step_by(2) {
+                for c in (0..mi_cols).step_by(2) {
+                    let [ou, ov] = &mut out[0];
+                    if filter_uv_u8_avx512([&u, &v], [sstride, sstride], [ou, ov], 0, geo, r, c, str_) {
+                        joint += 1;
+                    } else {
+                        filter_u8(&u, sstride, ou, pw, 0, geo, r, c, str_, true, false);
+                        filter_u8(&v, sstride, ov, pw, 0, geo, r, c, str_, true, false);
+                    }
+                    for (k, a2) in [(1, true), (2, false)] {
+                        let [ou, ov] = &mut out[k];
+                        filter_u8(&u, sstride, ou, pw, 0, geo, r, c, str_, a2, false);
+                        filter_u8(&v, sstride, ov, pw, 0, geo, r, c, str_, a2, false);
+                    }
+                }
+            }
+            let ctx = format!("round={round} pri={pri} sec={sec} damping={damping} dir={dir}");
+            assert_eq!(out[0], out[1], "AVX-512 vs AVX2, {ctx}");
+            assert_eq!(out[1], out[2], "AVX2 vs scalar, {ctx}");
+        }
+        assert!(joint > 0, "no block took the joint kernel");
     }
 
     #[test]
