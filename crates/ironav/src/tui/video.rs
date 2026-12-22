@@ -1,7 +1,8 @@
 //! Terminal video & audio rendering for the IronAV TUI.
 //!
 //! Renders decoded [`TimedFrame`]s directly inside terminals using seven switchable renderers:
-//! - [`VideoRenderer::HalfBlock`]: 1×2 vertical sub-pixels per cell via `▀` (`fg` top, `bg` bottom).
+//! - [`VideoRenderer::HalfBlock`]: 1×2 vertical sub-pixels per cell via `▀` (`fg` top, `bg` bottom);
+//!   the fewest bytes per frame, and the `auto` choice in IronTerminal (`TERM_PROGRAM=IronTerminal`).
 //! - [`VideoRenderer::Quadrant`]: 2×2 sub-pixels per cell via Unicode quadrant blocks (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█`)
 //!   using exact minimum-squared-error bipartitioning of the 4 RGB quadrants.
 //! - [`VideoRenderer::Braille`]: 2×4 (8 sub-pixels per cell) via Unicode Braille (`U+2800..U+28FF`).
@@ -9,8 +10,12 @@
 //! - [`VideoRenderer::Sixel`]: pixel-exact Sixel graphics (Windows Terminal, WezTerm, xterm, foot, Konsole).
 //! - [`VideoRenderer::Kitty`]: pixel-exact Kitty Graphics Protocol (Kitty, Ghostty, WezTerm).
 //! - [`VideoRenderer::ITerm2`]: pixel-exact iTerm2 Inline Images (`OSC 1337`; iTerm2, Warp, WezTerm, Tabby).
+//!
+//! The text renderers keep a cell as it is on screen while its colours stay within a few levels of it
+//! (see `HOLD_LEVELS`), so a terminal is sent only the cells that visibly change.
 
 use ironav_player::{base64, rgb_frame_with, to_png, Player, SpectrumFrame, TimedFrame};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -58,6 +63,12 @@ impl VideoRenderer {
             return Self::Quadrant;
         }
         let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+        // IronTerminal (xterm.js) has no image protocol; it draws block elements itself, exactly, and
+        // half-blocks send the fewest bytes per frame. Checked before WT_SESSION, which it inherits when
+        // started from Windows Terminal and would otherwise pick sixel.
+        if prog == "ironterminal" {
+            return Self::HalfBlock;
+        }
         let lc_term = std::env::var("LC_TERMINAL").unwrap_or_default().to_ascii_lowercase();
         if std::env::var_os("KITTY_WINDOW_ID").is_some()
             || term.contains("kitty")
@@ -162,6 +173,56 @@ pub struct VideoCache {
     last_graphic: Option<(usize, Rect, VideoRenderer, VideoScale)>,
     kitty_active: bool,
     cell_graphic_area: Option<Rect>,
+    held: HeldCells,
+}
+
+/// How far (in 8-bit levels, per channel) a text cell's colours may move before it is redrawn.
+///
+/// The terminal only receives cells that differ from the last drawn frame, but in video nearly every
+/// cell differs by a level or two every frame, so without this nearly the whole picture was sent each
+/// frame: about 40 bytes of truecolor escapes per cell. Keeping a cell's previous colours while the new
+/// ones are within this distance leaves most of a frame unchanged, so it is not sent at all; the error
+/// it shows is bounded by this distance, as it is measured against what is on screen, not the last frame.
+const HOLD_LEVELS: u8 = 6;
+
+/// The text cells of the last picture drawn, to hold cells that barely changed (see [`HOLD_LEVELS`]).
+#[derive(Default)]
+struct HeldCells {
+    key: Option<(u16, u16, u16, u16, VideoRenderer)>,
+    cells: Vec<(char, Color, Color)>,
+}
+
+impl HeldCells {
+    /// Starts a picture of `cols` x `rows` cells at `(x0, y0)`; a different place, size or renderer
+    /// forgets what was held.
+    fn start(&mut self, x0: u16, y0: u16, cols: u16, rows: u16, renderer: VideoRenderer) {
+        let key = Some((x0, y0, cols, rows, renderer));
+        if self.key != key {
+            self.key = key;
+            self.cells.clear();
+            self.cells.resize(cols as usize * rows as usize, ('\0', Color::Reset, Color::Reset));
+        }
+    }
+
+    /// The cell to draw at index `i` for a new `(ch, fg, bg)`: the held one when it shows the same
+    /// glyph in colours within [`HOLD_LEVELS`], else the new one, which is then held.
+    fn hold(&mut self, i: usize, ch: char, fg: Color, bg: Color) -> (char, Color, Color) {
+        let Some(old) = self.cells.get_mut(i) else { return (ch, fg, bg) };
+        if old.0 == ch && near(old.1, fg) && near(old.2, bg) {
+            return *old;
+        }
+        *old = (ch, fg, bg);
+        *old
+    }
+}
+
+fn near(a: Color, b: Color) -> bool {
+    match (a, b) {
+        (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) => {
+            r0.abs_diff(r1) <= HOLD_LEVELS && g0.abs_diff(g1) <= HOLD_LEVELS && b0.abs_diff(b1) <= HOLD_LEVELS
+        }
+        _ => a == b,
+    }
 }
 
 /// Aspect-preserving center-crop + bilinear resample of an RGB24 buffer to fill `(dst_w, dst_h)` exactly.
@@ -251,6 +312,7 @@ impl VideoCache {
         self.key = None;
         self.rgb.clear();
         self.last_graphic = None;
+        self.held = HeldCells::default();
     }
 
     /// Clear any active Kitty, Sixel, or iTerm2 graphics placement from the terminal.
@@ -655,6 +717,14 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
         return None;
     }
     let buf = f.buffer_mut();
+    // Taken out while the picture borrows the cache, and put back below.
+    let mut held = std::mem::take(&mut cache.held);
+    let pending = draw_cells(buf, fr, cache, &mut held, renderer, area);
+    cache.held = held;
+    pending
+}
+
+fn draw_cells(buf: &mut Buffer, fr: &Arc<TimedFrame>, cache: &mut VideoCache, held: &mut HeldCells, renderer: VideoRenderer, area: Rect) -> Option<PendingGraphic> {
     match renderer {
         VideoRenderer::Sixel | VideoRenderer::Kitty | VideoRenderer::ITerm2 => {
             // Clear the video region so stale Unicode glyphs do not bleed through pixel overlays.
@@ -677,14 +747,14 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
             let (w, h, rgb) = cache.get(fr, mw, mh);
             let (cols, rows) = ((w as u16).min(area.width), (h as u16).div_ceil(2).min(area.height));
             let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
+            held.start(x0, y0, cols, rows, renderer);
             for cy in 0..rows {
                 for cx in 0..cols {
                     let top = sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2);
                     let bot = sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2 + 1);
+                    let (ch, fg, bg) = held.hold(cy as usize * cols as usize + cx as usize, '▀', Color::Rgb(top[0], top[1], top[2]), Color::Rgb(bot[0], bot[1], bot[2]));
                     if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
-                        cell.set_char('▀')
-                            .set_fg(Color::Rgb(top[0], top[1], top[2]))
-                            .set_bg(Color::Rgb(bot[0], bot[1], bot[2]));
+                        cell.set_char(ch).set_fg(fg).set_bg(bg);
                     }
                 }
             }
@@ -696,6 +766,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
             let (w, h, rgb) = cache.get(fr, mw, mh);
             let (cols, rows) = ((w as u16).div_ceil(2).min(area.width), (h as u16).div_ceil(4).min(area.height));
             let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
+            held.start(x0, y0, cols, rows, renderer);
             for cy in 0..rows {
                 let py = cy as u32 * 4;
                 for cx in 0..cols {
@@ -705,6 +776,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
                     let bl = avg2(sample_rgb(rgb, w, h, px, py + 2), sample_rgb(rgb, w, h, px, py + 3));
                     let br = avg2(sample_rgb(rgb, w, h, px + 1, py + 2), sample_rgb(rgb, w, h, px + 1, py + 3));
                     let (ch, fg, bg) = best_quadrant([tl, tr, bl, br]);
+                    let (ch, fg, bg) = held.hold(cy as usize * cols as usize + cx as usize, ch, fg, bg);
                     if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
                         cell.set_char(ch).set_fg(fg).set_bg(bg);
                     }
@@ -718,6 +790,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
             let (w, h, rgb) = cache.get(fr, mw, mh);
             let (cols, rows) = ((w as u16).div_ceil(2).min(area.width), (h as u16).div_ceil(4).min(area.height));
             let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
+            held.start(x0, y0, cols, rows, renderer);
             for cy in 0..rows {
                 let py = cy as u32 * 4;
                 for cx in 0..cols {
@@ -733,6 +806,7 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
                         sample_rgb(rgb, w, h, px + 1, py + 3),
                     ];
                     let (ch, fg, bg) = best_braille(dots);
+                    let (ch, fg, bg) = held.hold(cy as usize * cols as usize + cx as usize, ch, fg, bg);
                     if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
                         cell.set_char(ch).set_fg(fg).set_bg(bg);
                     }
@@ -745,16 +819,16 @@ pub fn draw_video(f: &mut Frame, fr: &Arc<TimedFrame>, cache: &mut VideoCache, r
             let (w, h, rgb) = cache.get(fr, mw, mh);
             let (cols, rows) = ((w as u16).min(area.width), (h as u16).div_ceil(2).min(area.height));
             let (x0, y0) = (area.x + area.width.saturating_sub(cols) / 2, area.y + area.height.saturating_sub(rows) / 2);
+            held.start(x0, y0, cols, rows, renderer);
             for cy in 0..rows {
                 for cx in 0..cols {
                     let c = avg2(sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2), sample_rgb(rgb, w, h, cx as u32, cy as u32 * 2 + 1));
                     let l = luma(c) as f32;
                     let idx = ((l / 255.0) * (ASCII_RAMP.len() - 1) as f32).round() as usize;
                     let ch = ASCII_RAMP[idx.min(ASCII_RAMP.len() - 1)] as char;
+                    let (ch, fg, bg) = held.hold(cy as usize * cols as usize + cx as usize, ch, Color::Rgb(c[0], c[1], c[2]), Color::Rgb(c[0] / 8, c[1] / 8, c[2] / 8));
                     if let Some(cell) = buf.cell_mut((x0 + cx, y0 + cy)) {
-                        cell.set_char(ch)
-                            .set_fg(Color::Rgb(c[0], c[1], c[2]))
-                            .set_bg(Color::Rgb(c[0] / 8, c[1] / 8, c[2] / 8));
+                        cell.set_char(ch).set_fg(fg).set_bg(bg);
                     }
                 }
             }
@@ -886,6 +960,58 @@ pub fn draw_audio_visualizer(f: &mut Frame, pl: &Player, status: &Value, spectru
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cells_that_barely_change_are_not_sent_again() {
+        use ironav_core::{PixelFormat, VideoFrame};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(Arc<AtomicUsize>);
+        impl Write for Count {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(b.len(), Ordering::Relaxed);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A 40x10-cell canvas showing a 40x20 picture, so it is drawn unscaled.
+        let (w, h) = (40u32, 20u32);
+        let picture = |shift: u8| {
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    rgb.extend([(x * 6) as u8 + shift, (y * 12) as u8 + shift, 100 + shift]);
+                }
+            }
+            Arc::new(TimedFrame { time: 0.0, frame: VideoFrame { width: w, height: h, pix_fmt: PixelFormat::Rgb24, pts: 0, planes: vec![rgb] }, color: None, hdr: None })
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let area = Rect::new(0, 0, 40, 10);
+        let mut term = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(Count(sent.clone())),
+            ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(area) },
+        )
+        .unwrap();
+        let mut cache = VideoCache::default();
+        let mut draw = |pic: &Arc<TimedFrame>| {
+            let before = sent.load(Ordering::Relaxed);
+            let done = term.draw(|f| { draw_video(f, pic, &mut cache, VideoRenderer::HalfBlock, area); }).unwrap();
+            (sent.load(Ordering::Relaxed) - before, done.buffer[(5, 3)].fg)
+        };
+        // All three stay alive: the cache knows a picture by its address, which a dropped one would hand on.
+        let pictures = [picture(0), picture(3), picture(20)];
+        let (first, fg) = draw(&pictures[0]);
+        assert_eq!(fg, Color::Rgb(30, 72, 100));
+        // Every level moved by 3: nothing is redrawn, and the screen keeps the colours it shows.
+        let (small, fg) = draw(&pictures[1]);
+        assert!(small * 20 < first, "a change within the hold sent {small} of {first} bytes");
+        assert_eq!(fg, Color::Rgb(30, 72, 100));
+        // Moved by 20 from what is on screen: every cell is redrawn.
+        let (large, fg) = draw(&pictures[2]);
+        assert!(large * 2 > first, "a visible change sent only {large} of {first} bytes");
+        assert_eq!(fg, Color::Rgb(50, 92, 120));
+    }
+
     use super::*;
 
     #[test]
@@ -988,3 +1114,4 @@ mod tests {
         assert!(w >= 900 && (w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.1, "fit raster {w}x{h} should be a full-width 16:9 picture");
     }
 }
+

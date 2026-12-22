@@ -857,7 +857,7 @@ impl TuiApp {
         self.link.as_ref()
     }
 
-    #[cfg(test)]
+    /// The open player, if any (the run loop paces its redraws by it).
     pub fn player(&self) -> Option<&Arc<Player>> {
         self.player.as_ref()
     }

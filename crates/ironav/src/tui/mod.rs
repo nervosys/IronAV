@@ -88,6 +88,62 @@ pub fn parse(a: &mut crate::Args) -> Result<TuiConfig> {
     })
 }
 
+/// The terminal a full-screen view draws on: stdout behind a 1 MiB buffer that ratatui flushes once per
+/// draw. `ratatui::init`'s terminal writes to stdout as it is, which Rust buffers by the line in 1 KiB; a
+/// frame of truecolor video cells is hundreds of KiB with no newline, so it went to the console as hundreds
+/// of small writes, which made drawing video several times slower than the video (worst on Windows).
+pub(crate) type Term = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::BufWriter<std::io::Stdout>>>;
+
+/// Enters the full-screen terminal (raw mode, the alternate screen, and a panic hook that restores it, as
+/// `ratatui::init` does) and returns a buffered [`Term`]. Leave with `ratatui::restore()`.
+pub(crate) fn init_terminal() -> std::io::Result<Term> {
+    drop(ratatui::init());
+    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())))
+        .inspect_err(|_| ratatui::restore())
+}
+
+/// How long to wait for input before drawing again: until `player`'s next picture is due, at most 16 ms.
+/// A fixed 16 ms wait after each draw put pictures on screen late and unevenly, so playback juddered, and
+/// a slow draw plus the wait made the player skip pictures.
+pub(crate) fn input_wait(player: Option<&ironav_player::Player>) -> Duration {
+    const MAX: f64 = 0.016;
+    let due = player.and_then(|p| p.next_frame_due()).filter(|s| s.is_finite()).unwrap_or(MAX);
+    Duration::from_secs_f64(due.clamp(0.0, MAX))
+}
+
+/// Holds Windows' system timer at 1 ms while a player loop runs, and restores it when dropped. At the
+/// default 15.6 ms tick, the wait for the next picture overshoots by up to a tick, so pictures came late
+/// and unevenly. Elsewhere this does nothing.
+pub(crate) struct FineTimer(());
+
+impl FineTimer {
+    pub(crate) fn new() -> Self {
+        // SAFETY: timeBeginPeriod has no preconditions; Drop makes the matching timeEndPeriod call.
+        #[cfg(windows)]
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        FineTimer(())
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        // SAFETY: matches the timeBeginPeriod(1) in `new`.
+        #[cfg(windows)]
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period_ms: u32) -> u32;
+    fn timeEndPeriod(period_ms: u32) -> u32;
+}
+
 /// Run the full-screen agentic Rust TUI on an interactive terminal.
 pub fn run(cfg: TuiConfig) -> Result<()> {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -96,14 +152,15 @@ pub fn run(cfg: TuiConfig) -> Result<()> {
     }
     ironav_engine::audit::set_caller(ironav_engine::audit::Caller::Tui);
     let mut app = TuiApp::new(cfg)?;
-    let mut term = ratatui::init();
+    let mut term = init_terminal()?;
+    let _timer = FineTimer::new();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
     let result = (|| -> Result<()> {
         loop {
             app.poll_bg();
             term.draw(|f| app.draw(f))?;
             let _ = app.flush_post_draw(&mut std::io::stdout());
-            if event::poll(Duration::from_millis(16))? {
+            if event::poll(input_wait(app.player().map(|p| &**p)))? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
                         if app.handle_key(k.code, k.modifiers) {
