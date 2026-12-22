@@ -193,8 +193,8 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Fused SSE2 symbol decode + optional CDF update for 4-symbol CDFs (`coeff_base`, `coeff_br`,
-    /// `mv.fr`, `mv.joint`, etc.) handling ALL `u16` CDF entries including `0x8000` with zero stack
-    /// store-forwarding stalls.
+    /// `mv.fr`, `mv.joint`, etc.) handling ALL `u16` CDF entries including `0x8000`, written back
+    /// by a single store.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn symbol4_sse2(&mut self, cdf: &mut [u16]) -> usize {
@@ -224,8 +224,11 @@ impl<'a> SymbolDecoder<'a> {
             let v_inc = _mm_add_epi16(v, _mm_srl_epi16(_mm_sub_epi16(v32768, v), vrate));
             let v_dec = _mm_sub_epi16(v, _mm_srl_epi16(v, vrate));
             let v_new = _mm_or_si128(_mm_and_si128(umask, v_inc), _mm_andnot_si128(umask, v_dec));
+            // The count goes into lane 3 so the CDF is written by one store: the next symbol on
+            // this CDF (often the very next) then loads it forwarded from that store, where a
+            // separate `cdf[3]` store would make its 8-byte load wait for both to commit.
+            let v_new = _mm_insert_epi16::<3>(v_new, (count + (count < 32) as u16) as i32);
             _mm_storel_epi64(cdf.as_mut_ptr().cast(), v_new);
-            cdf[3] = count + (count < 32) as u16;
         }
         sym
     }
@@ -267,8 +270,9 @@ impl<'a> SymbolDecoder<'a> {
             let v_inc = _mm_add_epi16(v, _mm_srl_epi16(_mm_sub_epi16(v32768, v), vrate));
             let v_dec = _mm_sub_epi16(v, _mm_srl_epi16(v, vrate));
             let v_new = _mm_or_si128(_mm_and_si128(umask, v_inc), _mm_andnot_si128(umask, v_dec));
+            // one store, the count in lane 7 (see `symbol4_sse2`)
+            let v_new = _mm_insert_epi16::<7>(v_new, (count + (count < 32) as u16) as i32);
             _mm_storeu_si128(cdf.as_mut_ptr().cast(), v_new);
-            cdf[7] = count + (count < 32) as u16;
         }
         sym
     }
