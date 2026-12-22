@@ -240,14 +240,15 @@ fn tui(a: PlayArgs) -> Result<()> {
         }
         ui.link = Some(l);
     }
-    let mut term = ratatui::init();
+    let mut term = crate::tui::init_terminal()?;
+    let _timer = crate::tui::FineTimer::new();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &pl, &mut ui))?;
             let _ = ui.cache.flush_graphic(ui.pending_graphic.as_ref(), &mut std::io::stdout());
             let _ = ui.flush_osc52(&mut std::io::stdout());
-            if event::poll(Duration::from_millis(16))? {
+            if event::poll(crate::tui::input_wait(Some(&pl)))? {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => {
                         if key(&pl, &mut ui, k.code, k.modifiers) {
