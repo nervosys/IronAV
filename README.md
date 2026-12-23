@@ -2000,22 +2000,31 @@ Stages run on separate threads with bounded queues, packets are moved not copied
 resident. Measured (release build, one Windows machine, 10 min of 48 kHz stereo PCM): s16→f32 with a volume filter
 ≈ 2,500× real time (≈ 450 MiB/s in); stream copy ≈ 5,100× real time. These are PCM numbers.
 
-**Against FFmpeg** (`bench/vs_ffmpeg.py`, which makes its own inputs; Ryzen 9 9900X, 24 threads, RTX 3090 Ti, the
-`ffmpeg` 9.0.1 program; median of 5, both sides a new process each run and both writing their output files):
+**Against FFmpeg** (Ryzen 9 9900X, 24 threads, RTX 3090 Ti; both sides a new process each run and both writing their
+output files). Measured 22 December 2026 against the `ffmpeg` 9.0.2 program: the commands and inputs of
+`bench/vs_ffmpeg.py`, both programs at high priority, 9 rounds with the order alternating. **The machine was busy with
+other work throughout**, so the times are higher than on an idle one, and an idle machine could change the ratios:
+
+| Job | IronAV, median (min) | FFmpeg, median (min) | Rounds IronAV was faster | CPU time, IronAV / FFmpeg |
+|---|---|---|---|---|
+| WAV to FLAC, 180 s stereo | 299 ms (122) | 504 ms (384) | 9 of 9 | 375 / 344 ms |
+| FLAC to WAV, 180 s | 178 ms (112) | 353 ms (212) | 7 of 9 | 234 / 344 ms |
+| WAV to Opus, 128 kb/s stereo | 618 ms (528) | 1,668 ms (1,442; libopus) | 9 of 9 | 1,328 / 1,625 ms |
+| Software H.264 to Y4M, 240 frames 720p | 835 ms (620) | 728 ms (491) | 4 of 9 | 2,109 / 1,281 ms |
+| Software H.264 to Y4M, 240 frames 720p, with B-frames | 883 ms (602) | 967 ms (652) | 7 of 9 | 2,094 / 1,422 ms |
+| Process start-up | 129 ms (70) | 166 ms (94) | 6 of 9 | 31 / 47 ms |
+
+The GPU rows are older (October 2026, FFmpeg 9.0.1, median of 5) and have not been measured again reliably:
 
 | Job | IronAV | FFmpeg | |
 |---|---|---|---|
-| WAV to FLAC, 180 s stereo | 254 ms | 185 ms | FFmpeg 1.4x faster; IronAV's file 0.2 % smaller |
-| FLAC to WAV, 180 s | 339 ms (min 208) | 85 ms | FFmpeg about 3x faster |
-| WAV to Opus, 128 kb/s stereo | 1.87 s | 1.19 s (libopus) | FFmpeg 1.6x faster |
 | NVENC H.264, 240 frames 720p from Y4M | 465 ms | 511 ms (`h264_nvenc`) | about level (runs vary 10-20 %); default rates differ, so sizes do |
 | NVDEC H.264 to Y4M, 240 frames 720p | 406 ms | 456 ms (`-hwaccel cuda`) | about level |
-| Software H.264 to Y4M, 240 frames 720p | 1.33 s (min 1.05) | 0.59 s (min 0.43) | FFmpeg about 2.3x faster; this decoder runs pictures on up to 12 threads |
-| Software H.264 to Y4M, 240 frames 720p, with B-frames | 1.59 s (min 1.16) | 0.97 s (min 0.41) | FFmpeg about 1.6x faster |
-| Process start-up | 18 ms | 28 ms | IronAV 1.6x faster |
 
-**So IronAV is level with FFmpeg where the GPU does the work and slower everywhere else** (most of all in software
-H.264 decoding, where FFmpeg is still about 2.3 times faster; the decoder now runs pictures on several threads). The "lower latency, higher throughput" goal is a goal, not a result. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
+**So in this run IronAV was faster than FFmpeg on the audio jobs and about level on H.264.** Under less load that may not
+hold: in October FFmpeg was faster on all five of these jobs, with 185 ms for WAV to FLAC and 85 ms for FLAC to WAV,
+both quicker than its best times here. IronAV's software H.264 decoder, which
+runs pictures on up to 16 threads, uses about 1.5 to 1.65 times FFmpeg's CPU time on these files. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
 machine (`cargo test --release -p ironav-codec --test flac_perf -- --ignored --nocapture`); it was 1.1 s before it was
 tuned (cheaper Rice-parameter search, one residual per predictor family instead of eight, a cached window, batched
 four-byte bit writes, and blocks encoded in parallel). FFmpeg decodes its output bit-exactly (checked on the 3-minute file), and the committed libFLAC fixtures still pass.
@@ -2025,12 +2034,12 @@ tuned too (four-byte CRC-16 steps, 64-bit bit-reader loads, unary codes found wi
 faster in alternating same-machine runs of the in-process test, about 0.15 s for the 3-minute file. NVDEC: decode alone (no output file; `IRONAV_PERF_MP4=clip.mp4 cargo test --release -p ironav-engine --test nvdec_perf
 -- --ignored --nocapture`) takes 0.36-0.67 s for the 240-frame 720p clip on this busy machine, of which 0.10-0.25 s is
 creating the decoder and CUDA context before the first picture; reusing one chroma buffer per picture made it
-15-25 % faster in alternating runs. The Y4M row above is mostly the 332 MB file being written. A like-for-like FFmpeg
+15-25 % faster in alternating runs. The NVDEC row above is mostly the 332 MB file being written. A like-for-like FFmpeg
 figure needs the `ffmpeg` command-line program, which is not installed here (PyAV's Y4M writer took 7.6 s).
 
 **Start-up.** `ironav` with no work to do took 79 ms to start, against 11 ms for a trivial program, because the window
 libraries were linked into it. They now live in a second program, `ironav-gui`, which `ironav gui` launches; `ironav`
-starts in 18 ms (the start-up row of the table above). Both programs are built by default and must stay in the same directory.
+starts in 18 ms (measured in October 2026, with less other work running than for the table above). Both programs are built by default and must stay in the same directory.
 `cargo build --release --no-default-features -p ironav` builds only the small one. Timings on this machine vary by a factor of two from run to run when other work is going on.
 NVENC in earlier runs: 240 frames of 1280x720 (a 332 MB Y4M) in 0.6-3.8 s wall depending on load.
 
