@@ -55,14 +55,15 @@ impl PlanePool {
             return Vec::new();
         }
         let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // The smallest pooled buffer that already holds `bytes` initialized bytes, else the smallest with room.
+        // The smallest pooled buffer with room, so that planes of each size keep to their own buffers
+        // (a cropped 1080p luma plane is longer than a chroma one, but shorter than the next luma
+        // request); of those, the one with most bytes initialized.
         let best = pool
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, p)| p.len() >= bytes)
-            .min_by_key(|(_, p)| p.capacity())
-            .or_else(|| pool.iter().enumerate().rev().filter(|(_, p)| p.capacity() >= bytes).min_by_key(|(_, p)| p.capacity()))
+            .filter(|(_, p)| p.capacity() >= bytes)
+            .min_by_key(|(_, p)| (p.capacity(), std::cmp::Reverse(p.len())))
             .map(|(i, _)| i);
         let mut plane = match best {
             Some(i) => pool.swap_remove(i),
@@ -302,6 +303,25 @@ mod tests {
             append_u8_window(&mut inc, &input8, stride, (x, 2), (w, 2));
             append_u8_window(&mut inc, &input8, stride, (x, 4), (w, 4));
             assert_eq!(inc, expected);
+        }
+    }
+
+    /// 1080p pictures are decoded as 1088 rows and handed back cropped, so no pooled plane is as
+    /// long as the next request. Chroma must still not take a luma buffer, which would leave the
+    /// next luma plane to be filled again.
+    #[test]
+    fn cropped_planes_go_back_to_planes_of_their_own_size() {
+        let (luma, chroma) = (1920 * 1088, 960 * 544);
+        let pool = PlanePool::default();
+        for _ in 0..4 {
+            let pictures: Vec<_> = (0..3).map(|_| [luma, chroma, chroma].map(|n| pool.take_overwritten(n, 0))).collect();
+            for mut planes in pictures {
+                assert_eq!(planes.each_ref().map(Vec::capacity), [luma, chroma, chroma]);
+                planes[0].truncate(1920 * 1080);
+                planes[1].truncate(960 * 540);
+                planes[2].truncate(960 * 540);
+                pool.give(planes.into());
+            }
         }
     }
 }
