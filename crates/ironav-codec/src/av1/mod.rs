@@ -19,6 +19,7 @@ pub mod itx;
 pub mod itx1d;
 pub mod lf;
 pub mod lr;
+pub mod motion;
 pub mod mvpred;
 pub mod obu;
 pub mod qm_tables;
@@ -39,6 +40,7 @@ use crate::picture_workers::PictureWorkers;
 use crate::plane_copy::{copy_u16_window, copy_u8_window, PlanePool};
 use block::{Av1BufPool, FrameDec, FrameScratch, Pass, Picture, RowGate, RowPlane8};
 use ipred::{Plane, Plane8};
+use motion::MotionField;
 use obu::*;
 use symbol::Cdfs;
 
@@ -422,16 +424,29 @@ pub(crate) fn for_each_par<T: Send>(items: Vec<T>, threads: usize, job: impl Fn(
     });
 }
 
-type ReadyPair = (Arc<Picture>, Arc<Cdfs>);
+/// What a `SharedSlot`'s frame has published so far.
+#[derive(Default)]
+struct Published {
+    pic: Option<Arc<Picture>>,
+    cdfs: Option<Arc<Cdfs>>,
+    /// Set once the frame and every frame it refers to are parsed, or have failed.
+    parsed: Option<std::result::Result<(), String>>,
+}
 
 /// Reference slot shared between the parser thread and frame-parallel worker threads.
-/// Header metadata (`state`) is known immediately on submission; decoded `(Picture, Cdfs)` are
-/// published immediately after `postfilter` (unblocking dependent inter frames BEFORE `pack_frame`
-/// and film grain run), and the packed output `Frame` is published separately.
+/// Header metadata (`state`) is known immediately on submission. The frame then publishes, in turn:
+/// - its picture, before anything is in it (`wait_pic`): the motion vectors and pixels have gates
+///   of their own, which open row by row as the frame is parsed and reconstructed;
+/// - its CDFs, with the segment ids, once it is parsed (`wait_cdfs`);
+/// - whether all of that was sound (`wait_parsed`): a frame that a damaged one led astray may
+///   itself have parsed without an error;
+/// - the packed output `Frame`, separately.
+///
+/// A frame only ever waits for frames before it in decoding order, so some frame can always go on.
 struct SharedSlot {
     state: RefState,
-    ready: AtomicBool,
-    data: Mutex<Option<std::result::Result<ReadyPair, String>>>,
+    parsed: AtomicBool,
+    data: Mutex<Published>,
     cv: Condvar,
     output_ready: AtomicBool,
     output: Mutex<Option<Result<SharedFrame>>>,
@@ -442,8 +457,8 @@ impl SharedSlot {
     fn new(state: RefState) -> Self {
         Self {
             state,
-            ready: AtomicBool::new(false),
-            data: Mutex::new(None),
+            parsed: AtomicBool::new(false),
+            data: Mutex::default(),
             cv: Condvar::new(),
             output_ready: AtomicBool::new(false),
             output: Mutex::new(None),
@@ -452,8 +467,8 @@ impl SharedSlot {
     }
 
     #[inline]
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+    fn is_parsed(&self) -> bool {
+        self.parsed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -461,11 +476,49 @@ impl SharedSlot {
         self.output_ready.load(Ordering::Acquire)
     }
 
-    fn publish_ref(&self, pic: Arc<Picture>, cdfs: Arc<Cdfs>) {
+    fn publish(&self, set: impl FnOnce(&mut Published)) {
         let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        *g = Some(Ok((pic, cdfs)));
-        self.ready.store(true, Ordering::Release);
+        set(&mut g);
+        self.parsed.store(g.parsed.is_some(), Ordering::Release);
         self.cv.notify_all();
+    }
+
+    fn publish_pic(&self, pic: Arc<Picture>) {
+        self.publish(|p| p.pic = Some(pic));
+    }
+
+    fn publish_cdfs(&self, cdfs: Arc<Cdfs>) {
+        self.publish(|p| p.cdfs = Some(cdfs));
+    }
+
+    fn publish_parsed(&self) {
+        self.publish(|p| p.parsed = Some(Ok(())));
+    }
+
+    /// Waits until `get` finds what it looks for, or the frame has failed without it.
+    fn wait<T>(&self, get: impl Fn(&Published) -> Option<T>) -> Result<T> {
+        let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(v) = get(&g) {
+                return Ok(v);
+            }
+            if let Some(Err(msg)) = &g.parsed {
+                return Err(invalid(msg));
+            }
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn wait_pic(&self) -> Result<Arc<Picture>> {
+        self.wait(|p| p.pic.clone())
+    }
+
+    fn wait_cdfs(&self) -> Result<Arc<Cdfs>> {
+        self.wait(|p| p.cdfs.clone())
+    }
+
+    fn wait_parsed(&self) -> Result<()> {
+        self.wait(|p| p.parsed.as_ref().filter(|r| r.is_ok()).map(|_| ()))
     }
 
     fn publish_output(&self, output: Result<SharedFrame>) {
@@ -476,13 +529,14 @@ impl SharedSlot {
     }
 
     fn fail(&self, msg: String) {
-        {
-            let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-            if g.is_none() {
-                *g = Some(Err(msg.clone()));
-                self.ready.store(true, Ordering::Release);
-                self.cv.notify_all();
-            }
+        let mut pic = None;
+        self.publish(|p| {
+            p.parsed.get_or_insert_with(|| Err(msg.clone()));
+            pic = p.pic.clone();
+        });
+        // nothing writes to the picture any more, and later frames may be waiting for its rows
+        if let Some(pic) = pic {
+            pic.open();
         }
         {
             let mut g = self.output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -491,27 +545,6 @@ impl SharedSlot {
                 self.output_ready.store(true, Ordering::Release);
                 self.output_cv.notify_all();
             }
-        }
-    }
-
-    fn wait_ready(&self) -> Result<ReadyPair> {
-        if !self.is_ready() {
-            for _ in 0..64 {
-                if self.is_ready() {
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-        }
-        let mut g = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(ref res) = *g {
-                return match res {
-                    Ok(pair) => Ok((pair.0.clone(), pair.1.clone())),
-                    Err(msg) => Err(invalid(msg)),
-                };
-            }
-            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -561,7 +594,7 @@ impl DisplayItem {
     fn is_ready_to_emit(&self) -> bool {
         match self {
             DisplayItem::Coded(s) => s.is_output_ready(),
-            DisplayItem::Existing { slot, .. } => slot.is_ready(),
+            DisplayItem::Existing { slot, .. } => slot.is_parsed(),
         }
     }
 }
@@ -940,10 +973,11 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
     let mut guard = SlotGuard { slot: job.slot.clone(), published: false };
     let res = (|| -> Result<()> {
         // Wait for dependencies BEFORE taking/touching frame working buffers or counting active cores.
-        let mut primary_pair: Option<ReadyPair> = None;
-        if let Some(ref ps) = job.primary {
-            primary_pair = Some(ps.wait_ready()?);
-        }
+        // The primary reference has to be parsed; the others only have to have begun.
+        let primary_pair = match &job.primary {
+            Some(ps) => Some((ps.wait_pic()?, ps.wait_cdfs()?)),
+            None => None,
+        };
         let mut resolved_refs: [Option<Arc<Picture>>; 7] = Default::default();
         if !job.h.frame_is_intra() {
             for i in 0..7 {
@@ -957,13 +991,13 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                     });
                     resolved_refs[i] = Some(match existing {
                         Some(p) => p,
-                        None => rs.wait_ready()?.0,
+                        None => rs.wait_pic()?,
                     });
                 }
             }
         }
 
-        // Track how many frame workers are actively computing (not asleep in wait_ready) so
+        // Track how many frame workers are actively computing (not asleep waiting for their references) so
         // critical-path bottleneck frames (keyframes, ARFs, Golden frames) dynamically fan out
         // tile decode and postfilter across all idle cores without oversubscribing.
         job.active_running.fetch_add(1, Ordering::AcqRel);
@@ -1003,12 +1037,12 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 f.refs[i + 1] = rp;
             }
             if let Some((ref ppic, _)) = primary_pair {
-                if ppic.mi_rows == f.h.mi_rows && ppic.mi_cols == f.h.mi_cols && !ppic.seg_ids.is_empty() {
+                if ppic.mi_rows == f.h.mi_rows && ppic.mi_cols == f.h.mi_cols && !ppic.seg_ids().is_empty() {
                     f.prev_seg = Some(ppic.clone());
                 }
             }
             if f.h.use_ref_frame_mvs {
-                f.setup_motion_field();
+                f.motion = Arc::new(MotionField::new(&f.seq, &f.h, &f.refs));
             }
 
             // Reference frames parse first and publish their CDFs and motion vectors, then
@@ -1024,9 +1058,42 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             // whose rows are not released as they are done.
             let alone = job.active_running.load(Ordering::Acquire) <= 1;
             let tile_workers = job.max_threads > 1 && (!f.use_u8 || (alone && f.h.frame_is_intra() && f.h.num_tiles() >= 4));
-            let two_pass = f.use_u8 && f.h.refresh_frame_flags != 0 && !(tile_workers && f.h.num_tiles() > 1) && !f.h.allow_intrabc;
+            let is_ref = f.h.refresh_frame_flags != 0;
+            let two_pass = f.use_u8 && is_ref && !(tile_workers && f.h.num_tiles() > 1) && !f.h.allow_intrabc;
+            if is_ref && !f.h.frame_is_intra() {
+                f.mv_out = Some(Arc::new(job.buf_pool.take_mvs(f.h.mi_rows, f.h.mi_cols)));
+            }
+            let picture = |f: &mut FrameDec, rows: usize| Picture {
+                width: f.h.upscaled_width as usize,
+                height: f.h.height as usize,
+                bd: f.bd,
+                ss: f.ss,
+                mono: f.num_planes == 1,
+                rgb: f.seq.rgb,
+                planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
+                planes8: std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]).map(RowPlane8::from_plane8),
+                gate: RowGate::new(rows),
+                frame_type: f.h.frame_type,
+                order_hint: f.h.order_hint,
+                saved_hints: f.h.order_hints,
+                mi_rows: f.h.mi_rows,
+                mi_cols: f.h.mi_cols,
+                mvs: f.mv_out.clone().unwrap_or_default(),
+                seg_ids: Default::default(),
+                pool: Some(job.buf_pool.clone()),
+            };
+            // Whether every frame this one read from was sound. Only known once they are parsed.
+            let refs_parsed = || job.primary.iter().chain(job.ref_slots.iter().flatten()).try_for_each(|s| s.wait_parsed());
+            // The picture goes out before it is parsed, so later frames can follow the parsing for
+            // its motion vectors. (Several tile groups may repeat or leave out tiles: those wait.)
+            let mut early = None;
             if two_pass {
                 f.pass = Pass::Parse;
+                if job.tile_groups.len() == 1 {
+                    let pic = Arc::new(picture(&mut f, 0));
+                    job.slot.publish_pic(pic.clone());
+                    early = Some(pic);
+                }
             }
             let mut saved: Option<Box<Cdfs>> = None;
             let dec_res = (|| -> Result<()> {
@@ -1052,36 +1119,25 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             })();
             if let Err(e) = dec_res {
                 f.recycle_into(&job.buf_pool, sc);
+                // a damaged reference is the cause to report, whatever it led to here
+                refs_parsed()?;
                 return Err(e);
+            }
+            if let Some(mvs) = &f.mv_out {
+                mvs.open();
             }
 
             let show_frame = f.h.show_frame;
-            let is_ref = f.h.refresh_frame_flags != 0;
             let grain = f.h.grain.clone();
             if f.use_u8 && !is_ref {
                 // Non-reference leaf frame (~50% of B-pyramid frames): nobody will ever reference
                 // this picture, so skip CDF/seg_id/Arc publication and hand `planes8` directly into
                 // the output `VideoFrame` with ZERO memcpy when `stride == width`!
-                let [p0, p1, p2] = std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]);
-                let mut pic = Picture {
-                    width: f.h.upscaled_width as usize,
-                    height: f.h.height as usize,
-                    bd: f.bd,
-                    ss: f.ss,
-                    mono: f.num_planes == 1,
-                    rgb: f.seq.rgb,
-                    planes: [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
-                    planes8: [RowPlane8::from_plane8(p0), RowPlane8::from_plane8(p1), RowPlane8::from_plane8(p2)],
-                    gate: RowGate::new(0),
-                    frame_type: f.h.frame_type,
-                    order_hint: f.h.order_hint,
-                    saved_hints: f.h.order_hints,
-                    mi_rows: f.h.mi_rows,
-                    mi_cols: f.h.mi_cols,
-                    mvs: Vec::new(),
-                    seg_ids: Vec::new(),
-                    pool: Some(job.buf_pool.clone()),
-                };
+                if let Err(e) = refs_parsed() {
+                    f.recycle_into(&job.buf_pool, sc);
+                    return Err(e);
+                }
+                let mut pic = picture(&mut f, 0);
                 postfilter_u8_streaming(&f, &pic);
                 f.recycle_into(&job.buf_pool, sc);
                 drop(active_guard);
@@ -1143,34 +1199,33 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             let seg_ids = if !f.h.seg_enabled {
                 Vec::new()
             } else if !f.h.seg_update_map {
-                f.prev_seg.as_ref().map_or_else(Vec::new, |p| p.seg_ids.clone())
+                f.prev_seg.as_ref().map_or_else(Vec::new, |p| p.seg_ids().to_vec())
             } else {
                 (0..f.h.mi_rows).flat_map(|r| (0..f.h.mi_cols).map(move |c| (r, c))).map(|(r, c)| f.mi_at(r, c).seg()).collect()
             };
+            // Lets later frames start from this one's CDFs, then finds out whether what this one was
+            // read from was sound.
+            let publish = |pic: &Arc<Picture>, new: bool| -> Result<()> {
+                let _ = pic.seg_ids.set(seg_ids);
+                if new {
+                    refs_parsed()?;
+                    job.slot.publish_pic(pic.clone());
+                    job.slot.publish_cdfs(final_cdfs);
+                } else {
+                    job.slot.publish_cdfs(final_cdfs);
+                    refs_parsed()?;
+                }
+                job.slot.publish_parsed();
+                Ok(())
+            };
             let pic = if f.use_u8 {
-                let [p0, p1, p2] = std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]);
-                let pic = Arc::new(Picture {
-                    width: f.h.upscaled_width as usize,
-                    height: f.h.height as usize,
-                    bd: f.bd,
-                    ss: f.ss,
-                    mono: f.num_planes == 1,
-                    rgb: f.seq.rgb,
-                    planes: [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
-                    planes8: [RowPlane8::from_plane8(p0), RowPlane8::from_plane8(p1), RowPlane8::from_plane8(p2)],
-                    gate: RowGate::new(0),
-                    frame_type: f.h.frame_type,
-                    order_hint: f.h.order_hint,
-                    saved_hints: f.h.order_hints,
-                    mi_rows: f.h.mi_rows,
-                    mi_cols: f.h.mi_cols,
-                    mvs: std::mem::take(&mut f.saved_mvs),
-                    seg_ids,
-                    pool: Some(job.buf_pool.clone()),
-                });
-                // Publish CDFs, MVs, seg_ids, and row-gated Picture IMMEDIATELY before postfilter
-                // so dependent inter frames start motion field + entropy + MC in parallel!
-                job.slot.publish_ref(pic.clone(), final_cdfs);
+                let new = early.is_none();
+                let pic = early.unwrap_or_else(|| Arc::new(picture(&mut f, 0)));
+                // before the postfilter, so that dependent frames start in parallel
+                if let Err(e) = publish(&pic, new) {
+                    f.recycle_into(&job.buf_pool, sc);
+                    return Err(e);
+                }
                 if two_pass {
                     if let Err(e) = reconstruct_streaming(&mut f, &pic) {
                         pic.mark_ready_y(usize::MAX);
@@ -1187,28 +1242,10 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 let pf_threads = spare_threads(job.max_threads, &job.active_running);
                 postfilter(&mut f, pf_threads);
                 let h = f.h.height as usize;
-                let pic = Arc::new(Picture {
-                    width: f.h.upscaled_width as usize,
-                    height: h,
-                    bd: f.bd,
-                    ss: f.ss,
-                    mono: f.num_planes == 1,
-                    rgb: f.seq.rgb,
-                    planes: std::mem::replace(&mut f.planes, [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)]),
-                    planes8: [RowPlane8::empty(), RowPlane8::empty(), RowPlane8::empty()],
-                    gate: RowGate::new(h),
-                    frame_type: f.h.frame_type,
-                    order_hint: f.h.order_hint,
-                    saved_hints: f.h.order_hints,
-                    mi_rows: f.h.mi_rows,
-                    mi_cols: f.h.mi_cols,
-                    mvs: std::mem::take(&mut f.saved_mvs),
-                    seg_ids,
-                    pool: Some(job.buf_pool.clone()),
-                });
+                let pic = Arc::new(picture(&mut f, h));
                 f.recycle_into(&job.buf_pool, sc);
                 drop(active_guard);
-                job.slot.publish_ref(pic.clone(), final_cdfs);
+                publish(&pic, true)?;
                 pic
             };
 
@@ -1241,13 +1278,16 @@ pub struct Av1Decoder {
     refs: [Option<Arc<SharedSlot>>; 8],
     pending: Option<PendingFrame>,
     display: VecDeque<DisplayItem>,
+    /// The first error of a frame since the last packet's result. Frames fail while later ones are being
+    /// queued, which must go on: the frames after those wait for them.
+    failed: Option<Error>,
     out: Vec<SharedFrame>,
     /// Set by `decode_shared`: shown reference frames lend their pictures instead of copies.
     share: bool,
     /// Maximum frame-parallel worker threads (1 runs synchronously on the caller's thread).
     threads: usize,
     workers: PictureWorkers<Option<Error>>,
-    /// Number of frame workers currently actively executing (not blocked in `wait_ready`).
+    /// Number of frame workers currently actively executing (not waiting for their references).
     active_running: Arc<AtomicUsize>,
     /// HDR metadata from the metadata OBUs seen so far.
     hdr: HdrMetadata,
@@ -1281,6 +1321,7 @@ impl Av1Decoder {
             refs: Default::default(),
             pending: None,
             display: VecDeque::new(),
+            failed: None,
             out: Vec::new(),
             share: false,
             threads,
@@ -1304,33 +1345,47 @@ impl Av1Decoder {
         RefInfo { slots: std::array::from_fn(|i| self.refs[i].as_ref().map(|s| s.state.clone())) }
     }
 
-    fn join_oldest_worker(&mut self) -> Result<()> {
-        if let Some(res) = self.workers.join_oldest() {
-            match res {
-                Ok(Some(err)) => return Err(err),
-                Ok(None) => {}
-                Err(()) => return Err(invalid("AV1 worker thread panicked")),
-            }
+    fn join_oldest_worker(&mut self) {
+        match self.workers.join_oldest() {
+            Some(Ok(Some(err))) => self.note(err),
+            Some(Err(())) => self.note(invalid("AV1 worker thread panicked")),
+            _ => {}
         }
-        Ok(())
     }
 
-    fn drain_ready(&mut self) -> Result<()> {
+    fn note(&mut self, err: Error) {
+        self.failed.get_or_insert(err);
+    }
+
+    fn emit(&mut self, item: DisplayItem) {
+        let frame = match item {
+            DisplayItem::Coded(slot) => slot.take_output(),
+            DisplayItem::Existing { slot, pts } => self.existing_output(&slot, pts),
+        };
+        match frame {
+            Ok(f) => self.out.push(f),
+            Err(e) => self.note(e),
+        }
+    }
+
+    fn drain_ready(&mut self) {
         while self.workers.oldest_is_finished() {
-            self.join_oldest_worker()?;
+            self.join_oldest_worker();
         }
-        while let Some(front) = self.display.front() {
-            if !front.is_ready_to_emit() {
-                break;
+        while self.display.front().is_some_and(DisplayItem::is_ready_to_emit) {
+            if let Some(item) = self.display.pop_front() {
+                self.emit(item);
             }
-            let item = self.display.pop_front().unwrap();
-            let frame = match item {
-                DisplayItem::Coded(slot) => slot.take_output()?,
-                DisplayItem::Existing { slot, pts } => self.existing_output(&slot, pts)?,
-            };
-            self.out.push(frame);
         }
-        Ok(())
+    }
+
+    /// The frames that are ready, or the error of a frame that failed: then the frames come with the
+    /// next call.
+    fn take_ready(&mut self) -> Result<Vec<SharedFrame>> {
+        match self.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(std::mem::take(&mut self.out)),
+        }
     }
 
     fn dispatch_frame(&mut self, pending: PendingFrame, pts: i64) -> Result<()> {
@@ -1394,20 +1449,22 @@ impl Av1Decoder {
 
         if self.threads == 1 {
             if let Some(err) = run_frame_job(job) {
-                return Err(err);
+                self.note(err);
             }
-            return self.drain_ready();
+            self.drain_ready();
+            return Ok(());
         }
 
         while self.workers.len() >= self.threads {
-            self.join_oldest_worker()?;
-            self.drain_ready()?;
+            self.join_oldest_worker();
+            self.drain_ready();
         }
         if self.workers.start(move || run_frame_job(job)).is_err() {
             err_slot.fail("AV1 failed to start worker thread".to_string());
             return Err(invalid("AV1 failed to start worker thread"));
         }
-        self.drain_ready()
+        self.drain_ready();
+        Ok(())
     }
 
     fn temporal_unit(&mut self, data: &[u8], pts: i64) -> Result<()> {
@@ -1470,7 +1527,8 @@ impl Av1Decoder {
 
     /// The output of a `show_existing_frame`: the reference picture lent when sharing, else packed.
     fn existing_output(&self, slot: &SharedSlot, pts: i64) -> Result<SharedFrame> {
-        let (pic, _) = slot.wait_ready()?;
+        slot.wait_parsed()?;
+        let pic = slot.wait_pic()?;
         let grain = slot.state.grain.as_ref();
         if self.share {
             if let Some(frame) = lend_picture(&pic, grain, pts) {
@@ -1488,30 +1546,27 @@ impl Av1Decoder {
             }
         }
         self.display.push_back(DisplayItem::Existing { slot, pts });
-        self.drain_ready()
+        self.drain_ready();
+        Ok(())
     }
 }
 
 impl Av1Decoder {
     fn decode_frames(&mut self, packet: &Packet) -> Result<Vec<SharedFrame>> {
         self.temporal_unit(&packet.data, packet.pts)?;
-        self.drain_ready()?;
-        Ok(std::mem::take(&mut self.out))
+        self.drain_ready();
+        self.take_ready()
     }
 
     fn flush_frames(&mut self) -> Result<Vec<SharedFrame>> {
         while !self.workers.is_empty() {
-            self.join_oldest_worker()?;
-            self.drain_ready()?;
+            self.join_oldest_worker();
+            self.drain_ready();
         }
         while let Some(item) = self.display.pop_front() {
-            let frame = match item {
-                DisplayItem::Coded(slot) => slot.take_output()?,
-                DisplayItem::Existing { slot, pts } => self.existing_output(&slot, pts)?,
-            };
-            self.out.push(frame);
+            self.emit(item);
         }
-        Ok(std::mem::take(&mut self.out))
+        self.take_ready()
     }
 }
 
@@ -1542,6 +1597,7 @@ impl Decoder for Av1Decoder {
         self.refs = Default::default();
         self.pending = None;
         self.display.clear();
+        self.failed = None;
         self.out.clear();
         true
     }

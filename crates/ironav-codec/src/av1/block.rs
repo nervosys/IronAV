@@ -4,12 +4,13 @@
 use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use super::inter_tables::*;
 use super::ipred::{predict_cfl, predict_cfl_u8, predict_intra, predict_intra_u8, Edges, Plane, Plane8};
 use super::itx::{dc_only_add_u8, inverse_transform_add, inverse_transform_add_u8};
 use super::lr;
+use super::motion::{MotionField, MvRows, NO_MV};
 use super::mvpred::*;
 use super::obu::{seg_qidx, FrameHeader, SequenceHeader, TX_MODE_SELECT};
 use super::qm_tables::weights;
@@ -272,7 +273,7 @@ pub(crate) struct Block {
 pub(crate) struct Av1BufPool {
     planes: Mutex<Vec<Vec<u16>>>,
     planes8: Mutex<Vec<Vec<u8>>>,
-    mvs: Mutex<Vec<Vec<SavedMv>>>,
+    mvs: Mutex<Vec<MvRows>>,
     scratch: Mutex<Vec<FrameScratch>>,
     /// Idle tile parsing workers (see `FrameShared::parse_worker`).
     parsers: Mutex<Vec<Box<FrameDec>>>,
@@ -291,7 +292,8 @@ impl Av1BufPool {
     pub(crate) fn give_parser(&self, mut w: Box<FrameDec>) {
         w.refs = Default::default();
         w.prev_seg = None;
-        w.tpl = Arc::default();
+        w.motion = Arc::default();
+        w.mv_out = None;
         let mut idle = self.parsers.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() >= MAX_PARSERS {
             idle.remove(0);
@@ -388,34 +390,14 @@ impl Av1BufPool {
         }
     }
 
-    pub(crate) fn take_mvs(&self, need: usize) -> Vec<SavedMv> {
-        let init = SavedMv { rf: -1, mv: [0, 0] };
-        if need == 0 {
-            return Vec::new();
-        }
-        let reused = {
-            let mut pool = self.mvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let idx = pool
-                .iter()
-                .position(|v| v.len() == need)
-                .or_else(|| pool.iter().position(|v| v.capacity() >= need && v.capacity() <= need.saturating_mul(2)));
-            idx.map(|i| pool.swap_remove(i))
-        };
-        match reused {
-            Some(mut v) => {
-                v.resize(need, init);
-                v.fill(init);
-                v
-            }
-            None => vec![init; need],
-        }
+    /// Saved motion vectors for a frame of `mi_rows` by `mi_cols` 4x4s, none saved yet.
+    pub(crate) fn take_mvs(&self, mi_rows: usize, mi_cols: usize) -> MvRows {
+        let old = self.mvs.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        MvRows::new(old, mi_rows, mi_cols)
     }
 
-    pub(crate) fn give_mvs(&self, v: Vec<SavedMv>) {
-        if v.is_empty() {
-            return;
-        }
-        let mut pool = self.mvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn give_mvs(&self, v: MvRows) {
+        let mut pool = self.mvs.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() < 32 {
             pool.push(v);
         }
@@ -447,7 +429,7 @@ pub(crate) struct FrameScratch {
     recs: BlockRecs,
     /// Record sets for tile workers to parse into.
     pub(crate) spare_recs: Vec<BlockRecs>,
-    tpl: Vec<Tpl>,
+    saved_mvs: Vec<SavedMv>,
     pred: [Vec<i32>; 2],
     pred16: [Vec<i16>; 2],
     tmp: Vec<i16>,
@@ -591,10 +573,12 @@ pub struct Picture {
     pub saved_hints: [u32; 8],
     pub mi_rows: usize,
     pub mi_cols: usize,
-    /// SavedRefFrames and SavedMvs, one per 8x8.
-    pub mvs: Vec<SavedMv>,
-    /// SavedSegmentIds, one per 4x4.
-    pub seg_ids: Vec<u8>,
+    /// SavedRefFrames and SavedMvs, readable row by row while the frame is parsed. None of an intra
+    /// frame's.
+    pub mvs: Arc<MvRows>,
+    /// SavedSegmentIds, one per 4x4, or empty. Set before the frame's CDFs are published: only a
+    /// frame that starts from those reads them.
+    pub seg_ids: OnceLock<Vec<u8>>,
     /// Optional buffer pool to return planes and MV arrays to on drop.
     pub(crate) pool: Option<Arc<Av1BufPool>>,
 }
@@ -613,6 +597,17 @@ impl Picture {
     #[inline(always)]
     pub fn mark_ready_y(&self, y: usize) {
         self.gate.mark_ready_y(y);
+    }
+
+    /// The segment ids, or none.
+    pub fn seg_ids(&self) -> &[u8] {
+        self.seg_ids.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Releases everything a later frame may be waiting for, when nothing more will be written.
+    pub(crate) fn open(&self) {
+        self.mvs.open();
+        self.mark_ready_y(usize::MAX);
     }
 
     /// Materializes `u16` planes from `planes8` (only used by rare paths such as film grain).
@@ -658,7 +653,9 @@ impl Drop for Picture {
             for p in &mut self.planes8 {
                 pool.give_plane8(p.take_vec());
             }
-            pool.give_mvs(std::mem::take(&mut self.mvs));
+            if let Ok(mvs) = Arc::try_unwrap(std::mem::take(&mut self.mvs)) {
+                pool.give_mvs(mvs);
+            }
         }
     }
 }
@@ -708,7 +705,7 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
 ///
 /// Its fields fall in three groups:
 /// - frame-wide state that tile decoding only reads (`FrameShared`): the headers, the
-///   reference pictures, the previous segment ids and the motion field (`tpl`);
+///   reference pictures, the previous segment ids and the motion field;
 /// - the frame's outputs, which tile decoding writes and reads within the tile's rectangle only:
 ///   the planes, the mode info grid and the palette colours, transform types, delta LF values,
 ///   CDEF indices, loop filter transform sizes, saved motion vectors and restoration units;
@@ -788,9 +785,12 @@ pub struct FrameDec {
     /// PrevSegmentIds, when the primary reference frame has them.
     pub prev_seg: Option<Arc<Picture>>,
     /// The motion field, shared with the tile workers.
-    pub(crate) tpl: Arc<Vec<Tpl>>,
-    pub(crate) tpl_stride: usize,
-    /// SavedMvs per 8x8 of the window, `mvs_stride` apart.
+    pub(crate) motion: Arc<MotionField>,
+    /// Where the frame's motion vectors go for later frames, shared with the tile workers.
+    pub(crate) mv_out: Option<Arc<MvRows>>,
+    /// The vectors of the superblock row being decoded, per 8x8 of the window's columns,
+    /// `mvs_stride` apart. `decode_tile` copies them to `mv_out`. Empty for a frame that no other
+    /// refers to.
     pub saved_mvs: Vec<SavedMv>,
     pub(crate) mvs_stride: usize,
     /// TxTypes of the luma 4x4s within the current block (at most 32x32 4x4s = 1 KB L1-hot).
@@ -833,7 +833,8 @@ pub(crate) struct FrameShared {
     mi_gen: u8,
     refs: [Option<Arc<Picture>>; 8],
     prev_seg: Option<Arc<Picture>>,
-    tpl: Arc<Vec<Tpl>>,
+    motion: Arc<MotionField>,
+    mv_out: Option<Arc<MvRows>>,
 }
 
 impl FrameShared {
@@ -853,7 +854,8 @@ impl FrameShared {
         w.mi_gen = self.mi_gen;
         w.refs = self.refs.clone();
         w.prev_seg = self.prev_seg.clone();
-        w.tpl = self.tpl.clone();
+        w.motion = self.motion.clone();
+        w.mv_out = self.mv_out.clone();
     }
 
     /// As `tile_worker`, but it only parses, into `recs`, and has no planes. It reuses an idle worker
@@ -876,7 +878,6 @@ impl FrameShared {
                 let mi_n = w.mi_at4.len();
                 w.pal_colors.resize(if h.allow_screen_content_tools { mi_n } else { 0 }, [0; 16]);
                 w.delta_lf.resize(if h.delta_lf_present { mi_n } else { 0 }, [0; 4]);
-                w.saved_mvs.fill(SavedMv { rf: -1, mv: [0, 0] });
                 w.gm_shear = std::array::from_fn(|i| super::inter::setup_shear(&h.gm_params[i]));
                 w.ref_done_y = [0; 8];
                 w.seq = self.seq.clone();
@@ -905,7 +906,6 @@ pub(crate) struct TileOut<'a> {
     delta_lf: Vec<&'a mut [[i8; 4]]>,
     cdef_idx: Vec<&'a mut [i8]>,
     lf_tx: [Vec<&'a mut [u8]>; 3],
-    saved_mvs: Vec<&'a mut [SavedMv]>,
 }
 
 /// The frame's restoration units, by plane, none of them read yet.
@@ -963,9 +963,7 @@ fn paste<T: Copy>(dst: &mut [&mut [T]], src: &[T], stride: usize) {
 impl FrameDec {
     pub fn new(seq: SequenceHeader, h: FrameHeader) -> FrameDec {
         let win = [0, h.mi_rows, 0, h.mi_cols];
-        let mut f = FrameDec::with_window(seq, h, win);
-        f.tpl = Arc::new(vec![Tpl { mv: [INVALID_MV, 0], offset: 0 }; f.h.mi_rows.div_ceil(2) * f.h.mi_cols.div_ceil(2)]);
-        f
+        FrameDec::with_window(seq, h, win)
     }
 
     /// Constructs a full-frame `FrameDec` reusing planes/MVs from `pool` and per-frame scratch
@@ -1056,17 +1054,10 @@ impl FrameDec {
         } else {
             Vec::new()
         };
-        let tpl_len = r1.div_ceil(2) * c1.div_ceil(2);
-        // When `use_ref_frame_mvs` is true, `setup_motion_field()` overwrites `tpl` immediately.
-        let tpl = if h.use_ref_frame_mvs {
-            Arc::new(take_scratch(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }))
-        } else {
-            Arc::new(reset_vec(&mut sc.tpl, tpl_len, Tpl { mv: [INVALID_MV, 0], offset: 0 }))
-        };
         // Non-reference leaf frames (`refresh_frame_flags == 0`) are never referenced by later
-        // frames' motion fields, so skip allocating and writing `saved_mvs`.
+        // frames' motion fields, so skip writing `saved_mvs`.
         let saved_mvs = if h.refresh_frame_flags != 0 {
-            pool.take_mvs(r1.div_ceil(2) * mvs_stride)
+            take_scratch(&mut sc.saved_mvs, sb / 8 * mvs_stride, NO_MV)
         } else {
             Vec::new()
         };
@@ -1132,8 +1123,8 @@ impl FrameDec {
             left_seg_pred: reset_vec(&mut sc.left_seg_pred, lctx_len, 0),
             refs: Default::default(),
             prev_seg: None,
-            tpl,
-            tpl_stride: mvs_stride,
+            motion: Arc::default(),
+            mv_out: None,
             saved_mvs,
             mvs_stride,
             tx_types: [0u8; 32 * 32],
@@ -1176,7 +1167,6 @@ impl FrameDec {
         for p in &mut self.planes8 {
             pool.give_plane8(std::mem::take(&mut p.data));
         }
-        pool.give_mvs(std::mem::take(&mut self.saved_mvs));
         sc.mi = self.mi;
         sc.mi_at4 = self.mi_at4;
         sc.mi_tx = self.mi_tx;
@@ -1199,8 +1189,8 @@ impl FrameDec {
         sc.res = self.res;
         sc.recs = self.recs;
         sc.spare_recs.append(&mut self.tile_recs);
-        if let Ok(tpl) = Arc::try_unwrap(self.tpl) {
-            sc.tpl = tpl;
+        if !self.saved_mvs.is_empty() {
+            sc.saved_mvs = self.saved_mvs;
         }
         sc.pred = self.pred;
         sc.pred16 = self.pred16;
@@ -1238,7 +1228,8 @@ impl FrameDec {
             mi_gen: self.mi_gen,
             refs: self.refs.clone(),
             prev_seg: self.prev_seg.clone(),
-            tpl: self.tpl.clone(),
+            motion: self.motion.clone(),
+            mv_out: self.mv_out.clone(),
         }
     }
 
@@ -1249,14 +1240,14 @@ impl FrameDec {
         let mut w = FrameDec::with_window(self.seq.clone(), self.h.clone(), [0, self.h.mi_rows, 0, self.h.mi_cols]);
         w.refs = self.refs.clone();
         w.prev_seg = self.prev_seg.clone();
-        w.tpl = self.tpl.clone();
+        w.motion = self.motion.clone();
         w
     }
 
     /// Copies into this frame the outputs of tile `tile` (its 4x4 rows and columns, as
     /// `FrameDec::tile`) from `w`, a frame state over the whole frame (see `peer`) that coded it:
-    /// planes, mode info, palette colours, delta LF values, CDEF indices, loop filter transform sizes,
-    /// saved motion vectors and restoration units. The tile's superblocks are copied whole.
+    /// planes, mode info, palette colours, delta LF values, CDEF indices, loop filter transform sizes
+    /// and restoration units. The tile's superblocks are copied whole.
     pub(crate) fn merge_tile(&mut self, w: &FrameDec, tile: [usize; 4]) {
         // copies the rectangle of rows `r0..r1` and columns `c0..c1` of a grid `stride` wide
         fn copy<T: Copy>(dst: &mut [T], src: &[T], stride: usize, (r0, r1): (usize, usize), (c0, c1): (usize, usize)) {
@@ -1291,7 +1282,6 @@ impl FrameDec {
         copy(&mut self.pal_colors, &w.pal_colors, ms, (rs, re), (cs, ce));
         copy(&mut self.delta_lf, &w.delta_lf, ms, (rs, re), (cs, ce));
         copy(&mut self.cdef_idx, &w.cdef_idx, self.cdef_stride, (rs >> 4, re.div_ceil(16)), (cs >> 4, ce.div_ceil(16)));
-        copy(&mut self.saved_mvs, &w.saved_mvs, self.mvs_stride, (rs >> 1, re.div_ceil(2)), (cs >> 1, ce.div_ceil(2)));
         self.merge_lr(&w.lr, tile);
     }
 
@@ -1331,8 +1321,6 @@ impl FrameDec {
         let mut dlf = split_grid(&mut self.delta_lf, ms, &mi_rows, &mi_cols).into_iter();
         let cdef_rows = bounds(rs, &|s| s >> 4, h.mi_rows.div_ceil(16));
         let mut cdef = split_grid(&mut self.cdef_idx, self.cdef_stride, &cdef_rows, &bounds(cs, &|s| s >> 4, self.cdef_stride)).into_iter();
-        let mv_rows = bounds(rs, &|s| s >> 1, h.mi_rows.div_ceil(2));
-        let mut mvs = split_grid(&mut self.saved_mvs, self.mvs_stride, &mv_rows, &bounds(cs, &|s| s >> 1, self.mvs_stride)).into_iter();
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let lf_tx = std::array::from_fn(|p| it_lf[p].next().unwrap_or_default());
@@ -1346,15 +1334,14 @@ impl FrameDec {
                 delta_lf: dlf.next().unwrap_or_default(),
                 cdef_idx: cdef.next().unwrap_or_default(),
                 lf_tx,
-                saved_mvs: mvs.next().unwrap_or_default(),
             });
         }
         out
     }
 
     /// Copies a tile worker's outputs into its tile's part of the frame: its planes, mode info,
-    /// palette colours, delta LF values, CDEF indices, loop filter transform sizes and saved
-    /// motion vectors (the restoration units are `merge_lr`'s).
+    /// palette colours, delta LF values, CDEF indices, and loop filter transform sizes
+    /// (the restoration units are `merge_lr`'s, and `decode_tile` saves the motion vectors).
     pub(crate) fn write_out(&self, o: &mut TileOut) {
         if self.use_u8 {
             for p in 0..self.num_planes {
@@ -1381,7 +1368,6 @@ impl FrameDec {
         for p in 0..3 {
             paste(&mut o.lf_tx[p], &self.lf_tx[p], self.lf_stride[p]);
         }
-        paste(&mut o.saved_mvs, &self.saved_mvs, self.mvs_stride);
     }
 
     /// Copies into the frame the restoration units that the superblocks of tile `tile` (its 4x4
@@ -1490,10 +1476,10 @@ impl FrameDec {
             left_seg_pred: vec![0; fh / 4 + 32],
             refs: Default::default(),
             prev_seg: None,
-            tpl: Arc::default(),
-            tpl_stride: h.mi_cols.div_ceil(2),
+            motion: Arc::default(),
+            mv_out: None,
             saved_mvs: if h.refresh_frame_flags != 0 {
-                vec![SavedMv { rf: -1, mv: [0, 0] }; (r1.div_ceil(2) - r0 / 2) * mvs_stride]
+                vec![NO_MV; sb / 8 * mvs_stride]
             } else {
                 Vec::new()
             },
@@ -1615,6 +1601,12 @@ impl FrameDec {
                 self.clear_block_decoded(r, c);
                 self.read_lr(&mut t, r, c, sb4);
                 self.decode_partition(&mut t, r, c, sb_size)?;
+            }
+            if let (Some(out), false) = (&self.mv_out, self.saved_mvs.is_empty()) {
+                let src = &self.saved_mvs[(cs - self.org[1]) / 2..];
+                for i in 0..sb4 / 16 {
+                    out.save(r / 16 + i, (cs, ce), &src[i * 8 * self.mvs_stride..], self.mvs_stride);
+                }
             }
         }
         if let (Pass::Parse, Some(last)) = (self.pass, self.recs.tiles.last_mut()) {
@@ -2105,7 +2097,7 @@ impl FrameDec {
                 let mut s = 7;
                 for y in r..(r + bh4).min(self.h.mi_rows) {
                     for x in c..(c + bw4).min(self.h.mi_cols) {
-                        s = s.min(p.seg_ids[y * self.h.mi_cols + x]);
+                        s = s.min(p.seg_ids()[y * self.h.mi_cols + x]);
                     }
                 }
                 s as usize
