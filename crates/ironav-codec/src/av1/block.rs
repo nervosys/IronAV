@@ -68,8 +68,7 @@ pub(crate) const INTRA_MODE_CONTEXT: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0
 const FILTER_INTRA_DIR: [u8; 5] = [0, 1, 2, 6, 0];
 const COEFF_BASE_POS_CTX_OFFSET: [usize; 3] = [26, 31, 36];
 
-/// What is kept of each 4x4 block of the frame (packed to exactly 16 bytes so a 1080p frame's
-/// 129,600 entries occupy 2.07 MB instead of 4.67 MB and fill at 2 entries per AVX2 store).
+/// What is kept of each block of the frame, packed to 16 bytes.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Mi {
@@ -83,13 +82,20 @@ pub struct Mi {
     pub ymode_seg: u8,
     /// Bits 0..4: `uv_mode` (0..=13); bits 4..6: `interp[0]`; bits 6..8: `interp[1]`.
     pub uv_interp: u8,
-    /// Bits 0..5: `tx` (0..=18); bit 5: `comp_group_idx`; bit 6: `compound_idx`.
+    /// Bits 0..5: `tx` (0..=18); bit 5: `comp_group_idx`; bit 6: `compound_idx`; bit 7: `MI_VAR_TX`.
     pub tx_comp: u8,
     /// Bits 0..4: `pal[0]` (0..=8); bits 4..8: `pal[1]` (0..=8).
     pub pal_packed: u8,
-    /// Generation counter (`== FrameDec::mi_gen` iff this 4x4 was coded in the current frame).
-    pub gen: u8,
 }
+
+/// `Mi::tx_comp` bit 7: the transform size varies inside the block, and is in `FrameDec::mi_tx`.
+const MI_VAR_TX: u8 = 0x80;
+
+/// A `FrameDec::mi_at4` entry packs how far a 4x4 is from its block's top-left 4x4 (bits 0..5 columns,
+/// bits 5..10 rows) and the generation of the frame that coded it (bits 10..16).
+const MI_GEN_SHIFT: u32 = 10;
+/// Generations run from 1 to this; 0 marks a 4x4 that was never coded.
+const MI_GEN_MAX: u8 = 63;
 
 const _: () = assert!(std::mem::size_of::<Mi>() == 16);
 
@@ -388,6 +394,9 @@ impl Av1BufPool {
 #[derive(Default)]
 pub(crate) struct FrameScratch {
     mi: Vec<Mi>,
+    mi_at4: Vec<u16>,
+    mi_tx: Vec<u8>,
+    mi_stride: usize,
     mi_gen: u8,
     pal_colors: Vec<[u16; 16]>,
     cdef_idx: Vec<i8>,
@@ -688,10 +697,17 @@ pub struct FrameDec {
     pub planes: [Plane; 3],
     /// Native 8-bit output planes when `use_u8` is true.
     pub planes8: [Plane8; 3],
-    /// Mode info per 4x4 of the window, `mi_stride` apart (see `mi_idx`).
-    pub mi: Vec<Mi>,
+    /// Mode info of each block, at the block's top-left 4x4 only: the other 4x4s of the window are
+    /// stale. Read it with `mi_at`. Writing each block once, not once per 4x4, keeps most of this
+    /// 2 MB grid (at 1080p) out of the caches.
+    mi: Vec<Mi>,
+    /// Per 4x4 of the window, `mi_stride` apart (see `mi_idx`): where its block's `mi` is, and the
+    /// generation of the frame that coded it (see `MI_GEN_SHIFT`).
+    mi_at4: Vec<u16>,
+    /// The transform size per 4x4, written only in blocks where it varies (`MI_VAR_TX`).
+    mi_tx: Vec<u8>,
     pub mi_stride: usize,
-    /// Current frame's generation stamp in `mi[i].gen` (eliminates 2 MB memset per frame).
+    /// Current frame's generation stamp in `mi_at4`, so that it need not be cleared for each frame.
     pub(crate) mi_gen: u8,
     /// The 4x4 row and column of the output window's top-left: 0, 0 but in a tile worker.
     pub(crate) org: [usize; 2],
@@ -805,6 +821,8 @@ pub(crate) struct TileOut<'a> {
     planes: [Vec<&'a mut [u16]>; 3],
     planes8: [Vec<&'a mut [u8]>; 3],
     mi: Vec<&'a mut [Mi]>,
+    mi_at4: Vec<&'a mut [u16]>,
+    mi_tx: Vec<&'a mut [u8]>,
     pal_colors: Vec<&'a mut [[u16; 16]]>,
     delta_lf: Vec<&'a mut [[i8; 4]]>,
     cdef_idx: Vec<&'a mut [i8]>,
@@ -908,16 +926,20 @@ impl FrameDec {
             take_scratch(&mut sc.lf_tx[1], lf_stride[1] * (ah >> ss[1]) / 4, 0),
             take_scratch(&mut sc.lf_tx[2], lf_stride[2] * (ah >> ss[1]) / 4, 0),
         ];
-        // Generation-stamped `mi`: skip 2.07 MB `fill(Mi::default())` on 254 out of 255 frames!
-        let mut mi = std::mem::take(&mut sc.mi);
-        let mi_gen = if sc.mi_gen == 255 || mi.len() != mi_n {
-            mi.resize(mi_n, Mi::default());
-            mi.fill(Mi::default());
+        // Entries left from earlier frames have other generations, so clear them only when those run
+        // out, or when the grid's shape changes and their offsets no longer fit it.
+        let mi = take_scratch(&mut sc.mi, mi_n, Mi::default());
+        let mi_tx = take_scratch(&mut sc.mi_tx, mi_n, 0);
+        let mut mi_at4 = std::mem::take(&mut sc.mi_at4);
+        let mi_gen = if sc.mi_gen >= MI_GEN_MAX || mi_at4.len() != mi_n || sc.mi_stride != c1 {
+            mi_at4.clear();
+            mi_at4.resize(mi_n, 0);
             1u8
         } else {
             sc.mi_gen + 1
         };
         sc.mi_gen = mi_gen;
+        sc.mi_stride = c1;
         let mvs_stride = c1.div_ceil(2);
         let actx_len = aw / 4 + 32;
         let lctx_len = ah / 4 + 32;
@@ -968,6 +990,8 @@ impl FrameDec {
             cdef_stride,
             delta_lf,
             mi,
+            mi_at4,
+            mi_tx,
             mi_stride: c1,
             mi_gen,
             org: [0, 0],
@@ -1062,6 +1086,8 @@ impl FrameDec {
         }
         pool.give_mvs(std::mem::take(&mut self.saved_mvs));
         sc.mi = self.mi;
+        sc.mi_at4 = self.mi_at4;
+        sc.mi_tx = self.mi_tx;
         if !self.pal_colors.is_empty() {
             sc.pal_colors = self.pal_colors;
         }
@@ -1146,6 +1172,8 @@ impl FrameDec {
         }
         let ms = self.mi_stride;
         copy(&mut self.mi, &w.mi, ms, (rs, re), (cs, ce));
+        copy(&mut self.mi_at4, &w.mi_at4, ms, (rs, re), (cs, ce));
+        copy(&mut self.mi_tx, &w.mi_tx, ms, (rs, re), (cs, ce));
         copy(&mut self.pal_colors, &w.pal_colors, ms, (rs, re), (cs, ce));
         copy(&mut self.delta_lf, &w.delta_lf, ms, (rs, re), (cs, ce));
         copy(&mut self.cdef_idx, &w.cdef_idx, self.cdef_stride, (rs >> 4, re.div_ceil(16)), (cs >> 4, ce.div_ceil(16)));
@@ -1183,6 +1211,8 @@ impl FrameDec {
         }
         let ms = self.mi_stride;
         let mut mi = split_grid(&mut self.mi, ms, &mi_rows, &mi_cols).into_iter();
+        let mut mi_at4 = split_grid(&mut self.mi_at4, ms, &mi_rows, &mi_cols).into_iter();
+        let mut mi_tx = split_grid(&mut self.mi_tx, ms, &mi_rows, &mi_cols).into_iter();
         let mut pal = split_grid(&mut self.pal_colors, ms, &mi_rows, &mi_cols).into_iter();
         let mut dlf = split_grid(&mut self.delta_lf, ms, &mi_rows, &mi_cols).into_iter();
         let cdef_rows = bounds(rs, &|s| s >> 4, h.mi_rows.div_ceil(16));
@@ -1196,6 +1226,8 @@ impl FrameDec {
                 planes: std::array::from_fn(|p| it_planes[p].next().unwrap_or_default()),
                 planes8: std::array::from_fn(|p| it_planes8[p].next().unwrap_or_default()),
                 mi: mi.next().unwrap_or_default(),
+                mi_at4: mi_at4.next().unwrap_or_default(),
+                mi_tx: mi_tx.next().unwrap_or_default(),
                 pal_colors: pal.next().unwrap_or_default(),
                 delta_lf: dlf.next().unwrap_or_default(),
                 cdef_idx: cdef.next().unwrap_or_default(),
@@ -1220,6 +1252,8 @@ impl FrameDec {
             }
         }
         paste(&mut o.mi, &self.mi, self.mi_stride);
+        paste(&mut o.mi_at4, &self.mi_at4, self.mi_stride);
+        paste(&mut o.mi_tx, &self.mi_tx, self.mi_stride);
         paste(&mut o.pal_colors, &self.pal_colors, self.mi_stride);
         paste(&mut o.delta_lf, &self.delta_lf, self.mi_stride);
         paste(&mut o.cdef_idx, &self.cdef_idx, self.cdef_stride);
@@ -1305,6 +1339,8 @@ impl FrameDec {
             cdef_stride,
             delta_lf: if h.delta_lf_present { vec![[0; 4]; mi_n] } else { Vec::new() },
             mi: vec![Mi::default(); mi_n],
+            mi_at4: vec![0; mi_n],
+            mi_tx: vec![0; mi_n],
             mi_stride: c1 - c0,
             mi_gen: 1,
             org: [r0, c0],
@@ -1375,9 +1411,37 @@ impl FrameDec {
         (r - self.org[0]) * self.mi_stride + c - self.org[1]
     }
 
+    /// The mode info of the block that covers the 4x4 at frame row `r` and column `c`, which must
+    /// be coded (see `mi_coded`), with the transform size at that 4x4.
     #[inline]
-    pub(crate) fn mi_at(&self, r: usize, c: usize) -> &Mi {
-        &self.mi[self.mi_idx(r, c)]
+    pub(crate) fn mi_at(&self, r: usize, c: usize) -> Mi {
+        let i = self.mi_idx(r, c);
+        let at = self.mi_at4[i] as usize;
+        let mut m = self.mi[i - ((at >> 5) & 31) * self.mi_stride - (at & 31)];
+        if m.tx_comp & MI_VAR_TX != 0 {
+            m.set_tx(self.mi_tx[i]);
+        }
+        m
+    }
+
+    /// Whether the current frame has coded the 4x4 at frame row `r` and column `c`.
+    #[inline]
+    pub(crate) fn mi_coded(&self, r: usize, c: usize) -> bool {
+        self.mi_at4[self.mi_idx(r, c)] >> MI_GEN_SHIFT == self.mi_gen as u16
+    }
+
+    /// Sets the transform size at the 4x4 at frame row `r` and column `c`, in a block whose transform
+    /// sizes vary.
+    #[inline]
+    pub(crate) fn set_mi_tx(&mut self, r: usize, c: usize, tx: u8) {
+        let i = self.mi_idx(r, c);
+        self.mi_tx[i] = tx;
+    }
+
+    /// The transform size `set_mi_tx` gave the 4x4, for reading back inside the block being parsed.
+    #[inline]
+    pub(crate) fn mi_tx_at(&self, r: usize, c: usize) -> usize {
+        self.mi_tx[self.mi_idx(r, c)] as usize
     }
 
     /// The frame position of the first sample of the window's `plane`: tile decoding writes the
@@ -2291,34 +2355,19 @@ impl FrameDec {
                 | ((b.interp[1] & 3) << 6),
             tx_comp: (b.tx as u8 & 0x1F)
                 | ((b.comp_group_idx & 1) << 5)
-                | ((b.compound_idx & 1) << 6),
+                | ((b.compound_idx & 1) << 6)
+                | if b.var_tx { MI_VAR_TX } else { 0 },
             pal_packed: (b.pal_size[0] as u8 & 0x0F) | ((b.pal_size[1] as u8) << 4),
-            gen: self.mi_gen,
         };
         let pal = b.pal_size[0] > 0 || b.pal_size[1] > 0;
         let has_dlf = !self.delta_lf.is_empty();
-        if !b.var_tx && !pal && !has_dlf {
-            // Fast path (>95% of blocks): blast 16-byte `Mi` per row via vectorized `slice::fill`.
-            for y in 0..rows {
-                let row = i0 + y * stride;
-                self.mi[row..row + cols].fill(base);
-            }
-            return;
-        }
-        let tx_comp_hi = base.tx_comp & !0x1F;
-        if b.var_tx {
-            for y in 0..rows {
-                let row = i0 + y * stride;
-                for m in &mut self.mi[row..row + cols] {
-                    let prev_tx = m.tx_comp & 0x1F;
-                    *m = base;
-                    m.tx_comp = prev_tx | tx_comp_hi;
-                }
-            }
-        } else {
-            for y in 0..rows {
-                let row = i0 + y * stride;
-                self.mi[row..row + cols].fill(base);
+        self.mi[i0] = base;
+        let gen = (self.mi_gen as u16) << MI_GEN_SHIFT;
+        for y in 0..rows {
+            let row = i0 + y * stride;
+            let first = gen | (y as u16) << 5;
+            for (x, at) in self.mi_at4[row..row + cols].iter_mut().enumerate() {
+                *at = first | x as u16;
             }
         }
         if pal {

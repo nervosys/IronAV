@@ -652,7 +652,7 @@ pub(crate) fn cdef_with_pre(f: &mut FrameDec, pre: Option<&[Plane; 3]>, threads:
         let shift = bd - 8;
         let ss = f.ss;
         let num_planes = f.num_planes;
-        let skip = |r: usize, c: usize| f.mi[r * f.mi_stride + c].skip();
+        let skip = |r: usize, c: usize| f.mi_at(r, c).skip();
         // Per band, one output band of each plane.
         let mut per_plane: Vec<_> = planes.iter_mut().enumerate().take(num_planes).map(|(p, pl)| bands(pl, 64 >> if p == 0 { 0 } else { ss[1] })).collect();
         let mut jobs = Vec::new();
@@ -1787,7 +1787,7 @@ pub(crate) fn cdef_stripe_u8(
     let damping = h.cdef_damping as i32;
     let geo_y = (0, 0, mi_rows, mi_cols);
     let geo_c = (ss[0], ss[1], mi_rows, mi_cols);
-    let skip = |r: usize, c: usize| f.mi[r * f.mi_stride + c].skip();
+    let skip = |r: usize, c: usize| f.mi_at(r, c).skip();
     let has_avx2 = f.has_avx2;
     #[cfg(target_arch = "x86_64")]
     let has_avx512 = has_avx2 && has_avx512_vbmi();

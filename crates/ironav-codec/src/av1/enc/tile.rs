@@ -526,7 +526,7 @@ impl FrameEnc {
     }
 
     fn mi_at(&self, r: usize, c: usize) -> Mi {
-        self.f.mi[r * self.mi_cols + c]
+        self.f.mi_at(r, c)
     }
 
     /// Whether the 4x4 block (`y4`, `x4`) of `plane` has been coded.
