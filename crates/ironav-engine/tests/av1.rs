@@ -389,6 +389,110 @@ fn tiles_on_threads_decode_bit_exactly() {
     check_threads(&ivf(inter("mt-palette", "testsrc=size=640x360:rate=25", screen, &["-crf", "30", "-tiles", "2x2"], 4, "6")));
 }
 
+/// What a decoder makes of `units`: each picture it gives by its time, and how many errors. It has a
+/// minute; frames on threads wait for each other, and must not for ever.
+fn decode_within_a_minute(name: &str, units: &[Vec<u8>], threads: usize) -> (Vec<(i64, Vec<u8>)>, usize) {
+    let units = units.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut dec = Av1Decoder::with_threads(&[], threads);
+        let (mut got, mut errors) = (Vec::new(), 0);
+        let mut take = |r: ironav_core::Result<Vec<Frame>>| match r {
+            Ok(frames) => {
+                got.extend(frames.into_iter().filter_map(|f| if let Frame::Video(v) = f { Some((v.pts, v.planes.concat())) } else { None }));
+                true
+            }
+            Err(_) => {
+                errors += 1;
+                false
+            }
+        };
+        for (t, u) in units.iter().enumerate() {
+            take(dec.decode(&Packet { stream: 0, pts: t as i64, duration: 1, data: u.clone() }));
+        }
+        // each error a flush gives is one frame's: the rest are still to come
+        for _ in 0..=2 * units.len() {
+            if take(dec.flush()) {
+                break;
+            }
+        }
+        let _ = tx.send((got, errors));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{name} on {threads} threads: {e}"))
+}
+
+/// A stream whose frames predict their motion from each other's, in IVF units.
+fn motion_stream(name: &str, tiles: &str) -> Vec<Vec<u8>> {
+    let d = scratch(name);
+    let (src, raw) = (d.join("src.ivf"), d.join("ref.raw"));
+    let args = ["-crf", "38", "-tiles", tiles];
+    let c = Case { container: "ivf", ..inter(name, "testsrc2=size=640x360:rate=25,noise=alls=6:allf=t", "enable-ref-frame-mvs=1:enable-intrabc=0", &args, 40, "6") };
+    encode_and_reference(&c, &src, &raw);
+    let units = ivf_units(&std::fs::read(&src).unwrap());
+    let (got, errors) = decode_within_a_minute(name, &units, 1);
+    assert_eq!(errors, 0, "{name}");
+    let want = std::fs::read(&raw).unwrap();
+    assert!(got.iter().flat_map(|(_, p)| p).eq(want.iter()), "{name}: one thread differs from libaom");
+    let _ = std::fs::remove_dir_all(&d);
+    units
+}
+
+/// Frames start parsing while the frames they take their motion from are still being parsed: the
+/// pictures must not depend on how many threads there are or on how they happen to run.
+#[test]
+fn frames_parsed_while_their_references_are_decode_alike() {
+    need_ffmpeg!();
+    for tiles in ["1x1", "2x2"] {
+        let units = motion_stream(&format!("follow-{tiles}"), tiles);
+        let want = decode_within_a_minute(tiles, &units, 1);
+        for _ in 0..4 {
+            for threads in [2, 3, 5, 8, 24] {
+                assert!(decode_within_a_minute(tiles, &units, threads) == want, "{tiles} on {threads} threads");
+            }
+        }
+    }
+}
+
+/// Damaged frames: every thread count gives the pictures that one thread does, and none waits for
+/// ever for a frame that failed.
+#[test]
+fn damaged_streams_decode_alike_on_threads() {
+    need_ffmpeg!();
+    for tiles in ["1x1", "2x2"] {
+        let units = motion_stream(&format!("damaged-{tiles}"), tiles);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let mut failed = 0;
+        for trial in 0..24 {
+            let mut bad = units.clone();
+            for _ in 0..1 + random(3) {
+                let u = 1 + random(units.len() - 1);
+                let at = random(bad[u].len());
+                bad[u][at] ^= 1 << random(8);
+                if random(4) == 0 {
+                    let keep = 1 + random(bad[u].len());
+                    bad[u].truncate(keep);
+                }
+            }
+            let name = format!("damaged-{tiles} trial {trial}");
+            let (want, errors) = decode_within_a_minute(&name, &bad, 1);
+            failed += usize::from(errors > 0);
+            for threads in [2, 5, 24] {
+                let (got, _) = decode_within_a_minute(&name, &bad, threads);
+                let times = |v: &[(i64, Vec<u8>)]| v.iter().map(|f| f.0).collect::<Vec<_>>();
+                assert_eq!(times(&got), times(&want), "{name} on {threads} threads");
+                assert!(got == want, "{name} on {threads} threads: the pictures differ");
+            }
+        }
+        assert!(failed > 0, "no trial damaged anything the decoder noticed");
+    }
+}
+
 /// A test picture: a moving gradient with a diagonal edge and a little noise, so that intra and
 /// inter blocks of every kind are coded. Frame `t` is the picture moved by `2t` samples.
 fn superres_picture(w: usize, h: usize, t: usize) -> VideoFrame {

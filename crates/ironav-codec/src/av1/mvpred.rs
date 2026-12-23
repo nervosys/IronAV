@@ -2,11 +2,10 @@
 //! temporal neighbours, the warp samples (7.10.4), and the motion field estimation (7.9) that the
 //! temporal candidates come from.
 
-use std::sync::Arc;
-
 use super::block::{FrameDec, Mi};
 use super::inter_tables::DIV_MULT;
-use super::obu::{rel_dist, GM_TRANSLATION, INTRA_ONLY_FRAME, KEY_FRAME};
+use super::motion::INVALID_MV;
+use super::obu::{rel_dist, GM_TRANSLATION};
 use super::tables::*;
 
 pub const NEARESTMV: u8 = 13;
@@ -29,8 +28,7 @@ pub const ALTREF_FRAME: i8 = 7;
 
 const REF_CAT_LEVEL: u32 = 640;
 const MV_BORDER: i32 = 128;
-const MAX_FRAME_DISTANCE: i32 = 31;
-pub const INVALID_MV: i16 = i16::MIN;
+pub(crate) const MAX_FRAME_DISTANCE: i32 = 31;
 
 /// A motion vector: row, column, in eighth samples.
 pub type Mv = [i32; 2];
@@ -46,13 +44,6 @@ pub struct SavedMv {
     pub rf: i8,
     /// At most 4095 either way (REFMVS_LIMIT).
     pub mv: [i16; 2],
-}
-
-/// A projected motion field entry: the motion vector and the distance it spans.
-#[derive(Clone, Copy)]
-pub struct Tpl {
-    pub mv: [i16; 2],
-    pub offset: i16,
 }
 
 /// The reference MV stack of a block and the contexts derived from it.
@@ -252,7 +243,7 @@ impl FrameDec {
         if !self.inside(r, c) {
             return false;
         }
-        let t = self.tpl[(r as usize >> 1) * self.tpl_stride + (c as usize >> 1)];
+        let t = self.motion.at(r as usize >> 1, c as usize >> 1);
         if t.mv[0] == INVALID_MV {
             return false;
         }
@@ -622,101 +613,11 @@ impl FrameDec {
         s
     }
 
-    /// The motion field estimation (7.9): projects the saved motion vectors of the references onto
-    /// this frame, as libaom's av1_setup_motion_field.
-    pub(crate) fn setup_motion_field(&mut self) {
-        Arc::make_mut(&mut self.tpl).iter_mut().for_each(|t| t.mv[0] = INVALID_MV);
-        if !self.seq.enable_order_hint {
-            return;
-        }
-        let cur = self.h.order_hint;
-        let hint = |f: &FrameDec, rf: usize| f.h.order_hints[rf];
-        let mut stamp = 2i32;
-        // LAST, unless it is the overlay of the golden frame
-        if let Some(last) = &self.refs[1] {
-            if last.saved_hints[7] != hint(self, 4) {
-                self.project_from(1, true);
-            }
-            stamp -= 1;
-        }
-        if rel_dist(&self.seq, hint(self, 5), cur) > 0 && self.project_from(5, false) {
-            stamp -= 1;
-        }
-        if rel_dist(&self.seq, hint(self, 6), cur) > 0 && self.project_from(6, false) {
-            stamp -= 1;
-        }
-        if rel_dist(&self.seq, hint(self, 7), cur) > 0 && stamp >= 0 && self.project_from(7, false) {
-            stamp -= 1;
-        }
-        if stamp >= 0 {
-            self.project_from(2, true);
-        }
-    }
-
-    /// motion_field_projection from reference `src`; `backward` is libaom's dir == 2.
-    fn project_from(&mut self, src: usize, backward: bool) -> bool {
-        let Some(r) = self.refs[src].clone() else { return false };
-        if r.frame_type == KEY_FRAME || r.frame_type == INTRA_ONLY_FRAME || r.mi_rows != self.h.mi_rows || r.mi_cols != self.h.mi_cols {
-            return false;
-        }
-        let seq = &self.seq;
-        let mut to_cur = rel_dist(seq, r.order_hint, self.h.order_hint);
-        if backward {
-            to_cur = -to_cur;
-        }
-        // By the reference a vector points to: the distance it spans, and its projection's factor
-        // (get_mv_projection, before the division by 2^14). No distance: its vectors are not used.
-        let mut by_ref = [(0i16, 0i32); 8];
-        if to_cur.abs() <= MAX_FRAME_DISTANCE {
-            for (rf, e) in by_ref.iter_mut().enumerate().skip(1) {
-                let off = rel_dist(seq, r.order_hint, r.saved_hints[rf]);
-                if off > 0 && off <= MAX_FRAME_DISTANCE {
-                    *e = (off as i16, to_cur * DIV_MULT[off as usize]);
-                }
-            }
-        }
-        // How many 8x8 blocks a component moves a vector's position by. A saved component is at
-        // most 4095 and a factor at most 31 * 2^14, so the product fits.
-        let blocks = |v: i16, factor: i32| -> i32 {
-            let x = v as i32 * factor;
-            let n = ((x.abs() + (1 << 13)) >> 14) >> 6;
-            if (x < 0) != backward {
-                -n
-            } else {
-                n
-            }
-        };
-        let (rows, cols) = ((self.h.mi_rows + 1) >> 1, (self.h.mi_cols + 1) >> 1);
-        let (max_r, max_c) = ((self.h.mi_rows >> 1) as i32, (self.h.mi_cols >> 1) as i32);
-        let stride = self.tpl_stride;
-        let tpl = Arc::make_mut(&mut self.tpl);
-        for (br, row_mvs) in r.mvs.chunks_exact(cols).enumerate().take(rows) {
-            // a vector is projected within its own row of 64x64 blocks
-            let base_r = (br & !7) as i32;
-            let (min_row, end_row) = (base_r, (base_r + 8).min(max_r));
-            for (bc, s) in row_mvs.iter().enumerate() {
-                if s.rf <= 0 {
-                    continue;
-                }
-                let (offset, factor) = by_ref[s.rf as usize];
-                if offset == 0 {
-                    continue;
-                }
-                let (row, col) = (br as i32 + blocks(s.mv[0], factor), bc as i32 + blocks(s.mv[1], factor));
-                let base_c = (bc & !7) as i32;
-                if row < min_row || row >= end_row || col < (base_c - 8).max(0) || col >= (base_c + 16).min(max_c) {
-                    continue;
-                }
-                tpl[row as usize * stride + col as usize] = Tpl { mv: s.mv, offset };
-            }
-        }
-        true
-    }
-
-    /// Saves the block's motion for later frames (av1_copy_frame_mvs).
+    /// Saves the block's motion for later frames (av1_copy_frame_mvs), in the superblock row's
+    /// vectors, which `decode_tile` publishes.
     pub(crate) fn save_mvs(&mut self) {
         let b = &self.b;
-        let (cols, r0, c0) = (self.mvs_stride, self.org[0] >> 1, self.org[1] >> 1);
+        let (cols, c0) = (self.mvs_stride, self.org[1] >> 1);
         let (x_mis, y_mis) = (b.bw4.min(self.h.mi_cols - b.col), b.bh4.min(self.h.mi_rows - b.row));
         let mut s = SavedMv { rf: -1, mv: [0, 0] };
         for l in 0..2 {
@@ -731,7 +632,7 @@ impl FrameDec {
                 s = SavedMv { rf, mv: b.mv[l].map(|v| v as i16) };
             }
         }
-        let row0 = (b.row >> 1) - r0;
+        let row0 = (b.row & (self.sb4 - 1)) >> 1;
         let col0 = (b.col >> 1) - c0;
         let ny = y_mis.div_ceil(2);
         let nx = x_mis.div_ceil(2);
