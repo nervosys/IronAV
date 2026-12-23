@@ -1046,7 +1046,8 @@ impl FrameDec {
             lr::Units { cols, rows, u: vec![lr::Unit::default(); cols * rows] }
         });
         let pal_colors = if h.allow_screen_content_tools {
-            reset_vec(&mut sc.pal_colors, mi_n, [0; 16])
+            // read only for a neighbour with a palette, which has written its entries in this frame
+            take_scratch(&mut sc.pal_colors, mi_n, [0; 16])
         } else {
             Vec::new()
         };

@@ -30,7 +30,7 @@ pub const ALTREF_FRAME: i8 = 7;
 const REF_CAT_LEVEL: u32 = 640;
 const MV_BORDER: i32 = 128;
 const MAX_FRAME_DISTANCE: i32 = 31;
-pub const INVALID_MV: i32 = i32::MIN;
+pub const INVALID_MV: i16 = i16::MIN;
 
 /// A motion vector: row, column, in eighth samples.
 pub type Mv = [i32; 2];
@@ -44,14 +44,15 @@ pub fn has_newmv(mode: u8) -> bool {
 #[derive(Clone, Copy)]
 pub struct SavedMv {
     pub rf: i8,
-    pub mv: Mv,
+    /// At most 4095 either way (REFMVS_LIMIT).
+    pub mv: [i16; 2],
 }
 
 /// A projected motion field entry: the motion vector and the distance it spans.
 #[derive(Clone, Copy)]
 pub struct Tpl {
-    pub mv: Mv,
-    pub offset: i32,
+    pub mv: [i16; 2],
+    pub offset: i16,
 }
 
 /// The reference MV stack of a block and the contexts derived from it.
@@ -259,7 +260,7 @@ impl FrameDec {
         let mut cand = [[0; 2]; 2];
         for i in 0..1 + (rf[1] > 0) as usize {
             let off = rel_dist(&self.seq, self.h.order_hint, self.h.order_hints[rf[i] as usize]);
-            cand[i] = project(t.mv, off, t.offset);
+            cand[i] = project(t.mv.map(i32::from), off, t.offset as i32);
             self.lower_precision(&mut cand[i]);
         }
         let n = 1 + (rf[1] > 0) as usize;
@@ -659,38 +660,54 @@ impl FrameDec {
             return false;
         }
         let seq = &self.seq;
-        let mut ref_off = [0i32; 8];
-        for (rf, o) in ref_off.iter_mut().enumerate().skip(1) {
-            *o = rel_dist(seq, r.order_hint, r.saved_hints[rf]);
-        }
         let mut to_cur = rel_dist(seq, r.order_hint, self.h.order_hint);
         if backward {
             to_cur = -to_cur;
         }
+        // By the reference a vector points to: the distance it spans, and its projection's factor
+        // (get_mv_projection, before the division by 2^14). No distance: its vectors are not used.
+        let mut by_ref = [(0i16, 0i32); 8];
+        if to_cur.abs() <= MAX_FRAME_DISTANCE {
+            for (rf, e) in by_ref.iter_mut().enumerate().skip(1) {
+                let off = rel_dist(seq, r.order_hint, r.saved_hints[rf]);
+                if off > 0 && off <= MAX_FRAME_DISTANCE {
+                    *e = (off as i16, to_cur * DIV_MULT[off as usize]);
+                }
+            }
+        }
+        // How many 8x8 blocks a component moves a vector's position by. A saved component is at
+        // most 4095 and a factor at most 31 * 2^14, so the product fits.
+        let blocks = |v: i16, factor: i32| -> i32 {
+            let x = v as i32 * factor;
+            let n = ((x.abs() + (1 << 13)) >> 14) >> 6;
+            if (x < 0) != backward {
+                -n
+            } else {
+                n
+            }
+        };
         let (rows, cols) = ((self.h.mi_rows + 1) >> 1, (self.h.mi_cols + 1) >> 1);
         let (max_r, max_c) = ((self.h.mi_rows >> 1) as i32, (self.h.mi_cols >> 1) as i32);
+        let stride = self.tpl_stride;
         let tpl = Arc::make_mut(&mut self.tpl);
-        for br in 0..rows {
-            for bc in 0..cols {
-                let s = r.mvs[br * cols + bc];
+        for (br, row_mvs) in r.mvs.chunks_exact(cols).enumerate().take(rows) {
+            // a vector is projected within its own row of 64x64 blocks
+            let base_r = (br & !7) as i32;
+            let (min_row, end_row) = (base_r, (base_r + 8).min(max_r));
+            for (bc, s) in row_mvs.iter().enumerate() {
                 if s.rf <= 0 {
                     continue;
                 }
-                let off = ref_off[s.rf as usize];
-                if !(off > 0 && off <= MAX_FRAME_DISTANCE && to_cur.abs() <= MAX_FRAME_DISTANCE) {
+                let (offset, factor) = by_ref[s.rf as usize];
+                if offset == 0 {
                     continue;
                 }
-                let p = project(s.mv, to_cur, off);
-                let ro = if p[0] >= 0 { p[0] >> 6 } else { -((-p[0]) >> 6) };
-                let co = if p[1] >= 0 { p[1] >> 6 } else { -((-p[1]) >> 6) };
-                let (row, col) = if backward { (br as i32 - ro, bc as i32 - co) } else { (br as i32 + ro, bc as i32 + co) };
-                let (base_r, base_c) = (((br >> 3) << 3) as i32, ((bc >> 3) << 3) as i32);
-                if row < 0 || row >= max_r || col < 0 || col >= max_c || row < base_r || row >= base_r + 8 || col < base_c - 8 || col >= base_c + 16 {
+                let (row, col) = (br as i32 + blocks(s.mv[0], factor), bc as i32 + blocks(s.mv[1], factor));
+                let base_c = (bc & !7) as i32;
+                if row < min_row || row >= end_row || col < (base_c - 8).max(0) || col >= (base_c + 16).min(max_c) {
                     continue;
                 }
-                let t = &mut tpl[row as usize * self.tpl_stride + col as usize];
-                t.mv = s.mv;
-                t.offset = off;
+                tpl[row as usize * stride + col as usize] = Tpl { mv: s.mv, offset };
             }
         }
         true
@@ -711,7 +728,7 @@ impl FrameDec {
                 if b.mv[l][0].abs() > 4095 || b.mv[l][1].abs() > 4095 {
                     continue;
                 }
-                s = SavedMv { rf, mv: b.mv[l] };
+                s = SavedMv { rf, mv: b.mv[l].map(|v| v as i16) };
             }
         }
         let row0 = (b.row >> 1) - r0;
