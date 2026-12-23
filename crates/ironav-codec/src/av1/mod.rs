@@ -569,11 +569,16 @@ impl DisplayItem {
 /// Decodes `tiles` (tile numbers and data) on up to `threads` threads: each tile from `cdf` into
 /// a worker of its own (`FrameShared::tile_worker`), which then writes its outputs into the
 /// tile's part of `f` (`FrameDec::split_outputs`).
-fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], threads: usize) -> Vec<(usize, Result<Box<Cdfs>>)> {
+///
+/// In the parse pass the workers, from `pool`, only parse: each into a record set from `spare`, which
+/// then goes to `f.tile_recs` for the second pass.
+fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool) -> Vec<(usize, Result<Box<Cdfs>>)> {
     let cols = f.h.tile_cols;
     let shared = f.shared();
+    let parse = f.pass == Pass::Parse;
+    let recs: Vec<Mutex<block::BlockRecs>> = tiles.iter().map(|_| Mutex::new(if parse { spare.pop().unwrap_or_default() } else { Default::default() })).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    type Done = (usize, Result<Box<Cdfs>>, [lr::Units; 3], [usize; 4]);
+    type Done = (usize, Result<Box<Cdfs>>, [lr::Units; 3], [usize; 4], block::BlockRecs);
     let mut done: Vec<Done> = {
         let outs: Vec<Mutex<Option<block::TileOut>>> = f.split_outputs().into_iter().map(|o| Mutex::new(Some(o))).collect();
         let nworkers = threads.min(tiles.len()).min(crate::pool::threads()).max(1);
@@ -583,14 +588,23 @@ fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], thre
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(tn, data)) = tiles.get(i) else { break };
-                let mut w = shared.tile_worker(tn / cols, tn % cols);
+                let mut w = if parse {
+                    let r = std::mem::take(&mut *recs[i].lock().unwrap_or_else(PoisonError::into_inner));
+                    shared.parse_worker(tn / cols, tn % cols, r, pool)
+                } else {
+                    Box::new(shared.tile_worker(tn / cols, tn % cols))
+                };
                 let res = w.decode_tile(data, tn / cols, tn % cols, Box::new(cdf.clone()));
                 if res.is_ok() {
                     if let Some(mut o) = outs[tn].lock().ok().and_then(|mut o| o.take()) {
                         w.write_out(&mut o);
                     }
                 }
-                out.push((i, res, std::mem::take(&mut w.lr), w.tile));
+                let reuse = parse && res.is_ok();
+                out.push((i, res, std::mem::take(&mut w.lr), w.tile, w.take_recs()));
+                if reuse {
+                    pool.give_parser(w);
+                }
             }
             *buckets[wi].lock().unwrap_or_else(PoisonError::into_inner) = out;
         });
@@ -601,9 +615,12 @@ fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], thre
     };
     done.sort_by_key(|d| d.0);
     done.into_iter()
-        .map(|(i, res, lr, tile)| {
+        .map(|(i, res, lr, tile, recs)| {
             if res.is_ok() {
                 f.merge_lr(&lr, tile);
+            }
+            if parse {
+                f.tile_recs.push(recs);
             }
             (tiles[i].0, res)
         })
@@ -629,7 +646,7 @@ fn is_last_tile_group(h: &FrameHeader, data: &[u8]) -> Result<bool> {
 /// Decodes one tile group into `f` from `cdf`, updating `saved` when the context update tile runs.
 /// When `owned_cdf` is `Some` and the tile group has a single tile (`tiles.len() == 1`), moves
 /// `owned_cdf` directly into `decode_tile` without cloning the 40 KB `Cdfs` table.
-fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Option<Box<Cdfs>>, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize) -> Result<()> {
+fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Option<Box<Cdfs>>, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool) -> Result<()> {
     let h = &f.h;
     let num = h.num_tiles();
     let mut b = Bits::new(data);
@@ -660,7 +677,7 @@ fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Optio
     // Intra block copy predicts from the frame being decoded, so its tiles decode in place.
     if threads > 1 && tiles.len() > 1 && !h.allow_intrabc {
         let base = cdf.unwrap_or_else(|| owned_cdf.as_deref().expect("cdf"));
-        for (tn, res) in decode_tiles_par(f, base, &tiles, threads) {
+        for (tn, res) in decode_tiles_par(f, base, &tiles, threads, spare, pool) {
             let out = res?;
             if tn == ctx_tile {
                 *saved = Some(out);
@@ -999,8 +1016,9 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             // reconstruction earlier. Intra block copy predicts from the frame as it is parsed,
             // so those frames decode in one pass.
             //
-            // Tiles decode one after another in the frame's own buffers: the other threads have
-            // other frames to decode. Tile workers allocate and copy a frame's worth of buffers,
+            // The parse pass gives each tile a worker, which writes no pixels. Otherwise tiles
+            // decode one after another in the frame's own buffers: the other threads have other
+            // frames to decode. Workers that reconstruct too allocate and copy a frame's worth of buffers,
             // and hold dependent frames back until every tile is done. They are for a key frame
             // of many tiles that is decoding alone, and for the frames of more than 8 bits,
             // whose rows are not released as they are done.
@@ -1012,15 +1030,22 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             }
             let mut saved: Option<Box<Cdfs>> = None;
             let dec_res = (|| -> Result<()> {
-                let tile_threads = if tile_workers { spare_threads(job.max_threads, &job.active_running) } else { 1 };
+                let tile_threads = if tile_workers {
+                    spare_threads(job.max_threads, &job.active_running)
+                } else if two_pass {
+                    // dependent frames wait for this parse, so its tiles are worth a thread each
+                    job.max_threads
+                } else {
+                    1
+                };
                 if single_tile_reuse {
                     // Move `owned_cdf` directly into the single tile with zero extra 40 KB clone.
-                    decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads)?;
+                    decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads, &mut sc.spare_recs, &job.buf_pool)?;
                 } else {
                     let base = owned_cdf.as_deref();
                     let mut no_take = None;
                     for tg in &job.tile_groups {
-                        decode_tile_group(&mut f, base, &mut no_take, &mut saved, tg, tile_threads)?;
+                        decode_tile_group(&mut f, base, &mut no_take, &mut saved, tg, tile_threads, &mut sc.spare_recs, &job.buf_pool)?;
                     }
                 }
                 Ok(())
