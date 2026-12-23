@@ -997,14 +997,22 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             // Reference frames parse first and publish their CDFs and motion vectors, then
             // reconstruct, so the frames that depend on them start parsing a whole
             // reconstruction earlier. Intra block copy predicts from the frame as it is parsed,
-            // and several tiles decode in tile workers, so those frames decode in one pass.
-            let two_pass = f.use_u8 && f.h.refresh_frame_flags != 0 && f.h.num_tiles() == 1 && !f.h.allow_intrabc;
+            // so those frames decode in one pass.
+            //
+            // Tiles decode one after another in the frame's own buffers: the other threads have
+            // other frames to decode. Tile workers allocate and copy a frame's worth of buffers,
+            // and hold dependent frames back until every tile is done. They are for a key frame
+            // of many tiles that is decoding alone, and for the frames of more than 8 bits,
+            // whose rows are not released as they are done.
+            let alone = job.active_running.load(Ordering::Acquire) <= 1;
+            let tile_workers = job.max_threads > 1 && (!f.use_u8 || (alone && f.h.frame_is_intra() && f.h.num_tiles() >= 4));
+            let two_pass = f.use_u8 && f.h.refresh_frame_flags != 0 && !(tile_workers && f.h.num_tiles() > 1) && !f.h.allow_intrabc;
             if two_pass {
                 f.pass = Pass::Parse;
             }
             let mut saved: Option<Box<Cdfs>> = None;
             let dec_res = (|| -> Result<()> {
-                let tile_threads = spare_threads(job.max_threads, &job.active_running);
+                let tile_threads = if tile_workers { spare_threads(job.max_threads, &job.active_running) } else { 1 };
                 if single_tile_reuse {
                     // Move `owned_cdf` directly into the single tile with zero extra 40 KB clone.
                     decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads)?;

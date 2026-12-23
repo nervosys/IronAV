@@ -189,6 +189,21 @@ pub(crate) struct BlockRecs {
     coef: Vec<(u16, i32)>,
     /// The palette color maps of the blocks with a palette, both planes', 2 x 64 x 64 each.
     cmap: Vec<u8>,
+    /// Where each tile's records start, in the order the tiles were parsed.
+    tiles: Vec<TileRecs>,
+}
+
+/// One tile's place in the `BlockRecs`: its bounds (as `FrameDec::tile`), and its next block,
+/// transform block, coefficient and color map to reconstruct.
+#[derive(Clone, Copy)]
+struct TileRecs {
+    tile: [usize; 4],
+    block: usize,
+    /// The end of the tile's blocks.
+    end: usize,
+    tx: usize,
+    coef: usize,
+    cmap: usize,
 }
 
 impl BlockRecs {
@@ -197,6 +212,7 @@ impl BlockRecs {
         self.tx.clear();
         self.coef.clear();
         self.cmap.clear();
+        self.tiles.clear();
     }
 }
 
@@ -775,9 +791,8 @@ pub struct FrameDec {
     recs: BlockRecs,
     rec_tx: usize,
     rec_coef: usize,
-    rec_block: usize,
-    rec_cmap: usize,
-    rec_sb: (usize, usize),
+    /// The first 4x4 row of the superblock row the second pass is at.
+    rec_row: usize,
     /// The first plane row the planes hold, by plane: 0, but while `reconstruct_sb_row` writes
     /// into a published picture, the rows from just above the superblock row on (`pix_org`).
     pub(crate) row_base: [usize; 3],
@@ -1066,9 +1081,7 @@ impl FrameDec {
             },
             rec_tx: 0,
             rec_coef: 0,
-            rec_block: 0,
-            rec_cmap: 0,
-            rec_sb: (0, 0),
+            rec_row: 0,
             row_base: [0; 3],
             seq,
             h,
@@ -1394,9 +1407,7 @@ impl FrameDec {
             recs: BlockRecs::default(),
             rec_tx: 0,
             rec_coef: 0,
-            rec_block: 0,
-            rec_cmap: 0,
-            rec_sb: (0, 0),
+            rec_row: 0,
             row_base: [0; 3],
             seq,
             h,
@@ -1484,6 +1495,11 @@ impl FrameDec {
         let sb4 = self.sb4;
         let sb_size = if sb4 == 32 { BLOCK_128X128 } else { BLOCK_64X64 };
         let [rs, re, cs, ce] = self.tile;
+        if self.pass == Pass::Parse {
+            let r = &mut self.recs;
+            let block = r.blocks.len();
+            r.tiles.push(TileRecs { tile: self.tile, block, end: block, tx: r.tx.len(), coef: r.coef.len(), cmap: r.cmap.len() });
+        }
         for r in (rs..re).step_by(sb4) {
             for p in 0..3 {
                 self.left_lvl[p].fill(0);
@@ -1497,6 +1513,9 @@ impl FrameDec {
                 self.read_lr(&mut t, r, c, sb4);
                 self.decode_partition(&mut t, r, c, sb_size)?;
             }
+        }
+        if let (Pass::Parse, Some(last)) = (self.pass, self.recs.tiles.last_mut()) {
+            last.end = self.recs.blocks.len();
         }
         Ok(t.cdf)
     }
@@ -1777,46 +1796,53 @@ impl FrameDec {
     }
 
     /// Starts the second pass of a `Pass::Parse` decode: `reconstruct_sb_row` then predicts and
-    /// reconstructs the blocks the parse pass recorded, in decode order, exactly as a fused decode
-    /// would have.
+    /// reconstructs the blocks the parse pass recorded, exactly as a fused decode would have.
     pub(crate) fn begin_reconstruct(&mut self) {
         self.pass = Pass::Recon;
-        (self.rec_tx, self.rec_coef, self.rec_block, self.rec_cmap) = (0, 0, 0, 0);
-        self.rec_sb = (usize::MAX, usize::MAX);
+        self.rec_row = 0;
     }
 
-    /// Reconstructs the next superblock row. Returns the luma rows reconstructed so far (the
+    /// Reconstructs the next superblock row, across the tiles it runs through. Returns the luma rows reconstructed so far (the
     /// row's bottom), or `None` when every block is done. Inter prediction waits on the
     /// references' rows as usual. Reconstruction writes only from the row above the superblock
     /// row down and reads nothing above it.
     pub(crate) fn reconstruct_sb_row(&mut self) -> Result<Option<usize>> {
         let mask = !(self.sb4 - 1);
-        let Some(first) = self.recs.blocks.get(self.rec_block) else {
+        let sb_row = self.rec_row;
+        if sb_row >= self.h.mi_rows {
             return Ok(None);
-        };
-        let sb_row = first.row & mask;
-        while let Some(b) = self.recs.blocks.get(self.rec_block) {
-            if b.row & mask != sb_row {
-                break;
-            }
-            self.b = b.clone();
-            self.rec_block += 1;
-            let cur = (sb_row, self.b.col & mask);
-            if cur != self.rec_sb {
-                self.clear_block_decoded(cur.0, cur.1);
-                self.rec_sb = cur;
-            }
-            if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
-                let maps = &self.recs.cmap[self.rec_cmap..self.rec_cmap + 2 * 64 * 64];
-                self.color_map[0][..64 * 64].copy_from_slice(&maps[..64 * 64]);
-                self.color_map[1][..64 * 64].copy_from_slice(&maps[64 * 64..]);
-                self.rec_cmap += 2 * 64 * 64;
-            }
-            if self.b.is_inter {
-                self.predict_inter_block();
-            }
-            self.residual(None)?;
         }
+        for ti in 0..self.recs.tiles.len() {
+            let mut at = self.recs.tiles[ti];
+            if sb_row < at.tile[0] || sb_row >= at.tile[1] {
+                continue;
+            }
+            self.tile = at.tile;
+            (self.rec_tx, self.rec_coef) = (at.tx, at.coef);
+            let mut sb = usize::MAX;
+            while at.block < at.end && self.recs.blocks[at.block].row & mask == sb_row {
+                self.b = self.recs.blocks[at.block].clone();
+                at.block += 1;
+                let sb_col = self.b.col & mask;
+                if sb_col != sb {
+                    self.clear_block_decoded(sb_row, sb_col);
+                    sb = sb_col;
+                }
+                if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
+                    let maps = &self.recs.cmap[at.cmap..at.cmap + 2 * 64 * 64];
+                    self.color_map[0][..64 * 64].copy_from_slice(&maps[..64 * 64]);
+                    self.color_map[1][..64 * 64].copy_from_slice(&maps[64 * 64..]);
+                    at.cmap += 2 * 64 * 64;
+                }
+                if self.b.is_inter {
+                    self.predict_inter_block();
+                }
+                self.residual(None)?;
+            }
+            (at.tx, at.coef) = (self.rec_tx, self.rec_coef);
+            self.recs.tiles[ti] = at;
+        }
+        self.rec_row += self.sb4;
         Ok(Some(((sb_row + self.sb4) * 4).min(self.h.mi_rows * 4)))
     }
 
