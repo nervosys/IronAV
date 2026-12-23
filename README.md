@@ -2010,9 +2010,12 @@ other work throughout**, so the times are higher than on an idle one, and an idl
 | WAV to FLAC, 180 s stereo | 299 ms (122) | 504 ms (384) | 9 of 9 | 375 / 344 ms |
 | FLAC to WAV, 180 s | 178 ms (112) | 353 ms (212) | 7 of 9 | 234 / 344 ms |
 | WAV to Opus, 128 kb/s stereo | 618 ms (528) | 1,668 ms (1,442; libopus) | 9 of 9 | 1,328 / 1,625 ms |
-| Software H.264 to Y4M, 240 frames 720p | 835 ms (620) | 728 ms (491) | 4 of 9 | 2,109 / 1,281 ms |
-| Software H.264 to Y4M, 240 frames 720p, with B-frames | 883 ms (602) | 967 ms (652) | 7 of 9 | 2,094 / 1,422 ms |
+| Software H.264 to Y4M, 240 frames 720p | 453 ms (384) | 596 ms (501) | 8 of 9 | 1,219 / 1,047 ms |
+| Software H.264 to Y4M, 240 frames 720p, with B-frames | 402 ms (342) | 538 ms (494) | 9 of 9 | 1,359 / 1,141 ms |
 | Process start-up | 129 ms (70) | 166 ms (94) | 6 of 9 | 31 / 47 ms |
+
+The two H.264 rows were measured later the same evening, after frames stopped being copied on their way to the Y4M file, and
+the machine was less slowed at that point: compare each row with its own FFmpeg figure, not with the other rows.
 
 The GPU rows are older (October 2026, FFmpeg 9.0.1, median of 5) and have not been measured again reliably:
 
@@ -2021,10 +2024,10 @@ The GPU rows are older (October 2026, FFmpeg 9.0.1, median of 5) and have not be
 | NVENC H.264, 240 frames 720p from Y4M | 465 ms | 511 ms (`h264_nvenc`) | about level (runs vary 10-20 %); default rates differ, so sizes do |
 | NVDEC H.264 to Y4M, 240 frames 720p | 406 ms | 456 ms (`-hwaccel cuda`) | about level |
 
-**So in this run IronAV was faster than FFmpeg on the audio jobs and about level on H.264.** Under less load that may not
+**So in this run IronAV was faster than FFmpeg on the audio and software H.264 jobs.** Under less load that may not
 hold: in October FFmpeg was faster on all five of these jobs, with 185 ms for WAV to FLAC and 85 ms for FLAC to WAV,
 both quicker than its best times here. IronAV's software H.264 decoder, which
-runs pictures on up to 16 threads, uses about 1.5 to 1.65 times FFmpeg's CPU time on these files. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
+runs pictures on up to 16 threads, uses about 1.2 times FFmpeg's CPU time on these files. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
 machine (`cargo test --release -p ironav-codec --test flac_perf -- --ignored --nocapture`); it was 1.1 s before it was
 tuned (cheaper Rice-parameter search, one residual per predictor family instead of eight, a cached window, batched
 four-byte bit writes, and blocks encoded in parallel). FFmpeg decodes its output bit-exactly (checked on the 3-minute file), and the committed libFLAC fixtures still pass.

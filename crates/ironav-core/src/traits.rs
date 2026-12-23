@@ -57,6 +57,11 @@ pub trait Muxer: Send {
     fn write_raw_video(&mut self, _frame: &VideoFrame) -> Result<()> {
         Err(Error::new(ErrorCode::Internal, "muxer does not support direct raw video writes"))
     }
+    /// [`Self::write_raw_video`] for planes the caller only borrows, such as those of a
+    /// [`SharedVideoFrame`]. A muxer that [supports raw video](Self::supports_raw_video) takes both.
+    fn write_raw_planes(&mut self, _planes: &[&[u8]]) -> Result<()> {
+        Err(Error::new(ErrorCode::Internal, "muxer does not support direct raw video writes"))
+    }
     fn finish(&mut self) -> Result<()>;
 }
 
