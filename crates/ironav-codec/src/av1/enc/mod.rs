@@ -688,6 +688,24 @@ mod tests {
         }
     }
 
+    /// One decoder keeps its mode info grids from frame to frame: through more frames than they have
+    /// generations, and through a change to a picture with as many 4x4s in rows of another length.
+    #[test]
+    fn mode_info_is_not_taken_from_earlier_frames() {
+        let mut dec = Av1Decoder::low_delay(&[]);
+        for (w, h, n) in [(64usize, 48usize, 70usize), (256, 64, 5), (64, 256, 5), (128, 128, 5), (256, 64, 5)] {
+            let mut enc = Av1Encoder::new(&params(w, h), Some(24), None).unwrap().with_keyint(100).with_refs(3);
+            for t in 0..n {
+                let data = enc.encode_frame(&picture_shifted(w, h, 2 * (t % 16))).unwrap();
+                let recon = enc.last().0.planes[0].clone();
+                let mut frames = dec.decode(&Packet { stream: 0, pts: t as i64, duration: 1, data }).unwrap();
+                assert_eq!(frames.len(), 1, "{w}x{h} frame {t} shows one picture");
+                let want: Vec<u8> = (0..w * h).map(|i| recon.at(i % w, i / w) as u8).collect();
+                assert!(luma_of(frames.remove(0)) == want, "{w}x{h} frame {t}: decoder differs from the encoder's reconstruction");
+            }
+        }
+    }
+
     /// Superres: frames coded at a downscaled width decode to the encoder's reconstruction, all
     /// three planes, for key and inter frames at each denominator and at an odd width.
     #[test]

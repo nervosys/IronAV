@@ -1112,7 +1112,7 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
             } else if !f.h.seg_update_map {
                 f.prev_seg.as_ref().map_or_else(Vec::new, |p| p.seg_ids.clone())
             } else {
-                f.mi.iter().map(|m| m.seg()).collect()
+                (0..f.h.mi_rows).flat_map(|r| (0..f.h.mi_cols).map(move |c| (r, c))).map(|(r, c)| f.mi_at(r, c).seg()).collect()
             };
             let pic = if f.use_u8 {
                 let [p0, p1, p2] = std::mem::replace(&mut f.planes8, [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)]);

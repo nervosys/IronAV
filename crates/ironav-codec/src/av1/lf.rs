@@ -158,7 +158,7 @@ fn edge_raw_u8(
     if pos & ((1 << tl) - 1) != 0 {
         return;
     }
-    let (m, pm) = (&f.mi[row * f.mi_stride + col], &f.mi[prow * f.mi_stride + pcol]);
+    let (m, pm) = (f.mi_at(row, col), f.mi_at(prow, pcol));
     let psz = plane_block(m.size() as usize, sx, sy);
     let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
     if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
@@ -238,7 +238,7 @@ fn edge_raw(
         return;
     }
     // Inside a block, an edge between two skipped inter transform blocks is not filtered.
-    let (m, pm) = (&f.mi[row * f.mi_stride + col], &f.mi[prow * f.mi_stride + pcol]);
+    let (m, pm) = (f.mi_at(row, col), f.mi_at(prow, pcol));
     let psz = plane_block(m.size() as usize, sx, sy);
     let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
     if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
@@ -290,12 +290,12 @@ fn level(f: &FrameDec, row: usize, col: usize, plane: usize, pass: usize) -> i32
     let i = if plane == 0 { pass } else { plane + 1 };
     let dlf = f.delta_lf.get(at).map_or(0, |d| if h.delta_lf_multi { d[i] } else { d[0] } as i32);
     let mut lvl = (dlf + h.lf_level[i] as i32).clamp(0, 63);
-    let seg = f.mi[at].seg() as usize;
+    let seg = f.mi_at(row, col).seg() as usize;
     if h.seg_enabled && h.feature_enabled[seg][1 + i] {
         lvl = (lvl + h.feature_data[seg][1 + i]).clamp(0, 63);
     }
     if h.lf_delta_enabled {
-        let m = &f.mi[at];
+        let m = f.mi_at(row, col);
         let scale = 1 << (lvl >> 5);
         let rf = m.ref_frame[0].max(0) as usize;
         lvl += h.lf_ref_deltas[rf] * scale;

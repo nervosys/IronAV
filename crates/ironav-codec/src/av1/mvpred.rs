@@ -195,7 +195,7 @@ impl FrameDec {
             if !self.inside(r, c) {
                 break;
             }
-            let m = *self.mi_at(r as usize, c as usize);
+            let m = self.mi_at(r as usize, c as usize);
             let mut len = b.bw4.min(NUM_4X4_W[m.size() as usize] as usize);
             if dr.abs() > 1 {
                 len = len.max(2);
@@ -222,7 +222,7 @@ impl FrameDec {
             if !self.inside(r, c) {
                 break;
             }
-            let m = *self.mi_at(r as usize, c as usize);
+            let m = self.mi_at(r as usize, c as usize);
             let mut len = b.bh4.min(NUM_4X4_H[m.size() as usize] as usize);
             if dc.abs() > 1 {
                 len = len.max(2);
@@ -237,11 +237,9 @@ impl FrameDec {
 
     fn scan_point(&self, st: &mut MvStack, dr: isize, dc: isize) {
         let (r, c) = (self.b.row as isize + dr, self.b.col as isize + dc);
-        if self.inside(r, c) {
-            let m = *self.mi_at(r as usize, c as usize);
-            if m.gen == self.mi_gen {
-                self.add_ref_mv_candidate(st, &m, 4);
-            }
+        if self.inside(r, c) && self.mi_coded(r as usize, c as usize) {
+            let m = self.mi_at(r as usize, c as usize);
+            self.add_ref_mv_candidate(st, &m, 4);
         }
     }
 
@@ -347,7 +345,7 @@ impl FrameDec {
                 if !self.inside(r, c) {
                     break;
                 }
-                let m = *self.mi_at(r as usize, c as usize);
+                let m = self.mi_at(r as usize, c as usize);
                 neighbours[n_nb] = m;
                 n_nb += 1;
                 idx += if pass == 0 { NUM_4X4_W[m.size() as usize] } else { NUM_4X4_H[m.size() as usize] } as usize;
@@ -543,8 +541,11 @@ impl FrameDec {
         if !self.inside(r, c) {
             return;
         }
-        let m = *self.mi_at(r as usize, c as usize);
-        if m.gen != self.mi_gen || m.ref_frame[0] != b.ref_frame[0] || m.ref_frame[1] != -1 {
+        if !self.mi_coded(r as usize, c as usize) {
+            return;
+        }
+        let m = self.mi_at(r as usize, c as usize);
+        if m.ref_frame[0] != b.ref_frame[0] || m.ref_frame[1] != -1 {
             return;
         }
         let (cw4, ch4) = (NUM_4X4_W[m.size() as usize] as isize, NUM_4X4_H[m.size() as usize] as isize);

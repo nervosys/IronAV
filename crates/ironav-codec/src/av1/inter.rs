@@ -274,7 +274,7 @@ impl FrameDec {
     /// and 2D) bypasses `pred16` completely; compound modes use compact `i16` `pred16`.
     #[allow(clippy::too_many_arguments)]
     fn predict_inter_u8(&mut self, plane: usize, x: usize, y: usize, w: usize, h: usize, cr: usize, cc: usize) {
-        let m = *self.mi_at(cr, cc);
+        let m = self.mi_at(cr, cc);
         let compound = m.ref_frame[1] > 0;
         let mode = self.b.y_mode;
         let (x0, y0) = self.pix_org(plane);
@@ -799,7 +799,7 @@ impl FrameDec {
             let limit = (MI_W_LOG2[bs] as usize).min(4);
             let (mut n, mut x4) = (0, col);
             while n < limit && x4 < self.h.mi_cols.min(col + self.b.bw4) {
-                let cm = *self.mi_at(row - 1, x4 | 1);
+                let cm = self.mi_at(row - 1, x4 | 1);
                 let step = (NUM_4X4_W[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
@@ -813,7 +813,7 @@ impl FrameDec {
             let limit = (MI_H_LOG2[bs] as usize).min(4);
             let (mut n, mut y4) = (0, row);
             while n < limit && y4 < self.h.mi_rows.min(row + self.b.bh4) {
-                let cm = *self.mi_at(y4 | 1, col - 1);
+                let cm = self.mi_at(y4 | 1, col - 1);
                 let step = (NUM_4X4_H[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
@@ -873,7 +873,7 @@ impl FrameDec {
 
     #[allow(clippy::too_many_arguments)]
     fn predict_inter(&mut self, plane: usize, x: usize, y: usize, w: usize, h: usize, cr: usize, cc: usize) {
-        let m = *self.mi_at(cr, cc);
+        let m = self.mi_at(cr, cc);
         let compound = m.ref_frame[1] > 0;
         let (r0, r1) = self.rounding(compound);
         let mode = self.b.y_mode;
@@ -1376,7 +1376,7 @@ impl FrameDec {
             let limit = (MI_W_LOG2[bs] as usize).min(4);
             let (mut n, mut x4) = (0, col);
             while n < limit && x4 < self.h.mi_cols.min(col + self.b.bw4) {
-                let cm = *self.mi_at(row - 1, x4 | 1);
+                let cm = self.mi_at(row - 1, x4 | 1);
                 let step = (NUM_4X4_W[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
@@ -1390,7 +1390,7 @@ impl FrameDec {
             let limit = (MI_H_LOG2[bs] as usize).min(4);
             let (mut n, mut y4) = (0, row);
             while n < limit && y4 < self.h.mi_rows.min(row + self.b.bh4) {
-                let cm = *self.mi_at(y4 | 1, col - 1);
+                let cm = self.mi_at(y4 | 1, col - 1);
                 let step = (NUM_4X4_H[cm.size() as usize] as usize).clamp(2, 16);
                 if cm.ref_frame[0] > 0 {
                     n += 1;
