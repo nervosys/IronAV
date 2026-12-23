@@ -185,8 +185,12 @@ impl Muxer for Y4mMuxer {
         true
     }
     fn write_raw_video(&mut self, frame: &ironav_core::VideoFrame) -> Result<()> {
+        let planes: Vec<&[u8]> = frame.planes.iter().map(Vec::as_slice).collect();
+        self.write_raw_planes(&planes)
+    }
+    fn write_raw_planes(&mut self, planes: &[&[u8]]) -> Result<()> {
         self.out.write_all(b"FRAME\n")?;
-        for plane in &frame.planes {
+        for plane in planes {
             self.out.write_all(plane)?;
         }
         Ok(())
@@ -194,5 +198,43 @@ impl Muxer for Y4mMuxer {
     fn finish(&mut self) -> Result<()> {
         self.out.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Planes smaller and larger than the output buffer, as a packet, a frame and borrowed planes.
+    #[test]
+    fn raw_planes_are_written_as_packets_are() {
+        for (width, height) in [(16u32, 8u32), (640, 360)] {
+            let n = (width * height) as usize;
+            let byte = |i: usize| (i * 7 + i / 251) as u8;
+            let planes: Vec<Vec<u8>> = vec![(0..n).map(byte).collect(), (n..n + n / 4).map(byte).collect(), (n + n / 4..n + n / 2).map(byte).collect()];
+            let params = StreamParams::Video { width, height, pix_fmt: PixelFormat::Yuv420p, frame_rate: Rational::new(25, 1) };
+            let info = StreamInfo { index: 0, codec: CodecId::RawVideo, time_base: Rational::new(1, 25), duration: None, bits: None, extradata: Vec::new(), lead_in: 0, params };
+            let write = |kind: usize| {
+                let path = std::env::temp_dir().join(format!("ironav-y4m-{}-{width}-{kind}.y4m", std::process::id()));
+                let mut m = crate::create_muxer(&path, "y4m").unwrap();
+                m.write_header(std::slice::from_ref(&info)).unwrap();
+                for pts in 0..3 {
+                    match kind {
+                        0 => m.write_packet(&Packet { stream: 0, pts, duration: 1, data: planes.concat() }).unwrap(),
+                        1 => m.write_raw_video(&ironav_core::VideoFrame { width, height, pix_fmt: PixelFormat::Yuv420p, pts, planes: planes.clone() }).unwrap(),
+                        _ => m.write_raw_planes(&planes.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap(),
+                    }
+                }
+                m.finish().unwrap();
+                drop(m);
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                bytes
+            };
+            let packets = write(0);
+            assert!(packets.ends_with(&planes[2]));
+            assert!(write(1) == packets, "{width}x{height}: a frame differs from a packet");
+            assert!(write(2) == packets, "{width}x{height}: borrowed planes differ from a packet");
+        }
     }
 }

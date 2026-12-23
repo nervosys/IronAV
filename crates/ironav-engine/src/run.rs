@@ -11,7 +11,7 @@ use ironav_codec::av1::enc::Av1Encoder;
 use ironav_codec::flac::{decode_batch_to_pcm_s16_le, FlacEncoder};
 use ironav_codec::opus::{encode_celt_batch_s16_le, OpusDecoder, OpusEncoder};
 use ironav_codec::{build_filter, new_encoder_with_opts, VideoOptions};
-use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, StreamParams, VideoFrame};
+use ironav_core::{CodecId, Decoder, Encoder, Error, ErrorCode, FieldOrder, Filter, Frame, MediaType, Packet, Rational, Result, SharedFrame, SharedVideoFrame, StreamParams};
 use ironav_hwaccel::{new_video_decoder, new_video_encoder, new_video_transcoder, Direction, HardwareTranscoder, RateControl};
 use ironav_formats::create_muxer_new;
 use serde::Serialize;
@@ -31,9 +31,10 @@ const PROGRESS_EVERY: u64 = 256;
 /// Item handed from the processing thread to the muxer thread.
 enum OutItem {
     Packet(Packet),
-    /// Uncompressed video frame written plane-by-plane directly to a raw muxer (e.g., Y4M)
-    /// and returned to `runtime`'s decoder via the recycle channel once written.
-    RawVideo { runtime: usize, frame: VideoFrame },
+    /// Uncompressed video frame written plane-by-plane directly to a raw muxer (e.g., Y4M). Once
+    /// written, planes lent by `runtime`'s decoder go back to it when the frame is dropped, and
+    /// owned ones go back through the recycle channel.
+    RawVideo { runtime: usize, frame: SharedVideoFrame },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +115,23 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// Whether decoded frames go to a raw muxer as they are, so that the decoder may lend their planes
+    /// ([`Decoder::decode_shared`](ironav_core::Decoder::decode_shared)) instead of copying them out.
+    fn lends_frames(&self) -> bool {
+        self.direct_raw_video && self.filters.is_empty()
+    }
+
+    /// Frames from `decode_shared` as items for the raw muxer.
+    fn raw_items(&mut self, ri: usize, frames: Vec<SharedFrame>) -> Vec<OutItem> {
+        let frames = frames.into_iter().filter_map(|f| match f {
+            SharedFrame::Video(frame) => Some(OutItem::RawVideo { runtime: ri, frame }),
+            SharedFrame::Audio(_) => None, // a video decoder returns none
+        });
+        let out: Vec<OutItem> = frames.collect();
+        self.rep.frames += out.len() as u64;
+        out
+    }
+
     fn through(&mut self, ri: usize, frames: Vec<Frame>, orders: Vec<FieldOrder>) -> Result<Vec<OutItem>> {
         self.through_from(ri, 0, frames, orders)
     }
@@ -129,7 +147,7 @@ impl Runtime {
                 self.rep.frames += 1;
                 if self.direct_raw_video {
                     if let Frame::Video(v) = fr {
-                        out.push(OutItem::RawVideo { runtime: ri, frame: v });
+                        out.push(OutItem::RawVideo { runtime: ri, frame: v.into() });
                         continue;
                     }
                 }
@@ -158,7 +176,7 @@ impl Runtime {
             self.rep.frames += 1;
             if self.direct_raw_video {
                 if let Frame::Video(v) = fr {
-                    out.push(OutItem::RawVideo { runtime: ri, frame: v });
+                    out.push(OutItem::RawVideo { runtime: ri, frame: v.into() });
                     continue;
                 }
             }
@@ -509,8 +527,10 @@ fn execute(
                 match item {
                     OutItem::Packet(p) => mux.write_packet(&p)?,
                     OutItem::RawVideo { runtime, frame } => {
-                        mux.write_raw_video(&frame)?;
-                        let _ = tx_recycle.send((runtime, Frame::Video(frame)));
+                        mux.write_raw_planes(&frame.planes())?;
+                        if let Ok(owned) = frame.try_into_video_frame() {
+                            let _ = tx_recycle.send((runtime, Frame::Video(owned)));
+                        }
                     }
                 }
             }
@@ -618,7 +638,7 @@ fn process(
                         }
                     }
                     OutItem::RawVideo { runtime, frame } => {
-                        let len: usize = frame.planes.iter().map(Vec::len).sum();
+                        let len: usize = frame.planes().iter().map(|p| p.len()).sum();
                         $rt.rep.packets_out += 1;
                         $rt.rep.bytes_out += len as u64;
                         bytes_out += len as u64;
@@ -704,6 +724,11 @@ fn process(
                     pcm_bytes.extend_from_slice(&p.data);
                 }
             },
+            Action::Transcode if rt.lends_frames() => {
+                let frames = rt.decoder.as_mut().expect("transcode steps have a decoder").decode_shared(&p)?;
+                let out = rt.raw_items(ri, frames);
+                emit_items!(rt, out);
+            }
             Action::Transcode => {
                 let dec = rt.decoder.as_mut().expect("transcode steps have a decoder");
                 let frames = dec.decode(&p)?;
@@ -759,6 +784,12 @@ fn process(
                         }
                     }
                 }
+                continue;
+            }
+            if rt.lends_frames() {
+                let frames = rt.decoder.as_mut().expect("decoder").flush_shared()?;
+                let out = rt.raw_items(ri, frames);
+                emit_items!(rt, out);
                 continue;
             }
             let dec = rt.decoder.as_mut().expect("decoder");

@@ -616,7 +616,8 @@ fn build_muxer(path: &Path, format: &str, fragment_seconds: Option<f64>, create:
     if !spec.mux {
         return Err(Error::new(ErrorCode::UnsupportedFormat, format!("format '{format}' cannot be written")));
     }
-    let out_cap = if spec.name == "y4m" { 8 << 20 } else { 4 << 20 };
+    // Y4M planes are already large blocks: with a small buffer they go to the file without being copied into it.
+    let out_cap = if spec.name == "y4m" { 64 << 10 } else { 4 << 20 };
     let out: Box<dyn WriteSeek> = Box::new(BufWriter::with_capacity(out_cap, create(path)?));
     match spec.name {
         "wav" => Ok(Box::new(wav::WavMuxer::new(out))),
