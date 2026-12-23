@@ -274,12 +274,29 @@ pub(crate) struct Av1BufPool {
     planes8: Mutex<Vec<Vec<u8>>>,
     mvs: Mutex<Vec<Vec<SavedMv>>>,
     scratch: Mutex<Vec<FrameScratch>>,
+    /// Idle tile parsing workers (see `FrameShared::parse_worker`).
+    parsers: Mutex<Vec<Box<FrameDec>>>,
 }
+
+/// The most idle tile parsing workers kept.
+const MAX_PARSERS: usize = 48;
 
 impl Av1BufPool {
     /// Per-frame decoder scratch: the most recently returned (warmest), or a new one.
     pub(crate) fn take_frame_scratch(&self) -> FrameScratch {
         self.scratch.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default()
+    }
+
+    /// Keeps a tile parsing worker for a later frame, letting go of the frame it worked on.
+    pub(crate) fn give_parser(&self, mut w: Box<FrameDec>) {
+        w.refs = Default::default();
+        w.prev_seg = None;
+        w.tpl = Arc::default();
+        let mut idle = self.parsers.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() >= MAX_PARSERS {
+            idle.remove(0);
+        }
+        idle.push(w);
     }
 
     pub(crate) fn give_frame_scratch(&self, sc: FrameScratch) {
@@ -428,6 +445,8 @@ pub(crate) struct FrameScratch {
     dq: Vec<i32>,
     res: Vec<i32>,
     recs: BlockRecs,
+    /// Record sets for tile workers to parse into.
+    pub(crate) spare_recs: Vec<BlockRecs>,
     tpl: Vec<Tpl>,
     pred: [Vec<i32>; 2],
     pred16: [Vec<i16>; 2],
@@ -789,6 +808,9 @@ pub struct FrameDec {
     pub(crate) pass: Pass,
     /// The parse pass's records, and `reconstruct`'s read positions in them.
     recs: BlockRecs,
+    /// The records of the tiles that workers parsed (see `FrameShared::tile_worker`), a set per tile;
+    /// tiles parsed in place are in `recs`.
+    pub(crate) tile_recs: Vec<BlockRecs>,
     rec_tx: usize,
     rec_coef: usize,
     /// The first 4x4 row of the superblock row the second pass is at.
@@ -821,11 +843,52 @@ impl FrameShared {
     pub(crate) fn tile_worker(&self, tile_row: usize, tile_col: usize) -> FrameDec {
         let h = &self.h;
         let win = [h.mi_row_starts[tile_row], h.mi_row_starts[tile_row + 1], h.mi_col_starts[tile_col], h.mi_col_starts[tile_col + 1]];
-        let mut w = FrameDec::with_window_mode(self.seq.clone(), self.h.clone(), win, self.use_u8);
+        let mut w = FrameDec::with_window_mode(self.seq.clone(), self.h.clone(), win, self.use_u8, false);
+        self.attach(&mut w);
+        w
+    }
+
+    /// Gives a worker the frame's references and motion field.
+    fn attach(&self, w: &mut FrameDec) {
         w.mi_gen = self.mi_gen;
         w.refs = self.refs.clone();
         w.prev_seg = self.prev_seg.clone();
         w.tpl = self.tpl.clone();
+    }
+
+    /// As `tile_worker`, but it only parses, into `recs`, and has no planes. It reuses an idle worker
+    /// from `pool` that had the same tile of a frame of the same shape: allocating its grids for every
+    /// frame costs more than parsing a small tile.
+    pub(crate) fn parse_worker(&self, tile_row: usize, tile_col: usize, mut recs: BlockRecs, pool: &Av1BufPool) -> Box<FrameDec> {
+        let h = &self.h;
+        let win = [h.mi_row_starts[tile_row], h.mi_row_starts[tile_row + 1], h.mi_col_starts[tile_col], h.mi_col_starts[tile_col + 1]];
+        let idle = {
+            let mut idle = pool.parsers.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.iter().rposition(|w| w.parses_like(self, win)).map(|i| idle.remove(i))
+        };
+        let mut w = match idle {
+            Some(mut w) => {
+                // `decode_tile` resets the contexts, and every block writes its own entries of the
+                // other grids before anything reads them
+                w.mi_at4.fill(0);
+                w.cdef_idx.fill(-1);
+                w.lr = lr_units(&self.seq, h);
+                let mi_n = w.mi_at4.len();
+                w.pal_colors.resize(if h.allow_screen_content_tools { mi_n } else { 0 }, [0; 16]);
+                w.delta_lf.resize(if h.delta_lf_present { mi_n } else { 0 }, [0; 4]);
+                w.saved_mvs.fill(SavedMv { rf: -1, mv: [0, 0] });
+                w.gm_shear = std::array::from_fn(|i| super::inter::setup_shear(&h.gm_params[i]));
+                w.ref_done_y = [0; 8];
+                w.seq = self.seq.clone();
+                w.h = h.clone();
+                w
+            }
+            None => Box::new(FrameDec::with_window_mode(self.seq.clone(), h.clone(), win, self.use_u8, true)),
+        };
+        self.attach(&mut w);
+        recs.clear();
+        w.recs = recs;
+        w.pass = Pass::Parse;
         w
     }
 }
@@ -843,6 +906,20 @@ pub(crate) struct TileOut<'a> {
     cdef_idx: Vec<&'a mut [i8]>,
     lf_tx: [Vec<&'a mut [u8]>; 3],
     saved_mvs: Vec<&'a mut [SavedMv]>,
+}
+
+/// The frame's restoration units, by plane, none of them read yet.
+fn lr_units(seq: &SequenceHeader, h: &FrameHeader) -> [lr::Units; 3] {
+    std::array::from_fn(|p| {
+        if p >= seq.num_planes() || h.lr_type[p] == lr::RESTORE_NONE {
+            return lr::Units::default();
+        }
+        let (sx, sy) = if p == 0 { (0, 0) } else { (seq.subsampling_x as usize, seq.subsampling_y as usize) };
+        let unit = h.lr_size[p] as usize;
+        let cols = lr::count_units(unit, (h.upscaled_width as usize + sx) >> sx);
+        let rows = lr::count_units(unit, (h.height as usize + sy) >> sy);
+        lr::Units { cols, rows, u: vec![lr::Unit::default(); cols * rows] }
+    })
 }
 
 /// Splits a grid of rows `stride` long at the row bounds `rows` and the column bounds `cols`
@@ -1079,6 +1156,7 @@ impl FrameDec {
                 r.clear();
                 r
             },
+            tile_recs: Vec::new(),
             rec_tx: 0,
             rec_coef: 0,
             rec_row: 0,
@@ -1119,6 +1197,7 @@ impl FrameDec {
         sc.dq = self.dq;
         sc.res = self.res;
         sc.recs = self.recs;
+        sc.spare_recs.append(&mut self.tile_recs);
         if let Ok(tpl) = Arc::try_unwrap(self.tpl) {
             sc.tpl = tpl;
         }
@@ -1126,6 +1205,27 @@ impl FrameDec {
         sc.pred16 = self.pred16;
         sc.tmp = self.tmp;
         sc.mask = self.mask;
+    }
+
+    /// Whether this idle parsing worker's grids fit the tile `win` (its 4x4 rows and columns) of
+    /// `frame`.
+    fn parses_like(&self, frame: &FrameShared, win: [usize; 4]) -> bool {
+        let (h, seq) = (&frame.h, &frame.seq);
+        self.org == [win[0], win[2]]
+            && self.mi_stride == win[3] - win[2]
+            && self.mi_at4.len() == (win[1] - win[0]) * (win[3] - win[2])
+            && (self.h.mi_rows, self.h.mi_cols) == (h.mi_rows, h.mi_cols)
+            && self.sb4 == if seq.use_128x128_superblock { 32 } else { 16 }
+            && self.ss == [seq.subsampling_x as usize, seq.subsampling_y as usize]
+            && self.num_planes == seq.num_planes()
+            && self.bd == seq.bit_depth
+            && self.use_u8 == frame.use_u8
+            && self.saved_mvs.is_empty() == (h.refresh_frame_flags == 0)
+    }
+
+    /// The records a tile worker parsed.
+    pub(crate) fn take_recs(&mut self) -> BlockRecs {
+        std::mem::take(&mut self.recs)
     }
 
     /// The frame-wide state its tile workers share.
@@ -1264,10 +1364,17 @@ impl FrameDec {
                 paste(&mut o.planes[p], &self.planes[p].data, self.planes[p].stride);
             }
         }
-        paste(&mut o.mi, &self.mi, self.mi_stride);
+        if self.pass == Pass::Parse {
+            // a block's mode info is at its top-left 4x4 only, and its palette is for parsing only
+            for b in &self.recs.blocks {
+                o.mi[b.row - self.org[0]][b.col - self.org[1]] = self.mi[self.mi_idx(b.row, b.col)];
+            }
+        } else {
+            paste(&mut o.mi, &self.mi, self.mi_stride);
+            paste(&mut o.pal_colors, &self.pal_colors, self.mi_stride);
+        }
         paste(&mut o.mi_at4, &self.mi_at4, self.mi_stride);
         paste(&mut o.mi_tx, &self.mi_tx, self.mi_stride);
-        paste(&mut o.pal_colors, &self.pal_colors, self.mi_stride);
         paste(&mut o.delta_lf, &self.delta_lf, self.mi_stride);
         paste(&mut o.cdef_idx, &self.cdef_idx, self.cdef_stride);
         for p in 0..3 {
@@ -1300,16 +1407,20 @@ impl FrameDec {
     /// A `FrameDec` whose outputs cover the 4x4 rows `win[0]..win[1]` and columns `win[2]..win[3]`
     /// (the whole frame, or a tile); its planes and loop filter sizes reach the superblocks' ends.
     fn with_window(seq: SequenceHeader, h: FrameHeader, win: [usize; 4]) -> FrameDec {
-        Self::with_window_mode(seq, h, win, false)
+        Self::with_window_mode(seq, h, win, false, false)
     }
 
-    fn with_window_mode(seq: SequenceHeader, h: FrameHeader, win: [usize; 4], use_u8: bool) -> FrameDec {
+    /// As `with_window`; with `use_u8` and `parse_only` it has no planes, for a worker that writes no
+    /// pixels.
+    fn with_window_mode(seq: SequenceHeader, h: FrameHeader, win: [usize; 4], use_u8: bool, parse_only: bool) -> FrameDec {
         let sb = if seq.use_128x128_superblock { 128 } else { 64 };
         let ss = [seq.subsampling_x as usize, seq.subsampling_y as usize];
         let [r0, r1, c0, c1] = win;
         let (aw, ah) = ((c1 * 4).div_ceil(sb) * sb - c0 * 4, (r1 * 4).div_ceil(sb) * sb - r0 * 4);
         let num_planes = seq.num_planes();
-        let (planes, planes8) = if use_u8 {
+        let (planes, planes8) = if use_u8 && parse_only {
+            ([Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)], [Plane8::new(0, 0), Plane8::new(0, 0), Plane8::new(0, 0)])
+        } else if use_u8 {
             (
                 [Plane::new(0, 0), Plane::new(0, 0), Plane::new(0, 0)],
                 [
@@ -1333,18 +1444,8 @@ impl FrameDec {
         let (fw, fh) = ((h.mi_cols * 4).div_ceil(sb) * sb, (h.mi_rows * 4).div_ceil(sb) * sb);
         let actx = || vec![0u8; fw / 4 + 32];
         let lctx = || vec![0u8; fh / 4 + 32];
-        let lr_units: [lr::Units; 3] = std::array::from_fn(|p| {
-            if p >= num_planes || h.lr_type[p] == lr::RESTORE_NONE {
-                return lr::Units::default();
-            }
-            let (sx, sy) = if p == 0 { (0, 0) } else { (ss[0], ss[1]) };
-            let unit = h.lr_size[p] as usize;
-            let cols = lr::count_units(unit, (h.upscaled_width as usize + sx) >> sx);
-            let rows = lr::count_units(unit, (h.height as usize + sy) >> sy);
-            lr::Units { cols, rows, u: vec![lr::Unit::default(); cols * rows] }
-        });
         FrameDec {
-            lr: lr_units,
+            lr: lr_units(&seq, &h),
             ref_wiener: [[lr::WIENER_TAPS_MID; 2]; 3],
             ref_sgr: [lr::SGRPROJ_XQD_MID; 3],
             pal_colors: if h.allow_screen_content_tools { vec![[0; 16]; mi_n] } else { Vec::new() },
@@ -1405,6 +1506,7 @@ impl FrameDec {
             ref_done_y: [0; 8],
             pass: Pass::Fused,
             recs: BlockRecs::default(),
+            tile_recs: Vec::new(),
             rec_tx: 0,
             rec_coef: 0,
             rec_row: 0,
@@ -1807,11 +1909,24 @@ impl FrameDec {
     /// references' rows as usual. Reconstruction writes only from the row above the superblock
     /// row down and reads nothing above it.
     pub(crate) fn reconstruct_sb_row(&mut self) -> Result<Option<usize>> {
-        let mask = !(self.sb4 - 1);
         let sb_row = self.rec_row;
         if sb_row >= self.h.mi_rows {
             return Ok(None);
         }
+        self.reconstruct_recs_row(sb_row)?;
+        for set in 0..self.tile_recs.len() {
+            std::mem::swap(&mut self.recs, &mut self.tile_recs[set]);
+            let done = self.reconstruct_recs_row(sb_row);
+            std::mem::swap(&mut self.recs, &mut self.tile_recs[set]);
+            done?;
+        }
+        self.rec_row += self.sb4;
+        Ok(Some(((sb_row + self.sb4) * 4).min(self.h.mi_rows * 4)))
+    }
+
+    /// Reconstructs the part of superblock row `sb_row` that is in `recs`.
+    fn reconstruct_recs_row(&mut self, sb_row: usize) -> Result<()> {
+        let mask = !(self.sb4 - 1);
         for ti in 0..self.recs.tiles.len() {
             let mut at = self.recs.tiles[ti];
             if sb_row < at.tile[0] || sb_row >= at.tile[1] {
@@ -1842,8 +1957,7 @@ impl FrameDec {
             (at.tx, at.coef) = (self.rec_tx, self.rec_coef);
             self.recs.tiles[ti] = at;
         }
-        self.rec_row += self.sb4;
-        Ok(Some(((sb_row + self.sb4) * 4).min(self.h.mi_rows * 4)))
+        Ok(())
     }
 
     /// Ends the second pass.
