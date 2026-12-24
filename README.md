@@ -1240,7 +1240,7 @@ is not is decoded differently by the specification and by some FFmpeg builds, so
 
 ## H.264 (software decoder)
 
-`ironav-codec` has a software H.264 decoder written from the specification, with the constant tables read out of FFmpeg's source by `tools/gen_h264_tables.py`. It decodes **I, P and B slices** with CAVLC or CABAC: Intra 4x4, 8x8 and 16x16 prediction, I_PCM, the 8x8 transform, scaling matrices, several slices per picture, every inter partition size, quarter-sample motion compensation, several reference frames with list modification and MMCO marking, spatial and temporal direct prediction, bi-prediction with explicit and implicit weights, output reordering, cropping constrained intra prediction and the loop filter. It handles 8-bit and 10-bit (High 10) video in monochrome, 4:2:0, 4:2:2 and 4:4:4, including the lossless transform-bypass mode, progressive or interlaced as MBAFF frames (macroblock pairs coded as fields or as frames: field scans and contexts, prediction from the fields of reference frames, direct prediction and implicit weights between fields and frames, and the MBAFF loop filter, which follows FFmpeg's). Output is `gray` (8-bit monochrome; 10-bit monochrome comes out as `yuv420p10le`), `yuv420p` or `yuv420p10le`, `yuv422p` or `yuv422p10le`, and `yuv444p` or `yuv444p10le`. NVDEC cannot decode 10-bit H.264 and cannot take 4:2:2, 4:4:4 or monochrome, so those streams always take the software path. Field pictures (PAFF: each field coded as its own picture), slice groups, separate colour planes, SP/SI slices and bit depths above 10 are refused with a clear error. Pictures are decoded on several threads: `H264Decoder::new` keeps as many pictures in flight as there are cores, at most 12, one thread each, and `with_threads(n)` sets the count (`with_threads(1)` decodes on the caller's thread). Low-delay output (`H264Decoder::low_delay`, used by live sessions) stays on one thread, so its pictures never wait for others. The CABAC engine and the interpolation are not optimised.
+`ironav-codec` has a software H.264 decoder written from the specification, with the constant tables read out of FFmpeg's source by `tools/gen_h264_tables.py`. It decodes **I, P and B slices** with CAVLC or CABAC: Intra 4x4, 8x8 and 16x16 prediction, I_PCM, the 8x8 transform, scaling matrices, several slices per picture, every inter partition size, quarter-sample motion compensation, several reference frames with list modification and MMCO marking, spatial and temporal direct prediction, bi-prediction with explicit and implicit weights, output reordering, cropping constrained intra prediction and the loop filter. It handles 8-bit and 10-bit (High 10) video in monochrome, 4:2:0, 4:2:2 and 4:4:4, including the lossless transform-bypass mode, progressive or interlaced as MBAFF frames (macroblock pairs coded as fields or as frames: field scans and contexts, prediction from the fields of reference frames, direct prediction and implicit weights between fields and frames, and the MBAFF loop filter, which follows FFmpeg's). Output is `gray` (8-bit monochrome; 10-bit monochrome comes out as `yuv420p10le`), `yuv420p` or `yuv420p10le`, `yuv422p` or `yuv422p10le`, and `yuv444p` or `yuv444p10le`. NVDEC cannot decode 10-bit H.264 and cannot take 4:2:2, 4:4:4 or monochrome, so those streams always take the software path. Field pictures (PAFF: each field coded as its own picture), slice groups, separate colour planes, SP/SI slices and bit depths above 10 are refused with a clear error. Pictures are decoded on several threads: `H264Decoder::new` keeps as many pictures in flight as there are hardware threads, at most 24, one thread each, and `with_threads(n)` sets the count (`with_threads(1)` decodes on the caller's thread). Low-delay output (`H264Decoder::low_delay`, used by live sessions) stays on one thread, so its pictures never wait for others. The CABAC engine and the interpolation are not optimised.
 
 When a GPU decoder is usable (`--hwaccel auto`) it is still chosen for 4:2:0 H.264; the software decoder runs with `--hwaccel off` or when no GPU backend works. About 50 small streams (a further 75 8-bit and 50 10-bit random libx264 configurations also matched) (libx264 in many configurations, with B-frames, pyramids, weighted prediction, several slices and reference frames, plus hand-built all-I_PCM streams) decode bit-for-bit like FFmpeg's decoder, and so do MBAFF streams from libx264 (CABAC and CAVLC, spatial and temporal direct, weighted prediction, with and without the 8x8 transform, four slices, either field first, 4:2:2, 4:4:4 and lossless, up to 1920x1080; three are checked in, the rest are made by `crates/ironav-codec/tests/h264_mbaff.rs` when ffmpeg is on the PATH); hundreds of corrupted streams made it return errors, never panic.
 
@@ -1439,17 +1439,10 @@ match FFmpeg's decoder on every frame in `vp9_formats.rs`.
 **Not tested against any stream:** intra-only frames, and corrupted-stream robustness beyond what is noted in the
 changelog. VP9 is also encoded in software (`--vcodec vp9`, profile 0, 8-bit 4:2:0): a key frame every 250 frames by default, and inter frames between them that predict from the frame before, with quarter-pixel motion vectors, one reference frame and coefficient probabilities sent as per-frame updates. It writes WebM, Matroska or MP4, and its output is checked against FFmpeg's decoder in the tests (`vp9_encoded_files_decode_to_what_ffmpeg_decodes`). VP9 can also be copied between WebM, Matroska and MP4 (see "Matroska output").
 
-Tile columns are decoded on separate threads (one per core, at most one per tile column), each into its own copy of the picture, and merged
-afterwards; streams with one tile column (every stream 448 pixels wide or narrower, and any IronAV's encoder made with `with_tiles(0, 0)` or below 1280 pixels wide) still decode on one thread.
-The loop filter then runs on several threads too, one superblock row each, as a wavefront: each row follows two superblocks behind the row
-above it, the distance at which the filters' reach no longer overlaps, so the result is the same as filtering in raster order. Decode alone
-(no output file; `IRONAV_PERF_WEBM=clip.webm cargo test --release -p ironav-engine --test vp9_perf -- --ignored --nocapture`, best of 7, on a
-24-thread machine whose cores were all busy with other work, so the decoder ran at high priority), against `IRONAV_VP9_THREADS=1`:
-
-| 1080p clip, four tile columns | one thread | four threads | one per core |
-|---|---|---|---|
-| synthetic picture, 30 frames | 1,067-1,186 ms | 633-707 ms | 545-617 ms |
-| random noise, 8 frames (the encoder turned the loop filter off) | 827-861 ms | 343-345 ms | 364-388 ms |
+Several frames are decoded at once, each waiting only for the rows of earlier frames that it refers to, so streams with a single tile
+column use several threads too. Tile columns of a frame are decoded on separate threads (at most two per frame above 2560x1600 pixels,
+where more frames at once are faster), and rows are loop-filtered and released to the frames that wait for them as decoding goes on.
+Speed against FFmpeg is in the table under "Performance".
 
 Threaded output was checked against FFmpeg in both modes on 22 clips: sizes from 33x17 and 64x64 to 1080p, odd sizes, one to four tile columns,
 tile rows, 4:2:2, 4:4:4, lossless, loop-filter sharpness 2, 3 and 7, strong filtering (crf 55-60), adaptive quantisation, error-resilient and frame-parallel
@@ -2017,6 +2010,41 @@ other work throughout**, so the times are higher than on an idle one, and an idl
 The two H.264 rows were measured later the same evening, after frames stopped being copied on their way to the Y4M file, and
 the machine was less slowed at that point: compare each row with its own FFmpeg figure, not with the other rows.
 
+**Software video decoding against FFmpeg 9.1.** Decoding alone, in process, with no output file: median frames per second of 5
+rounds with the order rotating, on 24 December 2026, on the same machine (24 hardware threads). Both sides used their default
+thread counts, and FFmpeg's AV1 decoder is libdav1d. The clips are local files that are not in the repository.
+
+| Codec | Clip | IronAV | FFmpeg | IronAV / FFmpeg |
+|---|---|---|---|---|
+| H.264 | 720p | 2,836 | 2,419 | 1.17 |
+| | 4K | 312 | 214 | 1.46 |
+| | 1080p, NVENC | 978 | 777 | 1.26 (faster in 3 of 5 rounds) |
+| | 1080p, high bitrate | 630 | 655 | 0.96 |
+| | 1080p, camera | 839 | 919 | 0.91 |
+| HEVC | 720p | 2,674 | 2,182 | 1.23 |
+| | 4K | 288 | 202 | 1.42 |
+| | 1080p, high bitrate | 508 | 421 | 1.21 |
+| | 1080p, NVENC | 961 | 827 | 1.16 |
+| VP9 | 720p | 2,239 | 2,505 | 0.89 |
+| | 720p, frame-parallel mode off | 1,222 | 519 | 2.36 |
+| | 1080p, high bitrate | 891 | 555 | 1.61 |
+| | 1080p, screen recording | 1,457 | 1,209 | 1.21 |
+| | 4K, portrait | 297 | 267 | 1.11 (faster in 2 of 5 rounds) |
+| | 4K, landscape | 287 | 266 | 1.08 |
+| | 4K, screen recording | 320 | 285 | 1.12 |
+| AV1 | 720p | 862 | 1,114 | 0.77 |
+| | 720p, one tile | 653 | 632 | 1.03 (faster in 2 of 5 rounds) |
+| | 1080p, high bitrate | 113 | 150 | 0.75 |
+| | 1080p, high bitrate, one tile | 81 | 100 | 0.81 |
+| | 1080p, screen recording | 776 | 933 | 0.83 |
+| | 4K | 97 | 135 | 0.71 |
+
+IronAV is mostly faster on HEVC, VP9 and ordinary H.264, and slower on AV1. It gets there by keeping more cores busy, not by doing less
+work: per frame it used 1.2 to 1.7 times FFmpeg's CPU cycles on H.264, 0.9 to 1.2 on HEVC, 0.9 to 1.7 on VP9 and 1.2 to 1.9 on AV1.
+FFmpeg stops at 16 threads by default. Given 24, it is clearly faster on high-bitrate H.264 (908 against 664 frames a second on
+the 1080p clip in a separate run), while IronAV stays ahead on HEVC. More pictures in flight take more memory: 4K HEVC peaked at 520 MB
+with 24 threads and 382 MB with 16; `with_threads(n)` on a decoder sets the count.
+
 The GPU rows are older (October 2026, FFmpeg 9.0.1, median of 5) and have not been measured again reliably:
 
 | Job | IronAV | FFmpeg | |
@@ -2027,7 +2055,7 @@ The GPU rows are older (October 2026, FFmpeg 9.0.1, median of 5) and have not be
 **So in this run IronAV was faster than FFmpeg on the audio and software H.264 jobs.** Under less load that may not
 hold: in October FFmpeg was faster on all five of these jobs, with 185 ms for WAV to FLAC and 85 ms for FLAC to WAV,
 both quicker than its best times here. IronAV's software H.264 decoder, which
-runs pictures on up to 16 threads, uses about 1.2 times FFmpeg's CPU time on these files. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
+ran pictures on up to 16 threads then (now 24), used about 1.2 times FFmpeg's CPU time on these files. The FLAC encoder alone (no file, no process) takes 0.18 s for the 3-minute file on this
 machine (`cargo test --release -p ironav-codec --test flac_perf -- --ignored --nocapture`); it was 1.1 s before it was
 tuned (cheaper Rice-parameter search, one residual per predictor family instead of eight, a cached window, batched
 four-byte bit writes, and blocks encoded in parallel). FFmpeg decodes its output bit-exactly (checked on the 3-minute file), and the committed libFLAC fixtures still pass.
