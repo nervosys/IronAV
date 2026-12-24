@@ -3,7 +3,7 @@
 //! other. The pictures must be libvpx's, however many threads there are.
 
 use ironav_codec::vp9::Vp9Decoder;
-use ironav_core::{Decoder, Frame, Packet};
+use ironav_core::{Decoder, Frame, Packet, SharedFrame};
 use std::process::Command;
 
 /// FFmpeg with libvpx, which these tests use as the reference.
@@ -102,6 +102,36 @@ fn adaptive_streams_match_libvpx_on_any_number_of_threads() {
             let (got, errors) = decode(name, &packets, threads);
             assert_eq!((got.len(), errors), (24, 0), "{name} on {threads} threads");
             assert!(got.iter().flat_map(|(_, p)| p).eq(want.iter()), "{name} on {threads} threads differs from libvpx");
+        }
+    }
+}
+
+/// Frames that lend the decoder's planes: a picture is stored without padding after its rows when its
+/// width allows, also when its chroma ends in half a block (1080, 88 and 376 samples wide).
+#[test]
+fn lent_frames_of_any_width_match_libvpx() {
+    need_ffmpeg!();
+    let cases: [(&str, &str, &str, &[&str]); 7] = [
+        ("half", "1080x202", "yuv420p", &["-tile-columns", "2"]),
+        ("half-parallel", "1080x202", "yuv420p", &["-tile-columns", "2", "-frame-parallel", "1"]),
+        ("whole", "720x136", "yuv420p", &["-frame-parallel", "1"]),
+        ("narrow", "88x128", "yuv420p", &["-frame-parallel", "1"]),
+        ("444", "376x130", "yuv444p", &["-frame-parallel", "1"]),
+        ("440", "376x130", "yuv440p", &[]),
+        ("padded", "854x130", "yuv420p", &["-frame-parallel", "1"]),
+    ];
+    for (name, size, pix_fmt, args) in cases {
+        let (packets, want) = stream(&format!("lent-{name}"), size, pix_fmt, "24", args);
+        for threads in [1, 2, 8] {
+            let mut dec = Vp9Decoder::with_threads(threads);
+            let mut got = Vec::new();
+            for (t, p) in packets.iter().enumerate() {
+                got.extend(dec.decode_shared(&Packet { stream: 0, pts: t as i64, duration: 1, data: p.clone() }).unwrap());
+            }
+            got.extend(dec.flush_shared().unwrap());
+            assert_eq!(got.len(), 24, "{name} on {threads} threads");
+            let planes = got.iter().flat_map(|f| if let SharedFrame::Video(v) = f { v.planes() } else { Vec::new() });
+            assert!(planes.flatten().eq(want.iter()), "{name} on {threads} threads differs from libvpx");
         }
     }
 }

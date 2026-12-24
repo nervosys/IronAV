@@ -86,18 +86,19 @@ pub struct BufPool {
 }
 
 impl BufPool {
-    pub fn take_pic(&self, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> (Pic, bool) {
+    pub fn take_pic(&self, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64, tight: bool) -> (Pic, bool) {
+        let stride = if tight { w } else { w.next_multiple_of(64) };
         let reused = {
             let mut p = self.pics.lock().unwrap_or_else(PoisonError::into_inner);
             p.iter()
-                .rposition(|pic| (pic.w, pic.h, pic.ss_h, pic.ss_v, pic.bpp) == (w, h, ss_h, ss_v, bpp))
+                .rposition(|pic| (pic.w, pic.h, pic.ss_h, pic.ss_v, pic.bpp, pic.stride[0]) == (w, h, ss_h, ss_v, bpp, stride))
                 .map(|idx| p.swap_remove(idx))
         };
         if let Some(mut pic) = reused {
             pic.pts = pts;
             return (pic, true);
         }
-        (Pic::new_zeroed(w, h, ss_h, ss_v, bpp, pts), false)
+        (Pic::new_zeroed(w, h, ss_h, ss_v, bpp, pts, tight), false)
     }
 
     pub fn give_pic(&self, pic: Pic) {
@@ -230,7 +231,7 @@ pub struct SharedPic {
 impl SharedPic {
     /// Wraps an already-finished `Pic` (used by synchronous decoding and the VP9 encoder).
     pub fn from_pic(p: Pic) -> Arc<Self> {
-        let w8 = p.stride[0] / 8;
+        let w8 = p.w.div_ceil(64) * 8;
         let h8 = p.h.div_ceil(64) * 8;
         let [y, u, v] = p.planes;
         let [y8, u8p, v8] = if p.bpp == 8 && p.planes8[0].is_empty() && !y.is_empty() {
@@ -263,10 +264,12 @@ impl SharedPic {
         })
     }
 
-    /// Allocates (or reuses from `pool`) an unfinished picture and its unique `Publisher`.
-    pub fn alloc(pool: &Arc<BufPool>, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> (Arc<Self>, Publisher, bool) {
-        let (p, reused) = pool.take_pic(w, h, ss_h, ss_v, bpp, pts);
-        let w8 = p.stride[0] / 8;
+    /// Allocates (or reuses from `pool`) an unfinished picture and its unique `Publisher`. A `tight`
+    /// picture has no padding after its rows, so it must be written with `write_tile_plane8_strip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc(pool: &Arc<BufPool>, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64, tight: bool) -> (Arc<Self>, Publisher, bool) {
+        let (p, reused) = pool.take_pic(w, h, ss_h, ss_v, bpp, pts, tight);
+        let w8 = p.w.div_ceil(64) * 8;
         let h8 = p.h.div_ceil(64) * 8;
         let [y, u, v] = p.planes;
         let [y8, u8p, v8] = p.planes8;
@@ -293,15 +296,19 @@ impl SharedPic {
         (shared, publ, reused)
     }
 
-    /// Whether a picture of this width and depth can lend its planes to its output frame: 8-bit
-    /// with rows exactly as long as the output's (the width a multiple of 64, the row stride).
-    pub fn would_lend(w: usize, bpp: u32) -> bool {
-        bpp == 8 && w.is_multiple_of(64)
+    /// Whether a picture can be `tight`: 8-bit, and either whole 8x8 blocks wide in every plane, or
+    /// with chroma that ends in half a block after an odd number of whole ones. Then no loop filter
+    /// needs samples from past the end of a row, and only that half block writes there
+    /// (`lpf::loopfilter_sb_row_u8_on` puts those samples back).
+    pub fn can_be_tight(w: usize, ss_h: bool, bpp: u32) -> bool {
+        let cw = w >> ss_h as usize;
+        bpp == 8 && w > 64 && w.is_multiple_of(8) && !w.is_multiple_of(64) && (cw.is_multiple_of(8) || cw % 16 == 12)
     }
 
-    /// Whether this picture's planes can be lent to its output frame (see `would_lend`).
+    /// Whether this picture's planes can be lent to its output frame: 8-bit, with rows exactly as
+    /// long as the output's.
     pub fn lends_planes(&self) -> bool {
-        Self::would_lend(self.w, self.bpp) && self.is_u8() && self.stride[0] == self.w && self.stride[1] == (self.w + self.ss_h as usize) >> self.ss_h as usize
+        self.is_u8() && self.stride[0] == self.w && self.stride[1] == (self.w + self.ss_h as usize) >> self.ss_h as usize
     }
 
     #[inline(always)]
@@ -449,7 +456,8 @@ impl SharedPic {
         rows: usize,
     ) {
         let stride = self.stride[pl];
-        let w = x1 - x0;
+        // what is past the end of a row belongs to the next one in a tight picture
+        let w = x1.min(stride) - x0;
         for r in 0..rows {
             let s_off = (src_y0 + r) * src_stride + x0;
             let d_off = (dst_y + r) * stride + x0;
@@ -639,10 +647,12 @@ impl Publisher {
     #[inline(always)]
     pub fn plane8_tails_mut_up_to(&mut self, to_luma_y: usize) -> ([&mut [u8]; 3], [usize; 3]) {
         let r0 = [self.plane_row0(0), self.plane_row0(1), self.plane_row0(2)];
+        // the loop filter writes past the end of a tight picture's last chroma row (see `can_be_tight`)
+        let spare = usize::from(!self.pic.stride[1].is_multiple_of(8));
         let r1 = [
             to_luma_y.min(self.pic.planes8[0].0.len() / self.pic.stride[0]),
-            (to_luma_y >> self.pic.ss_v as usize).min(self.pic.planes8[1].0.len() / self.pic.stride[1]),
-            (to_luma_y >> self.pic.ss_v as usize).min(self.pic.planes8[2].0.len() / self.pic.stride[2]),
+            ((to_luma_y >> self.pic.ss_v as usize) + spare).min(self.pic.planes8[1].0.len() / self.pic.stride[1]),
+            ((to_luma_y >> self.pic.ss_v as usize) + spare).min(self.pic.planes8[2].0.len() / self.pic.stride[2]),
         ];
         // SAFETY: rows `r0..r1` are unpublished (`>= pix_n`) and already finished by all tile workers.
         let tails = [0, 1, 2].map(|pl| unsafe { self.pic.planes8[pl].range_mut(r0[pl] * self.pic.stride[pl], r1[pl] * self.pic.stride[pl]) });

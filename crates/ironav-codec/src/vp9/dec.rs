@@ -75,11 +75,13 @@ impl Pic {
     }
 
     /// Allocates a picture with demand-zero sample planes (native `u8` for 8-bit, `u16` for 10/12-bit)
-    /// for frame-parallel workers that overwrite every active pixel.
-    pub fn new_zeroed(w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> Pic {
+    /// for frame-parallel workers that overwrite every active pixel. The rows of a `tight` picture
+    /// follow each other without padding, and one spare row follows the last.
+    pub fn new_zeroed(w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64, tight: bool) -> Pic {
         let (sbc, sbr) = (w.div_ceil(64), h.div_ceil(64));
-        let (ys, yr) = (sbc * 64, sbr * 64);
-        let (cs, cr) = (ys >> ss_h as usize, yr >> ss_v as usize);
+        let ys = if tight { w } else { sbc * 64 };
+        let cs = (ys + ss_h as usize) >> ss_h as usize;
+        let (yr, cr) = (sbr * 64 + usize::from(tight), ((sbr * 64) >> ss_v as usize) + usize::from(tight));
         let (planes, planes8) = if bpp == 8 {
             ([Vec::new(), Vec::new(), Vec::new()], [vec![0u8; ys * yr], vec![0u8; cs * cr], vec![0u8; cs * cr]])
         } else {
