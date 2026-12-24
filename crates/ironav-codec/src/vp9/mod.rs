@@ -260,7 +260,7 @@ impl Vp9Decoder {
         // before the picture is taken, so that it can be the one of a frame that is done
         let tile_cols = 1usize << h.log2_tile_cols;
         let max_in_flight = if tile_cols > 1 && h.log2_tile_rows == 0 && h.height >= 128 {
-            (thread_count() / tile_cols).clamp(2, self.threads.max(2))
+            (thread_count() / tile_jobs(h.width, h.height, tile_cols)).clamp(2, self.threads.max(2))
         } else {
             self.threads
         };
@@ -322,6 +322,17 @@ impl Vp9Decoder {
             return Err(e);
         }
         Ok(())
+    }
+}
+
+/// How many threads share the tile columns of a frame. Frames wait for each other's rows, which come
+/// sooner with a thread for each column; but the rows of large pictures are work enough that two
+/// threads a frame, and more frames at once, are faster.
+fn tile_jobs(w: usize, h: usize, tile_cols: usize) -> usize {
+    if w * h > 2560 * 1600 {
+        tile_cols.min(2)
+    } else {
+        tile_cols
     }
 }
 
@@ -577,6 +588,9 @@ fn decode_frame_worker(
         }
 
         let shared_lflvl = SharedLflvl::from_vec(bufs.take_lflvl(sb_cols * sb_rows));
+        // A row is filtered as soon as it is decoded, since intra prediction reads the strips. Only when
+        // filtering it uses the start of the row below (see `loopfilter_sb_row_u8_on`) must that be done.
+        let lf_lag = usize::from(!strides[1].is_multiple_of(8));
         let row_done_stack: [AtomicUsize; 64] = std::array::from_fn(|_| AtomicUsize::new(0));
         let row_done_heap: Vec<AtomicUsize> = if sb_rows > 64 {
             (0..sb_rows).map(|_| AtomicUsize::new(0)).collect()
@@ -586,6 +600,7 @@ fn decode_frame_worker(
         let row_done: &[AtomicUsize] = if sb_rows <= 64 { &row_done_stack[..sb_rows] } else { &row_done_heap[..] };
         let commit = Mutex::new(RowCommit { publ, out_planes, packed_y: 0, packed_cy: 0, next_sbr: 0 });
         let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let jobs = tile_jobs(w, h_px, tile_cols);
         let tile_racs: Vec<Mutex<Option<Rac>>> = racs.into_iter().map(|mut v| Mutex::new(v.pop())).collect();
         let w8 = sb_cols * 8;
         let sbh_c = 64 >> ss_v;
@@ -593,11 +608,11 @@ fn decode_frame_worker(
 
         let strip_strides = [sb_cols * 64, (sb_cols * 64) >> ss_h, (sb_cols * 64) >> ss_h];
 
-        crate::pool::run(tile_cols, |tc| {
-            let rac = tile_racs.get(tc).and_then(|r| r.lock().unwrap_or_else(PoisonError::into_inner).take());
-            let recs = recs.as_ref().map(|r| &r[tc]);
-            let mut at = RecPos::default();
-            let (col_start, col_end) = col_ranges[tc];
+        crate::pool::run(jobs, |job| {
+            // each tile column's range decoder, or how far its records have been replayed
+            let job_cols = job * tile_cols / jobs..(job + 1) * tile_cols / jobs;
+            let mut tiles: Vec<(usize, Option<Rac>, RecPos)> = job_cols.clone().map(|tc| (tc, tile_racs.get(tc).and_then(|r| r.lock().unwrap_or_else(PoisonError::into_inner).take()), RecPos::default())).collect();
+            let (col_start, col_end) = (col_ranges[job_cols.start].0, col_ranges[job_cols.end - 1].1);
             let mut scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
             let mut strip = scratch.as_mut().and_then(|s| s.tile_pic.take()).unwrap_or_else(Pic::empty);
             let need_y = 65 * strip_strides[0];
@@ -642,13 +657,9 @@ fn decode_frame_worker(
             }
 
             let mut d = Dec::new_with_scratch(h.clone(), probs, coef, strip, scratch, false);
-            if let Some(rac) = rac {
-                d.c = rac;
-            }
             d.refs = refs.clone();
             d.prev = prev.clone();
             d.segmap_ref = segmap_ref.clone();
-            d.tile_col_start = col_start;
             d.start_tile_cols(keyintra);
 
             let (x0_y, x1_y) = (col_start * 8, col_end * 8);
@@ -664,22 +675,29 @@ fn decode_frame_worker(
                     }
                 }
                 let row = sbr * 8;
-                d.start_sb_row(keyintra);
-                let mut col = col_start;
-                while col < col_end {
-                    let sb = sbr * sb_cols + (col >> 3);
-                    d.lflvl[sb] = Filt::default();
-                    let done = match recs {
-                        Some(recs) => d.replay_sb(recs, &mut at, row, col),
-                        None => d.decode_sb::<false>(row, col, 0),
-                    };
-                    if let Err(m) = done {
-                        tile_err = Some(Error::new(ErrorCode::InvalidInput, m.to_string()));
-                        break;
+                'tiles: for (tc, rac, at) in &mut tiles {
+                    if let Some(rac) = rac {
+                        std::mem::swap(&mut d.c, rac);
                     }
-                    // SAFETY: `sb` belongs exclusively to tile column `tc` and SB row `sbr`.
-                    unsafe { shared_lflvl.write(sb, d.lflvl[sb]) };
-                    col += 8;
+                    d.tile_col_start = col_ranges[*tc].0;
+                    d.start_sb_row(keyintra);
+                    for col in (col_ranges[*tc].0..col_ranges[*tc].1).step_by(8) {
+                        let sb = sbr * sb_cols + (col >> 3);
+                        d.lflvl[sb] = Filt::default();
+                        let done = match &recs {
+                            Some(recs) => d.replay_sb(&recs[*tc], at, row, col),
+                            None => d.decode_sb::<false>(row, col, 0),
+                        };
+                        if let Err(m) = done {
+                            tile_err = Some(Error::new(ErrorCode::InvalidInput, m.to_string()));
+                            break 'tiles;
+                        }
+                        // SAFETY: `sb` belongs to this job's tile columns and SB row `sbr` alone.
+                        unsafe { shared_lflvl.write(sb, d.lflvl[sb]) };
+                    }
+                    if let Some(rac) = rac {
+                        std::mem::swap(&mut d.c, rac);
+                    }
                 }
                 if tile_err.is_some() {
                     break;
@@ -728,26 +746,29 @@ fn decode_frame_worker(
                     d.cur_segmap_off = (sbr + 1) * 8 * w8;
                 }
 
-                if row_done[sbr].fetch_add(1, Ordering::AcqRel) + 1 == tile_cols {
+                if row_done[sbr].fetch_add(1, Ordering::AcqRel) + 1 == jobs {
                     let mut st = commit.lock().unwrap_or_else(PoisonError::into_inner);
-                    while st.next_sbr < sb_rows && row_done[st.next_sbr].load(Ordering::Acquire) == tile_cols {
+                    while st.next_sbr < sb_rows && row_done[st.next_sbr].load(Ordering::Acquire) == jobs {
                         let r = st.next_sbr;
                         st.publ.publish_mv((r + 1) * 8);
-                        if r >= 1 {
+                        if r >= lf_lag {
+                            let r = r - lf_lag;
                             if do_lf {
-                                // SAFETY: all `tile_cols` finished `r - 1` (and `r`) before `row_done[r] == tile_cols`.
-                                let lf_slice = unsafe { shared_lflvl.prefix(r * sb_cols) };
+                                // SAFETY: every job has finished row `r`, and does not write its masks again.
+                                let lf_slice = unsafe { shared_lflvl.prefix((r + 1) * sb_cols) };
                                 if use_u8 {
-                                    let (mut tails, row0) = st.publ.plane8_tails_mut_up_to(r * 64);
-                                    lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, &luts, r - 1);
+                                    let (mut tails, row0) = st.publ.plane8_tails_mut_up_to((r + 1) * 64);
+                                    lpf::loopfilter_sb_row_u8_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, &luts, r);
                                 } else {
-                                    let (mut tails, row0) = st.publ.plane_tails_mut_up_to(r * 64);
-                                    lpf::loopfilter_sb_row_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, r - 1);
+                                    let (mut tails, row0) = st.publ.plane_tails_mut_up_to((r + 1) * 64);
+                                    lpf::loopfilter_sb_row_on(&mut tails, row0, strides, lf_slice, sb_cols, ss_h, ss_v, lf_sharp_bpp, &luts, r);
                                 }
                             }
-                            let done_y = (r * 64).saturating_sub(16).min(h_px);
-                            st.publ.publish_pixels(done_y);
+                            // filtering the next row changes the last eight rows of each plane
+                            let done_y = ((r + 1) * 64 - 16).min(h_px);
                             let RowCommit { publ, out_planes, packed_y, packed_cy, .. } = &mut *st;
+                            // a frame is complete only once its packed copy is there to take
+                            publ.publish_pixels(done_y.min(h_px - usize::from(out_planes.is_some())));
                             pack_up_to(publ, out_planes, packed_y, packed_cy, done_y);
                         }
                         st.next_sbr += 1;
@@ -770,7 +791,7 @@ fn decode_frame_worker(
             return Some(e);
         }
         let mut st = commit.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if do_lf && sb_rows > 0 {
+        if do_lf && lf_lag > 0 {
             // SAFETY: `crate::pool::run` joined all tile workers.
             let lf_slice = unsafe { shared_lflvl.prefix(sb_rows * sb_cols) };
             if use_u8 {
