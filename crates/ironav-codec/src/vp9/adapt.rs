@@ -18,9 +18,7 @@ fn a20(p: &mut u8, c0: u32, c1: u32) {
     adapt(p, c0, c1, 20, 128);
 }
 
-pub fn adapt_probs(d: &Dec, st: &mut HeaderState, last_keyframe: bool) {
-    let h = &d.h;
-    let cnt = &d.counts;
+pub fn adapt_probs(h: &FrameHeader, probs: &Probs, cnt: &Counts, st: &mut HeaderState, last_keyframe: bool) {
     let ctx = &mut st.prob_ctx[h.framectxid];
     let uf = if h.keyframe || h.intraonly || !last_keyframe { 112 } else { 128 };
 
@@ -46,10 +44,10 @@ pub fn adapt_probs(d: &Dec, st: &mut HeaderState, last_keyframe: bool) {
 
     let p = &mut ctx.p;
     if h.keyframe || h.intraonly {
-        p.skip = d.p.skip;
-        p.tx32p = d.p.tx32p;
-        p.tx16p = d.p.tx16p;
-        p.tx8p = d.p.tx8p;
+        p.skip = probs.skip;
+        p.tx32p = probs.tx32p;
+        p.tx16p = probs.tx16p;
+        p.tx8p = probs.tx8p;
         return;
     }
 

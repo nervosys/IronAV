@@ -14,11 +14,12 @@ fn trace_enabled() -> bool {
 
 const DECODE_ERR: &str = "corrupt VP9 block data";
 
-/// Reads the tokens of one transform block. Returns the number of coefficients coded (the eob).
+/// Reads the tokens of one transform block, handing each dequantised coefficient that is not zero
+/// to `put` with its position. Returns the number of coefficients coded (the eob).
 #[allow(clippy::too_many_arguments)]
 fn coeffs_b<const COUNT: bool>(
     c: &mut Rac,
-    coef: &mut [i32],
+    mut put: impl FnMut(usize, i32),
     cache: &mut [u8; 1024],
     n_coeffs: usize,
     is32: bool,
@@ -162,7 +163,7 @@ fn coeffs_b<const COUNT: bool>(
         let signed = if c.bit() { -val } else { val };
         let q = qmul[(i != 0) as usize];
         let prod = (signed as u32).wrapping_mul(q as u32) as i32;
-        coef[rc] = if is32 { prod / 2 } else { prod };
+        put(rc, if is32 { prod / 2 } else { prod });
         nnz = (1 + cache[nb[i][0] as usize] as usize + cache[nb[i][1] as usize] as usize) >> 1;
         i += 1;
         if i >= n_coeffs {
@@ -818,6 +819,7 @@ impl Dec {
         a[..w4].copy_from_slice(&self.above_y_nnz[col * 2..col * 2 + w4]);
         l[..lh].copy_from_slice(&self.left_y_nnz[ly..ly + lh]);
         self.y_tokens::<COUNT>(tx, b.tx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[0], bpp, &mut total);
+        let mut ends = [self.rec.coefs.len() as u32; 3];
         self.above_y_nnz[col * 2..col * 2 + w4].copy_from_slice(&a[..w4]);
         self.left_y_nnz[ly..ly + lh].copy_from_slice(&l[..lh]);
 
@@ -834,8 +836,12 @@ impl Dec {
             a[..w4].copy_from_slice(&self.above_uv_nnz[pl][ao..ao + w4]);
             l[..clh].copy_from_slice(&self.left_uv_nnz[pl][lo..lo + clh]);
             self.uv_tokens::<COUNT>(pl, b.uvtx, ref_, end_x, end_y, w4, h4, &mut a, &mut l, qmul[1], bpp, &mut total);
+            ends[1 + pl] = self.rec.coefs.len() as u32;
             self.above_uv_nnz[pl][ao..ao + w4].copy_from_slice(&a[..w4]);
             self.left_uv_nnz[pl][lo..lo + clh].copy_from_slice(&l[..clh]);
+        }
+        if COUNT {
+            self.rec.ends = ends;
         }
         total
     }
@@ -856,9 +862,10 @@ impl Dec {
                 let mode_index = if btx == 0 && b.bs > BS_8X8 { n } else { 0 };
                 let txtp = INTRA_TXFM_TYPE[b.mode[mode_index] as usize] as usize;
                 let nnz = (a[x] + l[y]) as usize;
+                let (dense, rec) = (&mut self.block[16 * n..], &mut self.rec.coefs);
                 let ret = coeffs_b::<COUNT>(
                     &mut self.c,
-                    &mut self.block[16 * n..],
+                    |at, v| if COUNT { rec.push(((16 * n + at) as u16, v)) } else { dense[at] = v },
                     &mut self.coef_cache,
                     16 * step * step,
                     btx == 3,
@@ -875,7 +882,11 @@ impl Dec {
                 a[x] = (ret != 0) as u8;
                 l[y] = (ret != 0) as u8;
                 *total |= ret != 0;
-                self.eob[n] = ret as u16;
+                if COUNT {
+                    self.rec.eobs.push(ret as u16);
+                } else {
+                    self.eob[n] = ret as u16;
+                }
                 x += step;
                 n += step * step;
             }
@@ -902,9 +913,10 @@ impl Dec {
             let mut x = 0;
             while x < end_x {
                 let nnz = (a[x] + l[y]) as usize;
+                let (dense, rec) = (&mut self.uvblock[pl][16 * n..], &mut self.rec.coefs);
                 let ret = coeffs_b::<COUNT>(
                     &mut self.c,
-                    &mut self.uvblock[pl][16 * n..],
+                    |at, v| if COUNT { rec.push(((16 * n + at) as u16, v)) } else { dense[at] = v },
                     &mut self.coef_cache,
                     16 * step * step,
                     uvtx == 3,
@@ -921,7 +933,11 @@ impl Dec {
                 a[x] = (ret != 0) as u8;
                 l[y] = (ret != 0) as u8;
                 *total |= ret != 0;
-                self.uveob[pl][n] = ret as u16;
+                if COUNT {
+                    self.rec.eobs.push(ret as u16);
+                } else {
+                    self.uveob[pl][n] = ret as u16;
+                }
                 x += step;
                 n += step * step;
             }
@@ -933,6 +949,8 @@ impl Dec {
         }
     }
 
+    /// Reads the block and reconstructs it, or, when `COUNT`ing symbols, records it for `replay_sb`:
+    /// the next frame waits for the counts, and does not have to wait for the reconstruction.
     pub fn decode_block<const COUNT: bool>(&mut self, row: usize, col: usize, bl: usize, bp: usize) -> Result<(), &'static str> {
         let bs = bl * 3 + bp;
         let w4 = BWH_TAB[1][bs][0] as usize;
@@ -951,8 +969,10 @@ impl Dec {
         self.b.uvtx = self.b.tx - (((self.ss_h != 0 && w4 * 2 == (1 << self.b.tx)) || (self.ss_v != 0 && h4 * 2 == (1 << self.b.tx))) as usize);
 
         if !self.b.skip {
+            let eobs = self.rec.eobs.len();
             let has = self.decode_coeffs::<COUNT>();
             if !has && bs <= BS_8X8 && !self.b.intra {
+                self.rec.eobs.truncate(eobs);
                 self.b.skip = true;
                 splat(&mut self.above_skip, col, w4, 1);
                 splat(&mut self.left_skip, row7, h4, 1);
@@ -977,6 +997,14 @@ impl Dec {
         if trace_enabled() {
             eprintln!("blk r{} c{} bs{} tx{} uvtx{} skip{} intra{} mode{:?} uv{} eob{:?}", row, col, bs, self.b.tx, self.b.uvtx, self.b.skip, self.b.intra, self.b.mode, self.b.uvmode, &self.eob[..4]);
         }
+        if COUNT {
+            self.rec.blocks.push(BlockRec { b: self.b, row: row as u32, col: col as u32, ends: self.rec.ends });
+            return Ok(());
+        }
+        self.recon_block()
+    }
+
+    fn recon_block(&mut self) -> Result<(), &'static str> {
         if self.b.intra {
             self.intra_recon();
         } else {
@@ -985,6 +1013,52 @@ impl Dec {
 
         self.lf_masks();
         Ok(())
+    }
+
+    /// Reconstructs the recorded blocks of the superblock at `row` and `col`, the next one of its tile
+    /// column, from `at` on.
+    pub fn replay_sb(&mut self, recs: &TileRecs, at: &mut RecPos, row: usize, col: usize) -> Result<(), &'static str> {
+        while let Some(r) = recs.blocks.get(at.block) {
+            if (r.row as usize & !7, r.col as usize & !7) != (row, col) {
+                break;
+            }
+            at.block += 1;
+            (self.row, self.col, self.b) = (r.row as usize, r.col as usize, r.b);
+            if !r.b.skip {
+                self.replay_coeffs(recs, at, r);
+            }
+            self.recon_block()?;
+        }
+        Ok(())
+    }
+
+    /// Puts back what `decode_coeffs` recorded for the block.
+    fn replay_coeffs(&mut self, recs: &TileRecs, at: &mut RecPos, r: &BlockRec) {
+        let (w4, h4) = ((BWH_TAB[1][r.b.bs][0] as usize) << 1, (BWH_TAB[1][r.b.bs][1] as usize) << 1);
+        let (end_x, end_y) = ((2 * (self.cols - self.col)).min(w4), (2 * (self.rows - self.row)).min(h4));
+        let eobs = recs.eobs[at.eob..].iter();
+        let mut left = eobs.len();
+        let mut eobs = eobs.inspect(|_| left -= 1);
+        let mut coef = at.coef;
+        for pl in 0..3 {
+            let (eob, block, tx, end_x, end_y) = if pl == 0 {
+                (&mut self.eob, &mut self.block, r.b.tx, end_x, end_y)
+            } else {
+                (&mut self.uveob[pl - 1], &mut self.uvblock[pl - 1], r.b.uvtx, end_x >> self.ss_h, end_y >> self.ss_v)
+            };
+            let count = end_x.div_ceil(1 << tx) * end_y.div_ceil(1 << tx);
+            for (n, &e) in eobs.by_ref().take(count).enumerate() {
+                eob[n << (2 * tx)] = e;
+            }
+            let end = r.ends[pl] as usize;
+            for &(pos, v) in &recs.coefs[coef..end] {
+                block[pos as usize] = v;
+            }
+            coef = end;
+        }
+        drop(eobs);
+        at.eob = recs.eobs.len() - left;
+        at.coef = coef;
     }
 
     /// Records the loop filter level and edge masks of the block at `self.row` and `self.col`, which

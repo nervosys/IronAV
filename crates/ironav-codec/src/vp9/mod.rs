@@ -94,15 +94,13 @@ pub struct Vp9Decoder {
     running: PictureWorkers<Option<Error>>,
     ready: VecDeque<Pending>,
     failed: Option<Error>,
-    /// Picture buffers for synchronous tile-column forks.
-    pool: Vec<Pic>,
-    /// Reusable per-frame decoder scratch for the synchronous path.
-    scratch: Option<DecScratch>,
-    /// Shared buffer pool for frame-parallel `SharedPic`s and output planes.
+    /// Shared buffer pool for `SharedPic`s and output planes.
     bufs: Arc<BufPool>,
 }
 
 std::thread_local! {
+    /// For the first pass over a tile column of a frame decoded in two: its strip has no planes.
+    static READ_SCRATCH: std::cell::RefCell<Option<DecScratch>> = const { std::cell::RefCell::new(None) };
     static WORKER_SCRATCH: std::cell::RefCell<Option<DecScratch>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -127,8 +125,6 @@ impl Vp9Decoder {
             running: PictureWorkers::new(n, "vp9", None),
             ready: VecDeque::new(),
             failed: None,
-            pool: Vec::new(),
-            scratch: None,
             bufs: Arc::new(BufPool::default()),
         }
     }
@@ -223,17 +219,6 @@ impl Vp9Decoder {
             return self.emit_ready(self.threads == 1);
         }
 
-        // Backward-adapted entropy contexts require the previous frame's symbol counts before
-        // parsing this frame's compressed header.
-        let can_parallel = self.threads > 1 && (!h.refreshctx || h.parallelmode);
-        if !can_parallel && !self.running.is_empty() {
-            self.drain_running();
-            self.emit_ready(true)?;
-            if let Some(e) = self.failed.take() {
-                return Err(e);
-            }
-        }
-
         let comp = &data[h.uncompressed_size..h.uncompressed_size + h.compressed_size];
         let (probs, coef) = parse_compressed(comp, &mut h, &self.st).map_err(bad)?;
 
@@ -267,106 +252,189 @@ impl Vp9Decoder {
 
         let tiles_slice = &data[h.uncompressed_size + h.compressed_size..];
 
-        if can_parallel {
-            let tile_cols = 1usize << h.log2_tile_cols;
-            let max_in_flight = if tile_cols > 1 && h.log2_tile_rows == 0 && h.height >= 128 {
-                (thread_count() / tile_cols).clamp(2, self.threads)
-            } else {
-                self.threads
-            };
-            while self.running.len() >= max_in_flight {
-                self.join_oldest();
-            }
-            let (shared, publ, reused) = SharedPic::alloc(&self.bufs, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
-            let mut refs: [Option<Arc<SharedPic>>; 3] = [None, None, None];
-            if !intra {
-                for i in 0..3 {
-                    refs[i] = self.refs[h.refidx[i]].clone();
-                }
-            }
-            let prev = if h.use_last_frame_mvs { src } else { None };
-            let segmap_ref = self.segmap_ref.clone();
-            let tiles_arc: Arc<[u8]> = Arc::from(tiles_slice);
-            let bufs = self.bufs.clone();
-            let show = !h.invisible;
-            // a picture whose planes its frame will lend needs no packed copy
-            let pack = show && !(self.share && SharedPic::would_lend(h.width, h.bpp));
-
-            for i in 0..8 {
-                if h.refreshrefmask & (1 << i) != 0 {
-                    self.refs[i] = Some(shared.clone());
-                }
-            }
-            self.last_pic = Some(shared.clone());
-            self.st.last_invisible = h.invisible;
-            self.st.last_size = Some((h.width, h.height));
-            self.last_keyframe = h.keyframe;
-            self.prev_seg = (h.seg.enabled, h.seg.update_map);
-            if show {
-                self.ready.push_back(Pending { pic: shared, pts });
-            }
-
-            if let Err(e) = self.running.start(move || {
-                decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles_arc, bufs, pack)
-            }) {
-                self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start a VP9 decoding thread: {e}")));
-            }
-            while self.running.oldest_is_finished() {
-                self.join_oldest();
-            }
-            self.emit_ready(false)?;
-            if let Some(e) = self.failed.take() {
-                return Err(e);
-            }
-            return Ok(());
+        let tiles: Arc<[u8]> = Arc::from(tiles_slice);
+        // before the picture is taken, so that it can be the one of a frame that is done
+        let tile_cols = 1usize << h.log2_tile_cols;
+        let max_in_flight = if tile_cols > 1 && h.log2_tile_rows == 0 && h.height >= 128 {
+            (thread_count() / tile_cols).clamp(2, self.threads.max(2))
+        } else {
+            self.threads
+        };
+        while self.running.len() >= max_in_flight {
+            self.join_oldest();
         }
+        let (shared, mut publ, reused) = SharedPic::alloc(&self.bufs, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
+        let mut prev = if h.use_last_frame_mvs { src } else { None };
+        // With backward adaptation the next frame's probabilities depend on this frame's symbols, so
+        // it is read here, and only its reconstruction runs alongside other frames'.
+        let recs = if h.refreshctx && !h.parallelmode {
+            let (recs, counts) = read_frame(&h, &probs, &coef, &shared, prev.take(), &self.segmap_ref, &tiles, &self.bufs).map_err(|m| Error::new(ErrorCode::InvalidInput, m.to_string()))?;
+            publ.publish_mv(usize::MAX);
+            adapt::adapt_probs(&h, &probs, &counts, &mut self.st, self.last_keyframe);
+            Some(recs)
+        } else {
+            None
+        };
 
-        // Synchronous path (low-delay or backward-adapted non-parallelmode frame).
-        let (cur, cur_reused) = Pic::from_pool_raw(&mut self.pool, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
-        let need_counts = h.refreshctx && !h.parallelmode;
-        let mut d = Dec::new_with_scratch(h.clone(), probs, coef, cur, self.scratch.take(), need_counts);
-        d.segmap_ref = self.segmap_ref.clone();
-        d.pool = std::mem::take(&mut self.pool);
+        let mut refs: [Option<Arc<SharedPic>>; 3] = [None, None, None];
         if !intra {
             for i in 0..3 {
-                d.refs[i] = self.refs[h.refidx[i]].clone();
+                refs[i] = self.refs[h.refidx[i]].clone();
             }
         }
-        d.prev = if h.use_last_frame_mvs { src } else { None };
-
-        let res = d.decode_tiles(tiles_slice, cur_reused);
-        self.pool = std::mem::take(&mut d.pool);
-        res.map_err(|m| Error::new(ErrorCode::InvalidInput, m.to_string()))?;
-
-        if need_counts {
-            adapt::adapt_probs(&d, &mut self.st, self.last_keyframe);
+        let segmap_ref = self.segmap_ref.clone();
+        let bufs = self.bufs.clone();
+        let show = !h.invisible;
+        // a picture whose planes its frame will lend needs no packed copy
+        let pack = show && !(self.share && SharedPic::would_lend(h.width, h.bpp));
+        let (refresh, invisible, size, keyframe, seg) = (h.refreshrefmask, h.invisible, (h.width, h.height), h.keyframe, (h.seg.enabled, h.seg.update_map));
+        let decode = move || decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles, recs, bufs, pack);
+        if self.threads == 1 {
+            if let Some(e) = decode() {
+                return Err(e);
+            }
+        } else if let Err(e) = self.running.start(decode) {
+            self.failed.get_or_insert(Error::new(ErrorCode::Internal, format!("could not start a VP9 decoding thread: {e}")));
         }
-        if !nolf_enabled() {
-            d.loopfilter(h.lf_sharpness);
-        }
 
-        let (cur, scratch) = d.into_scratch();
-        self.scratch = Some(scratch);
-        let pic = SharedPic::from_pic(cur);
         for i in 0..8 {
-            if h.refreshrefmask & (1 << i) != 0 {
-                self.refs[i] = Some(pic.clone());
+            if refresh & (1 << i) != 0 {
+                self.refs[i] = Some(shared.clone());
             }
         }
-        self.last_pic = Some(pic.clone());
-        self.st.last_invisible = h.invisible;
-        self.st.last_size = Some((h.width, h.height));
-        self.last_keyframe = h.keyframe;
-        self.prev_seg = (h.seg.enabled, h.seg.update_map);
-        if !h.invisible {
-            self.ready.push_back(Pending { pic, pts });
-            self.emit_ready(true)?;
+        self.last_pic = Some(shared.clone());
+        self.st.last_invisible = invisible;
+        self.st.last_size = Some(size);
+        self.last_keyframe = keyframe;
+        self.prev_seg = seg;
+        if show {
+            self.ready.push_back(Pending { pic: shared, pts });
+        }
+        while self.running.oldest_is_finished() {
+            self.join_oldest();
+        }
+        self.emit_ready(self.threads == 1)?;
+        if let Some(e) = self.failed.take() {
+            return Err(e);
         }
         Ok(())
     }
 }
 
-/// Worker-thread frame decode: SB-row-interleaved across all tile columns directly into
+/// The range decoders of a frame's tiles, by tile column and row.
+fn split_tiles(h: &FrameHeader, tiles: &Arc<[u8]>) -> std::result::Result<Vec<Vec<Rac>>, &'static str> {
+    let (tile_rows, tile_cols) = (1usize << h.log2_tile_rows, 1usize << h.log2_tile_cols);
+    let mut racs: Vec<Vec<Rac>> = (0..tile_cols).map(|_| Vec::with_capacity(tile_rows)).collect();
+    let mut off = 0usize;
+    let total = tiles.len();
+    for tile_row in 0..tile_rows {
+        for tile_col in 0..tile_cols {
+            let size = if tile_col == tile_cols - 1 && tile_row == tile_rows - 1 {
+                total - off
+            } else {
+                let Some(b) = tiles.get(off..off + 4) else {
+                    return Err("truncated tile size");
+                };
+                off += 4;
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+            };
+            if size > total - off {
+                return Err("tile larger than the frame data");
+            }
+            let mut r = Rac::from_arc(tiles.clone(), off, off + size).ok_or("empty tile")?;
+            if r.get(128) {
+                return Err("tile marker bit set");
+            }
+            racs[tile_col].push(r);
+            off += size;
+        }
+    }
+    Ok(racs)
+}
+
+/// The first pass over a frame with backward adaptation: reads its tile columns in parallel, writes
+/// the motion vectors and segment map to `pic`, whose publisher must not have published any, and
+/// returns each tile column's records and the frame's symbol counts.
+#[allow(clippy::too_many_arguments)]
+fn read_frame(
+    h: &FrameHeader,
+    probs: &Probs,
+    coef: &CoefProbs,
+    pic: &SharedPic,
+    prev: Option<Arc<SharedPic>>,
+    segmap_ref: &Option<Arc<SharedPic>>,
+    tiles: &Arc<[u8]>,
+    bufs: &BufPool,
+) -> std::result::Result<(Vec<TileRecs>, Box<Counts>), &'static str> {
+    type Read = std::result::Result<(TileRecs, Box<Counts>), &'static str>;
+    let cols: Vec<Mutex<(Vec<Rac>, Option<Read>)>> = split_tiles(h, tiles)?.into_iter().map(|r| Mutex::new((r, None))).collect();
+    let (sb_cols, sb_rows) = (h.width.div_ceil(64), h.height.div_ceil(64));
+    let w8 = sb_cols * 8;
+    let keyintra = h.keyframe || h.intraonly;
+    crate::pool::run(cols.len(), |tc| {
+        let mut job = cols[tc].lock().unwrap_or_else(PoisonError::into_inner);
+        let (col_start, col_end) = set_tile_offset(tc, h.log2_tile_cols, sb_cols);
+        // The motion vectors and segment map of one superblock row, below 3 rows of the one above
+        let mut scratch = READ_SCRATCH.with(|cell| cell.borrow_mut().take());
+        let mut strip = scratch.as_mut().and_then(|s| s.tile_pic.take()).unwrap_or_else(Pic::empty);
+        strip.stride = pic.stride;
+        strip.mv.resize(11 * w8, MvRef::default());
+        strip.segmap.resize(8 * w8, 0);
+        let mut d = Dec::new_with_scratch(h.clone(), *probs, *coef, strip, scratch, true);
+        d.prev = prev.clone();
+        d.segmap_ref = segmap_ref.clone();
+        d.tile_col_start = col_start;
+        d.rec = bufs.take_recs();
+        d.start_tile_cols(keyintra);
+        let read = (|| {
+            for (tile_row, rac) in std::mem::take(&mut job.0).into_iter().enumerate() {
+                d.c = rac;
+                let (row_start, row_end) = set_tile_offset(tile_row, h.log2_tile_rows, sb_rows);
+                for row in (row_start..row_end).step_by(8) {
+                    let above = if row > 0 { 3 } else { 0 };
+                    for r in 0..8 {
+                        d.cur.mv[(above + r) * w8..][col_start..col_end].fill(MvRef::default());
+                        d.cur.segmap[r * w8..][col_start..col_end].fill(0);
+                    }
+                    d.start_sb_row(keyintra);
+                    for col in (col_start..col_end).step_by(8) {
+                        d.decode_sb::<true>(row, col, 0)?;
+                    }
+                    // SAFETY: the tile columns are disjoint, nothing of the picture's motion is
+                    // published, and its publisher is not used until every tile column is read.
+                    unsafe { pic.write_tile_mv_seg_strip(row, col_start, col_end, &d.cur.mv, above, &d.cur.segmap, 8) };
+                    for k in 0..3 {
+                        let from = (above + 5 + k) * w8;
+                        d.cur.mv.copy_within(from + col_start..from + col_end, k * w8 + col_start);
+                    }
+                    d.cur_mv_off = (row + 8 - 3) * w8;
+                    d.cur_segmap_off = (row + 8) * w8;
+                }
+            }
+            Ok(())
+        })();
+        let rec = std::mem::take(&mut d.rec);
+        let counts = std::mem::take(&mut d.counts);
+        job.1 = Some(read.map(|()| (rec, counts)));
+        let (strip, mut sc) = d.into_scratch();
+        sc.tile_pic = Some(strip);
+        READ_SCRATCH.with(|cell| *cell.borrow_mut() = Some(sc));
+    });
+    let mut recs = Vec::with_capacity(cols.len());
+    let mut total: Option<Box<Counts>> = None;
+    for col in cols {
+        let (_, read) = col.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let (rec, counts) = read.ok_or("a tile column was not read")??;
+        recs.push(rec);
+        match &mut total {
+            Some(t) => t.add(&counts),
+            None => total = Some(counts),
+        }
+    }
+    Ok((recs, total.unwrap_or_default()))
+}
+
+/// Decodes a frame, or with `recs` reconstructs one that `read_frame` has read: SB-row-interleaved across all tile columns directly into
 /// `Publisher`, row-following loopfilter on `sbr - 1`, incremental row publishing, and L2-hot
 /// output byte packing.
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +448,7 @@ fn decode_frame_worker(
     prev: Option<Arc<SharedPic>>,
     segmap_ref: Option<Arc<SharedPic>>,
     tiles: Arc<[u8]>,
+    recs: Option<Vec<TileRecs>>,
     bufs: Arc<BufPool>,
     show: bool,
 ) -> Option<Error> {
@@ -401,34 +470,13 @@ fn decode_frame_worker(
 
     let tile_rows = 1usize << h.log2_tile_rows;
     let tile_cols = 1usize << h.log2_tile_cols;
-    let mut racs: Vec<Vec<Rac>> = (0..tile_cols).map(|_| Vec::with_capacity(tile_rows)).collect();
-    let mut off = 0usize;
-    let total = tiles.len();
-    for tile_row in 0..tile_rows {
-        for tile_col in 0..tile_cols {
-            let size = if tile_col == tile_cols - 1 && tile_row == tile_rows - 1 {
-                total - off
-            } else {
-                if total - off < 4 {
-                    return Some(Error::new(ErrorCode::InvalidInput, "truncated tile size".to_string()));
-                }
-                let s = u32::from_be_bytes([tiles[off], tiles[off + 1], tiles[off + 2], tiles[off + 3]]) as usize;
-                off += 4;
-                s
-            };
-            if size > total - off {
-                return Some(Error::new(ErrorCode::InvalidInput, "tile larger than the frame data".to_string()));
-            }
-            let Some(mut r) = Rac::from_arc(tiles.clone(), off, off + size) else {
-                return Some(Error::new(ErrorCode::InvalidInput, "empty tile".to_string()));
-            };
-            if r.get(128) {
-                return Some(Error::new(ErrorCode::InvalidInput, "tile marker bit set".to_string()));
-            }
-            racs[tile_col].push(r);
-            off += size;
-        }
-    }
+    let mut racs = match &recs {
+        Some(_) => Vec::new(),
+        None => match split_tiles(&h, &tiles) {
+            Ok(r) => r,
+            Err(m) => return Some(Error::new(ErrorCode::InvalidInput, m.to_string())),
+        },
+    };
 
     let do_lf = h.lf_level > 0 && !nolf_enabled();
     let luts = lpf::Luts::new(h.lf_sharpness);
@@ -473,7 +521,7 @@ fn decode_frame_worker(
     // tile row (e.g. 1080p/4K VP9 with 4 tile columns), decode all tile columns in parallel into
     // L2-resident 1-SB-row strips, stream each completed SB row into `SharedPic`, and overlap
     // row-following LPF + pixel publishing with the remaining tile columns.
-    if tile_cols > 1 && tile_rows == 1 && sb_rows >= 2 && crate::pool::threads() > 1 {
+    if tile_cols > 1 && (tile_rows == 1 || recs.is_some()) && sb_rows >= 2 && crate::pool::threads() > 1 {
         struct SharedLflvl(Vec<UnsafeCell<Filt>>);
         // SAFETY: each tile column writes strictly disjoint SB columns `[sb0..sb1)` in row `sbr`;
         // LPF reads row `r` only after `row_done[r] == tile_cols` with Acquire ordering.
@@ -538,7 +586,9 @@ fn decode_frame_worker(
         let keyintra = h.keyframe || h.intraonly;
 
         crate::pool::run(tile_cols, |tc| {
-            let rac = tile_racs[tc].lock().unwrap_or_else(PoisonError::into_inner).take().unwrap();
+            let rac = tile_racs.get(tc).and_then(|r| r.lock().unwrap_or_else(PoisonError::into_inner).take());
+            let recs = recs.as_ref().map(|r| &r[tc]);
+            let mut at = RecPos::default();
             let (col_start, col_end) = col_ranges[tc];
             let mut scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
             let mut strip = scratch.as_mut().and_then(|s| s.tile_pic.take()).unwrap_or_else(Pic::empty);
@@ -584,18 +634,14 @@ fn decode_frame_worker(
             }
 
             let mut d = Dec::new_with_scratch(h.clone(), probs, coef, strip, scratch, false);
-            d.c = rac;
+            if let Some(rac) = rac {
+                d.c = rac;
+            }
             d.refs = refs.clone();
             d.prev = prev.clone();
             d.segmap_ref = segmap_ref.clone();
             d.tile_col_start = col_start;
-            d.above_partition.fill(0);
-            d.above_skip.fill(0);
-            d.above_mode.fill(if keyintra { DC_PRED } else { NEARESTMV });
-            d.above_y_nnz.fill(0);
-            d.above_uv_nnz[0].fill(0);
-            d.above_uv_nnz[1].fill(0);
-            d.above_segpred.fill(0);
+            d.start_tile_cols(keyintra);
 
             let (x0_y, x1_y) = (col_start * 8, col_end * 8);
             let (x0_c, x1_c) = (x0_y >> ss_h, x1_y >> ss_h);
@@ -610,17 +656,16 @@ fn decode_frame_worker(
                     }
                 }
                 let row = sbr * 8;
-                d.left_partition = [0; 8];
-                d.left_skip = [0; 8];
-                d.left_mode = [if keyintra { DC_PRED } else { NEARESTMV }; 16];
-                d.left_y_nnz = [0; 16];
-                d.left_uv_nnz = [[0; 16]; 2];
-                d.left_segpred = [0; 8];
+                d.start_sb_row(keyintra);
                 let mut col = col_start;
                 while col < col_end {
                     let sb = sbr * sb_cols + (col >> 3);
                     d.lflvl[sb] = Filt::default();
-                    if let Err(m) = d.decode_sb::<false>(row, col, 0) {
+                    let done = match recs {
+                        Some(recs) => d.replay_sb(recs, &mut at, row, col),
+                        None => d.decode_sb::<false>(row, col, 0),
+                    };
+                    if let Err(m) = done {
                         tile_err = Some(Error::new(ErrorCode::InvalidInput, m.to_string()));
                         break;
                     }
@@ -647,7 +692,9 @@ fn decode_frame_worker(
                         spic.write_tile_plane_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[1], strides[1], src_y0, sbh_c);
                         spic.write_tile_plane_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[2], strides[2], src_y0, sbh_c);
                     }
-                    spic.write_tile_mv_seg_strip(sbr * 8, col_start, col_end, &d.cur.mv, src_mv_r0, &d.cur.segmap, 8);
+                    if recs.is_none() {
+                        spic.write_tile_mv_seg_strip(sbr * 8, col_start, col_end, &d.cur.mv, src_mv_r0, &d.cur.segmap, 8);
+                    }
                 }
 
                 // Roll bottom border rows to row 0 for the next SB row's intra/MV prediction.
@@ -732,10 +779,11 @@ fn decode_frame_worker(
             st.publ.set_output(VideoFrame { width: w as u32, height: h_px as u32, pix_fmt, pts, planes });
         }
         st.publ.publish_pixels(h_px);
+        recs.into_iter().flatten().for_each(|r| bufs.give_recs(r));
         return None;
     }
 
-    if reused {
+    if reused && recs.is_none() {
         publ.clear_metadata();
     }
     let scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
@@ -745,40 +793,38 @@ fn decode_frame_worker(
     d.segmap_ref = segmap_ref;
 
     let keyintra = d.keyintra();
-    d.above_partition.fill(0);
-    d.above_skip.fill(0);
-    d.above_mode.fill(if keyintra { DC_PRED } else { NEARESTMV });
-    d.above_y_nnz.fill(0);
-    d.above_uv_nnz[0].fill(0);
-    d.above_uv_nnz[1].fill(0);
-    d.above_segpred.fill(0);
+    d.start_tile_cols(keyintra);
 
     let mut packed_y = 0usize;
     let mut packed_cy = 0usize;
+    let mut at: Vec<RecPos> = (0..tile_cols).map(|_| RecPos::default()).collect();
 
     for tile_row in 0..tile_rows {
         let (row_start, row_end) = set_tile_offset(tile_row, log2_tile_rows, sb_rows);
         for sbr in (row_start / 8)..(row_end / 8) {
             let row = sbr * 8;
             for (tile_col, &(col_start, col_end)) in col_ranges.iter().enumerate() {
-                std::mem::swap(&mut d.c, &mut racs[tile_col][tile_row]);
+                if recs.is_none() {
+                    std::mem::swap(&mut d.c, &mut racs[tile_col][tile_row]);
+                }
                 d.tile_col_start = col_start;
-                d.left_partition = [0; 8];
-                d.left_skip = [0; 8];
-                d.left_mode = [if keyintra { DC_PRED } else { NEARESTMV }; 16];
-                d.left_y_nnz = [0; 16];
-                d.left_uv_nnz = [[0; 16]; 2];
-                d.left_segpred = [0; 8];
+                d.start_sb_row(keyintra);
                 let mut col = col_start;
                 while col < col_end {
                     let sb = sbr * sb_cols + (col >> 3);
                     d.lflvl[sb] = Filt::default();
-                    if let Err(m) = d.decode_sb::<false>(row, col, 0) {
+                    let done = match &recs {
+                        Some(recs) => d.replay_sb(&recs[tile_col], &mut at[tile_col], row, col),
+                        None => d.decode_sb::<false>(row, col, 0),
+                    };
+                    if let Err(m) = done {
                         return Some(Error::new(ErrorCode::InvalidInput, m.to_string()));
                     }
                     col += 8;
                 }
-                std::mem::swap(&mut d.c, &mut racs[tile_col][tile_row]);
+                if recs.is_none() {
+                    std::mem::swap(&mut d.c, &mut racs[tile_col][tile_row]);
+                }
             }
 
             // SB row `sbr` motion + segmap are now final across all tile columns.
@@ -823,6 +869,7 @@ fn decode_frame_worker(
     WORKER_SCRATCH.with(|cell| {
         *cell.borrow_mut() = Some(scratch);
     });
+    recs.into_iter().flatten().for_each(|r| bufs.give_recs(r));
     None
 }
 
@@ -929,10 +976,9 @@ impl Decoder for Vp9Decoder {
 
     fn reset(&mut self) -> bool {
         self.drain_running();
-        let pool = std::mem::take(&mut self.pool);
         let bufs = self.bufs.clone();
         let threads = self.threads;
-        *self = Self { pool, bufs, ..Self::with_threads(threads) };
+        *self = Self { bufs, ..Self::with_threads(threads) };
         true
     }
 
@@ -950,12 +996,8 @@ fn set_tile_offset(idx: usize, log2_n: u32, n: usize) -> (usize, usize) {
 }
 
 impl Dec {
-    fn decode_tiles(&mut self, data: &[u8], cur_reused: bool) -> std::result::Result<(), &'static str> {
-        let tile_rows = 1usize << self.h.log2_tile_rows;
-        let tile_cols = 1usize << self.h.log2_tile_cols;
-        let keyintra = self.keyintra();
-        let need_counts = self.h.refreshctx && !self.h.parallelmode;
-
+    /// Resets the above contexts, for the start of a frame's tile columns.
+    fn start_tile_cols(&mut self, keyintra: bool) {
         self.above_partition.fill(0);
         self.above_skip.fill(0);
         self.above_mode.fill(if keyintra { DC_PRED } else { NEARESTMV });
@@ -963,162 +1005,16 @@ impl Dec {
         self.above_uv_nnz[0].fill(0);
         self.above_uv_nnz[1].fill(0);
         self.above_segpred.fill(0);
-
-        let tiles_arc: Arc<[u8]> = Arc::from(data);
-        let mut off = 0usize;
-        let total = tiles_arc.len();
-        let mut racs: Vec<Vec<Rac>> = (0..tile_cols).map(|_| Vec::with_capacity(tile_rows)).collect();
-        for tile_row in 0..tile_rows {
-            for tile_col in 0..tile_cols {
-                let size = if tile_col == tile_cols - 1 && tile_row == tile_rows - 1 {
-                    total - off
-                } else {
-                    if total - off < 4 {
-                        return Err("truncated tile size");
-                    }
-                    let s = u32::from_be_bytes([tiles_arc[off], tiles_arc[off + 1], tiles_arc[off + 2], tiles_arc[off + 3]]) as usize;
-                    off += 4;
-                    s
-                };
-                if size > total - off {
-                    return Err("tile larger than the frame data");
-                }
-                let mut r = Rac::from_arc(tiles_arc.clone(), off, off + size).ok_or("empty tile")?;
-                if r.get(128) {
-                    return Err("tile marker bit set");
-                }
-                racs[tile_col].push(r);
-                off += size;
-            }
-        }
-
-        let threads = thread_count().min(tile_cols);
-        if threads <= 1 {
-            if cur_reused {
-                self.cur.clear_cols(0, self.sb_cols * 8);
-            }
-            for (tile_col, r) in racs.into_iter().enumerate() {
-                if need_counts {
-                    self.decode_tile_col::<true>(tile_col, r)?;
-                } else {
-                    self.decode_tile_col::<false>(tile_col, r)?;
-                }
-            }
-            return Ok(());
-        }
-        let per = tile_cols.div_ceil(threads);
-        let (log2_cols, sb_cols) = (self.h.log2_tile_cols, self.sb_cols);
-        let range = |first: usize| {
-            let last = (first + per).min(tile_cols) - 1;
-            (set_tile_offset(first, log2_cols, sb_cols).0, set_tile_offset(last, log2_cols, sb_cols).1)
-        };
-        struct Job {
-            first: usize,
-            cols_range: (usize, usize),
-            racs: Vec<Vec<Rac>>,
-            dec: Dec,
-            reused: bool,
-            res: std::result::Result<(), &'static str>,
-        }
-        let mut jobs: Vec<Mutex<Job>> = Vec::with_capacity(threads);
-        let mut it = racs.into_iter();
-        let like = self.cur.info();
-        let pts = self.cur.pts;
-        for (job_idx, first) in (0..tile_cols).step_by(per).enumerate() {
-            let (cur, reused) = if job_idx == 0 {
-                (std::mem::replace(&mut self.cur, Pic::empty()), cur_reused)
-            } else {
-                Pic::from_pool_raw(&mut self.pool, like.w, like.h, like.ss_h, like.ss_v, like.bpp, pts)
-            };
-            let dec = self.fork_with(cur);
-            jobs.push(Mutex::new(Job {
-                first,
-                cols_range: range(first),
-                racs: it.by_ref().take(per).collect(),
-                dec,
-                reused,
-                res: Ok(()),
-            }));
-        }
-        crate::pool::run(jobs.len(), |idx| {
-            let mut j = jobs[idx].lock().unwrap_or_else(PoisonError::into_inner);
-            let (col_start, col_end) = j.cols_range;
-            if j.reused {
-                j.dec.cur.clear_cols(col_start, col_end);
-            }
-            let first = j.first;
-            let cols = std::mem::take(&mut j.racs);
-            let mut r = Ok(());
-            for (i, rac) in cols.into_iter().enumerate() {
-                let step = if need_counts {
-                    j.dec.decode_tile_col::<true>(first + i, rac)
-                } else {
-                    j.dec.decode_tile_col::<false>(first + i, rac)
-                };
-                if let Err(e) = step {
-                    r = Err(e);
-                    break;
-                }
-            }
-            j.res = r;
-        });
-        let mut done: Vec<Job> = jobs.into_iter().map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
-        let mut first_err = None;
-        for j in &done {
-            if j.res.is_err() && first_err.is_none() {
-                first_err = Some(j.res);
-            }
-        }
-        let job0 = done.remove(0);
-        self.cur = job0.dec.cur;
-        self.cur_stride = self.cur.stride;
-        self.lflvl = job0.dec.lflvl;
-        self.counts = job0.dec.counts;
-        if let Some(err) = first_err {
-            for j in done {
-                if self.pool.len() < 16 {
-                    self.pool.push(j.dec.cur);
-                }
-            }
-            return err;
-        }
-        for j in done {
-            let (col_start, col_end) = j.cols_range;
-            self.merge_cols(&j.dec, col_start, col_end);
-            if self.pool.len() < 16 {
-                self.pool.push(j.dec.cur);
-            }
-        }
-        Ok(())
     }
 
-    /// Decodes one tile column, top to bottom through every tile row.
-    fn decode_tile_col<const COUNT: bool>(&mut self, tile_col: usize, racs: Vec<Rac>) -> std::result::Result<(), &'static str> {
-        let keyintra = self.keyintra();
-        let (col_start, col_end) = set_tile_offset(tile_col, self.h.log2_tile_cols, self.sb_cols);
-        self.tile_col_start = col_start;
-        for (tile_row, rac) in racs.into_iter().enumerate() {
-            let (row_start, row_end) = set_tile_offset(tile_row, self.h.log2_tile_rows, self.sb_rows);
-            self.c = rac;
-            let mut row = row_start;
-            while row < row_end {
-                self.left_partition = [0; 8];
-                self.left_skip = [0; 8];
-                self.left_mode = [if keyintra { DC_PRED } else { NEARESTMV }; 16];
-                self.left_y_nnz = [0; 16];
-                self.left_uv_nnz = [[0; 16]; 2];
-                self.left_segpred = [0; 8];
-                let mut col = col_start;
-                while col < col_end {
-                    let sb = (row >> 3) * self.sb_cols + (col >> 3);
-                    self.lflvl[sb] = Filt::default();
-                    self.decode_sb::<COUNT>(row, col, 0)?;
-                    col += 8;
-                }
-                row += 8;
-            }
-        }
-        Ok(())
+    /// Resets the left contexts, for the start of a tile's superblock row.
+    fn start_sb_row(&mut self, keyintra: bool) {
+        self.left_partition = [0; 8];
+        self.left_skip = [0; 8];
+        self.left_mode = [if keyintra { DC_PRED } else { NEARESTMV }; 16];
+        self.left_y_nnz = [0; 16];
+        self.left_uv_nnz = [[0; 16]; 2];
+        self.left_segpred = [0; 8];
     }
 
     fn decode_sb<const COUNT: bool>(&mut self, row: usize, col: usize, bl: usize) -> std::result::Result<(), &'static str> {

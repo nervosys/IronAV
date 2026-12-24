@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ironav_core::VideoFrame;
 
-use super::dec::{Filt, MvRef, Pic};
+use super::dec::{Filt, MvRef, Pic, TileRecs};
 use super::header::RefInfo;
 use crate::plane_copy::PlanePool;
 
@@ -81,6 +81,7 @@ const MAX_SPARE: usize = 36;
 pub struct BufPool {
     pics: Mutex<Vec<Pic>>,
     lflvl: Mutex<Vec<Vec<Filt>>>,
+    recs: Mutex<Vec<TileRecs>>,
     pub planes: Arc<PlanePool>,
 }
 
@@ -106,6 +107,18 @@ impl BufPool {
         let mut p = self.pics.lock().unwrap_or_else(PoisonError::into_inner);
         if p.len() < MAX_SPARE {
             p.push(pic);
+        }
+    }
+
+    pub fn take_recs(&self) -> TileRecs {
+        self.recs.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default()
+    }
+
+    pub fn give_recs(&self, mut r: TileRecs) {
+        r.clear();
+        let mut pool = self.recs.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < 2 * MAX_SPARE {
+            pool.push(r);
         }
     }
 
