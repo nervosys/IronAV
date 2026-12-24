@@ -41,8 +41,9 @@ fn unsupported(msg: &str) -> Error {
     Error::new(ErrorCode::UnsupportedCodec, msg.to_string())
 }
 
-/// Pictures decoded at once by default, at most.
-const MAX_THREADS: usize = 12;
+/// Pictures decoded at once by default, at most. They wait for rows of each other, so fewer than there
+/// are cores leaves cores idle; each one more holds one more picture's memory.
+const MAX_THREADS: usize = 24;
 
 /// A reference picture of a slice's list.
 #[derive(Clone)]
@@ -292,7 +293,7 @@ impl Default for HevcDecoder {
 }
 
 impl HevcDecoder {
-    /// Decodes up to as many pictures at once as there are cores, at most 16. Pictures then come out a few
+    /// Decodes up to as many pictures at once as there are cores, at most 24. Pictures then come out a few
     /// calls later than with one thread.
     pub fn new() -> Self {
         Self::with_threads(std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS))
