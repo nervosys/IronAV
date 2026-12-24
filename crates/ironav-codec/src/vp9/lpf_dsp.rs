@@ -902,6 +902,264 @@ unsafe fn filter_edge_u8_sse41(
     }
 }
 
+/// The edge of one 32-sample run, four units of eight samples with thresholds and widths of their own.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Default)]
+pub struct Edge32 {
+    /// Units to filter 16, 8 and 4 samples wide, a bit each; a unit is in one of them at most.
+    pub wide: u8,
+    pub mid: u8,
+    pub narrow: u8,
+    /// Each unit's thresholds: the edge limit, the limit and the high-variance threshold.
+    pub e: [u8; 4],
+    pub i: [u8; 4],
+    pub h: [u8; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn absdiff32(a: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    _mm256_or_si256(_mm256_subs_epu8(a, b), _mm256_subs_epu8(b, a))
+}
+
+/// Replaces the samples between the ends of `s` by rounded averages of `N`, in the lines of `mask`: the
+/// `N - 1` samples around each, its ends repeating, and the sample again. `N` is `1 << SH`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn smooth32<const N: usize, const SH: i32>(s: &[std::arch::x86_64::__m256i; N], out: &mut [std::arch::x86_64::__m256i; N], mask: std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let half = N / 2;
+    let zero = _mm256_setzero_si256();
+    // loops here and below: closures given to the array functions are not compiled for AVX2
+    let (mut lo, mut hi) = ([zero; N], [zero; N]);
+    for k in 0..N {
+        lo[k] = _mm256_unpacklo_epi8(s[k], zero);
+        hi[k] = _mm256_unpackhi_epi8(s[k], zero);
+    }
+    // the window of `s[1]` without the sample itself, and the rounding
+    let start = |w: &[__m256i; N]| {
+        let mut sum = _mm256_sub_epi16(_mm256_sll_epi16(w[0], _mm_cvtsi32_si128(SH - 1)), w[0]);
+        sum = _mm256_add_epi16(sum, _mm256_set1_epi16(1 << (SH - 1)));
+        for v in &w[1..=half] {
+            sum = _mm256_add_epi16(sum, *v);
+        }
+        sum
+    };
+    let (mut wl, mut wh) = (start(&lo), start(&hi));
+    for c in 1..N - 1 {
+        let l = _mm256_srli_epi16::<SH>(_mm256_add_epi16(wl, lo[c]));
+        let h = _mm256_srli_epi16::<SH>(_mm256_add_epi16(wh, hi[c]));
+        out[c] = _mm256_blendv_epi8(out[c], _mm256_packus_epi16(l, h), mask);
+        let (add, sub) = ((c + half).min(N - 1), c.saturating_sub(half - 1));
+        wl = _mm256_sub_epi16(_mm256_add_epi16(wl, lo[add]), lo[sub]);
+        wh = _mm256_sub_epi16(_mm256_add_epi16(wh, hi[add]), hi[sub]);
+    }
+}
+
+/// Filters 32 lines across an edge. `inner` holds p3 to q3; p7 to p4 and q4 to q7 are loaded when a
+/// line needs them. Returns whether anything changed, and the outer samples if those did.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn filter32_avx2(inner: &mut [std::arch::x86_64::__m256i; 8], load_outer: impl FnOnce() -> [std::arch::x86_64::__m256i; 8], edge: &Edge32) -> (bool, Option<[std::arch::x86_64::__m256i; 8]>) {
+    use std::arch::x86_64::*;
+    // each unit's byte over its eight samples
+    let splat = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8);
+    let expand = |v: [u8; 4]| _mm256_shuffle_epi8(_mm256_cvtepu8_epi64(_mm_cvtsi32_si128(i32::from_le_bytes(v))), splat);
+    let bits = _mm256_setr_epi64x(1, 2, 4, 8);
+    let units = |m: u8| _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_set1_epi64x(m as i64), bits), bits);
+    let zero = _mm256_setzero_si256();
+    let le = |a: __m256i, b: __m256i| _mm256_cmpeq_epi8(_mm256_subs_epu8(a, b), zero);
+
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = *inner;
+    let (dp1, dq1) = (absdiff32(p1, p0), absdiff32(q1, q0));
+    let near = _mm256_max_epu8(dp1, dq1);
+    let far = _mm256_max_epu8(_mm256_max_epu8(absdiff32(p3, p2), absdiff32(p2, p1)), _mm256_max_epu8(absdiff32(q2, q1), absdiff32(q3, q2)));
+    let d0 = absdiff32(p0, q0);
+    let d1 = _mm256_and_si256(_mm256_srli_epi16::<1>(absdiff32(p1, q1)), _mm256_set1_epi8(0x7f));
+    let step = _mm256_adds_epu8(_mm256_adds_epu8(d0, d0), d1);
+    let fm = _mm256_and_si256(_mm256_and_si256(le(_mm256_max_epu8(near, far), expand(edge.i)), le(step, expand(edge.e))), units(edge.wide | edge.mid | edge.narrow));
+    if _mm256_testz_si256(fm, fm) != 0 {
+        return (false, None);
+    }
+
+    let one = _mm256_set1_epi8(1);
+    let mut flat = zero;
+    if edge.wide | edge.mid != 0 {
+        let d = _mm256_max_epu8(_mm256_max_epu8(absdiff32(p3, p0), absdiff32(p2, p0)), _mm256_max_epu8(absdiff32(q2, q0), absdiff32(q3, q0)));
+        flat = _mm256_and_si256(_mm256_and_si256(fm, units(edge.wide | edge.mid)), le(_mm256_max_epu8(d, near), one));
+    }
+
+    let mut out = *inner;
+    if _mm256_testc_si256(flat, fm) == 0 {
+        // lines that are not flat: at most two samples a side change
+        let sign = _mm256_set1_epi8(-128);
+        let narrow = _mm256_andnot_si256(flat, fm);
+        let calm = le(near, expand(edge.h));
+        let (sp1, sp0) = (_mm256_xor_si256(p1, sign), _mm256_xor_si256(p0, sign));
+        let (sq0, sq1) = (_mm256_xor_si256(q0, sign), _mm256_xor_si256(q1, sign));
+        let d = _mm256_subs_epi8(sq0, sp0);
+        let f = _mm256_andnot_si256(calm, _mm256_subs_epi8(sp1, sq1));
+        let f = _mm256_and_si256(_mm256_adds_epi8(_mm256_adds_epi8(_mm256_adds_epi8(f, d), d), d), narrow);
+        // a signed shift right by three
+        let sra3 = |v: __m256i| {
+            let u = _mm256_and_si256(_mm256_srli_epi16::<3>(_mm256_xor_si256(v, sign)), _mm256_set1_epi8(0x1f));
+            _mm256_sub_epi8(u, _mm256_set1_epi8(0x10))
+        };
+        let f1 = sra3(_mm256_adds_epi8(f, _mm256_set1_epi8(4)));
+        let f2 = sra3(_mm256_adds_epi8(f, _mm256_set1_epi8(3)));
+        // (f1 + 1) >> 1, for lines without high variance
+        let f3 = _mm256_xor_si256(_mm256_avg_epu8(_mm256_xor_si256(f1, sign), sign), sign);
+        let f3 = _mm256_and_si256(f3, _mm256_and_si256(calm, narrow));
+        out[2] = _mm256_xor_si256(_mm256_adds_epi8(sp1, f3), sign);
+        out[3] = _mm256_xor_si256(_mm256_adds_epi8(sp0, f2), sign);
+        out[4] = _mm256_xor_si256(_mm256_subs_epi8(sq0, f1), sign);
+        out[5] = _mm256_xor_si256(_mm256_subs_epi8(sq1, f3), sign);
+    }
+
+    let mut out_outer = None;
+    if _mm256_testz_si256(flat, flat) == 0 {
+        let mut flat2 = zero;
+        if edge.wide != 0 {
+            let wide = _mm256_and_si256(flat, units(edge.wide));
+            if _mm256_testz_si256(wide, wide) == 0 {
+                let o = load_outer();
+                let dp = _mm256_max_epu8(_mm256_max_epu8(absdiff32(o[0], p0), absdiff32(o[1], p0)), _mm256_max_epu8(absdiff32(o[2], p0), absdiff32(o[3], p0)));
+                let dq = _mm256_max_epu8(_mm256_max_epu8(absdiff32(o[4], q0), absdiff32(o[5], q0)), _mm256_max_epu8(absdiff32(o[6], q0), absdiff32(o[7], q0)));
+                flat2 = _mm256_and_si256(wide, le(_mm256_max_epu8(dp, dq), one));
+                if _mm256_testz_si256(flat2, flat2) == 0 {
+                    let s = [o[0], o[1], o[2], o[3], p3, p2, p1, p0, q0, q1, q2, q3, o[4], o[5], o[6], o[7]];
+                    let mut r = [o[0], o[1], o[2], o[3], out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], o[4], o[5], o[6], o[7]];
+                    smooth32::<16, 4>(&s, &mut r, flat2);
+                    out.copy_from_slice(&r[4..12]);
+                    out_outer = Some([r[0], r[1], r[2], r[3], r[12], r[13], r[14], r[15]]);
+                }
+            }
+        }
+        let flat8 = _mm256_andnot_si256(flat2, flat);
+        if _mm256_testz_si256(flat8, flat8) == 0 {
+            smooth32::<8, 3>(&[p3, p2, p1, p0, q0, q1, q2, q3], &mut out, flat8);
+        }
+    }
+    *inner = out;
+    (true, out_outer)
+}
+
+/// Transposes four 8x8 blocks, whose row `k` is in the four quarters of `r[k]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn transpose8x8x4_avx2(r: &[std::arch::x86_64::__m256i; 8]) -> [std::arch::x86_64::__m256i; 8] {
+    use std::arch::x86_64::*;
+    // the interleaved row pairs of two blocks to registers of two columns each
+    let columns = |a: __m256i, b: __m256i, c: __m256i, d: __m256i| {
+        let (a, b, c, d) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b), _mm256_unpacklo_epi16(c, d), _mm256_unpackhi_epi16(c, d));
+        [_mm256_unpacklo_epi32(a, c), _mm256_unpackhi_epi32(a, c), _mm256_unpacklo_epi32(b, d), _mm256_unpackhi_epi32(b, d)]
+    };
+    let lo = columns(_mm256_unpacklo_epi8(r[0], r[1]), _mm256_unpacklo_epi8(r[2], r[3]), _mm256_unpacklo_epi8(r[4], r[5]), _mm256_unpacklo_epi8(r[6], r[7]));
+    let hi = columns(_mm256_unpackhi_epi8(r[0], r[1]), _mm256_unpackhi_epi8(r[2], r[3]), _mm256_unpackhi_epi8(r[4], r[5]), _mm256_unpackhi_epi8(r[6], r[7]));
+    let mut out = [_mm256_setzero_si256(); 8];
+    for c in 0..4 {
+        out[2 * c] = _mm256_unpacklo_epi64(lo[c], hi[c]);
+        out[2 * c + 1] = _mm256_unpackhi_epi64(lo[c], hi[c]);
+    }
+    out
+}
+
+/// Filters the edge above the 32 samples at `q0`, whose rows are `ls` apart.
+///
+/// # Safety
+/// AVX2 must be there, and the 32 samples of four rows above and below the edge (eight if a unit is
+/// `wide`) be readable and writable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn filter_row_edge32_avx2(q0: *mut u8, ls: usize, edge: &Edge32) {
+    use std::arch::x86_64::*;
+    let row = |k: isize| q0.offset(k * ls as isize).cast::<__m256i>();
+    let outer_row = |k: usize| if k < 4 { k as isize - 8 } else { k as isize };
+    let mut inner = [_mm256_setzero_si256(); 8];
+    for (k, v) in inner.iter_mut().enumerate() {
+        *v = _mm256_loadu_si256(row(k as isize - 4));
+    }
+    let load_outer = || {
+        let mut o = [_mm256_setzero_si256(); 8];
+        for (k, v) in o.iter_mut().enumerate() {
+            *v = _mm256_loadu_si256(row(outer_row(k)));
+        }
+        o
+    };
+    let (changed, outer) = filter32_avx2(&mut inner, load_outer, edge);
+    if !changed {
+        return;
+    }
+    if let Some(o) = outer {
+        for (k, v) in o.iter().enumerate().skip(1).take(6) {
+            _mm256_storeu_si256(row(outer_row(k)), *v);
+        }
+        _mm256_storeu_si256(row(-4), inner[0]);
+        _mm256_storeu_si256(row(3), inner[7]);
+    }
+    for (k, v) in inner.iter().enumerate().skip(1).take(6) {
+        _mm256_storeu_si256(row(k as isize - 4), *v);
+    }
+}
+
+/// Filters the edge left of the 32 rows at `q0`, which are `ls` apart.
+///
+/// # Safety
+/// AVX2 must be there, and four samples each side of the edge (eight if a unit is `wide`) of the 32
+/// rows be readable and writable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn filter_col_edge32_avx2(q0: *mut u8, ls: usize, edge: &Edge32) {
+    use std::arch::x86_64::*;
+    let row = |r: usize| q0.add(r * ls);
+    let load = |wide: bool| {
+        let mut rows = [_mm256_setzero_si256(); 8];
+        for (k, v) in rows.iter_mut().enumerate() {
+            let mut quarter = [_mm_setzero_si128(); 4];
+            for (g, q) in quarter.iter_mut().enumerate() {
+                let p = row(k + 8 * g);
+                *q = if wide {
+                    _mm_unpacklo_epi32(_mm_loadu_si32(p.sub(8).cast()), _mm_loadu_si32(p.add(4).cast()))
+                } else {
+                    _mm_loadl_epi64(p.sub(4).cast())
+                };
+            }
+            let (a, b) = (_mm_unpacklo_epi64(quarter[0], quarter[1]), _mm_unpacklo_epi64(quarter[2], quarter[3]));
+            *v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+        }
+        transpose8x8x4_avx2(&rows)
+    };
+    let mut inner = load(false);
+    let (changed, outer) = filter32_avx2(&mut inner, || load(true), edge);
+    if !changed {
+        return;
+    }
+    let near = transpose8x8x4_avx2(&inner);
+    for k in 0..8 {
+        for (g, v) in [_mm256_castsi256_si128(near[k]), _mm256_extracti128_si256::<1>(near[k])].into_iter().enumerate() {
+            _mm_storel_epi64(row(k + 16 * g).sub(4).cast(), v);
+            _mm_storeh_pd(row(k + 16 * g + 8).sub(4).cast(), _mm_castsi128_pd(v));
+        }
+    }
+    if let Some(o) = &outer {
+        let far = transpose8x8x4_avx2(o);
+        for k in 0..8 {
+            for (g, v) in [_mm256_castsi256_si128(far[k]), _mm256_extracti128_si256::<1>(far[k])].into_iter().enumerate() {
+                let (a, b) = (row(k + 16 * g), row(k + 16 * g + 8));
+                a.sub(8).cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v));
+                a.add(4).cast::<i32>().write_unaligned(_mm_extract_epi32::<1>(v));
+                b.sub(8).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(v));
+                b.add(4).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(v));
+            }
+        }
+    }
+}
+
 /// Native 8-bit loop-filter edge pass using 16-wide AVX2 / 8-wide SSE4.1.
 #[allow(clippy::too_many_arguments)]
 #[inline]

@@ -6,6 +6,8 @@ use std::sync::{Condvar, Mutex, PoisonError};
 
 use super::dec::*;
 use super::lpf_dsp::{filter_edge_u8_with, filter_edge_with, Samples, Samples8};
+#[cfg(target_arch = "x86_64")]
+use super::lpf_dsp::{filter_col_edge32_avx2, filter_row_edge32_avx2, Edge32};
 
 pub(super) struct Luts {
     lim: [u8; 64],
@@ -381,6 +383,121 @@ fn plane_rows<P: EdgeFilter>(p: &mut P, luts: &Luts, row: usize, ss_h: usize, ss
     }
 }
 
+/// An edge along four units of eight samples, from the masks and the level of each unit and the bit of
+/// the masks that is the unit's. `inner` picks the edges inside 8x8 blocks.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn edge32(luts: &Luts, inner: bool, masks: [&[u8; 4]; 4], bits: [usize; 4], levels: [u8; 4]) -> Edge32 {
+    let mut edge = Edge32::default();
+    for u in 0..4 {
+        let on = |k: usize| (masks[u][k] >> bits[u] & 1) << u;
+        if inner {
+            edge.narrow |= on(3);
+        } else {
+            edge.wide |= on(0);
+            edge.mid |= on(1);
+            edge.narrow |= on(2);
+        }
+        let level = levels[u] as usize & 63;
+        (edge.e[u], edge.i[u], edge.h[u]) = (luts.mblim[level], luts.lim[level], levels[u] >> 4);
+    }
+    // the widest one counts
+    edge.mid &= !edge.wide;
+    edge.narrow &= !(edge.wide | edge.mid);
+    edge
+}
+
+/// [`plane_cols`] and [`plane_rows`] for a superblock at `dst` of an 8-bit plane, 32 samples at a time.
+///
+/// # Safety
+/// AVX2 must be there, and `mask` have edges only where `buf` has samples on both sides of them: four,
+/// or eight for the widest filter.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn plane_sb32(p: &mut Plane8, luts: &Luts, row: usize, col: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], masks: &[[[u8; 4]; 8]; 2], dst: usize) {
+    let ls = p.ls;
+    let (ptr, len) = p.buf.as_mut_ptr_len();
+    let mask = &masks[0];
+    for group in 0..2 >> ss_v {
+        let ys = [0, 1, 2, 3].map(|u| (4 * group + u) << ss_v);
+        let units = [&mask[ys[0]], &mask[ys[1]], &mask[ys[2]], &mask[ys[3]]];
+        let base = dst + 32 * group * ls;
+        let (mut main, mut inner) = (0, 0);
+        for m in units {
+            main |= m[0] | m[1] | m[2];
+            inner |= m[3];
+        }
+        if ss_h != 0 {
+            inner = 0;
+        }
+        if col == 0 {
+            main &= !1;
+        }
+        let mut left = main | inner;
+        while left != 0 {
+            let x = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let lx = if ss_h != 0 { x & !1 } else { x };
+            let levels = [level[ys[0] * 8 + lx], level[ys[1] * 8 + lx], level[ys[2] * 8 + lx], level[ys[3] * 8 + lx]];
+            for (on, inner, at) in [(main, false, base + (x << (3 - ss_h))), (inner, true, base + 8 * x + 4)] {
+                if on >> x & 1 != 0 {
+                    let edge = edge32(luts, inner, units, [x; 4], levels);
+                    let span = if edge.wide != 0 { 8 } else { 4 };
+                    assert!(at >= span && at + 31 * ls + span <= len);
+                    filter_col_edge32_avx2(ptr.add(at), ls, &edge);
+                }
+            }
+        }
+    }
+
+    let mask = &masks[1];
+    for y in 0..8 {
+        let m = &mask[y];
+        let main = if row == 0 && y == 0 { 0 } else { m[0] | m[1] | m[2] };
+        let inner = if ss_v == 0 { m[3] } else { 0 };
+        let level = &level[if ss_v != 0 { y & !1 } else { y } * 8..][..8];
+        for group in 0..2 >> ss_h {
+            // the bits of the group's units
+            let units = (if ss_h != 0 { 0x55 } else { 0x0f }) << (4 * group);
+            let base = dst + ((8 * y) >> ss_v) * ls + 32 * group;
+            let x = [(4 * group) << ss_h, (4 * group + 1) << ss_h, (4 * group + 2) << ss_h, (4 * group + 3) << ss_h];
+            let levels = [level[x[0]], level[x[1]], level[x[2]], level[x[3]]];
+            for (on, inner, at) in [(main, false, base), (inner, true, base + 4 * ls)] {
+                if on & units == 0 {
+                    continue;
+                }
+                let edge = edge32(luts, inner, [m; 4], x, levels);
+                let span = if edge.wide != 0 { 8 } else { 4 };
+                assert!(at >= span * ls);
+                if at + (span - 1) * ls + 32 <= len {
+                    filter_row_edge32_avx2(ptr.add(at), ls, &edge);
+                    continue;
+                }
+                // the last rows of a picture without padding end before the superblock does
+                for u in 0..4 {
+                    let wd = [(edge.wide, 16), (edge.mid, 8), (edge.narrow, 4)].into_iter().find(|w| w.0 >> u & 1 != 0);
+                    if let Some((_, wd)) = wd {
+                        p.f(1, at + 8 * u, 8, wd, edge.e[u] as i32, edge.i[u] as i32, edge.h[u] as i32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Filters a superblock of an 8-bit plane.
+#[allow(clippy::too_many_arguments)]
+fn plane_sb8(p: &mut Plane8, luts: &Luts, row: usize, col: usize, ss_h: usize, ss_v: usize, level: &[u8; 64], masks: &[[[u8; 4]; 8]; 2], dst: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if p.has_avx2 {
+        // SAFETY: AVX2 checked above; `Dec::lf_masks` sets edges only inside the picture.
+        return unsafe { plane_sb32(p, luts, row, col, ss_h, ss_v, level, masks, dst) };
+    }
+    plane_cols(p, luts, col, ss_h, ss_v, level, &masks[0], dst);
+    plane_rows(p, luts, row, ss_h, ss_v, level, &masks[1], dst);
+}
+
 /// Filters a single superblock row `sbr` directly on mutable 8-bit `u8` plane tails beginning at `row0`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn loopfilter_sb_row_u8_on(
@@ -420,13 +537,11 @@ pub(super) fn loopfilter_sb_row_u8_on(
         {
             let mut p = Plane8 { buf: planes[0], ls: strides[0], has_avx2, has_sse41 };
             let dst = ly * strides[0] + col * 8;
-            plane_cols(&mut p, luts, col, 0, 0, &f.level, &f.mask[0][0], dst);
-            plane_rows(&mut p, luts, row, 0, 0, &f.level, &f.mask[0][1], dst);
+            plane_sb8(&mut p, luts, row, col, 0, 0, &f.level, &f.mask[0], dst);
         }
         for pl in 1..3 {
             let mut p = Plane8 { buf: planes[pl], ls: strides[pl], has_avx2, has_sse41 };
             let dst = cy * strides[pl] + ((col * 8) >> ss_h);
-            plane_cols(&mut p, luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
             if keep {
                 for (k, y) in kept.iter_mut().zip(kept_rows.clone()) {
                     for (x, k) in k[..8 - half].iter_mut().enumerate() {
@@ -434,7 +549,7 @@ pub(super) fn loopfilter_sb_row_u8_on(
                     }
                 }
             }
-            plane_rows(&mut p, luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);
+            plane_sb8(&mut p, luts, row, col, ss_h, ss_v, &f.level, &f.mask[uvm], dst);
             if keep {
                 for (k, y) in kept.iter().zip(kept_rows.clone()) {
                     for (x, &k) in k[..8 - half].iter().enumerate() {
@@ -547,5 +662,71 @@ impl Dec {
                 done[sbr].advance(sbc + 1);
             }
         });
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// 32 samples at a time or 8 and 16, a superblock comes out the same.
+    #[test]
+    fn wide_kernels_match_the_narrow_ones() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        const LS: usize = 96;
+        let mut changed = 0;
+        for trial in 0..4000 {
+            let (ss_h, ss_v) = [(0, 0), (1, 1), (0, 1), (1, 0)][trial % 4];
+            let luts = Luts::new(random(8) as u8);
+            // blocks of two units of the plane a side, as the widest filter's are, which it reaches
+            // across: one level and one kind of edge in each
+            let mut level = [0u8; 64];
+            let mut masks = [[[0u8; 4]; 8]; 2];
+            let top = 1 + random(63);
+            let size = 2 << (ss_h | ss_v);
+            for (by, bx) in (0..8).step_by(size).flat_map(|y| (0..8).step_by(size).map(move |x| (y, x))) {
+                let lv = 1 + random(top) as u8;
+                let kinds = [random(5), random(5)];
+                for (y, x) in (0..size * size).map(|k| (k / size, k % size)) {
+                    level[(by + y) * 8 + bx + x] = lv;
+                    for (dir, masks) in masks.iter_mut().enumerate() {
+                        let (across, sub) = if dir == 0 { (x, ss_h) } else { (y, ss_v) };
+                        let m = &mut masks[by + y];
+                        match kinds[dir] {
+                            0 if across == 0 => m[0] |= 1 << (bx + x),
+                            1 | 2 if across % (1 << sub) == 0 => m[1] |= 1 << (bx + x),
+                            3 => m[2] |= 1 << (bx + x),
+                            _ => {}
+                        }
+                        // 4x4 transforms have edges around the 8x8 block too
+                        if m[2] >> (bx + x) & 1 != 0 && random(4) != 0 {
+                            m[3] |= 1 << (bx + x);
+                        }
+                    }
+                }
+            }
+            let (base, noise) = (random(256) as i32, [1, 2, 6, 40, 256][random(5) as usize]);
+            let mut a: Vec<u8> = (0..LS * 96).map(|_| (base + random(noise) as i32 - noise as i32 / 2).clamp(0, 255) as u8).collect();
+            let mut b = a.clone();
+            let before = a.clone();
+            let (row, col) = (8 * random(2) as usize, 8 * random(2) as usize);
+            let dst = 16 * LS + 16;
+            let mut p = Plane8 { buf: Shared8::new(&mut a), ls: LS, has_avx2: true, has_sse41: true };
+            plane_sb8(&mut p, &luts, row, col, ss_h, ss_v, &level, &masks, dst);
+            let mut p = Plane8 { buf: Shared8::new(&mut b), ls: LS, has_avx2: false, has_sse41: false };
+            plane_sb8(&mut p, &luts, row, col, ss_h, ss_v, &level, &masks, dst);
+            assert!(a == b, "trial {trial}, subsampling {ss_h} {ss_v}, first at {:?}", a.iter().zip(&b).position(|(a, b)| a != b).map(|i| (i / LS - 16, i % LS - 16)));
+            changed += usize::from(a != before);
+        }
+        assert!(changed > 1000, "only {changed} trials filtered anything");
     }
 }
