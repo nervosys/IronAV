@@ -27,6 +27,9 @@ pub(crate) const BILINEAR: u8 = 3;
 const INTRABC_DELAY_PIXELS: i32 = 256;
 /// MvCtx of intra block copy vectors, which keep their own MV CDFs.
 const MV_INTRABC_CONTEXT: usize = 1;
+/// The first and the last directional mode.
+const V_PRED: u8 = 1;
+const D67_PRED: u8 = 8;
 pub(crate) const SMOOTH_PRED: u8 = 9;
 const SMOOTH_H_PRED: u8 = 11;
 const UV_CFL_PRED: u8 = 13;
@@ -188,7 +191,7 @@ pub(crate) struct BlockRecs {
     blocks: Vec<Block>,
     tx: Vec<(u32, u16, u8)>,
     coef: Vec<(u16, i32)>,
-    /// The palette color maps of the blocks with a palette, both planes', 2 x 64 x 64 each.
+    /// The colour maps of the blocks with a palette, each `color_map_size` in size.
     cmap: Vec<u8>,
     /// Where each tile's records start, in the order the tiles were parsed.
     tiles: Vec<TileRecs>,
@@ -1880,13 +1883,27 @@ impl FrameDec {
         self.residual(Some(t))
     }
 
+    /// The width and height of the block's colour map for luma (`pt` 0) or chroma (1).
+    fn color_map_size(&self, pt: usize) -> (usize, usize) {
+        let (w, h) = (4usize << MI_W_LOG2[self.b.size], 4usize << MI_H_LOG2[self.b.size]);
+        if pt == 0 {
+            return (w, h);
+        }
+        let grow = |n: usize| if n < 4 { n + 2 } else { n };
+        (grow(w >> self.ss[0]), grow(h >> self.ss[1]))
+    }
+
     /// Records the block just parsed for `reconstruct`: its mode info and, with a palette, its
     /// color maps (`palette_tokens` rewrites them for every block).
     fn record_block(&mut self) {
         self.recs.blocks.push(self.b.clone());
-        if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
-            self.recs.cmap.extend_from_slice(&self.color_map[0][..64 * 64]);
-            self.recs.cmap.extend_from_slice(&self.color_map[1][..64 * 64]);
+        for pt in 0..2 {
+            if self.b.pal_size[pt] > 0 {
+                let (w, h) = self.color_map_size(pt);
+                for row in self.color_map[pt].as_chunks::<64>().0.iter().take(h) {
+                    self.recs.cmap.extend_from_slice(&row[..w]);
+                }
+            }
         }
     }
 
@@ -1936,11 +1953,15 @@ impl FrameDec {
                     self.clear_block_decoded(sb_row, sb_col);
                     sb = sb_col;
                 }
-                if self.b.pal_size[0] > 0 || self.b.pal_size[1] > 0 {
-                    let maps = &self.recs.cmap[at.cmap..at.cmap + 2 * 64 * 64];
-                    self.color_map[0][..64 * 64].copy_from_slice(&maps[..64 * 64]);
-                    self.color_map[1][..64 * 64].copy_from_slice(&maps[64 * 64..]);
-                    at.cmap += 2 * 64 * 64;
+                for pt in 0..2 {
+                    if self.b.pal_size[pt] > 0 {
+                        let (w, h) = self.color_map_size(pt);
+                        let rec = &self.recs.cmap[at.cmap..at.cmap + w * h];
+                        for (row, rec) in self.color_map[pt].as_chunks_mut::<64>().0.iter_mut().zip(rec.chunks_exact(w)) {
+                            row[..w].copy_from_slice(rec);
+                        }
+                        at.cmap += w * h;
+                    }
                 }
                 if self.b.is_inter {
                     self.predict_inter_block();
@@ -2354,16 +2375,9 @@ impl FrameDec {
         }
         if self.b.pal_size[1] > 0 {
             let [ssx, ssy] = self.ss;
-            let (mut bw, mut bh, mut ow, mut oh) = (bw >> ssx, bh >> ssy, ow >> ssx, oh >> ssy);
-            if bw < 4 {
-                bw += 2;
-                ow += 2;
-            }
-            if bh < 4 {
-                bh += 2;
-                oh += 2;
-            }
-            self.color_map(t, 1, bw, bh, ow, oh);
+            let (cw, ch) = self.color_map_size(1);
+            let (ow, oh) = ((ow >> ssx) + cw - (bw >> ssx), (oh >> ssy) + ch - (bh >> ssy));
+            self.color_map(t, 1, cw, ch, ow, oh);
         }
     }
 
@@ -2374,39 +2388,28 @@ impl FrameDec {
         for i in 1..(oh + ow - 1) {
             let lo = (i + 1).saturating_sub(oh);
             for j in (lo..=i.min(ow - 1)).rev() {
-                let (rr, cc) = (i - j, j);
-                let mut scores = [0u32; 8];
-                let mut order = [0u8, 1, 2, 3, 4, 5, 6, 7];
-                if cc > 0 {
-                    scores[map[rr * 64 + cc - 1] as usize] += 2;
-                }
-                if rr > 0 && cc > 0 {
-                    scores[map[(rr - 1) * 64 + cc - 1] as usize] += 1;
-                }
-                if rr > 0 {
-                    scores[map[(rr - 1) * 64 + cc] as usize] += 2;
-                }
-                for k in 0..3 {
-                    let mut best = k;
-                    for m in k + 1..n {
-                        if scores[m] > scores[best] {
-                            best = m;
-                        }
+                let at = (i - j) * 64 + j;
+                // get_palette_color_context: the left (weight 2), above (2) and above-left (1)
+                // colours by falling score, equal ones by index, then the others by index
+                let (first, k, ctx) = if j == 0 {
+                    ([map[at - 64], 0, 0], 1, 0)
+                } else if i == j {
+                    ([map[at - 1], 0, 0], 1, 0)
+                } else {
+                    let (l, a, al) = (map[at - 1], map[at - 64], map[at - 65]);
+                    if l == a {
+                        if al == l { ([l, 0, 0], 1, 4) } else { ([l, al, 0], 2, 3) }
+                    } else if al == l {
+                        ([l, a, 0], 2, 2)
+                    } else if al == a {
+                        ([a, l, 0], 2, 2)
+                    } else {
+                        ([l.min(a), l.max(a), al], 3, 1)
                     }
-                    if best != k {
-                        let (s, o) = (scores[best], order[best]);
-                        for m in (k + 1..=best).rev() {
-                            scores[m] = scores[m - 1];
-                            order[m] = order[m - 1];
-                        }
-                        scores[k] = s;
-                        order[k] = o;
-                    }
-                }
-                let hash = scores[0] + 2 * scores[1] + 2 * scores[2];
-                let ctx = PALETTE_COLOR_CONTEXT[hash as usize] as usize;
+                };
                 let cdf = if pt == 0 { &mut t.cdf.palette_y_color[n - 2][ctx][..n] } else { &mut t.cdf.palette_uv_color[n - 2][ctx][..n] };
-                map[rr * 64 + cc] = order[t.sd.symbol(cdf)];
+                let sym = t.sd.symbol(cdf);
+                map[at] = if sym < k { first[sym] } else { nth_other_color(&first[..k], (sym - k) as u8) };
             }
         }
         for i in 0..oh {
@@ -2693,9 +2696,10 @@ impl FrameDec {
                 max_x: (max_x - x0) as i32 - 1,
                 max_y: (max_y - y0) as i32 - 1,
             };
-            let smooth = self.filter_type(plane);
-            let (angle, filter) = if plane == 0 { (self.b.angle_y, self.b.filter) } else { (self.b.angle_uv, None) };
             let edge_filter = self.seq.enable_intra_edge_filter;
+            // only directional prediction filters its edges
+            let smooth = edge_filter && (V_PRED..=D67_PRED).contains(&mode) && self.filter_type(plane);
+            let (angle, filter) = if plane == 0 { (self.b.angle_y, self.b.filter) } else { (self.b.angle_uv, None) };
             let bd = self.bd;
             if self.use_u8 {
                 predict_intra_u8(&mut self.planes8[plane], px, py, log2w, log2h, mode, angle, filter, &e, smooth, edge_filter);
@@ -3242,6 +3246,11 @@ impl FrameDec {
         let q = self.b.qidx;
         (dc[(q + dd).clamp(0, 255) as usize] as u32, ac[(q + ad).clamp(0, 255) as usize] as u32)
     }
+}
+
+/// The `n`th palette index, counted from 0, that is not in `first` (at most 3 distinct ones).
+fn nth_other_color(first: &[u8], n: u8) -> u8 {
+    (0..8).filter(|c| !first.contains(c)).nth(n as usize).unwrap_or(0)
 }
 
 fn ceil_log2(x: i32) -> u32 {
