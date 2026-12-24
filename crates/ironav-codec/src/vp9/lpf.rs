@@ -407,9 +407,16 @@ pub(super) fn loopfilter_sb_row_u8_on(
     let row = sbr * 8;
     let ly = row * 8 - row0[0];
     let cy = ((row * 8) >> ss_v) - row0[1];
+    // The chroma of a tight picture may end in half a block (see `SharedPic::can_be_tight`), whose
+    // other half is the start of the next row. The rows that filtering the last superblock touches
+    // so are kept, and put back after it.
+    let half = strides[1] % 8;
+    let kept_rows = cy.saturating_sub(7) + 1..cy + (64 >> ss_v) + 1;
+    let mut kept = [[0u8; 8]; 80];
     for sbc in 0..sb_cols {
         let f = &lflvl[sbr * sb_cols + sbc];
         let col = sbc * 8;
+        let keep = half != 0 && sbc + 1 == sb_cols;
         {
             let mut p = Plane8 { buf: planes[0], ls: strides[0], has_avx2, has_sse41 };
             let dst = ly * strides[0] + col * 8;
@@ -420,7 +427,21 @@ pub(super) fn loopfilter_sb_row_u8_on(
             let mut p = Plane8 { buf: planes[pl], ls: strides[pl], has_avx2, has_sse41 };
             let dst = cy * strides[pl] + ((col * 8) >> ss_h);
             plane_cols(&mut p, luts, col, ss_h, ss_v, &f.level, &f.mask[uvm][0], dst);
+            if keep {
+                for (k, y) in kept.iter_mut().zip(kept_rows.clone()) {
+                    for (x, k) in k[..8 - half].iter_mut().enumerate() {
+                        *k = p.buf.get(y * strides[pl] + x);
+                    }
+                }
+            }
             plane_rows(&mut p, luts, row, ss_h, ss_v, &f.level, &f.mask[uvm][1], dst);
+            if keep {
+                for (k, y) in kept.iter().zip(kept_rows.clone()) {
+                    for (x, &k) in k[..8 - half].iter().enumerate() {
+                        p.buf.set(y * strides[pl] + x, k);
+                    }
+                }
+            }
         }
     }
 }

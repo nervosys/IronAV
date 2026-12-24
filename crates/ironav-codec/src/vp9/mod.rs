@@ -253,6 +253,10 @@ impl Vp9Decoder {
         let tiles_slice = &data[h.uncompressed_size + h.compressed_size..];
 
         let tiles: Arc<[u8]> = Arc::from(tiles_slice);
+        // Without padding a picture can lend its planes to its frame, but has to be written from
+        // strips: another copy, unless there are tile columns to write so anyway
+        let strips = (h.log2_tile_rows == 0 || (h.refreshctx && !h.parallelmode)) && h.height > 64 && crate::pool::threads() > 1;
+        let tight = strips && (self.share || h.log2_tile_cols > 0) && SharedPic::can_be_tight(h.width, h.ss_h, h.bpp);
         // before the picture is taken, so that it can be the one of a frame that is done
         let tile_cols = 1usize << h.log2_tile_cols;
         let max_in_flight = if tile_cols > 1 && h.log2_tile_rows == 0 && h.height >= 128 {
@@ -263,7 +267,7 @@ impl Vp9Decoder {
         while self.running.len() >= max_in_flight {
             self.join_oldest();
         }
-        let (shared, mut publ, reused) = SharedPic::alloc(&self.bufs, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts);
+        let (shared, mut publ, reused) = SharedPic::alloc(&self.bufs, h.width, h.height, h.ss_h, h.ss_v, h.bpp, pts, tight);
         let mut prev = if h.use_last_frame_mvs { src } else { None };
         // With backward adaptation the next frame's probabilities depend on this frame's symbols, so
         // it is read here, and only its reconstruction runs alongside other frames'.
@@ -286,7 +290,7 @@ impl Vp9Decoder {
         let bufs = self.bufs.clone();
         let show = !h.invisible;
         // a picture whose planes its frame will lend needs no packed copy
-        let pack = show && !(self.share && SharedPic::would_lend(h.width, h.bpp));
+        let pack = show && !(self.share && shared.lends_planes());
         let (refresh, invisible, size, keyframe, seg) = (h.refreshrefmask, h.invisible, (h.width, h.height), h.keyframe, (h.seg.enabled, h.seg.update_map));
         let decode = move || decode_frame_worker(h, probs, coef, publ, reused, refs, prev, segmap_ref, tiles, recs, bufs, pack);
         if self.threads == 1 {
@@ -521,7 +525,9 @@ fn decode_frame_worker(
     // tile row (e.g. 1080p/4K VP9 with 4 tile columns), decode all tile columns in parallel into
     // L2-resident 1-SB-row strips, stream each completed SB row into `SharedPic`, and overlap
     // row-following LPF + pixel publishing with the remaining tile columns.
-    if tile_cols > 1 && (tile_rows == 1 || recs.is_some()) && sb_rows >= 2 && crate::pool::threads() > 1 {
+    // Pictures without padding are always written so.
+    let tight = strides[0] < sb_cols * 64;
+    if (tile_cols > 1 || tight) && (tile_rows == 1 || recs.is_some()) && sb_rows >= 2 && crate::pool::threads() > 1 {
         struct SharedLflvl(Vec<UnsafeCell<Filt>>);
         // SAFETY: each tile column writes strictly disjoint SB columns `[sb0..sb1)` in row `sbr`;
         // LPF reads row `r` only after `row_done[r] == tile_cols` with Acquire ordering.
@@ -585,6 +591,8 @@ fn decode_frame_worker(
         let sbh_c = 64 >> ss_v;
         let keyintra = h.keyframe || h.intraonly;
 
+        let strip_strides = [sb_cols * 64, (sb_cols * 64) >> ss_h, (sb_cols * 64) >> ss_h];
+
         crate::pool::run(tile_cols, |tc| {
             let rac = tile_racs.get(tc).and_then(|r| r.lock().unwrap_or_else(PoisonError::into_inner).take());
             let recs = recs.as_ref().map(|r| &r[tc]);
@@ -592,8 +600,8 @@ fn decode_frame_worker(
             let (col_start, col_end) = col_ranges[tc];
             let mut scratch = WORKER_SCRATCH.with(|cell| cell.borrow_mut().take());
             let mut strip = scratch.as_mut().and_then(|s| s.tile_pic.take()).unwrap_or_else(Pic::empty);
-            let need_y = 65 * strides[0];
-            let need_c = (sbh_c + 1) * strides[1];
+            let need_y = 65 * strip_strides[0];
+            let need_c = (sbh_c + 1) * strip_strides[1];
             let need_mv = 11 * w8;
             let need_seg = 8 * w8;
             let planes_ok = if use_u8 {
@@ -601,7 +609,7 @@ fn decode_frame_worker(
             } else {
                 strip.planes[0].len() >= need_y && strip.planes[1].len() >= need_c
             };
-            if strip.stride != strides || !planes_ok || strip.mv.len() < need_mv || strip.segmap.len() < need_seg {
+            if strip.stride != strip_strides || !planes_ok || strip.mv.len() < need_mv || strip.segmap.len() < need_seg {
                 let (planes, planes8) = if use_u8 {
                     ([Vec::new(), Vec::new(), Vec::new()], [vec![0u8; need_y], vec![0u8; need_c], vec![0u8; need_c]])
                 } else {
@@ -615,7 +623,7 @@ fn decode_frame_worker(
                     bpp: lf_sharp_bpp,
                     planes,
                     planes8,
-                    stride: strides,
+                    stride: strip_strides,
                     mv: vec![MvRef::default(); need_mv],
                     segmap: vec![0u8; need_seg],
                     pts,
@@ -684,13 +692,13 @@ fn decode_frame_worker(
                 let spic = unsafe { &*pic_ptr.get() };
                 unsafe {
                     if use_u8 {
-                        spic.write_tile_plane8_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes8[0], strides[0], src_y0, 64);
-                        spic.write_tile_plane8_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[1], strides[1], src_y0, sbh_c);
-                        spic.write_tile_plane8_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[2], strides[2], src_y0, sbh_c);
+                        spic.write_tile_plane8_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes8[0], strip_strides[0], src_y0, 64);
+                        spic.write_tile_plane8_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[1], strip_strides[1], src_y0, sbh_c);
+                        spic.write_tile_plane8_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes8[2], strip_strides[2], src_y0, sbh_c);
                     } else {
-                        spic.write_tile_plane_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes[0], strides[0], src_y0, 64);
-                        spic.write_tile_plane_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[1], strides[1], src_y0, sbh_c);
-                        spic.write_tile_plane_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[2], strides[2], src_y0, sbh_c);
+                        spic.write_tile_plane_strip(0, sbr * 64, x0_y, x1_y, &d.cur.planes[0], strip_strides[0], src_y0, 64);
+                        spic.write_tile_plane_strip(1, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[1], strip_strides[1], src_y0, sbh_c);
+                        spic.write_tile_plane_strip(2, sbr * sbh_c, x0_c, x1_c, &d.cur.planes[2], strip_strides[2], src_y0, sbh_c);
                     }
                     if recs.is_none() {
                         spic.write_tile_mv_seg_strip(sbr * 8, col_start, col_end, &d.cur.mv, src_mv_r0, &d.cur.segmap, 8);
@@ -699,8 +707,8 @@ fn decode_frame_worker(
 
                 // Roll bottom border rows to row 0 for the next SB row's intra/MV prediction.
                 if sbr + 1 < sb_rows {
-                    let last_y = (src_y0 + 63) * strides[0];
-                    let last_c = (src_y0 + sbh_c - 1) * strides[1];
+                    let last_y = (src_y0 + 63) * strip_strides[0];
+                    let last_c = (src_y0 + sbh_c - 1) * strip_strides[1];
                     if use_u8 {
                         d.cur.planes8[0].copy_within(last_y + x0_y..last_y + x1_y, x0_y);
                         d.cur.planes8[1].copy_within(last_c + x0_c..last_c + x1_c, x0_c);
