@@ -120,42 +120,6 @@ impl Pic {
         RefInfo { w: self.w, h: self.h, ss_h: self.ss_h, ss_v: self.ss_v, bpp: self.bpp }
     }
 
-    /// A picture with the given geometry, reusing one from `pool` when one fits.
-    /// Returns `(pic, reused)`: when `reused` is true, columns that will be decoded into it must be cleared.
-    pub fn from_pool_raw(pool: &mut Vec<Pic>, w: usize, h: usize, ss_h: bool, ss_v: bool, bpp: u32, pts: i64) -> (Pic, bool) {
-        if let Some(idx) = pool.iter().rposition(|p| (p.w, p.h, p.ss_h, p.ss_v, p.bpp) == (w, h, ss_h, ss_v, bpp)) {
-            let mut p = pool.swap_remove(idx);
-            p.pts = pts;
-            return (p, true);
-        }
-        (Pic::new(w, h, ss_h, ss_v, bpp, pts), false)
-    }
-
-    /// A picture shaped like `like`, reusing one from `pool` when one fits. A reused picture still holds
-    /// an earlier frame: `clear_cols` the columns that are to be decoded into it.
-    pub fn from_pool(pool: &mut Vec<Pic>, like: &Pic) -> (Pic, bool) {
-        Pic::from_pool_raw(pool, like.w, like.h, like.ss_h, like.ss_v, like.bpp, like.pts)
-    }
-
-    /// Sets the 8x8 columns `col_start..col_end` back to what `Pic::new` puts there.
-    pub fn clear_cols(&mut self, col_start: usize, col_end: usize) {
-        let mid = 1u16 << (self.bpp - 1);
-        for pl in 0..3 {
-            let sh = if pl == 0 { 0 } else { self.ss_h as usize };
-            let stride = self.stride[pl];
-            let (x0, x1) = ((col_start * 8) >> sh, ((col_end * 8) >> sh).min(stride));
-            for row in self.planes[pl].chunks_exact_mut(stride) {
-                row[x0..x1].fill(mid);
-            }
-        }
-        let w8 = self.stride[0] / 8;
-        for row in self.mv.chunks_exact_mut(w8) {
-            row[col_start..col_end].fill(MvRef::default());
-        }
-        for row in self.segmap.chunks_exact_mut(w8) {
-            row[col_start..col_end].fill(0);
-        }
-    }
 }
 
 #[derive(Default, Clone)]
@@ -265,6 +229,43 @@ pub struct Blk {
     pub mv: [[Mv; 2]; 4],
 }
 
+/// A block that was read but not reconstructed yet.
+pub struct BlockRec {
+    pub b: Blk,
+    pub row: u32,
+    pub col: u32,
+    /// Where the coefficients of each plane end in `TileRecs::coefs`, unless the block is skipped.
+    pub ends: [u32; 3],
+}
+
+/// What the first pass over a tile column read, in coding order, for the second to reconstruct.
+#[derive(Default)]
+pub struct TileRecs {
+    pub blocks: Vec<BlockRec>,
+    /// The eob of every transform block.
+    pub eobs: Vec<u16>,
+    /// The dequantised coefficients that are not zero, with their position in the block's buffer.
+    pub coefs: Vec<(u16, i32)>,
+    /// The `BlockRec::ends` of the block being read.
+    pub ends: [u32; 3],
+}
+
+impl TileRecs {
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.eobs.clear();
+        self.coefs.clear();
+    }
+}
+
+/// How far a tile column's records have been replayed.
+#[derive(Default)]
+pub struct RecPos {
+    pub block: usize,
+    pub eob: usize,
+    pub coef: usize,
+}
+
 /// Loop filter levels and edge masks of one superblock.
 #[derive(Clone, Copy)]
 pub struct Filt {
@@ -359,8 +360,8 @@ pub struct Dec {
     /// Hoisted CPU feature flags (eliminates per-block / per-TU CPUID dispatch).
     pub has_avx2: bool,
     pub has_sse41: bool,
-    /// Pictures of earlier forks, kept so that forking does not allocate a new picture every frame.
-    pub pool: Vec<Pic>,
+    /// The records of the tile column, when only reading it.
+    pub rec: TileRecs,
 }
 
 /// Reusable heap buffers pooled across VP9 frames (saves ~250 KB alloc + memset per frame).
@@ -527,7 +528,7 @@ impl Dec {
                 use_u8,
                 has_avx2,
                 has_sse41,
-                pool: Vec::new(),
+                rec: TileRecs::default(),
             };
         }
         Dec {
@@ -598,7 +599,7 @@ impl Dec {
             use_u8,
             has_avx2,
             has_sse41,
-            pool: Vec::new(),
+            rec: TileRecs::default(),
         }
     }
 
@@ -716,52 +717,6 @@ impl Dec {
         self.h.keyframe || self.h.intraonly
     }
 
-    /// A decoder for other tile columns of the same frame: the same headers, probabilities, references
-    /// and above contexts, with its own picture, left contexts and counts.
-    pub fn fork_with(&self, cur: Pic) -> Dec {
-        let mut d = Dec::new(self.h.clone(), self.p, self.coef, cur);
-        d.refs = self.refs.clone();
-        d.prev = self.prev.clone();
-        d.segmap_ref = self.segmap_ref.clone();
-        d.above_partition.clone_from(&self.above_partition);
-        d.above_skip.clone_from(&self.above_skip);
-        d.above_txfm.clone_from(&self.above_txfm);
-        d.above_mode.clone_from(&self.above_mode);
-        d.above_y_nnz.clone_from(&self.above_y_nnz);
-        d.above_uv_nnz.clone_from(&self.above_uv_nnz);
-        d.above_intra.clone_from(&self.above_intra);
-        d.above_comp.clone_from(&self.above_comp);
-        d.above_ref.clone_from(&self.above_ref);
-        d.above_filter.clone_from(&self.above_filter);
-        d.above_segpred.clone_from(&self.above_segpred);
-        d.above_mv.clone_from(&self.above_mv);
-        d
-    }
-
-    /// Takes the 8x8 columns `col_start..col_end` (whole tile columns) of the frame from `t`, a fork
-    /// that decoded them, with their motion, segment map, loop filter levels and counts.
-    pub fn merge_cols(&mut self, t: &Dec, col_start: usize, col_end: usize) {
-        for pl in 0..3 {
-            let sh = if pl == 0 { 0 } else { self.ss_h };
-            let stride = self.cur.stride[pl];
-            let (x0, x1) = ((col_start * 8) >> sh, ((col_end * 8) >> sh).min(stride));
-            for (d, s) in self.cur.planes[pl].chunks_exact_mut(stride).zip(t.cur.planes[pl].chunks_exact(stride)) {
-                d[x0..x1].copy_from_slice(&s[x0..x1]);
-            }
-        }
-        let w8 = self.sb_cols * 8;
-        for (d, s) in self.cur.mv.chunks_exact_mut(w8).zip(t.cur.mv.chunks_exact(w8)) {
-            d[col_start..col_end].copy_from_slice(&s[col_start..col_end]);
-        }
-        for (d, s) in self.cur.segmap.chunks_exact_mut(w8).zip(t.cur.segmap.chunks_exact(w8)) {
-            d[col_start..col_end].copy_from_slice(&s[col_start..col_end]);
-        }
-        let (sb0, sb1) = (col_start / 8, col_end.div_ceil(8));
-        for (d, s) in self.lflvl.chunks_exact_mut(self.sb_cols).zip(t.lflvl.chunks_exact(self.sb_cols)) {
-            d[sb0..sb1].copy_from_slice(&s[sb0..sb1]);
-        }
-        self.counts.add(&t.counts);
-    }
 }
 
 /// Threads to decode with: `IRONAV_VP9_THREADS` if set (1 turns threading off), otherwise one per core.
