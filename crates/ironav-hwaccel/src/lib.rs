@@ -15,6 +15,8 @@
 pub mod nvdec;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod nvenc;
+#[cfg(target_os = "android")]
+pub mod mediacodec;
 #[cfg(any(windows, target_os = "linux"))]
 mod driver;
 
@@ -254,13 +256,18 @@ pub static PROVIDERS: &[Provider] = &[
     Provider { backend: Backend::Cuda, direction: Direction::Encode, codecs: nvenc::ENCODE_CODECS },
     Provider { backend: Backend::Cuda, direction: Direction::Decode, codecs: nvdec::DECODE_CODECS },
 ];
-#[cfg(not(any(windows, target_os = "linux")))]
+/// MediaCodec is part of Android; which codecs a phone decodes shows when one is opened.
+#[cfg(target_os = "android")]
+pub static PROVIDERS: &[Provider] = &[Provider { backend: Backend::MediaCodec, direction: Direction::Decode, codecs: mediacodec::DECODE_CODECS }];
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub static PROVIDERS: &[Provider] = &[];
 
 /// Backends with at least one native provider compiled in.
 pub fn linked_backends() -> &'static [Backend] {
     if PROVIDERS.is_empty() {
         &[]
+    } else if cfg!(target_os = "android") {
+        &[Backend::MediaCodec]
     } else {
         &[Backend::Cuda]
     }
@@ -325,11 +332,49 @@ pub fn new_video_decoder(backend: Backend, codec: CodecId, params: &ironav_core:
         };
         return Ok(Box::new(nvdec::NvdecDecoder::new(codec, *width, *height, pix_fmt.bit_depth(), extradata)?));
     }
+    #[cfg(target_os = "android")]
+    if backend == Backend::MediaCodec {
+        let ironav_core::StreamParams::Video { width, height, pix_fmt, .. } = params else {
+            return Err(Error::invalid_arg("hardware video decoder needs a video stream"));
+        };
+        if !matches!(pix_fmt, ironav_core::PixelFormat::Yuv420p | ironav_core::PixelFormat::Yuv420p10) {
+            return Err(Error::new(ErrorCode::HardwareUnavailable, "phones decode only 4:2:0 video of 8 or 10 bits in hardware"));
+        }
+        return Ok(Box::new(mediacodec::MediaCodecDecoder::new(codec, *width, *height, pix_fmt.bit_depth(), extradata)?));
+    }
     let _ = (params, extradata);
     Err(Error::new(
         ErrorCode::HardwareUnavailable,
         format!("no hardware decoder provider for {} on {}", codec.name(), backend.name()),
     ))
+}
+
+/// What a [`SurfaceDecoder`] has ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceOutput {
+    /// A decoded picture. The decoder keeps it until it is [shown](SurfaceDecoder::show) or [dropped](SurfaceDecoder::drop_picture).
+    Picture { id: usize, pts: i64 },
+    /// Nothing yet: it needs more packets, or time.
+    Nothing,
+    /// Every picture before the end of the stream has been given out.
+    End,
+}
+
+/// A hardware decoder whose pictures go to the screen without passing through main memory: its output is a native
+/// window, and the caller only says when each picture is due.
+pub trait SurfaceDecoder: Send {
+    fn name(&self) -> &'static str;
+    /// Gives it a packet. `false` means it has no room now; offer the packet again later.
+    fn feed(&mut self, packet: &ironav_core::Packet) -> Result<bool>;
+    /// Marks the end of the stream. `false` as for [`feed`](Self::feed).
+    fn finish(&mut self) -> Result<bool>;
+    /// The next picture in display order, waiting up to `wait` for one.
+    fn poll(&mut self, wait: std::time::Duration) -> Result<SurfaceOutput>;
+    /// Puts picture `id` on the screen at the first refresh after `due` from now.
+    fn show(&mut self, id: usize, due: std::time::Duration) -> Result<()>;
+    fn drop_picture(&mut self, id: usize) -> Result<()>;
+    /// Forgets all pictures and references, as before a seek. Picture ids given out before are void.
+    fn reset(&mut self) -> Result<()>;
 }
 
 /// Direct GPU-to-GPU video transcoder (keeps decoded frames in device memory across decode -> encode).

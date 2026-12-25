@@ -43,6 +43,11 @@ pub trait Demuxer: Send {
     fn hdr_metadata(&self, _stream: usize) -> Option<HdrMetadata> {
         None
     }
+    /// How far to turn a video stream's pictures clockwise to show them upright, as the container records it:
+    /// 0, 90, 180 or 270 degrees. Phones store what they film as the sensor saw it, with this beside it.
+    fn rotation(&self, _stream: usize) -> u16 {
+        0
+    }
 }
 
 pub trait Muxer: Send {

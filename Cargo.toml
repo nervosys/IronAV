@@ -12,6 +12,7 @@ members = [
     "crates/ironav-engine",
     "crates/ironav-webui",
     "crates/ironav-gui",
+    "crates/ironav-mobile",
     "crates/ironav",
 ]
 

@@ -20,6 +20,8 @@ default = ["audio"]
 # Real sound output through the operating system (WASAPI, CoreAudio, ALSA...). Without it,
 # or when no device exists, playback runs against a silent clock.
 audio = ["dep:cpal"]
+# `gpu::GpuVideo`, which draws pictures with wgpu.
+gpu = ["dep:wgpu"]
 
 [dependencies]
 serde.workspace = true
@@ -30,6 +32,9 @@ ironav-formats.workspace = true
 ironav-hwaccel.workspace = true
 png = "0.17"
 cpal = { version = "0.15", optional = true }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
 
 [dev-dependencies]
 crc32fast = "1"
+# The tests draw offscreen on whatever adapter the machine has.
+wgpu = "30"

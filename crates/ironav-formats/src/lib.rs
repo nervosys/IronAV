@@ -474,8 +474,22 @@ enum OpenMode {
     Probe,
 }
 
+/// Opens names that are not paths, such as Android's `content://` ones. `None` leaves the name to the file system.
+pub type FileOpener = fn(&Path) -> Option<std::io::Result<File>>;
+
+static FILE_OPENER: std::sync::OnceLock<FileOpener> = std::sync::OnceLock::new();
+
+/// Installs the opener every `open_demuxer` function asks first. Each call must return a file with a position
+/// of its own, as one media file is read from several threads. The first opener installed stays.
+pub fn set_file_opener(opener: FileOpener) {
+    let _ = FILE_OPENER.set(opener);
+}
+
 fn open_with(path: &Path, mode: OpenMode) -> Result<Box<dyn Demuxer>> {
-    let mut file = File::open(path)?;
+    let mut file = match FILE_OPENER.get().and_then(|open| open(path)) {
+        Some(file) => file?,
+        None => File::open(path)?,
+    };
     // a transport stream shows itself by sync bytes 188 (or 192) bytes apart
     let mut magic = [0u8; 400];
     let n = file.read(&mut magic)?;

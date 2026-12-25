@@ -13,11 +13,16 @@
 mod audio_fx;
 mod color;
 mod command;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod output;
 mod pipeline;
 mod snapshot;
 mod spectrum;
+mod stretch;
+mod disposable;
 mod subtitle;
+mod surface;
 
 pub use audio_fx::{AudioEffects, EQ_FREQUENCIES};
 pub use command::parse_command_line;
@@ -33,6 +38,7 @@ pub use spectrum::{
     SPECTRUM_MAX_HZ, SPECTRUM_MIN_HZ, WAVEFORM_BINS,
 };
 pub use subtitle::SubtitleTrack;
+pub use surface::{SurfaceFactory, SurfaceStream};
 
 use ironav_core::{CodecId, ColorInfo, Error, ErrorCode, HdrMetadata, MediaType, Result, StreamInfo, StreamParams, VideoFrame};
 use ironav_formats::open_demuxer_lazy;
@@ -87,6 +93,10 @@ pub struct VideoInfo {
     pub fps: f64,
     /// `software` or the hardware backend decoding the stream.
     pub decoder: &'static str,
+    /// The decoder draws on the screen itself ([`Player::open_on_surface`]): [`Player::frame`] has no pictures.
+    pub on_surface: bool,
+    /// Degrees clockwise to turn the picture to show it upright. A decoder that draws itself has done so.
+    pub rotation: u16,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +144,8 @@ pub enum SeekMode {
 
 pub(crate) enum Cmd {
     Seek { to: f64, gen: u64, mode: SeekMode, rate: f64 },
+    /// Draw on another surface, or on none. The old one is free once `done` is dropped.
+    Surface { new: Option<SurfaceFactory>, done: Sender<()> },
     Stop,
 }
 
@@ -239,6 +251,8 @@ pub(crate) struct Inner {
     pub info: MediaInfo,
     pub out: Option<Arc<dyn AudioOutput>>,
     pub has_video: bool,
+    /// Pictures are being decoded. Off while nobody can see them; the sound plays on.
+    pub video_on: AtomicBool,
     pub has_audio: bool,
     pub frame_duration: f64,
     pub hwaccel: String,
@@ -272,6 +286,19 @@ impl Inner {
         if let Some(w) = w {
             w();
         }
+    }
+
+    /// Whether the pictures are ready and have ended, and their end time. Pictures that are off hold nothing up; if
+    /// there is no sound either, the file still lasts as long as it says.
+    fn video_progress(&self) -> (bool, bool, f64) {
+        if !self.has_video {
+            return (true, true, 0.0);
+        }
+        if !self.video_on.load(Ordering::SeqCst) {
+            return (true, true, if self.has_audio { 0.0 } else { self.info.duration.unwrap_or(f64::INFINITY) });
+        }
+        let v = self.video.lock().unwrap();
+        (v.ready, v.ended, v.end_time)
     }
 
     fn position_locked(&self, c: &Clock) -> f64 {
@@ -327,10 +354,7 @@ impl Inner {
             let a = self.audio.lock().unwrap();
             (a.ready || !self.has_audio, a.ended || !self.has_audio, a.end_time)
         };
-        let (v_ready, v_ended, v_end) = {
-            let v = self.video.lock().unwrap();
-            (v.ready || !self.has_video, v.ended || !self.has_video, v.end_time)
-        };
+        let (v_ready, v_ended, v_end) = self.video_progress();
         if !c.ready && a_ready && v_ready {
             c.ready = true;
             if c.playing {
@@ -369,7 +393,8 @@ impl Inner {
 pub struct Player {
     pub(crate) inner: Arc<Inner>,
     subtitle_tracks: Vec<StreamInfo>,
-    tx: Vec<Sender<Cmd>>,
+    video_tx: Option<Sender<Cmd>>,
+    audio_tx: Option<Sender<Cmd>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -391,13 +416,24 @@ fn pick(streams: &[StreamInfo], media: MediaType) -> Option<&StreamInfo> {
 
 impl Player {
     pub fn open(path: &str, opts: &OpenOptions) -> Result<Player> {
+        Self::open_with(path, opts, None)
+    }
+
+    /// [`Player::open`] with a decoder that draws on a native surface at the right moments by itself, if it can take
+    /// the stream; [`VideoInfo::on_surface`] says so. Otherwise pictures come from [`Player::frame`] as usual, and a
+    /// warning gives the reason. Video on a surface does not play backwards.
+    pub fn open_on_surface(path: &str, opts: &OpenOptions, surface: SurfaceFactory) -> Result<Player> {
+        Self::open_with(path, opts, Some(surface))
+    }
+
+    fn open_with(path: &str, opts: &OpenOptions, surface: Option<SurfaceFactory>) -> Result<Player> {
         if !(0.0..=2.0).contains(&opts.volume) || !opts.volume.is_finite() {
             return Err(Error::invalid_arg("volume must be between 0 and 2"));
         }
         if !opts.start.is_finite() || opts.start < 0.0 {
             return Err(Error::invalid_arg("start must be zero or more seconds"));
         }
-        if !Path::new(path).exists() {
+        if !path.contains("://") && !Path::new(path).exists() {
             return Err(Error::new(ErrorCode::NotFound, format!("'{path}' does not exist")).hint("check the path"));
         }
         // The probe is kept: the video thread reads from it, so the index it built is used.
@@ -409,7 +445,18 @@ impl Player {
         let mut warnings = Vec::new();
         // Video: needs a decoder (software, or a GPU one); built now so a failure is reported at open.
         let mut video = None;
+        let mut on_surface = None;
+        let mut rotation = 0;
         if let Some(s) = pick(&streams, MediaType::Video) {
+            rotation = probe.as_ref().map_or(0, |p| p.rotation(s.index));
+            if let Some(make) = surface.filter(|_| opts.hwaccel != "off") {
+                match make(&SurfaceStream { stream: s, color: probe.as_ref().and_then(|p| p.color_info(s.index)), rotation }) {
+                    Ok(dec) => on_surface = Some((s.clone(), dec, make)),
+                    Err(e) => warnings.push(format!("not drawn by the video hardware: {}", e.message)),
+                }
+            }
+        }
+        if let Some(s) = pick(&streams, MediaType::Video).filter(|_| on_surface.is_none()) {
             match pipeline::open_video_decoder(s, &opts.hwaccel) {
                 Ok((dec, name)) => video = Some((s.clone(), dec, name)),
                 Err(e) => warnings.push(format!("video track ({}) cannot be played: {}", s.codec.name(), e.message)),
@@ -424,7 +471,7 @@ impl Player {
                 }
             }
         }
-        if video.is_none() && audio.is_none() {
+        if video.is_none() && on_surface.is_none() && audio.is_none() {
             return Err(Error::new(ErrorCode::UnsupportedCodec, "nothing in this file can be played")
                 .hint(if warnings.is_empty() { "the file has no audio or video stream".to_string() } else { warnings.join("; ") }));
         }
@@ -444,15 +491,16 @@ impl Player {
             StreamParams::Video { frame_rate, .. } if frame_rate.num > 0 => frame_rate.as_f64(),
             _ => 25.0,
         };
-        let vinfo = video.as_ref().map(|(s, _, name)| {
+        let picked = video.as_ref().map(|(s, _, name)| (s, *name)).or(on_surface.as_ref().map(|(s, dec, _)| (s, dec.name())));
+        let vinfo = picked.map(|(s, decoder)| {
             let StreamParams::Video { width, height, .. } = s.params else { unreachable!("video stream") };
-            VideoInfo { codec: s.codec.name(), width, height, fps: fps(s), decoder: name }
+            VideoInfo { codec: s.codec.name(), width, height, fps: fps(s), decoder, on_surface: on_surface.is_some(), rotation }
         });
         let ainfo = audio.as_ref().zip(out.as_ref()).map(|((s, _), o)| {
             let StreamParams::Audio { sample_rate, channels } = s.params else { unreachable!("audio stream") };
             AudioInfo { codec: s.codec.name(), sample_rate, channels, device: o.name() }
         });
-        let duration = [video.as_ref().map(|v| &v.0), audio.as_ref().map(|a| &a.0)]
+        let duration = [picked.map(|v| v.0), audio.as_ref().map(|a| &a.0)]
             .into_iter()
             .flatten()
             .filter_map(|s| s.duration_secs())
@@ -461,8 +509,9 @@ impl Player {
 
         let start = duration.map_or(opts.start, |d| opts.start.min(d));
         let inner = Arc::new(Inner {
-            frame_duration: video.as_ref().map_or(0.0, |(s, _, _)| 1.0 / fps(s)),
-            has_video: video.is_some(),
+            frame_duration: picked.map_or(0.0, |(s, _)| 1.0 / fps(s)),
+            has_video: picked.is_some(),
+            video_on: AtomicBool::new(true),
             hwaccel: opts.hwaccel.clone(),
             has_audio: audio.is_some(),
             info,
@@ -493,19 +542,24 @@ impl Player {
             waker: Mutex::new(None),
         });
 
-        let (mut tx, mut threads) = (Vec::new(), Vec::new());
+        let (mut video_tx, mut audio_tx, mut threads) = (None, None, Vec::new());
         if let Some((s, dec, _)) = video {
             let (t, h) = pipeline::spawn_video(inner.clone(), path.to_string(), s, dec, probe.take(), start);
-            tx.push(t);
+            video_tx = Some(t);
+            threads.push(h);
+        }
+        if let Some((s, dec, _)) = on_surface {
+            let (t, h) = surface::spawn(inner.clone(), path.to_string(), s, dec, probe.take(), start);
+            video_tx = Some(t);
             threads.push(h);
         }
         if let Some((s, dec)) = audio {
             let (t, h) = pipeline::spawn_audio(inner.clone(), path.to_string(), s, dec, probe.take(), start);
-            tx.push(t);
+            audio_tx = Some(t);
             threads.push(h);
         }
         let subtitle_tracks = streams.into_iter().filter(|s| s.params == StreamParams::Subtitle).collect();
-        Ok(Player { inner, subtitle_tracks, tx, threads: Mutex::new(threads) })
+        Ok(Player { inner, subtitle_tracks, video_tx, audio_tx, threads: Mutex::new(threads) })
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -531,9 +585,12 @@ impl Player {
         if !c.ready {
             return State::Buffering;
         }
-        let (a_ended, v_ended) = (self.inner.audio.lock().unwrap().ended, self.inner.video.lock().unwrap().ended);
-        let all_ended = (a_ended || !self.inner.has_audio) && (v_ended || !self.inner.has_video);
-        let end = self.inner.audio.lock().unwrap().end_time.max(self.inner.video.lock().unwrap().end_time);
+        let (a_ended, a_end) = {
+            let a = self.inner.audio.lock().unwrap();
+            (a.ended || !self.inner.has_audio, a.end_time)
+        };
+        let (_, v_ended, v_end) = self.inner.video_progress();
+        let (all_ended, end) = (a_ended && v_ended, a_end.max(v_end));
         if all_ended && !c.running && pos.is_some_and(|p| c.at_end(p, end)) {
             return State::Ended;
         }
@@ -572,6 +629,9 @@ impl Player {
         }
         if rate < 0.0 && !self.has_video() {
             return Err(Error::invalid_arg("reverse playback requires a video stream"));
+        }
+        if rate < 0.0 && self.info().video.as_ref().is_some_and(|v| v.on_surface) {
+            return Err(Error::invalid_arg("this video is drawn by the hardware, which cannot play backwards"));
         }
         let state = self.state();
         if let Some(error) = self.error() {
@@ -658,11 +718,52 @@ impl Player {
             *v = VideoQueue { gen, reverse: c.rate < 0.0, shown, skipped, ..Default::default() };
         }
         inner.spectrum.reset(gen);
-        for t in &self.tx {
+        for t in [&self.video_tx, &self.audio_tx].into_iter().flatten() {
             let _ = t.send(Cmd::Seek { to: target, gen, mode, rate: c.rate });
         }
         inner.video_bell.ring();
         inner.audio_bell.ring();
+    }
+
+    /// Stop or resume decoding pictures, while the sound plays on: for a window that cannot be seen. Pictures resume
+    /// at the current position.
+    pub fn set_video_on(&self, on: bool) {
+        if self.inner.video_on.swap(on, Ordering::SeqCst) != on && on {
+            self.restart_video();
+        }
+        self.inner.video_bell.ring();
+    }
+
+    /// Give a player from [`Player::open_on_surface`] another surface to draw on, or none, which works as
+    /// [`Player::set_video_on`] with `false`. Returns when the old surface is no longer in use.
+    pub fn set_surface(&self, new: Option<SurfaceFactory>) {
+        let Some(tx) = self.video_tx.as_ref().filter(|_| self.info().video.as_ref().is_some_and(|v| v.on_surface)) else { return };
+        let on = new.is_some();
+        let (done, wait) = std::sync::mpsc::channel();
+        self.inner.video_on.store(on, Ordering::SeqCst);
+        if tx.send(Cmd::Surface { new, done }).is_ok() {
+            self.inner.video_bell.ring();
+            // an error is what tells: the thread drops its end
+            let _ = wait.recv();
+        }
+        if on {
+            self.restart_video();
+        }
+    }
+
+    /// Bring the pictures to where the clock is, leaving the sound alone.
+    fn restart_video(&self) {
+        let Some(tx) = &self.video_tx else { return };
+        let mut c = self.inner.clock.lock().unwrap();
+        c.gen += 1;
+        let (gen, rate, to) = (c.gen, c.rate, self.inner.position_locked(&c));
+        {
+            let mut v = self.inner.video.lock().unwrap();
+            let (shown, skipped) = (v.shown, v.skipped);
+            *v = VideoQueue { gen, reverse: rate < 0.0, shown, skipped, ..Default::default() };
+        }
+        let _ = tx.send(Cmd::Seek { to, gen, mode: SeekMode::Accurate, rate });
+        self.inner.video_bell.ring();
     }
 
     pub fn seek_by(&self, delta: f64) {
@@ -831,7 +932,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        for t in &self.tx {
+        for t in [&self.video_tx, &self.audio_tx].into_iter().flatten() {
             let _ = t.send(Cmd::Stop);
         }
         self.inner.video_bell.ring();

@@ -713,7 +713,7 @@ fn parse_colour(body: &[u8]) -> VideoMeta {
             _ => {}
         }
     }
-    VideoMeta { color: seen.then_some(c), hdr: Some(hdr).filter(|h| !h.is_empty()) }
+    VideoMeta { color: seen.then_some(c), hdr: Some(hdr).filter(|h| !h.is_empty()), rotation: 0 }
 }
 
 /// MasteringMetadata: the chromaticities and luminances are floats. All of them are needed.
