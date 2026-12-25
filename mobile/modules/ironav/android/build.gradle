@@ -1,0 +1,26 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.nervosys.ironav'
+version = '0.2.0'
+
+android {
+  namespace "expo.modules.ironav"
+  defaultConfig {
+    versionCode 1
+    versionName "0.2.0"
+  }
+}
+
+// The Rust library is built, not checked in.
+tasks.register('checkIronavLibrary') {
+  def libs = fileTree('src/main/jniLibs') { include '**/libironav_mobile.so' }
+  doLast {
+    if (libs.empty) {
+      throw new GradleException("libironav_mobile.so is missing. Run `npm run rust:android` in mobile/ first.")
+    }
+  }
+}
+preBuild.dependsOn('checkIronavLibrary')

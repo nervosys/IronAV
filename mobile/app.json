@@ -1,0 +1,65 @@
+{
+  "expo": {
+    "name": "IronAV",
+    "slug": "ironav",
+    "scheme": "ironav",
+    "version": "0.2.0",
+    "orientation": "default",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0b0d10",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.nervosys.ironav",
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio"
+        ]
+      }
+    },
+    "android": {
+      "package": "com.nervosys.ironav",
+      "permissions": [
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": [
+            "DEFAULT",
+            "BROWSABLE"
+          ],
+          "data": [
+            {
+              "scheme": "content",
+              "mimeType": "video/*"
+            },
+            {
+              "scheme": "content",
+              "mimeType": "audio/*"
+            }
+          ]
+        }
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0b0d10"
+      }
+    },
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "minSdkVersion": 28
+          }
+        }
+      ],
+      "./plugins/withPictureInPicture.js",
+      "./plugins/withShortObjectPaths.js",
+      "expo-status-bar"
+    ],
+    "icon": "./assets/icon.png"
+  }
+}

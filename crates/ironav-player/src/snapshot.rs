@@ -60,9 +60,11 @@ pub fn into_rgb_frame_recycling(v: VideoFrame, decoder: &mut dyn Decoder, info: 
 /// and 4:2:2 SDR pictures (8-bit, or 10-bit a multiple of 16 wide) are converted where they are,
 /// others from a copy.
 pub fn rgb_shared_frame_with(v: &SharedVideoFrame, info: Option<ColorInfo>, hdr: Option<HdrMetadata>) -> (u32, u32, Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
     let (w, h) = (v.width as usize, v.height as usize);
     #[cfg(target_arch = "x86_64")]
     let main10 = matches!(v.pix_fmt, PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10) && w.is_multiple_of(16);
+    #[cfg(target_arch = "x86_64")]
     if (main10 || matches!(v.pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv422p)) && w >= 16 && v.plane_count() == 3 && is_x86_feature_detected!("avx2") {
         let c = Colorimetry::for_video(v.height, v.pix_fmt.bit_depth(), info, hdr);
         if !c.is_hdr() && !c.full_range {

@@ -3,6 +3,7 @@
 
 use crate::audio_fx::EffectsProcessor;
 use crate::output::{AudioOutput, NullOutput};
+use crate::stretch::Stretch;
 use crate::spectrum::{Analyzer, CaptureMode, PcmTiming};
 use crate::{AudioMode, Cmd, Inner, SeekMode, TimedFrame};
 use ironav_codec::{deinterlace_frame, is_implemented};
@@ -76,7 +77,7 @@ pub fn open_output(mode: AudioMode, rate: u32, channels: u16, warnings: &mut Vec
     Arc::new(NullOutput::new(rate, channels.clamp(1, 8)))
 }
 
-type Spawned = (Sender<Cmd>, JoinHandle<()>);
+pub(crate) type Spawned = (Sender<Cmd>, JoinHandle<()>);
 
 pub fn spawn_video(inner: Arc<Inner>, path: String, stream: StreamInfo, dec: Box<dyn Decoder>, demux: Option<Box<dyn Demuxer>>, start: f64) -> Spawned {
     let (tx, rx) = channel();
@@ -100,7 +101,7 @@ pub fn spawn_audio(inner: Arc<Inner>, path: String, stream: StreamInfo, dec: Box
 
 /// A demuxer that only reads `stream`: the one the probe at open left (when it is handed over, so the
 /// file is not indexed again), or a new one.
-fn demuxer_for(path: &str, stream: &StreamInfo, given: Option<Box<dyn Demuxer>>) -> Result<Box<dyn Demuxer>> {
+pub(crate) fn demuxer_for(path: &str, stream: &StreamInfo, given: Option<Box<dyn Demuxer>>) -> Result<Box<dyn Demuxer>> {
     let mut d = match given {
         Some(d) => d,
         None => open_demuxer_lazy(Path::new(path))?,
@@ -112,14 +113,14 @@ fn demuxer_for(path: &str, stream: &StreamInfo, given: Option<Box<dyn Demuxer>>)
     Ok(d)
 }
 
-enum Wake {
+pub(crate) enum Wake {
     Cmd(Cmd),
     Nothing,
     Closed,
 }
 
 /// The next command, if one is waiting. Waiting for one is `Bell::wait`, which a command rings.
-fn poll(rx: &Receiver<Cmd>) -> Wake {
+pub(crate) fn poll(rx: &Receiver<Cmd>) -> Wake {
     match rx.try_recv() {
         Ok(c) => Wake::Cmd(c),
         Err(TryRecvError::Disconnected) => Wake::Closed,
@@ -258,7 +259,12 @@ fn video_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
                 held = None;
                 continue;
             }
-            Wake::Nothing => {}
+            // only a decoder that draws itself has a surface
+            Wake::Cmd(Cmd::Surface { .. }) | Wake::Nothing => {}
+        }
+        if !inner.video_on.load(std::sync::atomic::Ordering::SeqCst) {
+            inner.video_bell.wait(seen, Duration::from_millis(250));
+            continue;
         }
         if parked && inner.clock.lock().unwrap().playing {
             parked = false;
@@ -498,6 +504,8 @@ fn audio_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
     let mut analysis_start = start;
     let mut queued_total = 0u64;
     let mut play_rate = 1.0;
+    // At another speed, the sound keeps its pitch.
+    let mut stretch: Option<Stretch> = None;
     let mut gen = 1u64;
     let mut trim_before = start;
     let mut need_seek = start > 0.0;
@@ -529,11 +537,11 @@ fn audio_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
                         audio.ended = true;
                     }
                 } else {
-                    conv.ratio = sample_rate as f64 / out.rate() as f64 * rate;
+                    stretch = ((rate - 1.0).abs() > 1e-9).then(|| Stretch::new(out.rate(), output_channels, rate));
                 }
                 continue;
             }
-            Wake::Nothing => {}
+            Wake::Cmd(Cmd::Surface { .. }) | Wake::Nothing => {}
         }
         let capture = inner.spectrum.mode();
         let ahead = ((if capture != CaptureMode::Off { AUDIO_TOOLS_AHEAD } else { AUDIO_AHEAD }) * output_rate) as usize;
@@ -553,6 +561,13 @@ fn audio_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
         }
         let Some(p) = demux.read_packet()? else {
             finished = true;
+            if let Some(mut samples) = stretch.take().map(|mut s| s.finish()) {
+                effects.process(&mut samples, *inner.audio_effects.lock().unwrap());
+                let audio = inner.audio.lock().unwrap();
+                if audio.gen == gen {
+                    out.write(&samples);
+                }
+            }
             let mut a = inner.audio.lock().unwrap();
             if a.gen == gen {
                 a.ended = true;
@@ -569,6 +584,9 @@ fn audio_loop(inner: &Inner, path: &str, stream: &StreamInfo, mut dec: Box<dyn D
             let skip = ((trim_before - pkt_time) * sample_rate as f64).round().max(0.0) as usize;
             let skip = skip.min(a.frames()) * channels as usize;
             let mut samples = conv.process(&a.samples[skip..]);
+            if let Some(s) = &mut stretch {
+                samples = s.process(&samples);
+            }
             if samples.is_empty() {
                 continue;
             }

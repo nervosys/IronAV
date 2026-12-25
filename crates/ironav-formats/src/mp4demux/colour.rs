@@ -9,6 +9,24 @@ use ironav_core::{ColorInfo, HdrMetadata, MasteringDisplay};
 pub(crate) struct VideoMeta {
     pub color: Option<ColorInfo>,
     pub hdr: Option<HdrMetadata>,
+    /// Degrees clockwise to turn the picture.
+    pub rotation: u16,
+}
+
+/// The turn in a `tkhd` body's matrix, to the nearest quarter. A mirrored picture counts as not turned.
+pub(crate) fn rotation(tkhd: &[u8]) -> u16 {
+    let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
+    let v = |i: usize| tkhd.get(at + 4 * i..at + 4 * i + 4).map_or(0, |b| i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+    let (a, b, c, d) = (v(0), v(1), v(3), v(4));
+    if a * d - b * c <= 0 {
+        return 0;
+    }
+    match (a.abs() >= b.abs(), a > 0, b > 0) {
+        (true, true, _) => 0,
+        (true, false, _) => 180,
+        (false, _, true) => 90,
+        (false, _, false) => 270,
+    }
 }
 
 fn u16_at(d: &[u8], i: usize) -> Option<u32> {
@@ -85,6 +103,28 @@ mod tests {
         b.extend_from_slice(&40_000_000u32.to_be_bytes());
         b.extend_from_slice(&50u32.to_be_bytes());
         bx(b"mdcv", &b)
+    }
+
+    #[test]
+    fn the_track_matrix_turns_the_picture() {
+        // a, b, u, c, d follow the times, ids, layer and volume
+        let tkhd = |version: u8, a: i32, b: i32, c: i32, d: i32| {
+            let mut t = vec![0u8; if version == 1 { 52 } else { 40 }];
+            t[0] = version;
+            for v in [a, b, 0, c, d, 0, 0, 0, 0x4000] {
+                t.extend_from_slice(&((v << 16) as u32).to_be_bytes());
+            }
+            t.extend_from_slice(&[0; 8]);
+            t
+        };
+        for version in [0, 1] {
+            assert_eq!(rotation(&tkhd(version, 1, 0, 0, 1)), 0);
+            assert_eq!(rotation(&tkhd(version, 0, 1, -1, 0)), 90);
+            assert_eq!(rotation(&tkhd(version, -1, 0, 0, -1)), 180);
+            assert_eq!(rotation(&tkhd(version, 0, -1, 1, 0)), 270);
+            assert_eq!(rotation(&tkhd(version, -1, 0, 0, 1)), 0, "mirrored");
+        }
+        assert_eq!(rotation(&[0; 20]), 0, "cut short");
     }
 
     #[test]

@@ -334,8 +334,9 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                 continue;
             }
             let before = samples.len();
-            if let Some(t) = parse_trak(body, tracks.len(), &mut samples, movie_ts, probe_only)? {
+            if let Some(mut t) = parse_trak(body, tracks.len(), &mut samples, movie_ts, probe_only)? {
                 let tkhd = need(body, b"tkhd", "trak")?;
+                t.meta.rotation = colour::rotation(tkhd);
                 ids.push(if tkhd.first() == Some(&1) { be32(tkhd, 20)? } else { be32(tkhd, 12)? });
                 tracks.push(t);
             } else {
@@ -1295,6 +1296,10 @@ impl<R: Read + Seek + Send> Demuxer for Mp4Demuxer<R> {
 
     fn hdr_metadata(&self, stream: usize) -> Option<ironav_core::HdrMetadata> {
         self.tracks.get(stream)?.meta.hdr
+    }
+
+    fn rotation(&self, stream: usize) -> u16 {
+        self.tracks.get(stream).map_or(0, |t| t.meta.rotation)
     }
 
     fn discard(&mut self, stream: usize) {
