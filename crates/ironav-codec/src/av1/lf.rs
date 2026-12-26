@@ -1,6 +1,6 @@
 //! The deblocking loop filter (spec 7.14).
 
-use super::block::{plane_block, FrameDec};
+use super::block::{plane_block, FrameDec, Mi};
 use super::ipred::Plane;
 use super::{bands, for_each_par, Band};
 use super::mvpred::{GLOBALMV, GLOBAL_GLOBALMV};
@@ -50,8 +50,9 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
         for_each_par(jobs, threads, |(p, mi0, mut band)| {
             let (sx, sy) = geo(p);
             for row in (mi0..(mi0 + BAND_MI).min(f.h.mi_rows)).step_by(1 << sy) {
-                for col in (0..f.h.mi_cols).step_by(1 << sx) {
-                    edge(f, &mut band, p, 0, row, col, sx, sy, has_sse41);
+                let mut col = 0;
+                while col < f.h.mi_cols {
+                    col += edge(f, &mut band, p, 0, row, col, sx, sy, has_sse41);
                 }
             }
         });
@@ -77,8 +78,9 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
         for_each_par(hjobs, threads, |(p, col0, col1, sp)| {
             let (sx, sy) = geo(p);
             for row in (0..f.h.mi_rows).step_by(1 << sy) {
-                for col in (col0..col1).step_by(1 << sx) {
-                    edge_raw(f, sp.ptr, sp.len, sp.stride, 0, p, 1, row, col, sx, sy, has_sse41);
+                let mut col = col0;
+                while col < col1 {
+                    col += edge_raw(f, sp.ptr, sp.len, sp.stride, 0, p, 1, row, col, sx, sy, has_sse41);
                 }
             }
         });
@@ -115,14 +117,16 @@ pub(crate) fn deblock_band_u8(
         // Align start to multiple of `1 << sy`.
         let vstart = (vert_mi.start + sy) & !sy;
         for row in (vstart..vert_mi.end).step_by(1 << sy) {
-            for col in (0..f.h.mi_cols).step_by(1 << sx) {
-                edge_raw_u8(f, ptr, len, stride, row0, p, 0, row, col, sx, sy, has_sse41);
+            let mut col = 0;
+            while col < f.h.mi_cols {
+                col += edge_raw_u8(f, ptr, len, stride, row0, p, 0, row, col, sx, sy, has_sse41);
             }
         }
         let hstart = (horiz_mi.start + sy) & !sy;
         for row in (hstart..horiz_mi.end).step_by(1 << sy) {
-            for col in (0..f.h.mi_cols).step_by(1 << sx) {
-                edge_raw_u8(f, ptr, len, stride, row0, p, 1, row, col, sx, sy, has_sse41);
+            let mut col = 0;
+            while col < f.h.mi_cols {
+                col += edge_raw_u8(f, ptr, len, stride, row0, p, 1, row, col, sx, sy, has_sse41);
             }
         }
     }
@@ -142,36 +146,10 @@ fn edge_raw_u8(
     sx: usize,
     sy: usize,
     has_sse41: bool,
-) {
-    let (x, y) = (col * 4, row * 4);
-    if x >= f.h.width as usize || y >= f.h.height as usize || (pass == 0 && x == 0) || (pass == 1 && y == 0) {
-        return;
-    }
-    let (xp, yp) = (x >> sx, y >> sy);
-    let (row, col) = (row | sy, col | sx);
-    let (prow, pcol) = if pass == 0 { (row, col - (1 << sx)) } else { (row - (1 << sy), col) };
-    let ls = f.lf_stride[plane];
-    let tx = f.lf_tx[plane][(row >> sy) * ls + (col >> sx)] as usize;
-    let ptx = f.lf_tx[plane][(prow >> sy) * ls + (pcol >> sx)] as usize;
-    let (tl, ptl) = if pass == 0 { (TX_W_LOG2[tx], TX_W_LOG2[ptx]) } else { (TX_H_LOG2[tx], TX_H_LOG2[ptx]) };
-    let pos = if pass == 0 { xp } else { yp };
-    if pos & ((1 << tl) - 1) != 0 {
-        return;
-    }
-    let (m, pm) = (f.mi_at(row, col), f.mi_at(prow, pcol));
-    let psz = plane_block(m.size() as usize, sx, sy);
-    let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
-    if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
-        return;
-    }
-    let size = (1usize << tl.min(ptl)).min(if plane == 0 { 16 } else { 8 });
-    let mut lvl = level(f, row, col, plane, pass);
-    if lvl == 0 {
-        lvl = level(f, prow, pcol, plane, pass);
-    }
-    if lvl == 0 {
-        return;
-    }
+) -> usize {
+    let (xp, yp) = ((col * 4) >> sx, (row * 4) >> sy);
+    let (step, found) = find_edge(f, plane, pass, row, col, sx, sy);
+    let Some((size, lvl)) = found else { return step };
     let sh = f.h.lf_sharpness as i32;
     let shift = if sh > 4 { 2 } else if sh > 0 { 1 } else { 0 };
     let limit = if sh > 0 { (lvl >> shift).clamp(1, 9 - sh) } else { (lvl >> shift).max(1) };
@@ -185,12 +163,12 @@ fn edge_raw_u8(
             if base >= n * stride && base + (n - 1) * stride + 3 < len {
                 // SAFETY: SSE4.1 checked once per band; all reads/writes are inside `[0, len)`.
                 unsafe { filter4_horiz_u8_sse41(ptr, base, stride, size, plane > 0, lim) };
-                return;
+                return step;
             }
         } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
             // SAFETY: SSE4.1 checked once per band; 4 rows x `2*n` cols around `xp` are in-bounds.
             unsafe { filter4_vert_u8_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim) };
-            return;
+            return step;
         }
     }
     let _ = has_sse41;
@@ -199,12 +177,13 @@ fn edge_raw_u8(
         let (px, py) = if pass == 0 { (xp, yp + i) } else { (xp + i, yp) };
         filter_raw_u8(ptr, len, stride, row0, px, py, pass == 0, size, plane > 0, lim);
     }
+    step
 }
 
 /// edge_loop_filter: the edge on the left (pass 0) or top (pass 1) of the 4x4 at (`row`, `col`).
 #[allow(clippy::too_many_arguments)]
-fn edge(f: &FrameDec, p: &mut Band, plane: usize, pass: usize, row: usize, col: usize, sx: usize, sy: usize, has_sse41: bool) {
-    edge_raw(f, p.data.as_mut_ptr(), p.data.len(), p.stride, p.row0, plane, pass, row, col, sx, sy, has_sse41);
+fn edge(f: &FrameDec, p: &mut Band, plane: usize, pass: usize, row: usize, col: usize, sx: usize, sy: usize, has_sse41: bool) -> usize {
+    edge_raw(f, p.data.as_mut_ptr(), p.data.len(), p.stride, p.row0, plane, pass, row, col, sx, sy, has_sse41)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,37 +200,10 @@ fn edge_raw(
     sx: usize,
     sy: usize,
     has_sse41: bool,
-) {
-    let (x, y) = (col * 4, row * 4);
-    if x >= f.h.width as usize || y >= f.h.height as usize || (pass == 0 && x == 0) || (pass == 1 && y == 0) {
-        return;
-    }
-    let (xp, yp) = (x >> sx, y >> sy);
-    let (row, col) = (row | sy, col | sx);
-    let (prow, pcol) = if pass == 0 { (row, col - (1 << sx)) } else { (row - (1 << sy), col) };
-    let ls = f.lf_stride[plane];
-    let tx = f.lf_tx[plane][(row >> sy) * ls + (col >> sx)] as usize;
-    let ptx = f.lf_tx[plane][(prow >> sy) * ls + (pcol >> sx)] as usize;
-    let (tl, ptl) = if pass == 0 { (TX_W_LOG2[tx], TX_W_LOG2[ptx]) } else { (TX_H_LOG2[tx], TX_H_LOG2[ptx]) };
-    let pos = if pass == 0 { xp } else { yp };
-    if pos & ((1 << tl) - 1) != 0 {
-        return;
-    }
-    // Inside a block, an edge between two skipped inter transform blocks is not filtered.
-    let (m, pm) = (f.mi_at(row, col), f.mi_at(prow, pcol));
-    let psz = plane_block(m.size() as usize, sx, sy);
-    let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
-    if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
-        return;
-    }
-    let size = (1usize << tl.min(ptl)).min(if plane == 0 { 16 } else { 8 });
-    let mut lvl = level(f, row, col, plane, pass);
-    if lvl == 0 {
-        lvl = level(f, prow, pcol, plane, pass);
-    }
-    if lvl == 0 {
-        return;
-    }
+) -> usize {
+    let (xp, yp) = ((col * 4) >> sx, (row * 4) >> sy);
+    let (step, found) = find_edge(f, plane, pass, row, col, sx, sy);
+    let Some((size, lvl)) = found else { return step };
     let sh = f.h.lf_sharpness as i32;
     let shift = if sh > 4 { 2 } else if sh > 0 { 1 } else { 0 };
     let limit = if sh > 0 { (lvl >> shift).clamp(1, 9 - sh) } else { (lvl >> shift).max(1) };
@@ -267,12 +219,12 @@ fn edge_raw(
             if base >= n * stride && base + (n - 1) * stride + 3 < len {
                 // SAFETY: SSE4.1 checked once per frame; all reads/writes are within `[0, len)` and strictly inside columns `xp..xp+4`.
                 unsafe { filter4_horiz_sse41(ptr, base, stride, size, plane > 0, lim, bd) };
-                return;
+                return step;
             }
         } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
             // SAFETY: SSE4.1 checked once per frame; all 4 rows x `2*n` columns around `xp` are in-bounds within this band.
             unsafe { filter4_vert_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim, bd) };
-            return;
+            return step;
         }
     }
     let _ = has_sse41;
@@ -281,21 +233,66 @@ fn edge_raw(
         let (px, py) = if pass == 0 { (xp, yp + i) } else { (xp + i, yp) };
         filter_raw(ptr, len, stride, row0, px, py, pass == 0, size, plane > 0, lim, bd);
     }
+    step
 }
 
-/// adaptive_filter_strength_selection for an intra block.
-fn level(f: &FrameDec, row: usize, col: usize, plane: usize, pass: usize) -> i32 {
+/// The edge on the left (pass 0) or top (pass 1) of the 4x4 of `plane` at (`row`, `col`): how many
+/// columns on the next one to look at is, and the edge's filter size and level if it is filtered.
+///
+/// Transforms lie at multiples of their size, so nothing is filtered between here and the next one
+/// in pass 0, nor all along this one in pass 1 when `row` is inside it.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn find_edge(f: &FrameDec, plane: usize, pass: usize, row: usize, col: usize, sx: usize, sy: usize) -> (usize, Option<(usize, i32)>) {
+    let (x, y) = (col * 4, row * 4);
+    if x >= f.h.width as usize || y >= f.h.height as usize || (pass == 1 && y == 0) {
+        return (f.h.mi_cols, None);
+    }
+    let (xp, yp) = (x >> sx, y >> sy);
+    let (row, col) = (row | sy, col | sx);
+    let ls = f.lf_stride[plane];
+    let at = (row >> sy) * ls + (col >> sx);
+    let tx = f.lf_tx[plane][at] as usize;
+    let tw = 1usize << TX_W_LOG2[tx];
+    let next = ((tw - (xp & (tw - 1))) >> 2) << sx;
+    let (pos, tl) = if pass == 0 { (xp, TX_W_LOG2[tx]) } else { (yp, TX_H_LOG2[tx]) };
+    if pos == 0 || pos & ((1 << tl) - 1) != 0 {
+        return (next, None);
+    }
+    let (step, prow, pcol, ptx) = if pass == 0 {
+        (next, row, col - (1 << sx), f.lf_tx[plane][at - 1] as usize)
+    } else {
+        (1 << sx, row - (1 << sy), col, f.lf_tx[plane][at - ls] as usize)
+    };
+    let ptl = if pass == 0 { TX_W_LOG2[ptx] } else { TX_H_LOG2[ptx] };
+    // Inside a block, an edge between two skipped inter transform blocks is not filtered.
+    let (m, pm) = (f.mi_at(row, col), f.mi_at(prow, pcol));
+    let psz = plane_block(m.size() as usize, sx, sy);
+    let bl = if pass == 0 { MI_W_LOG2[psz] } else { MI_H_LOG2[psz] } + 2;
+    if pos & ((1 << bl) - 1) != 0 && m.skip() && m.ref_frame[0] > 0 && pm.skip() && pm.ref_frame[0] > 0 {
+        return (step, None);
+    }
+    let size = (1usize << tl.min(ptl)).min(if plane == 0 { 16 } else { 8 });
+    let mut lvl = level(f, &m, row, col, plane, pass);
+    if lvl == 0 {
+        lvl = level(f, &pm, prow, pcol, plane, pass);
+    }
+    (step, (lvl != 0).then_some((size, lvl)))
+}
+
+/// adaptive_filter_strength_selection for the block `m` that covers the 4x4 at (`row`, `col`).
+#[inline]
+fn level(f: &FrameDec, m: &Mi, row: usize, col: usize, plane: usize, pass: usize) -> i32 {
     let h = &f.h;
     let at = row * f.mi_stride + col;
     let i = if plane == 0 { pass } else { plane + 1 };
     let dlf = f.delta_lf.get(at).map_or(0, |d| if h.delta_lf_multi { d[i] } else { d[0] } as i32);
     let mut lvl = (dlf + h.lf_level[i] as i32).clamp(0, 63);
-    let seg = f.mi_at(row, col).seg() as usize;
+    let seg = m.seg() as usize;
     if h.seg_enabled && h.feature_enabled[seg][1 + i] {
         lvl = (lvl + h.feature_data[seg][1 + i]).clamp(0, 63);
     }
     if h.lf_delta_enabled {
-        let m = f.mi_at(row, col);
         let scale = 1 << (lvl >> 5);
         let rf = m.ref_frame[0].max(0) as usize;
         lvl += h.lf_ref_deltas[rf] * scale;

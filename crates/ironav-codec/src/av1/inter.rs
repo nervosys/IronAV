@@ -81,6 +81,102 @@ pub fn setup_shear(p: &[i32; 6]) -> Option<[i32; 4]> {
     Some(s)
 }
 
+/// The warp filter (7.11.3.5) for one 8x8 block. `rows` are the 15 reference rows around it, 15
+/// samples each from 7 left of the block's centre; `at` is the position's fraction at its first
+/// sample, `shear` alpha, beta, gamma and delta, `round` the shifts of the two passes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn warp_8x8_avx2(rows: &[&[u8; 15]; 15], at: (i32, i32), shear: &[i32; 4], round: (u32, u32), out: &mut [i16], stride: usize) {
+    use std::arch::x86_64::*;
+    /// Eight sums of eight products, each with its own filter, from `pos` on in steps of `step`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sums(src: [__m128i; 8], pos: i32, step: i32, round: __m256i, shift: __m128i) -> __m128i {
+        let m = |i: usize| {
+            let f = &WARPED_FILTERS[(((pos + step * i as i32 + 512) >> 10) + 64) as usize];
+            // SAFETY: a filter is 8 `i16`.
+            _mm_madd_epi16(src[i], unsafe { _mm_loadu_si128(f.as_ptr().cast()) })
+        };
+        let pair = |i: usize| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(m(i)), m(i + 4));
+        let v = _mm256_hadd_epi32(_mm256_hadd_epi32(pair(0), pair(1)), _mm256_hadd_epi32(pair(2), pair(3)));
+        let v = _mm256_sra_epi32(_mm256_add_epi32(v, round), shift);
+        _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+    }
+    let [alpha, beta, gamma, delta] = *shear;
+    let consts = |bits: u32| (_mm256_set1_epi32((1 << bits) >> 1), _mm_cvtsi32_si128(bits as i32));
+    let (round0, shift0) = consts(round.0);
+    let mut tmp = [_mm_setzero_si128(); 16];
+    for (k, row) in rows.iter().enumerate() {
+        // Sample `i` of the row reads the 8 from `i` on: two overlapping loads cover all 15.
+        // SAFETY: both loads are 8 bytes inside the row's 15.
+        let (lo, hi) = unsafe { (_mm_loadl_epi64(row.as_ptr().cast()), _mm_loadl_epi64(row.as_ptr().add(7).cast())) };
+        let v = _mm_or_si128(lo, _mm_slli_si128::<7>(hi));
+        let (lo, hi) = (_mm_cvtepu8_epi16(v), _mm_cvtepu8_epi16(_mm_srli_si128::<8>(v)));
+        let src = [
+            lo,
+            _mm_alignr_epi8::<2>(hi, lo),
+            _mm_alignr_epi8::<4>(hi, lo),
+            _mm_alignr_epi8::<6>(hi, lo),
+            _mm_alignr_epi8::<8>(hi, lo),
+            _mm_alignr_epi8::<10>(hi, lo),
+            _mm_alignr_epi8::<12>(hi, lo),
+            _mm_alignr_epi8::<14>(hi, lo),
+        ];
+        tmp[k] = sums(src, at.0 + beta * (k as i32 - 3), alpha, round0, shift0);
+    }
+    // Columns as rows, so that the second pass is the first one again.
+    let turn = |r: &[__m128i]| -> [__m128i; 8] {
+        let a: [__m128i; 8] = [
+            _mm_unpacklo_epi16(r[0], r[1]),
+            _mm_unpackhi_epi16(r[0], r[1]),
+            _mm_unpacklo_epi16(r[2], r[3]),
+            _mm_unpackhi_epi16(r[2], r[3]),
+            _mm_unpacklo_epi16(r[4], r[5]),
+            _mm_unpackhi_epi16(r[4], r[5]),
+            _mm_unpacklo_epi16(r[6], r[7]),
+            _mm_unpackhi_epi16(r[6], r[7]),
+        ];
+        let b = [
+            _mm_unpacklo_epi32(a[0], a[2]),
+            _mm_unpackhi_epi32(a[0], a[2]),
+            _mm_unpacklo_epi32(a[1], a[3]),
+            _mm_unpackhi_epi32(a[1], a[3]),
+            _mm_unpacklo_epi32(a[4], a[6]),
+            _mm_unpackhi_epi32(a[4], a[6]),
+            _mm_unpacklo_epi32(a[5], a[7]),
+            _mm_unpackhi_epi32(a[5], a[7]),
+        ];
+        [
+            _mm_unpacklo_epi64(b[0], b[4]),
+            _mm_unpackhi_epi64(b[0], b[4]),
+            _mm_unpacklo_epi64(b[1], b[5]),
+            _mm_unpackhi_epi64(b[1], b[5]),
+            _mm_unpacklo_epi64(b[2], b[6]),
+            _mm_unpackhi_epi64(b[2], b[6]),
+            _mm_unpacklo_epi64(b[3], b[7]),
+            _mm_unpackhi_epi64(b[3], b[7]),
+        ]
+    };
+    let (top, bottom) = (turn(&tmp[..8]), turn(&tmp[8..]));
+    let mut cols = [[0i16; 16]; 8];
+    for (c, (t, b)) in cols.iter_mut().zip(top.into_iter().zip(bottom)) {
+        // SAFETY: a column is two vectors.
+        unsafe {
+            _mm_storeu_si128(c.as_mut_ptr().cast(), t);
+            _mm_storeu_si128(c.as_mut_ptr().add(8).cast(), b);
+        }
+    }
+    let (round1, shift1) = consts(round.1);
+    for k in 0..8 {
+        // SAFETY: `k + 8 <= 16`.
+        let src = std::array::from_fn(|c| unsafe { _mm_loadu_si128(cols[c].as_ptr().add(k).cast()) });
+        let v = sums(src, at.1 + delta * k as i32, gamma, round1, shift1);
+        let d: &mut [i16; 8] = (&mut out[k * stride..k * stride + 8]).try_into().expect("8 samples");
+        // SAFETY: `d` is 8 `i16`.
+        unsafe { _mm_storeu_si128(d.as_mut_ptr().cast(), v) };
+    }
+}
+
 /// warpEstimation (libaom's find_affine_int): the local warp model of a block from its samples.
 pub fn warp_estimation(ws: &WarpSamples, mv: Mv, bs: usize, row: usize, col: usize) -> Option<[i32; 6]> {
     let (bw, bh) = (4i32 << MI_W_LOG2[bs], 4i32 << MI_H_LOG2[bs]);
@@ -726,6 +822,8 @@ impl FrameDec {
         let rstride = refp.planes8[plane].stride;
         let out = &mut self.pred16[l];
         let mut tmp = [0i16; 15 * 8];
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = self.has_avx2;
         for i8 in 0..h.div_ceil(8) {
             for j8 in 0..w.div_ceil(8) {
                 let src_x = ((x + j8 * 8 + 4) << ssx) as i64;
@@ -737,6 +835,27 @@ impl FrameDec {
                 let sx4 = (((x4 & 0xffff) as i32) - 4 * alpha - 4 * beta) & !63;
                 let sy4 = (((y4 & 0xffff) as i32) - 4 * gamma - 4 * delta) & !63;
                 let inside_x = ix4 - 7 >= 0 && ix4 + 7 <= last_x;
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2 && (i8 + 1) * 8 <= h && (j8 + 1) * 8 <= w {
+                    let mut padded = [[0u8; 15]; 15];
+                    let rows: [&[u8; 15]; 15] = if inside_x {
+                        std::array::from_fn(|k| {
+                            let at = (iy4 + k as i32 - 7).clamp(0, last_y) as usize * rstride + (ix4 - 7) as usize;
+                            rdata[at..at + 15].try_into().expect("15 samples")
+                        })
+                    } else {
+                        for (k, row) in padded.iter_mut().enumerate() {
+                            let src = &rdata[(iy4 + k as i32 - 7).clamp(0, last_y) as usize * rstride..];
+                            for (m, d) in row.iter_mut().enumerate() {
+                                *d = src[(ix4 + m as i32 - 7).clamp(0, last_x) as usize];
+                            }
+                        }
+                        std::array::from_fn(|k| &padded[k])
+                    };
+                    // SAFETY: AVX2 was detected.
+                    unsafe { warp_8x8_avx2(&rows, (sx4, sy4), s, (r0, r1), &mut out[i8 * 8 * w + j8 * 8..], w) };
+                    continue;
+                }
                 for k in -7i32..8 {
                     let iy = (iy4 + k).clamp(0, last_y) as usize;
                     let src = &rdata[iy * rstride..];
@@ -3325,6 +3444,52 @@ unsafe fn av1_mask_blend_full_i16_u8_avx2(p0: &[i16], p1: &[i16], mk: &[u8], ms:
             let mv = *mr.add(c) as i32;
             *dr.add(c) = round2(mv * *a0.add(c) as i32 + (64 - mv) * *a1.add(c) as i32, sh).clamp(0, 255) as u8;
             c += 1;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_avx2_warp_filter_matches_the_plain_one() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as i32
+        };
+        for case in 0..2000 {
+            // the limits is_shear_valid sets: 4|alpha| + 7|beta| and 4|gamma| + 4|delta| below 2^16
+            let shear = [next(10_000) - 5000, next(10_000) - 5000, next(12_000) - 6000, next(12_000) - 6000];
+            let at = (next(1 << 16) - 4 * shear[0] - 4 * shear[1], next(1 << 16) - 4 * shear[2] - 4 * shear[3]);
+            let round = (3, if case % 2 == 0 { 7 } else { 11 });
+            // extremes in half of the cases
+            let data: [[u8; 15]; 15] = std::array::from_fn(|_| std::array::from_fn(|_| if case % 4 < 2 { next(256) as u8 } else { (next(2) * 255) as u8 }));
+            let filter = |pos: i32| &WARPED_FILTERS[(((pos + 512) >> 10) + 64) as usize];
+            let mut tmp = [[0i32; 8]; 15];
+            for (k, row) in tmp.iter_mut().enumerate() {
+                for (i, d) in row.iter_mut().enumerate() {
+                    let f = filter(at.0 + shear[1] * (k as i32 - 3) + shear[0] * i as i32);
+                    *d = round2((0..8).map(|m| f[m] as i32 * data[k][i + m] as i32).sum(), round.0);
+                }
+            }
+            let mut want = [-1i16; 8 * 10];
+            for k in 0..8 {
+                for i in 0..8 {
+                    let f = filter(at.1 + shear[3] * k as i32 + shear[2] * i as i32);
+                    want[k * 10 + i] = round2((0..8).map(|m| f[m] as i32 * tmp[k + m][i]).sum(), round.1) as i16;
+                }
+            }
+            let mut got = [-1i16; 8 * 10];
+            // SAFETY: AVX2 was detected.
+            unsafe { warp_8x8_avx2(&std::array::from_fn(|k| &data[k]), at, &shear, round, &mut got, 10) };
+            assert_eq!(got, want, "case {case}");
         }
     }
 }

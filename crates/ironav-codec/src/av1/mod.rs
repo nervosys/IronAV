@@ -605,13 +605,19 @@ impl DisplayItem {
 ///
 /// In the parse pass the workers, from `pool`, only parse: each into a record set from `spare`, which
 /// then goes to `f.tile_recs` for the second pass.
-fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool) -> Vec<(usize, Result<Box<Cdfs>>)> {
+///
+/// The context update tile goes first: later frames wait for its CDFs, and encoders tend to choose
+/// the longest tile. `early` takes those CDFs as soon as they are known, in place of the caller.
+#[allow(clippy::too_many_arguments)]
+fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool, early: Option<TakeCdfs>) -> Vec<(usize, Result<Option<Box<Cdfs>>>)> {
     let cols = f.h.tile_cols;
+    let ctx_tile = f.h.context_update_tile_id;
+    let first = tiles.iter().position(|t| t.0 == ctx_tile).unwrap_or(0);
     let shared = f.shared();
     let parse = f.pass == Pass::Parse;
     let recs: Vec<Mutex<block::BlockRecs>> = tiles.iter().map(|_| Mutex::new(if parse { spare.pop().unwrap_or_default() } else { Default::default() })).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    type Done = (usize, Result<Box<Cdfs>>, [lr::Units; 3], [usize; 4], block::BlockRecs);
+    type Done = (usize, Result<Option<Box<Cdfs>>>, [lr::Units; 3], [usize; 4], block::BlockRecs);
     let mut done: Vec<Done> = {
         let outs: Vec<Mutex<Option<block::TileOut>>> = f.split_outputs().into_iter().map(|o| Mutex::new(Some(o))).collect();
         let nworkers = threads.min(tiles.len()).min(crate::pool::threads()).max(1);
@@ -619,7 +625,11 @@ fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], thre
         crate::pool::run(nworkers, |wi| {
             let mut out = Vec::new();
             loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
+                let i = match next.fetch_add(1, Ordering::Relaxed) {
+                    0 => first,
+                    n if n <= first => n - 1,
+                    n => n,
+                };
                 let Some(&(tn, data)) = tiles.get(i) else { break };
                 let mut w = if parse {
                     let r = std::mem::take(&mut *recs[i].lock().unwrap_or_else(PoisonError::into_inner));
@@ -627,7 +637,13 @@ fn decode_tiles_par(f: &mut FrameDec, cdf: &Cdfs, tiles: &[(usize, &[u8])], thre
                 } else {
                     Box::new(shared.tile_worker(tn / cols, tn % cols))
                 };
-                let res = w.decode_tile(data, tn / cols, tn % cols, Box::new(cdf.clone()));
+                let res = w.decode_tile(data, tn / cols, tn % cols, Box::new(cdf.clone())).map(|out| match early {
+                    Some(take) if tn == ctx_tile => {
+                        take(out);
+                        None
+                    }
+                    _ => Some(out),
+                });
                 if res.is_ok() {
                     if let Some(mut o) = outs[tn].lock().ok().and_then(|mut o| o.take()) {
                         w.write_out(&mut o);
@@ -676,10 +692,15 @@ fn is_last_tile_group(h: &FrameHeader, data: &[u8]) -> Result<bool> {
     Ok(end == num - 1)
 }
 
+/// Takes the context update tile's CDFs from whichever thread decoded it.
+type TakeCdfs<'a> = &'a (dyn Fn(Box<Cdfs>) + Sync);
+
 /// Decodes one tile group into `f` from `cdf`, updating `saved` when the context update tile runs.
 /// When `owned_cdf` is `Some` and the tile group has a single tile (`tiles.len() == 1`), moves
 /// `owned_cdf` directly into `decode_tile` without cloning the 40 KB `Cdfs` table.
-fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Option<Box<Cdfs>>, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool) -> Result<()> {
+/// `early`, if it is called, gets the CDFs that `saved` would.
+#[allow(clippy::too_many_arguments)]
+fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Option<Box<Cdfs>>, saved: &mut Option<Box<Cdfs>>, data: &[u8], threads: usize, spare: &mut Vec<block::BlockRecs>, pool: &Av1BufPool, early: Option<TakeCdfs>) -> Result<()> {
     let h = &f.h;
     let num = h.num_tiles();
     let mut b = Bits::new(data);
@@ -710,10 +731,10 @@ fn decode_tile_group(f: &mut FrameDec, cdf: Option<&Cdfs>, owned_cdf: &mut Optio
     // Intra block copy predicts from the frame being decoded, so its tiles decode in place.
     if threads > 1 && tiles.len() > 1 && !h.allow_intrabc {
         let base = cdf.unwrap_or_else(|| owned_cdf.as_deref().expect("cdf"));
-        for (tn, res) in decode_tiles_par(f, base, &tiles, threads, spare, pool) {
+        for (tn, res) in decode_tiles_par(f, base, &tiles, threads, spare, pool, early) {
             let out = res?;
             if tn == ctx_tile {
-                *saved = Some(out);
+                *saved = out;
             }
         }
     } else if tiles.len() == 1 {
@@ -1096,6 +1117,21 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 }
             }
             let mut saved: Option<Box<Cdfs>> = None;
+            // Later frames can start from the CDFs before the other tiles are parsed, unless they
+            // need the segment ids too.
+            let early_cdfs = AtomicBool::new(false);
+            let publish_early = |mut c: Box<Cdfs>| {
+                c.clear_counts();
+                early_cdfs.store(true, Ordering::Release);
+                job.slot.publish_cdfs(Arc::from(c));
+            };
+            let take_cdfs: Option<TakeCdfs> = match &early {
+                Some(pic) if !f.h.seg_enabled && !f.h.disable_frame_end_update_cdf => {
+                    let _ = pic.seg_ids.set(Vec::new());
+                    Some(&publish_early)
+                }
+                _ => None,
+            };
             let dec_res = (|| -> Result<()> {
                 let tile_threads = if tile_workers {
                     spare_threads(job.max_threads, &job.active_running)
@@ -1107,12 +1143,12 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 };
                 if single_tile_reuse {
                     // Move `owned_cdf` directly into the single tile with zero extra 40 KB clone.
-                    decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads, &mut sc.spare_recs, &job.buf_pool)?;
+                    decode_tile_group(&mut f, None, &mut owned_cdf, &mut saved, &job.tile_groups[0], tile_threads, &mut sc.spare_recs, &job.buf_pool, take_cdfs)?;
                 } else {
                     let base = owned_cdf.as_deref();
                     let mut no_take = None;
                     for tg in &job.tile_groups {
-                        decode_tile_group(&mut f, base, &mut no_take, &mut saved, tg, tile_threads, &mut sc.spare_recs, &job.buf_pool)?;
+                        decode_tile_group(&mut f, base, &mut no_take, &mut saved, tg, tile_threads, &mut sc.spare_recs, &job.buf_pool, take_cdfs)?;
                     }
                 }
                 Ok(())
@@ -1179,21 +1215,23 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 return Ok(());
             }
 
-            let final_cdfs: Arc<Cdfs> = if f.h.disable_frame_end_update_cdf {
+            let final_cdfs: Option<Arc<Cdfs>> = if early_cdfs.into_inner() {
+                None
+            } else if f.h.disable_frame_end_update_cdf {
                 if let Some(mut c) = owned_cdf {
                     c.clear_counts();
-                    Arc::from(c)
+                    Some(Arc::from(c))
                 } else {
-                    cdf_ref.unwrap()
+                    cdf_ref
                 }
             } else if let Some(mut s) = saved {
                 s.clear_counts();
-                Arc::from(s)
+                Some(Arc::from(s))
             } else if let Some(mut c) = owned_cdf {
                 c.clear_counts();
-                Arc::from(c)
+                Some(Arc::from(c))
             } else {
-                cdf_ref.unwrap()
+                cdf_ref
             };
 
             let seg_ids = if !f.h.seg_enabled {
@@ -1210,9 +1248,11 @@ fn run_frame_job(job: FrameJob) -> Option<Error> {
                 if new {
                     refs_parsed()?;
                     job.slot.publish_pic(pic.clone());
-                    job.slot.publish_cdfs(final_cdfs);
-                } else {
-                    job.slot.publish_cdfs(final_cdfs);
+                }
+                if let Some(c) = final_cdfs {
+                    job.slot.publish_cdfs(c);
+                }
+                if !new {
                     refs_parsed()?;
                 }
                 job.slot.publish_parsed();
