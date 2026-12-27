@@ -1,22 +1,19 @@
 import ExpoModulesCore
 import UIKit
 
-private final class MetalView: UIView {
-  override class var layerClass: AnyClass { CAMetalLayer.self }
-}
-
 /// The layer the video is drawn on, in the picture's shape. Pinching switches between fitting and filling the view.
 class PlayerView: ExpoView {
   let onTap = EventDispatcher()
   let onDoubleTap = EventDispatcher()
-  private let metal = MetalView()
+  /// Not the layer of a view: the engine sets it up on its own thread, and UIKit forbids that for those.
+  private let metal = CAMetalLayer()
   private var attached = false
   private var fill = false
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
     clipsToBounds = true
-    addSubview(metal)
+    layer.addSublayer(metal)
     let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
     double.numberOfTapsRequired = 2
     let single = UITapGestureRecognizer(target: self, action: #selector(tapped))
@@ -65,15 +62,19 @@ class PlayerView: ExpoView {
     }
     let frame = CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
     if attached, frame == metal.frame { return }
-    metal.frame = frame
     let scale = screen.nativeScale
-    metal.contentScaleFactor = scale
+    // a layer of its own would glide to its new place
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    metal.frame = frame
+    metal.contentsScale = scale
+    CATransaction.commit()
     let (width, height) = (UInt32(max(1, size.width * scale)), UInt32(max(1, size.height * scale)))
     if attached {
       ironav_resize(Playback.shared.engine, width, height)
     } else {
       attached = true
-      ironav_attach(Playback.shared.engine, Unmanaged.passUnretained(metal.layer).toOpaque(), width, height)
+      ironav_attach(Playback.shared.engine, Unmanaged.passUnretained(metal).toOpaque(), width, height)
     }
   }
 

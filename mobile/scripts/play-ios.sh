@@ -60,3 +60,9 @@ rm "$out"/*.rgb
 
 xcrun simctl spawn "$phone" log show --last 5m --style compact --predicate 'eventMessage BEGINSWITH "IronAV: "' | tee "$out/decoder.txt"
 grep -q "video decoder videotoolbox" "$out/decoder.txt"
+# UIKit only logs this today
+wrong=$(xcrun simctl spawn "$phone" log show --last 5m --style compact --predicate 'process == "IronAV" AND eventMessage CONTAINS "off the main thread"')
+if grep "off the main thread" <<< "$wrong"; then
+  echo "the app touches a view's layer off the main thread"
+  exit 1
+fi
