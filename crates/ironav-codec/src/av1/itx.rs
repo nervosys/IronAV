@@ -424,6 +424,17 @@ unsafe fn add_residual_avx2(dst: &mut [u16], stride: usize, res: &[i32], w: usiz
     }
 }
 
+/// Whether the processor can run the transforms in `avx2_itx`.
+#[cfg(target_arch = "x86_64")]
+fn vector_itx() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "aarch64")]
+fn vector_itx() -> bool {
+    true
+}
+
 /// Inverse-transforms `dq` and adds the residual directly into `dst` (stride `stride`), clamping
 /// to `[0, (1 << bd) - 1]`. Uses fused AVX2 2D transforms on all sizes up to `64x64`, `bd <= 10`,
 /// `!lossless` across all 16 transform types, falling back to scalar + `add_residual_block`.
@@ -432,12 +443,12 @@ pub fn inverse_transform_add(dq: &[i32], tx: usize, tx_type: u8, bd: u32, lossle
     let log2w = TX_W_LOG2[tx] as u32;
     let log2h = TX_H_LOG2[tx] as u32;
     let (w, h) = (1usize << log2w, 1usize << log2h);
-    #[cfg(target_arch = "x86_64")]
-    if !lossless && bd <= 10 && w <= 64 && h <= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if !lossless && bd <= 10 && w <= 64 && h <= 64 && vector_itx() {
         let (col_kind, row_kind) = TX_1D_KINDS[tx_type as usize];
         let supported = |k: u8, l: u32| k == 0 || (k == 3 && l <= 5) || ((k == 1 || k == 2) && l <= 4);
         if supported(row_kind, log2w) && supported(col_kind, log2h) {
-            // SAFETY: AVX2 checked above; `w, h <= 64`, `bd <= 10`, `dst` covers `h` rows of `w` samples.
+            // SAFETY: the processor can run them (checked above); `w, h <= 64`, `bd <= 10`, `dst` covers `h` rows of `w` samples.
             unsafe { avx2_itx::inverse_transform_add_avx2(dq, tx, row_kind, col_kind, log2w, log2h, bd, dst, stride) };
             return;
         }
@@ -453,12 +464,12 @@ pub fn inverse_transform_add_u8(dq: &[i32], tx: usize, tx_type: u8, lossless: bo
     let log2w = TX_W_LOG2[tx] as u32;
     let log2h = TX_H_LOG2[tx] as u32;
     let (w, h) = (1usize << log2w, 1usize << log2h);
-    #[cfg(target_arch = "x86_64")]
-    if !lossless && w <= 64 && h <= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if !lossless && w <= 64 && h <= 64 && vector_itx() {
         let (col_kind, row_kind) = TX_1D_KINDS[tx_type as usize];
         let supported = |k: u8, l: u32| k == 0 || (k == 3 && l <= 5) || ((k == 1 || k == 2) && l <= 4);
         if supported(row_kind, log2w) && supported(col_kind, log2h) {
-            // SAFETY: AVX2 checked above; `w, h <= 64`, `dst` covers `h` rows of `w` samples.
+            // SAFETY: the processor can run them (checked above); `w, h <= 64`, `dst` covers `h` rows of `w` samples.
             unsafe { avx2_itx::inverse_transform_add_u8_avx2(dq, tx, row_kind, col_kind, log2w, log2h, dst, stride) };
             return;
         }
@@ -467,12 +478,21 @@ pub fn inverse_transform_add_u8(dq: &[i32], tx: usize, tx_type: u8, lossless: bo
     add_residual_block_u8(dst, stride, res, w, h);
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The vector transforms, eight rows or columns at a time: AVX2, or on AArch64 the same operations
+/// on pairs of NEON registers.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod avx2_itx {
     use super::super::itx1d::{COSPI_INV, SINPI_INV};
     use super::super::tables::TRANSFORM_ROW_SHIFT;
+    #[cfg(target_arch = "aarch64")]
+    use super::super::neon256::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
+    #[cfg(target_arch = "aarch64")]
+    use super::super::neon256::butterfly as btf;
+
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn btf(w0: i32, in0: __m256i, w1: i32, in1: __m256i) -> __m256i {
         let p0 = _mm256_mullo_epi32(in0, _mm256_set1_epi32(w0));
@@ -518,7 +538,7 @@ mod avx2_itx {
         r[7] = _mm256_permute2x128_si256::<0x31>(u3, u7);
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn idct4(x: [__m256i; 4], vmin: __m256i, vmax: __m256i) -> [__m256i; 4] {
         let s0 = btf(COSPI_INV[32], x[0], COSPI_INV[32], x[2]);
         let s1 = btf(COSPI_INV[32], x[0], -COSPI_INV[32], x[2]);
@@ -532,7 +552,7 @@ mod avx2_itx {
         ]
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn iadst4(x: [__m256i; 4]) -> [__m256i; 4] {
         let v2048 = _mm256_set1_epi32(2048);
         let s0 = _mm256_mullo_epi32(x[0], _mm256_set1_epi32(SINPI_INV[1]));
@@ -557,7 +577,7 @@ mod avx2_itx {
         ]
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn idct8(x: [__m256i; 8], vmin: __m256i, vmax: __m256i) -> [__m256i; 8] {
         let e = idct4([x[0], x[2], x[4], x[6]], vmin, vmax);
         let s2_0 = btf(COSPI_INV[56], x[1], -COSPI_INV[8], x[7]);
@@ -582,7 +602,7 @@ mod avx2_itx {
         ]
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn iadst8(x: [__m256i; 8], vmin: __m256i, vmax: __m256i) -> [__m256i; 8] {
         let s1 = [x[7], x[0], x[5], x[2], x[3], x[4], x[1], x[6]];
         let s2 = [
@@ -638,7 +658,7 @@ mod avx2_itx {
         [s6[0], neg(s6[4]), s6[6], neg(s6[2]), s6[3], neg(s6[7]), s6[5], neg(s6[1])]
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn idct16(x: &mut [__m256i], vmin: __m256i, vmax: __m256i) {
         let e = idct8([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]], vmin, vmax);
         let s1 = [x[1], x[9], x[5], x[13], x[3], x[11], x[7], x[15]];
@@ -698,7 +718,7 @@ mod avx2_itx {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn idct32(x: &mut [__m256i], vmin: __m256i, vmax: __m256i) {
         let mut e = [
             x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], x[16], x[18], x[20], x[22], x[24], x[26], x[28], x[30],
@@ -839,7 +859,7 @@ mod avx2_itx {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn iadst16(x: &mut [__m256i], vmin: __m256i, vmax: __m256i) {
         let s1 = [x[15], x[0], x[13], x[2], x[11], x[4], x[9], x[6], x[7], x[8], x[5], x[10], x[3], x[12], x[1], x[14]];
         let s2 = [
@@ -971,7 +991,7 @@ mod avx2_itx {
 
     /// AVX2 64-pt IDCT matching `av1_idct64` bit-for-bit (noting that AV1 inputs `x[32..64]` are 0,
     /// yet keeping the general butterfly so it matches any 64-element input).
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn idct64(x: &mut [__m256i], vmin: __m256i, vmax: __m256i) {
         let mut e: [__m256i; 32] = std::array::from_fn(|i| x[2 * i]);
         idct32(&mut e, vmin, vmax);
@@ -1141,7 +1161,7 @@ mod avx2_itx {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     unsafe fn tx1d_x8(kind: u8, log2n: u32, v: &mut [__m256i], vmin: __m256i, vmax: __m256i) {
         match (kind, log2n) {
             (0, 2) => {
@@ -1208,7 +1228,7 @@ mod avx2_itx {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     #[allow(clippy::too_many_arguments)]
     unsafe fn row_pass_avx2(
         dq: &[i32],
@@ -1329,7 +1349,7 @@ mod avx2_itx {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn inverse_transform_add_avx2(
         dq: &[i32],
@@ -1355,6 +1375,7 @@ mod avx2_itx {
 
         let mut v = [zero; 64];
         let max_px = (1i32 << bd) - 1;
+        #[cfg(target_arch = "x86_64")]
         let vmax_px = _mm256_set1_epi32(max_px);
         let v8 = _mm256_set1_epi32(8);
         let dp = dst.as_mut_ptr();
@@ -1370,14 +1391,19 @@ mod avx2_itx {
                 return;
             }
             tx1d_x8(col_kind, log2h, &mut v[..h], cmin, cmax);
-            let zero128 = _mm_setzero_si128();
-            let vmax128 = _mm_set1_epi32(max_px);
+            #[cfg(target_arch = "x86_64")]
+            let (zero128, vmax128) = (_mm_setzero_si128(), _mm_set1_epi32(max_px));
             for r in 0..h {
-                let res = _mm256_castsi256_si128(_mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4));
+                let res = _mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4);
                 let p = dp.add(r * stride);
-                let cur = _mm_cvtepu16_epi32(_mm_loadl_epi64(p.cast()));
-                let sum = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(cur, res), zero128), vmax128);
-                _mm_storel_epi64(p.cast(), _mm_packus_epi32(sum, sum));
+                #[cfg(target_arch = "aarch64")]
+                add_to_u16::<false>(p, res, max_px);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let cur = _mm_cvtepu16_epi32(_mm_loadl_epi64(p.cast()));
+                    let sum = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(cur, _mm256_castsi256_si128(res)), zero128), vmax128);
+                    _mm_storel_epi64(p.cast(), _mm_packus_epi32(sum, sum));
+                }
             }
         } else {
             let mut c0 = 0usize;
@@ -1399,17 +1425,22 @@ mod avx2_itx {
                 for r in 0..h {
                     let res = _mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4);
                     let p = dp.add(r * stride + c0);
-                    let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
-                    let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax_px);
-                    let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(sum, sum), 0xD8);
-                    _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+                    #[cfg(target_arch = "aarch64")]
+                    add_to_u16::<true>(p, res, max_px);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let cur = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast()));
+                        let sum = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cur, res), zero), vmax_px);
+                        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(sum, sum), 0xD8);
+                        _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(packed));
+                    }
                 }
                 c0 += 8;
             }
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn inverse_transform_add_u8_avx2(
         dq: &[i32],
@@ -1447,12 +1478,17 @@ mod avx2_itx {
             }
             tx1d_x8(col_kind, log2h, &mut v[..h], cmin, cmax);
             for r in 0..h {
-                let res = _mm256_castsi256_si128(_mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4));
+                let res = _mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4);
                 let p = dp.add(r * stride);
-                let cur = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p as *const i32).read_unaligned()));
-                let sum = _mm_add_epi32(cur, res);
-                let p16 = _mm_packs_epi32(sum, sum);
-                (p as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16)));
+                #[cfg(target_arch = "aarch64")]
+                add_to_u8::<false>(p, res);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let cur = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p as *const i32).read_unaligned()));
+                    let sum = _mm_add_epi32(cur, _mm256_castsi256_si128(res));
+                    let p16 = _mm_packs_epi32(sum, sum);
+                    (p as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(p16, p16)));
+                }
             }
         } else {
             let mut c0 = 0usize;
@@ -1474,10 +1510,15 @@ mod avx2_itx {
                 for r in 0..h {
                     let res = _mm256_srai_epi32(_mm256_add_epi32(v[r], v8), 4);
                     let p = dp.add(r * stride + c0);
-                    let cur = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast()));
-                    let sum = _mm256_add_epi32(cur, res);
-                    let p16 = _mm_packs_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
-                    _mm_storel_epi64(p.cast(), _mm_packus_epi16(p16, p16));
+                    #[cfg(target_arch = "aarch64")]
+                    add_to_u8::<true>(p, res);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let cur = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast()));
+                        let sum = _mm256_add_epi32(cur, res);
+                        let p16 = _mm_packs_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+                        _mm_storel_epi64(p.cast(), _mm_packus_epi16(p16, p16));
+                    }
                 }
                 c0 += 8;
             }

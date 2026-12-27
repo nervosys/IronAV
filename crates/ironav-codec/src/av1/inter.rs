@@ -491,10 +491,15 @@ impl FrameDec {
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
-            for i in 0..w * h {
-                let d = round2((self.pred16[0][i] as i32 - self.pred16[1][i] as i32).abs(), post);
-                let v = (38 + d / 16).clamp(0, 64) as u8;
-                self.mask[i] = if inv { 64 - v } else { v };
+            if cfg!(target_arch = "aarch64") && w * h >= 16 {
+                #[cfg(target_arch = "aarch64")]
+                super::neon::diff_mask(&self.pred16[0][..w * h], &self.pred16[1][..w * h], &mut self.mask[..w * h], post, inv);
+            } else {
+                for i in 0..w * h {
+                    let d = round2((self.pred16[0][i] as i32 - self.pred16[1][i] as i32).abs(), post);
+                    let v = (38 + d / 16).clamp(0, 64) as u8;
+                    self.mask[i] = if inv { 64 - v } else { v };
+                }
             }
         } else if ct == COMPOUND_INTRA && ii {
             let scale = 128 / w.max(h);
@@ -548,10 +553,15 @@ impl FrameDec {
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
-            for i in 0..h {
-                for j in 0..w {
-                    let k = i * w + j;
-                    dst.data[(dy + i) * stride + dx + j] = round2(p0[k] as i32 + p1[k] as i32, 1 + post).clamp(0, 255) as u8;
+            if cfg!(target_arch = "aarch64") && w >= 4 {
+                #[cfg(target_arch = "aarch64")]
+                super::neon::average(p0, p1, &mut dst.data[dy * stride + dx..], stride, w, h, 1 + post);
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(dy + i) * stride + dx + j] = round2(p0[k] as i32 + p1[k] as i32, 1 + post).clamp(0, 255) as u8;
+                    }
                 }
             }
         } else if compound && ct == COMPOUND_DISTANCE {
@@ -568,10 +578,15 @@ impl FrameDec {
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
-            for i in 0..h {
-                for j in 0..w {
-                    let k = i * w + j;
-                    dst.data[(dy + i) * stride + dx + j] = round2(fw * p0[k] as i32 + bw_ * p1[k] as i32, 4 + post).clamp(0, 255) as u8;
+            if cfg!(target_arch = "aarch64") && w >= 4 {
+                #[cfg(target_arch = "aarch64")]
+                super::neon::weighted_average(p0, p1, &mut dst.data[dy * stride + dx..], stride, w, h, (fw, bw_), 4 + post);
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let k = i * w + j;
+                        dst.data[(dy + i) * stride + dx + j] = round2(fw * p0[k] as i32 + bw_ * p1[k] as i32, 4 + post).clamp(0, 255) as u8;
+                    }
                 }
             }
         } else {
@@ -606,25 +621,30 @@ impl FrameDec {
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
-            for i in 0..h {
-                for j in 0..w {
-                    let mv = if full {
-                        mk[i * ms + j] as i32
-                    } else if ssy == 0 {
-                        round2(mk[i * ms + 2 * j] as i32 + mk[i * ms + 2 * j + 1] as i32, 1)
-                    } else if ssx == 0 {
-                        round2(mk[2 * i * ms + j] as i32 + mk[(2 * i + 1) * ms + j] as i32, 1)
-                    } else {
-                        let (a, b) = (2 * i * ms + 2 * j, (2 * i + 1) * ms + 2 * j);
-                        round2(mk[a] as i32 + mk[a + 1] as i32 + mk[b] as i32 + mk[b + 1] as i32, 2)
-                    };
-                    let k = i * w + j;
-                    let o = &mut dst.data[(dy + i) * stride + dx + j];
-                    *o = if ii {
-                        round2(mv * *o as i32 + (64 - mv) * (p0[k] as i32).clamp(0, 255), 6) as u8
-                    } else {
-                        round2(mv * p0[k] as i32 + (64 - mv) * p1[k] as i32, 6 + post).clamp(0, 255) as u8
-                    };
+            if cfg!(target_arch = "aarch64") && !ii && full && w >= 8 {
+                #[cfg(target_arch = "aarch64")]
+                super::neon::mask_blend(p0, p1, mk, ms, &mut dst.data[dy * stride + dx..], stride, w, h, 6 + post);
+            } else {
+                for i in 0..h {
+                    for j in 0..w {
+                        let mv = if full {
+                            mk[i * ms + j] as i32
+                        } else if ssy == 0 {
+                            round2(mk[i * ms + 2 * j] as i32 + mk[i * ms + 2 * j + 1] as i32, 1)
+                        } else if ssx == 0 {
+                            round2(mk[2 * i * ms + j] as i32 + mk[(2 * i + 1) * ms + j] as i32, 1)
+                        } else {
+                            let (a, b) = (2 * i * ms + 2 * j, (2 * i + 1) * ms + 2 * j);
+                            round2(mk[a] as i32 + mk[a + 1] as i32 + mk[b] as i32 + mk[b + 1] as i32, 2)
+                        };
+                        let k = i * w + j;
+                        let o = &mut dst.data[(dy + i) * stride + dx + j];
+                        *o = if ii {
+                            round2(mv * *o as i32 + (64 - mv) * (p0[k] as i32).clamp(0, 255), 6) as u8
+                        } else {
+                            round2(mv * p0[k] as i32 + (64 - mv) * p1[k] as i32, 6 + post).clamp(0, 255) as u8
+                        };
+                    }
                 }
             }
         }
@@ -2046,10 +2066,11 @@ unsafe fn av1_vert_block_avx2(tmp: &[i16], out: &mut [i32], w: usize, h: usize, 
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod simd_tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn av1_subpel_avx2_matches_scalar() {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -2157,6 +2178,40 @@ mod simd_tests {
                         av1_unscaled_u8_to_i16(&rdata8, rstride, last_x, last_y, &mut out11, &mut tmp, ix, iy, hx, hy, w, h, filt, 11, has_avx2);
                         assert_eq!(out11, ref_i16_r11, "u8->i16 r11 w={w} h={h} ix={ix} iy={iy} hx={hx} hy={hy} f={f}");
                     }
+                }
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        for &(w, h) in &[(4usize, 4usize), (4, 16), (8, 8), (16, 8), (32, 8), (64, 16)] {
+            use super::super::neon;
+            let p0: Vec<i16> = (0..w * h).map(|_| ((next() >> 18) as i16) - 2000).collect();
+            let p1: Vec<i16> = (0..w * h).map(|_| ((next() >> 18) as i16) - 2000).collect();
+            let mk: Vec<u8> = (0..w * h).map(|_| ((next() >> 24) % 65) as u8).collect();
+            let stride = w + 5;
+            let check = |name: &str, got: Vec<u8>, want: &dyn Fn(usize) -> i32| {
+                let mut b = vec![0u8; stride * h];
+                for i in 0..w * h {
+                    b[i / w * stride + i % w] = want(i).clamp(0, 255) as u8;
+                }
+                assert_eq!(got, b, "{name} w={w} h={h}");
+            };
+            let (x, y) = (|i: usize| p0[i] as i32, |i: usize| p1[i] as i32);
+            let mut a = vec![0u8; stride * h];
+            neon::average(&p0, &p1, &mut a, stride, w, h, 5);
+            check("average", a, &|i| round2(x(i) + y(i), 5));
+            let mut a = vec![0u8; stride * h];
+            neon::weighted_average(&p0, &p1, &mut a, stride, w, h, (11, 5), 8);
+            check("weighted average", a, &|i| round2(11 * x(i) + 5 * y(i), 8));
+            let mut a = vec![0u8; stride * h];
+            neon::mask_blend(&p0, &p1, &mk, w, &mut a, stride, w, h, 10);
+            check("mask blend", a, &|i| round2(mk[i] as i32 * x(i) + (64 - mk[i] as i32) * y(i), 10));
+            for inv in [false, true] {
+                let mut m = vec![0u8; w * h];
+                neon::diff_mask(&p0, &p1, &mut m, 4, inv);
+                for i in 0..w * h {
+                    let v = (38 + round2((x(i) - y(i)).abs(), 4) / 16).clamp(0, 64);
+                    assert_eq!(m[i] as i32, if inv { 64 - v } else { v }, "difference mask w={w} inv={inv}");
                 }
             }
         }
@@ -2284,6 +2339,11 @@ fn av1_unscaled_u8_to_u8(
                 unsafe { av1_horiz_1d_u8_to_u8_avx2(s, drow, hf8) };
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if w >= 4 {
+                super::neon::horiz_row(s, drow, hf8, taps(hf8), true);
+                continue;
+            }
             for c in 0..w {
                 let hsum = hf8[0] as i32 * s[c] as i32
                     + hf8[1] as i32 * s[c + 1] as i32
@@ -2315,6 +2375,16 @@ fn av1_unscaled_u8_to_u8(
             }
             // SAFETY: AVX2 checked once per frame; all `h + 7` row pointers have `>= w` bytes.
             unsafe { av1_vert_1d_u8_to_u8_avx2(&rptrs[..h + 7], dst, dstride, w, h, vf8) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if inside_x && w >= 4 {
+            for (r, slot) in rptrs.iter_mut().enumerate().take(h + 7) {
+                let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+                *slot = rdata[yy * rstride + ix as usize..][..w].as_ptr();
+            }
+            // SAFETY: each row has `w` samples (sliced above).
+            unsafe { super::neon::vert_u8(&rptrs[..h + 7], dst, dstride, w, h, vf8, taps(vf8), 6) };
             return;
         }
         let _ = (has_avx2, &rptrs);
@@ -2377,6 +2447,11 @@ fn av1_unscaled_u8_to_u8(
             unsafe { av1_horiz_u8_to_i16_avx2(s, t, hf8) };
             continue;
         }
+        #[cfg(target_arch = "aarch64")]
+        if w >= 4 {
+            super::neon::horiz_row(s, t, hf8, taps(hf8), false);
+            continue;
+        }
         for c in 0..w {
             let hsum = hf8[0] as i32 * s[c] as i32
                 + hf8[1] as i32 * s[c + 1] as i32
@@ -2393,6 +2468,11 @@ fn av1_unscaled_u8_to_u8(
     if has_avx2 && w >= 4 {
         // SAFETY: AVX2 checked once per frame; `tmp` has `(h + 7) * w`, `dst` covers `h` rows.
         unsafe { av1_vert_2d_i16_to_u8_avx2(tmp, dst, dstride, w, h, vf16) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if w >= 4 {
+        super::neon::vert_i16(tmp, dst, dstride, w, h, vf16, taps(vf16), 11);
         return;
     }
     for r in 0..h {
@@ -2502,6 +2582,11 @@ fn av1_unscaled_u8_to_i16(
                 }
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if w >= 4 {
+                super::neon::horiz_row(s, drow, hf8, taps(hf8), r1 != 7);
+                continue;
+            }
             for c in 0..w {
                 let hsum = hf8[0] as i32 * s[c] as i32
                     + hf8[1] as i32 * s[c + 1] as i32
@@ -2531,6 +2616,16 @@ fn av1_unscaled_u8_to_i16(
             }
             // SAFETY: AVX2 checked once per frame.
             unsafe { av1_vert_1d_u8_to_i16_avx2(&rptrs[..h + 7], out, w, h, vf8, r1) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if inside_x && w >= 4 {
+            for (r, slot) in rptrs.iter_mut().enumerate().take(h + 7) {
+                let yy = (iy + r as i32 - 3).clamp(0, last_y) as usize;
+                *slot = rdata[yy * rstride + ix as usize..][..w].as_ptr();
+            }
+            // SAFETY: each row has `w` samples (sliced above).
+            unsafe { super::neon::vert_u8(&rptrs[..h + 7], out, w, w, h, vf8, taps(vf8), if r1 == 7 { 2 } else { 6 }) };
             return;
         }
         let _ = (has_avx2, &rptrs);
@@ -2593,6 +2688,11 @@ fn av1_unscaled_u8_to_i16(
             unsafe { av1_horiz_u8_to_i16_avx2(s, t, hf8) };
             continue;
         }
+        #[cfg(target_arch = "aarch64")]
+        if w >= 4 {
+            super::neon::horiz_row(s, t, hf8, taps(hf8), false);
+            continue;
+        }
         for c in 0..w {
             let hsum = hf8[0] as i32 * s[c] as i32
                 + hf8[1] as i32 * s[c + 1] as i32
@@ -2609,6 +2709,11 @@ fn av1_unscaled_u8_to_i16(
     if has_avx2 && w >= 4 {
         // SAFETY: AVX2 checked once per frame.
         unsafe { av1_vert_2d_i16_to_i16_avx2(tmp, out, w, h, vf16, r1) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if w >= 4 {
+        super::neon::vert_i16(tmp, out, w, w, h, vf16, taps(vf16), r1);
         return;
     }
     for r in 0..h {
