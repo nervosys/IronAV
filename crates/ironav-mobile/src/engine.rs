@@ -289,7 +289,7 @@ impl Stage {
 
     /// A hardware decoder can fail in the middle of a file, or on a kind it said it could do. IronAV's own go on.
     fn rescue(&mut self) {
-        let Some(p) = self.player.clone().filter(|p| p.info().video.as_ref().is_some_and(|v| v.on_surface)) else { return };
+        let Some(p) = self.player.clone().filter(|p| p.info().video.as_ref().is_some_and(|v| v.on_surface || v.decoder != "software")) else { return };
         let Some(error) = p.error() else { return };
         log::warn!("the video hardware failed, so decoding without it: {}", error.message);
         let status = p.status();
