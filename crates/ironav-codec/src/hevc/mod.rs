@@ -17,6 +17,8 @@ mod filter;
 mod frame;
 mod inter;
 mod intra;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod enc;
 pub use enc::HevcEncoder;
 pub(crate) mod ps;

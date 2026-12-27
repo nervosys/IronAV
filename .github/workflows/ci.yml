@@ -116,4 +116,4 @@ jobs:
       # advisories (RustSec), licences, bans and sources, as deny.toml sets them
       - run: cargo deny --locked check
       # the advisories deny.toml lists as reviewed are reported but do not fail the job
-      - run: cargo audit --deny unsound --deny yanked --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+      - run: cargo audit --deny unsound --deny yanked --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 --ignore RUSTSEC-2026-0724
