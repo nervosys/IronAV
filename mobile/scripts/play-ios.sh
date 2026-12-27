@@ -17,7 +17,7 @@ import json, sys
 runtimes = json.load(sys.stdin)["devices"]
 print([d["udid"] for r in sorted(runtimes) if "iOS" in r for d in runtimes[r] if d["name"].startswith("iPhone")][-1])')
 xcrun simctl bootstatus "$phone" -b
-trap 'xcrun simctl spawn "$phone" log show --last 5m --style compact --predicate "process == \"IronAV\"" > "$out/log.txt" 2>&1 || true; xcrun simctl shutdown "$phone" || true' EXIT
+trap 'xcrun simctl spawn "$phone" log show --last 10m --style compact --predicate "process == \"IronAV\"" > "$out/log.txt" 2>&1 || true; xcrun simctl shutdown "$phone" || true' EXIT
 xcrun simctl install "$phone" "$app"
 xcrun simctl launch "$phone" "$id"
 sleep 10
@@ -27,7 +27,15 @@ documents=$(xcrun simctl get_app_container "$phone" "$id" data)/Documents
 mkdir -p "$documents"
 cp "$out/clip.mp4" "$documents/"
 xcrun simctl openurl "$phone" "file://$documents/clip.mp4"
-sleep 12
+# A busy Mac has taken half a minute to compile the shaders.
+for _ in $(seq 60); do
+  xcrun simctl spawn "$phone" log show --last 10m --style compact --predicate 'eventMessage BEGINSWITH "IronAV: "' > "$out/decoder.txt" || true
+  if grep -q "video decoder" "$out/decoder.txt"; then break; fi
+  sleep 3
+done
+cat "$out/decoder.txt"
+# until the controls have gone
+sleep 6
 xcrun simctl io "$phone" screenshot "$out/first.png"
 sleep 2
 xcrun simctl io "$phone" screenshot "$out/second.png"
@@ -58,10 +66,9 @@ assert x is not None and y is not None and abs(x - y) > 2, "the picture does not
 PY
 rm "$out"/*.rgb
 
-xcrun simctl spawn "$phone" log show --last 5m --style compact --predicate 'eventMessage BEGINSWITH "IronAV: "' | tee "$out/decoder.txt"
 grep -q "video decoder videotoolbox" "$out/decoder.txt"
 # UIKit only logs this today
-wrong=$(xcrun simctl spawn "$phone" log show --last 5m --style compact --predicate 'process == "IronAV" AND eventMessage CONTAINS "off the main thread"')
+wrong=$(xcrun simctl spawn "$phone" log show --last 10m --style compact --predicate 'process == "IronAV" AND eventMessage CONTAINS "off the main thread"')
 if grep "off the main thread" <<< "$wrong"; then
   echo "the app touches a view's layer off the main thread"
   exit 1
