@@ -1,4 +1,4 @@
-//! NEON kernels for 8-bit AV1 decoding. NEON is part of every AArch64 processor, so there is
+//! NEON kernels for AV1 decoding. NEON is part of every AArch64 processor, so there is
 //! nothing to detect at run time.
 use std::arch::aarch64::*;
 
@@ -93,6 +93,74 @@ pub(super) unsafe fn cdef_block<const W: usize, const MASKED: bool>(
     }
 }
 
+/// As `cdef_block`, for samples of up to 12 bits; `avail` is 0xFFFF where one is available.
+///
+/// # Safety
+/// As for `cdef_block`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn cdef_block_u16<const W: usize, const MASKED: bool>(
+    src: *const u16,
+    sstride: usize,
+    avail: *const u16,
+    dst: *mut u16,
+    dstride: usize,
+    h: usize,
+    (pri, pri_adj): (i32, i32),
+    (sec, sec_adj): (i32, i32),
+    pt: [i32; 2],
+    offs: &[isize; 12],
+) {
+    /// One row of 8 or two of 4.
+    #[inline(always)]
+    unsafe fn rows<const W: usize>(p: *const u16, stride: isize) -> uint16x8_t {
+        if W == 8 {
+            vld1q_u16(p)
+        } else {
+            vcombine_u16(vld1_u16(p), vld1_u16(p.offset(stride)))
+        }
+    }
+    let ss = sstride as isize;
+    let (vpri, vsec) = (vdupq_n_u16(pri as u16), vdupq_n_u16(sec as u16));
+    let (spri, ssec) = (vdupq_n_s16(-(pri_adj as i16)), vdupq_n_s16(-(sec_adj as i16)));
+    for y in (0..h).step_by(8 / W) {
+        let s = src.offset(y as isize * ss);
+        let x = rows::<W>(s, ss);
+        let (mut mx, mut mn) = (x, x);
+        let mut taps = |at: usize, n: usize, thr: uint16x8_t, shift: int16x8_t| {
+            let mut sum = vdupq_n_s16(0);
+            for &o in &offs[at..at + n] {
+                let mut p = rows::<W>(s.offset(o), ss);
+                if MASKED {
+                    p = vbslq_u16(rows::<W>(avail.offset(y as isize * ss + o), ss), p, x);
+                }
+                mx = vmaxq_u16(mx, p);
+                mn = vminq_u16(mn, p);
+                let d = vabdq_u16(p, x);
+                let mag = vminq_u16(d, vqsubq_u16(thr, vshlq_u16(d, shift)));
+                let neg = vreinterpretq_s16_u16(vcltq_u16(p, x));
+                sum = vaddq_s16(sum, vsubq_s16(veorq_s16(vreinterpretq_s16_u16(mag), neg), neg));
+            }
+            sum
+        };
+        // At most 12 * 240 + 12 * 64 in all, for 12 bits.
+        let mut sum = vmulq_n_s16(taps(0, 2, vpri, spri), pt[0] as i16);
+        sum = vmlaq_n_s16(sum, taps(2, 2, vpri, spri), pt[1] as i16);
+        sum = vmlaq_n_s16(sum, taps(4, 4, vsec, ssec), 2);
+        sum = vaddq_s16(sum, taps(8, 4, vsec, ssec));
+        let d = vrshrq_n_s16::<4>(vsraq_n_s16::<15>(sum, sum));
+        let v = vaddq_s16(vreinterpretq_s16_u16(x), d);
+        let v = vminq_s16(vmaxq_s16(v, vreinterpretq_s16_u16(mn)), vreinterpretq_s16_u16(mx));
+        let v = vreinterpretq_u16_s16(v);
+        let d = dst.add(y * dstride);
+        if W == 8 {
+            vst1q_u16(d, v);
+        } else {
+            vst1_u16(d, vget_low_u16(v));
+            vst1_u16(d.add(dstride), vget_high_u16(v));
+        }
+    }
+}
+
 /// Adds up eight rows, row `i` moved right by `i` lanes: lanes 0..8 and 8..16 of the sums.
 #[inline(always)]
 unsafe fn diagonals(r: [int16x8_t; 8]) -> (int16x8_t, int16x8_t) {
@@ -122,6 +190,21 @@ unsafe fn weighted((lo, hi): (int16x8_t, int16x8_t), w: &[i32; 16]) -> i64 {
 /// # Safety
 /// Eight rows of eight pixels must be readable at `src`.
 pub(super) unsafe fn cdef_costs(src: *const u8, stride: usize) -> [i64; 8] {
+    costs(|i| vreinterpretq_s16_u16(vsubl_u8(vld1_u8(src.add(i * stride)), vdup_n_u8(128))))
+}
+
+/// As `cdef_costs`, for samples of `bd` bits.
+///
+/// # Safety
+/// Eight rows of eight samples must be readable at `src`.
+pub(super) unsafe fn cdef_costs_u16(src: *const u16, stride: usize, bd: u32) -> [i64; 8] {
+    let shift = vdupq_n_s16(8 - bd as i16);
+    costs(|i| vsubq_s16(vreinterpretq_s16_u16(vshlq_u16(vld1q_u16(src.add(i * stride)), shift)), vdupq_n_s16(128)))
+}
+
+/// `cdef_costs` for the rows `row` gives, scaled to eight bits, less 128.
+#[inline(always)]
+unsafe fn costs(row: impl Fn(usize) -> int16x8_t) -> [i64; 8] {
     // 840 / n for a line of n pixels; the pairs of the odd directions count double.
     const W15: [i32; 16] = [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0];
     const W11: [i32; 16] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0];
@@ -132,7 +215,7 @@ pub(super) unsafe fn cdef_costs(src: *const u8, stride: usize) -> [i64; 8] {
     let mut pair_rev = [z; 8];
     let mut row_sq = 0i64;
     for i in 0..8 {
-        let v = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(src.add(i * stride)), vdup_n_u8(128)));
+        let v = row(i);
         r[i] = v;
         let q = vrev64q_s16(v);
         rev[i] = vextq_s16::<4>(q, q);
@@ -161,6 +244,31 @@ pub(super) trait Out: Copy {
     /// # Safety
     /// `n` (4 or 8) values must be writable at `p`.
     unsafe fn store(p: *mut Self, v: int16x8_t, n: usize);
+
+    /// As `store`, for results in two halves of 32 bits.
+    ///
+    /// # Safety
+    /// As for `store`.
+    #[inline(always)]
+    unsafe fn store_wide(p: *mut Self, lo: int32x4_t, hi: int32x4_t, n: usize) {
+        Self::store(p, vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)), n);
+    }
+}
+
+/// Predictions of more than 8 bits, which may not fit `i16`.
+impl Out for i32 {
+    #[inline(always)]
+    unsafe fn store(p: *mut i32, v: int16x8_t, n: usize) {
+        Self::store_wide(p, vmovl_s16(vget_low_s16(v)), vmovl_s16(vget_high_s16(v)), n);
+    }
+
+    #[inline(always)]
+    unsafe fn store_wide(p: *mut i32, lo: int32x4_t, hi: int32x4_t, n: usize) {
+        vst1q_s32(p, lo);
+        if n == 8 {
+            vst1q_s32(p.add(4), hi);
+        }
+    }
 }
 
 impl Out for i16 {
@@ -317,8 +425,7 @@ pub(super) fn vert_i16<T: Out>(tmp: &[i16], dst: &mut [T], dstride: usize, w: us
                     lo = vmlal_n_s16(lo, vget_low_s16(v[t]), vf[first + t]);
                     hi = vmlal_n_s16(hi, vget_high_s16(v[t]), vf[first + t]);
                 }
-                let s = vcombine_s16(vqmovn_s32(vrshlq_s32(lo, shift)), vqmovn_s32(vrshlq_s32(hi, shift)));
-                T::store(dst.add(r * dstride + c), s, n);
+                T::store_wide(dst.add(r * dstride + c), vrshlq_s32(lo, shift), vrshlq_s32(hi, shift), n);
                 for t in 0..N - 1 {
                     v[t] = v[t + 1];
                 }
@@ -396,4 +503,274 @@ pub(super) fn diff_mask(p0: &[i16], p1: &[i16], mask: &mut [u8], shift: u32, inv
             vst1_u8(m.as_mut_ptr(), if inv { vsub_u8(vdup_n_u8(64), v) } else { v });
         }
     }
+}
+
+/// The horizontal filter for one row of more than 8 bits: `src` starts 3 samples left of `dst` and
+/// has 7 more. The results are the sums shifted right by `shift`, rounded.
+pub(super) fn horiz_row_u16(src: &[u16], dst: &mut [i16], hf: &[i16; 8], taps: usize, shift: u32) {
+    #[inline(always)]
+    unsafe fn run<const N: usize>(src: &[u16], dst: &mut [i16], hf: &[i16; 8], shift: u32) {
+        let (w, n) = (dst.len(), step(dst.len()));
+        assert!(src.len() >= w + 7);
+        let first = (8 - N) / 2;
+        let shift = vdupq_n_s32(-(shift as i32));
+        for c in (0..w).step_by(n) {
+            let p = src.as_ptr().cast::<i16>().add(c + first);
+            let v = load_i16(p, n);
+            let mut lo = vmull_n_s16(vget_low_s16(v), hf[first]);
+            let mut hi = vmull_n_s16(vget_high_s16(v), hf[first]);
+            for t in 1..N {
+                let v = load_i16(p.add(t), n);
+                lo = vmlal_n_s16(lo, vget_low_s16(v), hf[first + t]);
+                hi = vmlal_n_s16(hi, vget_high_s16(v), hf[first + t]);
+            }
+            i16::store_wide(dst.as_mut_ptr().add(c), vrshlq_s32(lo, shift), vrshlq_s32(hi, shift), n);
+        }
+    }
+    // SAFETY: `run` checks that `src` has the 7 samples more; NEON is always there.
+    unsafe {
+        match taps {
+            4 => run::<4>(src, dst, hf, shift),
+            6 => run::<6>(src, dst, hf, shift),
+            _ => run::<8>(src, dst, hf, shift),
+        }
+    }
+}
+
+/// As `combine`, for predictions and samples of more than 8 bits, four at a time.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn combine_wide(p0: &[i32], p1: &[i32], dst: &mut [u16], stride: usize, w: usize, h: usize, max: i32, f: impl Fn(int32x4_t, int32x4_t, usize, usize) -> int32x4_t) {
+    assert!(w >= 4 && w.is_multiple_of(4) && p0.len() >= w * h && p1.len() >= w * h && dst.len() >= (h - 1) * stride + w);
+    for r in 0..h {
+        for c in (0..w).step_by(4) {
+            // SAFETY: the block lies in all three slices (asserted above).
+            unsafe {
+                let at = r * w + c;
+                let v = f(vld1q_s32(p0.as_ptr().add(at)), vld1q_s32(p1.as_ptr().add(at)), r, c);
+                vst1_u16(dst.as_mut_ptr().add(r * stride + c), vmin_u16(vqmovun_s32(v), vdup_n_u16(max as u16)));
+            }
+        }
+    }
+}
+
+/// `round2(p0 * w0 + p1 * w1, shift)` as samples up to `max`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn weighted_average_wide(p0: &[i32], p1: &[i32], dst: &mut [u16], stride: usize, w: usize, h: usize, (w0, w1): (i32, i32), shift: u32, max: i32) {
+    // SAFETY: NEON is always there.
+    combine_wide(p0, p1, dst, stride, w, h, max, |a, b, _, _| unsafe { vrshlq_s32(vmlaq_n_s32(vmulq_n_s32(a, w0), b, w1), vdupq_n_s32(-(shift as i32))) });
+}
+
+/// `round2(m * p0 + (64 - m) * p1, shift)` as samples up to `max`, with a mask value `m` for each.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mask_blend_wide(p0: &[i32], p1: &[i32], mask: &[u8], ms: usize, dst: &mut [u16], stride: usize, w: usize, h: usize, shift: u32, max: i32) {
+    assert!(mask.len() >= (h - 1) * ms + w);
+    // SAFETY: the mask covers the block (asserted above).
+    combine_wide(p0, p1, dst, stride, w, h, max, |a, b, r, c| unsafe {
+        let m = vmovl_s16(vget_low_s16(load_u8(mask.as_ptr().add(r * ms + c), 4)));
+        let s = vmlaq_s32(vmulq_s32(a, m), b, vsubq_s32(vdupq_n_s32(64), m));
+        vrshlq_s32(s, vdupq_n_s32(-(shift as i32)))
+    });
+}
+
+/// Samples the deblocking filter loads and stores four at a time.
+pub(super) trait Sample: Copy {
+    /// # Safety
+    /// Four samples must be readable at `p`.
+    unsafe fn load4(p: *const Self) -> int16x4_t;
+    /// # Safety
+    /// Four samples must be writable at `p`.
+    unsafe fn store4(p: *mut Self, v: int16x4_t);
+}
+
+impl Sample for u16 {
+    #[inline(always)]
+    unsafe fn load4(p: *const u16) -> int16x4_t {
+        vld1_s16(p.cast())
+    }
+    #[inline(always)]
+    unsafe fn store4(p: *mut u16, v: int16x4_t) {
+        vst1_s16(p.cast(), v);
+    }
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    unsafe fn load4(p: *const u8) -> int16x4_t {
+        vget_low_s16(load_u8(p, 4))
+    }
+    #[inline(always)]
+    unsafe fn store4(p: *mut u8, v: int16x4_t) {
+        u8::store(p, vcombine_s16(v, v), 4);
+    }
+}
+
+#[inline(always)]
+unsafe fn transpose4(r: [int16x4_t; 4]) -> [int16x4_t; 4] {
+    let (a, b) = (vtrn_s16(r[0], r[1]), vtrn_s16(r[2], r[3]));
+    let w = |v| vreinterpret_s32_s16(v);
+    let n = |v| vreinterpret_s16_s32(v);
+    let (c, d) = (vtrn_s32(w(a.0), w(b.0)), vtrn_s32(w(a.1), w(b.1)));
+    [n(c.0), n(d.0), n(c.1), n(d.1)]
+}
+
+/// Deblocks four positions along an edge, for up to 10 bits. `q0` is the first sample behind the
+/// edge; the edge is on its left with `VERTICAL`, otherwise above it. `size` is the filter size (4,
+/// 8 or 16) and `lim` are the limits as `lf` has them.
+///
+/// # Safety
+/// The samples the filter reads must be readable and writable: on both sides of the edge 2 for a
+/// size of 4, 3 for `chroma`, 4 for a size of 8 and 7 for 16.
+pub(super) unsafe fn deblock4<const VERTICAL: bool, T: Sample>(q0: *mut T, stride: usize, size: usize, chroma: bool, lim: [i32; 3], bd: u32) {
+    let st = stride as isize;
+    let n: isize = if size == 4 { 2 } else if chroma { 3 } else if size == 8 { 4 } else { 7 };
+    // s[8 + k] are the samples k behind the edge, or for k < 0 before it.
+    let mut s = [vdup_n_s16(0); 16];
+    let cols = |s: &mut [int16x4_t; 16], k: isize| {
+        let t = transpose4(std::array::from_fn(|i| T::load4(q0.offset(i as isize * st + k))));
+        s[(8 + k) as usize..(12 + k) as usize].copy_from_slice(&t);
+    };
+    if VERTICAL {
+        match n {
+            2 => cols(&mut s, -2),
+            3 => {
+                cols(&mut s, -3);
+                cols(&mut s, -1);
+            }
+            4 => {
+                cols(&mut s, -4);
+                cols(&mut s, 0);
+            }
+            _ => {
+                cols(&mut s, -7);
+                cols(&mut s, -3);
+                cols(&mut s, 1);
+                cols(&mut s, 3);
+            }
+        }
+    } else {
+        for k in -n..n {
+            s[(8 + k) as usize] = T::load4(q0.offset(k * st));
+        }
+    }
+    let radius = deblock_samples(&mut s, size, chroma, lim, bd);
+    if VERTICAL {
+        let put = |k: isize| {
+            let t = transpose4(std::array::from_fn(|i| s[(8 + k) as usize + i]));
+            for (i, &v) in t.iter().enumerate() {
+                T::store4(q0.offset(i as isize * st + k), v);
+            }
+        };
+        match radius {
+            0 => {}
+            2 => put(-2),
+            3 => {
+                put(-3);
+                put(-1);
+            }
+            _ => {
+                put(-6);
+                put(-2);
+                put(2);
+            }
+        }
+    } else {
+        for k in -radius..radius {
+            T::store4(q0.offset(k * st), s[(8 + k) as usize]);
+        }
+    }
+}
+
+/// The filter of `deblock4` on loaded samples. Returns how many on each side may have changed.
+#[inline(always)]
+unsafe fn deblock_samples(s: &mut [int16x4_t; 16], size: usize, chroma: bool, lim: [i32; 3], bd: u32) -> isize {
+    let any = |m: uint16x4_t| vget_lane_u64::<0>(vreinterpret_u64_u16(m)) != 0;
+    let o = *s;
+    let near = |a: usize, b: usize, v: int16x4_t| vcle_s16(vabd_s16(o[a], o[b]), v);
+    let [limit, blimit, thresh] = lim.map(|v| vdup_n_s16(v as i16));
+    let long = size >= 8 && !chroma;
+
+    let across = vadd_s16(vshl_n_s16::<1>(vabd_s16(o[7], o[8])), vshr_n_s16::<1>(vabd_s16(o[6], o[9])));
+    let mut active = vand_u16(vand_u16(near(6, 7, limit), near(9, 8, limit)), vcle_s16(across, blimit));
+    if size >= 8 {
+        active = vand_u16(active, vand_u16(near(5, 6, limit), near(10, 9, limit)));
+    }
+    if long {
+        active = vand_u16(active, vand_u16(near(4, 5, limit), near(11, 10, limit)));
+    }
+    if !any(active) {
+        return 0;
+    }
+
+    let one = vdup_n_s16(1 << (bd - 8));
+    let flat_to = |k: usize| vand_u16(near(7 - k, 7, one), near(8 + k, 8, one));
+    let mut flat = vdup_n_u16(0);
+    if size >= 8 {
+        flat = vand_u16(active, vand_u16(flat_to(1), flat_to(2)));
+        if long {
+            flat = vand_u16(flat, flat_to(3));
+        }
+    }
+    let mut flat2 = vdup_n_u16(0);
+    if size >= 16 && any(flat) {
+        flat2 = vand_u16(flat, vand_u16(vand_u16(flat_to(4), flat_to(5)), flat_to(6)));
+    }
+    let mut radius = 2;
+    let add = |a, b| vadd_s16(a, b);
+
+    // Where the outer samples are flat too: 13 taps.
+    if any(flat2) {
+        let mut win = vmul_n_s16(o[1], 6);
+        for &v in &o[2..=8] {
+            win = add(win, v);
+        }
+        for i in 2..14usize {
+            let t = add(win, add(add(o[i - 1], o[i]), o[i + 1]));
+            s[i] = vbsl_s16(flat2, vrshr_n_s16::<4>(t), s[i]);
+            win = vsub_s16(add(win, o[(i + 7).min(14)]), o[i.saturating_sub(6).max(1)]);
+        }
+        radius = 6;
+    }
+    // Where only the inner ones are: 5 taps for chroma, 7 for luma.
+    let flat1 = vbic_u16(flat, flat2);
+    if any(flat1) {
+        if chroma {
+            let mid = |a: usize, b: usize, c: usize| vshl_n_s16::<1>(add(add(o[a], o[b]), o[c]));
+            let w = [
+                add(vadd_s16(o[5], o[8]), mid(5, 6, 7)),
+                add(vadd_s16(o[5], o[9]), mid(6, 7, 8)),
+                add(vadd_s16(o[6], o[10]), mid(7, 8, 9)),
+                add(vadd_s16(o[7], o[10]), mid(8, 9, 10)),
+            ];
+            for (i, &v) in w.iter().enumerate() {
+                s[6 + i] = vbsl_s16(flat1, vrshr_n_s16::<3>(v), s[6 + i]);
+            }
+        } else {
+            let mut win = add(vmul_n_s16(o[4], 3), add(add(o[5], o[6]), add(o[7], o[8])));
+            for i in 5..11usize {
+                s[i] = vbsl_s16(flat1, vrshr_n_s16::<3>(add(win, o[i])), s[i]);
+                win = vsub_s16(add(win, o[(i + 4).min(11)]), o[(i - 3).max(4)]);
+            }
+            radius = radius.max(3);
+        }
+    }
+    // Elsewhere: the narrow filter.
+    let narrow = vbic_u16(active, flat);
+    if any(narrow) {
+        let (lo, hi) = (vdup_n_s16(-(1 << (bd - 1))), vdup_n_s16((1 << (bd - 1)) - 1));
+        let clamp = |v| vmin_s16(vmax_s16(v, lo), hi);
+        let sample = |v| vmin_s16(vmax_s16(v, vdup_n_s16(0)), vdup_n_s16(((1i32 << bd) - 1) as i16));
+        let hev = vorr_u16(vcgt_s16(vabd_s16(o[6], o[7]), thresh), vcgt_s16(vabd_s16(o[9], o[8]), thresh));
+        let outer = vand_s16(clamp(vsub_s16(o[6], o[9])), vreinterpret_s16_u16(hev));
+        let f = clamp(vmla_n_s16(outer, vsub_s16(o[8], o[7]), 3));
+        let f1 = vshr_n_s16::<3>(vmin_s16(add(f, vdup_n_s16(4)), hi));
+        let f2 = vshr_n_s16::<3>(vmin_s16(add(f, vdup_n_s16(3)), hi));
+        s[7] = vbsl_s16(narrow, sample(add(o[7], f2)), s[7]);
+        s[8] = vbsl_s16(narrow, sample(vsub_s16(o[8], f1)), s[8]);
+        let both = vbic_u16(narrow, hev);
+        let f = vrshr_n_s16::<1>(f1);
+        s[6] = vbsl_s16(both, sample(add(o[6], f)), s[6]);
+        s[9] = vbsl_s16(both, sample(vsub_s16(o[9], f)), s[9]);
+    }
+    radius
 }
