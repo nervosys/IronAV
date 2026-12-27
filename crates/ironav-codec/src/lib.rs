@@ -220,7 +220,11 @@ pub struct CodecImpl {
 /// Whether a GPU decoder, when one is usable, should be chosen over the software decoder.
 /// NVDEC cannot decode 10-bit H.264, so those streams go to the software decoder. On a phone the
 /// hardware also saves the battery, and the software decoders have no ARM code of their own.
+/// On a Mac, software stays the default: the hardware provider is new there.
 pub fn prefers_hardware_decode(c: CodecId, params: &ironav_core::StreamParams) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
     c == CodecId::Hevc || c == CodecId::Av1 || cfg!(target_os = "android") && matches!(c, CodecId::Vp8 | CodecId::Vp9) || c == CodecId::H264 && !matches!(params, ironav_core::StreamParams::Video { pix_fmt: ironav_core::PixelFormat::Yuv420p10 | ironav_core::PixelFormat::Yuv422p10 | ironav_core::PixelFormat::Yuv444p10, .. })
 }
 

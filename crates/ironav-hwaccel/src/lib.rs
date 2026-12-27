@@ -19,6 +19,9 @@ pub mod nvenc;
 pub mod mediacodec;
 #[cfg(any(windows, target_os = "linux"))]
 mod driver;
+pub mod reorder;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub mod videotoolbox;
 
 use ironav_core::{CodecId, Error, ErrorCode, Result};
 use serde::Serialize;
@@ -259,7 +262,10 @@ pub static PROVIDERS: &[Provider] = &[
 /// MediaCodec is part of Android; which codecs a phone decodes shows when one is opened.
 #[cfg(target_os = "android")]
 pub static PROVIDERS: &[Provider] = &[Provider { backend: Backend::MediaCodec, direction: Direction::Decode, codecs: mediacodec::DECODE_CODECS }];
-#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+/// VideoToolbox is part of iOS and macOS.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub static PROVIDERS: &[Provider] = &[Provider { backend: Backend::VideoToolbox, direction: Direction::Decode, codecs: videotoolbox::DECODE_CODECS }];
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "ios", target_os = "macos")))]
 pub static PROVIDERS: &[Provider] = &[];
 
 /// Backends with at least one native provider compiled in.
@@ -268,6 +274,8 @@ pub fn linked_backends() -> &'static [Backend] {
         &[]
     } else if cfg!(target_os = "android") {
         &[Backend::MediaCodec]
+    } else if cfg!(any(target_os = "ios", target_os = "macos")) {
+        &[Backend::VideoToolbox]
     } else {
         &[Backend::Cuda]
     }
@@ -341,6 +349,18 @@ pub fn new_video_decoder(backend: Backend, codec: CodecId, params: &ironav_core:
             return Err(Error::new(ErrorCode::HardwareUnavailable, "phones decode only 4:2:0 video of 8 or 10 bits in hardware"));
         }
         return Ok(Box::new(mediacodec::MediaCodecDecoder::new(codec, *width, *height, pix_fmt.bit_depth(), extradata)?));
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if backend == Backend::VideoToolbox {
+        let ironav_core::StreamParams::Video { pix_fmt, .. } = params else {
+            return Err(Error::invalid_arg("hardware video decoder needs a video stream"));
+        };
+        // Apple's chips have no 10-bit H.264 decoder.
+        let taken = matches!(pix_fmt, ironav_core::PixelFormat::Yuv420p) || codec == CodecId::Hevc && matches!(pix_fmt, ironav_core::PixelFormat::Yuv420p10);
+        if !taken {
+            return Err(Error::new(ErrorCode::HardwareUnavailable, "VideoToolbox is used only for 4:2:0 video: H.264 of 8 bits, HEVC of 8 or 10"));
+        }
+        return Ok(Box::new(videotoolbox::VideoToolboxDecoder::new(codec, pix_fmt.bit_depth())?));
     }
     let _ = (params, extradata);
     Err(Error::new(
