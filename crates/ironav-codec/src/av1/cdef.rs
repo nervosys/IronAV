@@ -779,6 +779,23 @@ fn direction_u8(src: &[u8], stride: usize, x0: usize, src_y0: usize) -> (usize, 
     (dir, ((best - cost[(dir + 4) & 7]) >> 10) as i32)
 }
 
+/// As `direction_u8`, with NEON.
+#[cfg(target_arch = "aarch64")]
+fn direction_u8_neon(src: &[u8], stride: usize, x0: usize, src_y0: usize) -> (usize, i32) {
+    let at = src_y0 * stride + x0;
+    assert!(at + 7 * stride + 8 <= src.len(), "CDEF direction block outside luma input");
+    // SAFETY: the 8x8 block is in bounds (asserted above).
+    let cost = unsafe { super::neon::cdef_costs(src.as_ptr().add(at), stride) };
+    let (mut best, mut dir) = (0i64, 0usize);
+    for (i, &c) in cost.iter().enumerate() {
+        if c > best {
+            best = c;
+            dir = i;
+        }
+    }
+    (dir, ((best - cost[(dir + 4) & 7]) >> 10) as i32)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn direction_u8_avx2(src: &[u8], stride: usize, x0: usize, src_y0: usize) -> (usize, i32) {
@@ -1652,6 +1669,38 @@ fn filter_uv_u8_avx512(
     true
 }
 
+/// Runs the NEON kernel for a block of `w` by `h` pixels (8x8, 8x4, 4x8 or 4x4).
+///
+/// # Safety
+/// The block at `src` and the two pixels on every side of it must be readable, in `avail` too
+/// with `MASKED`, and the block at `dst` writable.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter_u8_neon<const MASKED: bool>(
+    src: *const u8,
+    sstride: usize,
+    avail: *const u8,
+    dst: *mut u8,
+    dstride: usize,
+    (w, h): (usize, usize),
+    pri: (i32, i32),
+    sec: (i32, i32),
+    pt: [i32; 2],
+    dir: usize,
+) {
+    let off = |d: usize, k: usize| {
+        let [y, x] = DIRS[d & 7][k];
+        y as isize * sstride as isize + x as isize
+    };
+    let (p, a, b) = ([off(dir, 0), off(dir, 1)], [off(dir + 6, 0), off(dir + 6, 1)], [off(dir + 2, 0), off(dir + 2, 1)]);
+    let offs = [p[0], -p[0], p[1], -p[1], a[0], -a[0], b[0], -b[0], a[1], -a[1], b[1], -b[1]];
+    if w == 8 {
+        super::neon::cdef_block::<8, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
+    } else {
+        super::neon::cdef_block::<4, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_u8(
     src: &[u8],
@@ -1663,7 +1712,7 @@ fn filter_u8(
     r: usize,
     c: usize,
     str_: (i32, i32, i32, usize),
-    has_avx2: bool,
+    simd: bool,
     has_avx512: bool,
 ) {
     let (sx, sy, mi_rows, mi_cols) = geo;
@@ -1684,14 +1733,24 @@ fn filter_u8(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if has_avx2 && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) && x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
+    if simd && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) && x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
         // SAFETY: AVX2 checked once; all offsets in [-2..=2] lie inside `src`.
         unsafe { filter_interior_u8_avx2::<false>(src, sstride, dst, dstride, x0, src_y0, dst_y0, x0, std::ptr::null(), w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if simd && x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
+        assert!((src_y0 + h + 1) * sstride + x0 + w + 2 <= src.len() && (dst_y0 + h - 1) * dstride + x0 + w <= dst.len(), "CDEF block outside its picture");
+        // SAFETY: the block and the two pixels around it are in bounds (checked above).
+        unsafe {
+            let d = dst.as_mut_ptr().add(dst_y0 * dstride + x0);
+            filter_u8_neon::<false>(src.as_ptr().add(src_y0 * sstride + x0), sstride, std::ptr::null(), d, dstride, (w, h), (pri, pri_adj), (sec, sec_adj), pt, dir);
+        }
+        return;
+    }
     let (mr, mc) = (mi_rows as isize, mi_cols as isize);
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2 && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if simd && ((w == 8 && (h == 8 || h == 4)) || (w == 4 && h == 4)) {
         // A block at the picture's edge: the same kernel over a copy of its window, with a mask
         // of the pixels inside the picture.
         const WS: usize = 16;
@@ -1713,12 +1772,24 @@ fn filter_u8(
                 }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!((dst_y0 + h - 1) * dstride + x0 + w <= dst.len(), "CDEF block outside its picture");
+            // SAFETY: the kernel reads rows `0..h + 4` and columns `0..w + 4` of the 12-row
+            // windows, and the block lies in `dst` (asserted above).
+            unsafe {
+                let (s, a) = (win.as_ptr().add(2 * WS + 2), avail.as_ptr().add(2 * WS + 2));
+                let d = dst.as_mut_ptr().add(dst_y0 * dstride + x0);
+                filter_u8_neon::<true>(s, WS, a, d, dstride, (w, h), (pri, pri_adj), (sec, sec_adj), pt, dir);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 checked once; the kernel reads rows `0..h + 4` and columns `0..w + 4` of
         // the 12-row windows, and writes the block's `w` by `h` pixels of `dst`.
         unsafe { filter_interior_u8_avx2::<true>(&win, WS, dst, dstride, 2, 2, dst_y0, x0, avail.as_ptr(), w, h, pri, sec, pri_adj, sec_adj, pt, dir) };
         return;
     }
-    let _ = (has_avx2, has_avx512);
+    let _ = (simd, has_avx512);
 
     let mut win = [[0i32; 12]; 12];
     let mut ok = [[false; 12]; 12];
@@ -1789,6 +1860,8 @@ pub(crate) fn cdef_stripe_u8(
     let geo_c = (ss[0], ss[1], mi_rows, mi_cols);
     let skip = |r: usize, c: usize| f.mi_at(r, c).skip();
     let has_avx2 = f.has_avx2;
+    // The vector kernels: AVX2 where the processor has it, NEON on every AArch64 one.
+    let simd = has_avx2 || cfg!(target_arch = "aarch64");
     #[cfg(target_arch = "x86_64")]
     let has_avx512 = has_avx2 && has_avx512_vbmi();
     #[cfg(not(target_arch = "x86_64"))]
@@ -1831,8 +1904,12 @@ pub(crate) fn cdef_stripe_u8(
                         } else {
                             direction_u8(cdef_in[0], strides[0], c * 4, src_y_luma)
                         }
+                        #[cfg(target_arch = "aarch64")]
+                        let found = direction_u8_neon(cdef_in[0], strides[0], c * 4, src_y_luma);
+                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                        let found = direction_u8(cdef_in[0], strides[0], c * 4, src_y_luma);
                         #[cfg(not(target_arch = "x86_64"))]
-                        direction_u8(cdef_in[0], strides[0], c * 4, src_y_luma)
+                        found
                     } else {
                         (0, 0)
                     };
@@ -1841,7 +1918,7 @@ pub(crate) fn cdef_stripe_u8(
                         let vs = if var >> 6 != 0 { floor_log2((var >> 6) as u32).min(12) } else { 0 };
                         let pri_adj = if var != 0 { (pri * (4 + vs) + 8) >> 4 } else { 0 };
                         if pri_adj != 0 || sec != 0 {
-                            filter_u8(cdef_in[0], strides[0], dst[0], strides[0], y0s[0], geo_y, r, c, (pri_adj, sec, damping, dir), has_avx2, has_avx512);
+                            filter_u8(cdef_in[0], strides[0], dst[0], strides[0], y0s[0], geo_y, r, c, (pri_adj, sec, damping, dir), simd, has_avx512);
                         }
                     }
                     if do_uv {
@@ -1855,7 +1932,7 @@ pub(crate) fn cdef_stripe_u8(
                             }
                         }
                         for pl in 1..3 {
-                            filter_u8(cdef_in[pl], strides[pl], dst[pl], strides[pl], y0s[pl], geo_c, r, c, str_uv, has_avx2, has_avx512);
+                            filter_u8(cdef_in[pl], strides[pl], dst[pl], strides[pl], y0s[pl], geo_c, r, c, str_uv, simd, has_avx512);
                         }
                     }
                 }
@@ -1865,10 +1942,11 @@ pub(crate) fn cdef_stripe_u8(
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod simd_tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn cdef_interior_sse41_matches_scalar() {
         if !std::arch::is_x86_feature_detected!("sse4.1") {
@@ -1947,9 +2025,31 @@ mod simd_tests {
         }
     }
 
-    /// Blocks at every edge of a small picture: the masked AVX2 path against the scalar one.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn cdef_direction_neon_matches_scalar() {
+        let mut state = 0x2468_ACE1u32;
+        let stride = 32usize;
+        for round in 0..600 {
+            let src: Vec<u8> = (0..stride * 16)
+                .map(|i| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // Noise, near-black and near-white extremes, and slopes with a clear direction.
+                    match round % 3 {
+                        0 => (state >> 16) as u8,
+                        1 => ((state >> 16) & 1) as u8 * 255,
+                        _ => ((i % stride) * (round % 13) + (i / stride) * (round % 17) + (state >> 30) as usize) as u8,
+                    }
+                })
+                .collect();
+            assert_eq!(direction_u8_neon(&src, stride, 8, 4), direction_u8(&src, stride, 8, 4), "round={round}");
+        }
+    }
+
+    /// Blocks at every edge of a small picture, and inside it: the vector path against the scalar one.
     #[test]
     fn cdef_u8_edge_blocks_match_scalar() {
+        #[cfg(target_arch = "x86_64")]
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
@@ -1959,7 +2059,7 @@ mod simd_tests {
             (state >> 8) % m
         };
         let (mi_rows, mi_cols) = (6usize, 8usize);
-        for (sx, sy) in [(0usize, 0usize), (1, 1), (0, 1)] {
+        for (sx, sy) in [(0usize, 0usize), (1, 1), (0, 1), (1, 0)] {
             let (pw, ph) = ((mi_cols * 4) >> sx, (mi_rows * 4) >> sy);
             // Two rows above the picture, as `cdef_in` has.
             let sstride = pw + 8;
@@ -1982,6 +2082,7 @@ mod simd_tests {
     }
 
     /// Interior 8x8 blocks: the AVX-512 kernel against the AVX2 kernel and the scalar filter.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn cdef_u8_avx512_matches_avx2_and_scalar() {
         if !(std::arch::is_x86_feature_detected!("avx2") && has_avx512_vbmi()) {
@@ -2021,6 +2122,7 @@ mod simd_tests {
     }
 
     /// 4:2:0 chroma: the joint U/V AVX-512 kernel against the AVX2 and scalar filters per plane.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn cdef_uv_avx512_matches_avx2_and_scalar() {
         if !(std::arch::is_x86_feature_detected!("avx2") && has_avx512_vbmi()) {
@@ -2070,6 +2172,7 @@ mod simd_tests {
         assert!(joint > 0, "no block took the joint kernel");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn cdef_direction_avx2_matches_scalar() {
         if !std::arch::is_x86_feature_detected!("avx2") {

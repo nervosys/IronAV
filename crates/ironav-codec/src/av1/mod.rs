@@ -21,6 +21,10 @@ pub mod lf;
 pub mod lr;
 pub mod motion;
 pub mod mvpred;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+mod neon256;
 pub mod obu;
 pub mod qm_tables;
 pub mod quant_tables;
