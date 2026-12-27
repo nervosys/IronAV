@@ -25,21 +25,24 @@ fn packets_taken_apart_decode_the_same_and_come_out_in_order() {
         let (mut whole, mut apart) = (ironav_codec::new_decoder_for(&s).unwrap(), ironav_codec::new_decoder_for(&s).unwrap());
         let (mut expected, mut got) = (Vec::new(), Vec::new());
         let (mut sets, mut order, mut run, mut shown) = (ParameterSets::new(s.codec), Reorder::default(), 0, Vec::new());
-        let (mut started, mut skip_leading) = (false, false);
-        while let Some(p) = demux.read_packet().unwrap() {
+        let (mut started, mut skip_leading, mut number) = (false, false, 0);
+        while let Some(mut p) = demux.read_packet().unwrap() {
             if p.stream != s.index {
                 continue;
             }
+            // times in decoding order, as AVI files have them, so that sorting by time would not do
+            p.pts = number;
+            number += 1;
             let parts = sets.split(&p.data);
             assert!(started || parts.key, "{name} starts with a keyframe");
             if parts.key {
-                skip_leading = !started;
+                skip_leading = !started || parts.restart;
                 started = true;
             }
             if !(skip_leading && parts.leading) {
                 run += u64::from(parts.restart);
-                order.push(run, p.pts, ());
-                shown.extend(std::iter::from_fn(|| order.pop(sets.depth(), None)).map(|x| x.0));
+                order.push(run, parts.order, p.pts);
+                shown.extend(std::iter::from_fn(|| order.pop(sets.depth(), None)));
             }
             let mut data = Vec::new();
             for unit in sets.iter().filter(|_| parts.changed).chain(parts.units.iter().copied()) {
@@ -50,7 +53,7 @@ fn packets_taken_apart_decode_the_same_and_come_out_in_order() {
             pictures(whole.decode(&p).unwrap(), &mut expected);
         }
         assert!(sets.complete(), "{name}");
-        shown.extend(std::iter::from_fn(|| order.pop(0, None)).map(|x| x.0));
+        shown.extend(std::iter::from_fn(|| order.pop(0, None)));
         pictures(apart.flush().unwrap(), &mut got);
         pictures(whole.flush().unwrap(), &mut expected);
         assert!(!expected.is_empty() && got == expected, "{name} decodes differently");

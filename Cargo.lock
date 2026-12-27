@@ -2324,6 +2324,7 @@ dependencies = [
 name = "ironav-hwaccel"
 version = "0.2.0"
 dependencies = [
+ "ironav-codec",
  "ironav-core",
  "libc",
  "libloading",

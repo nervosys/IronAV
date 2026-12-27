@@ -13,7 +13,9 @@ fn pictures(frames: Vec<Frame>, out: &mut Vec<VideoFrame>) {
 fn read(path: &Path) -> (StreamInfo, Vec<Packet>) {
     let mut demux = ironav_formats::open_demuxer(path).unwrap();
     let s = demux.streams().iter().find(|s| s.codec.media_type() == MediaType::Video).unwrap().clone();
-    let packets = std::iter::from_fn(|| demux.read_packet().unwrap()).filter(|p| p.stream == s.index).collect();
+    let mut packets: Vec<Packet> = std::iter::from_fn(|| demux.read_packet().unwrap()).filter(|p| p.stream == s.index).collect();
+    // times in decoding order, as AVI files have them, so that sorting by time would not do
+    packets.iter_mut().zip(0..).for_each(|(p, i)| p.pts = i);
     (s, packets)
 }
 
@@ -37,8 +39,11 @@ fn difference(got: &[VideoFrame], expected: &[VideoFrame]) -> Option<String> {
             return Some(format!("picture {i} is {}x{} {:?} instead of {}x{} {:?}", g.width, g.height, g.pix_fmt, e.width, e.height, e.pix_fmt));
         }
         let plane = g.planes.iter().zip(&e.planes).position(|(g, e)| g != e)?;
-        let at = g.planes[plane].iter().zip(&e.planes[plane]).position(|(g, e)| g != e);
-        Some(format!("picture {i} differs in plane {plane} from byte {at:?}"))
+        let (g, e) = (&g.planes[plane], &e.planes[plane]);
+        let at = g.iter().zip(e).position(|(g, e)| g != e);
+        let bytes = g.iter().zip(e).filter(|(g, e)| g != e).count();
+        let most = g.iter().zip(e).map(|(g, e)| g.abs_diff(*e)).max();
+        Some(format!("picture {i} differs in plane {plane} from byte {at:?}: {bytes} bytes, by up to {most:?}"))
     })
 }
 

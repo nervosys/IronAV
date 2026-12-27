@@ -140,9 +140,9 @@ fn made(status: Status, v: Ref, what: &str) -> Result<Owned> {
 
 #[derive(Default)]
 struct State {
-    /// Of each packet being decoded, by its number: the restarts before it, and its time.
-    pending: BTreeMap<usize, (u64, i64)>,
-    pictures: Reorder<Owned>,
+    /// Of each packet being decoded, by its number: the restarts before it, its place after them, and its time.
+    pending: BTreeMap<usize, (u64, i64, i64)>,
+    pictures: Reorder<(i64, Owned)>,
     /// Packets that failed since the last picture.
     failures: usize,
     decoded: bool,
@@ -163,10 +163,10 @@ impl Shared {
     /// Packet `number` is done: with a picture, or without one.
     fn done(&self, number: usize, status: Status, picture: Option<Owned>) {
         let mut s = self.lock();
-        let Some((run, pts)) = s.pending.remove(&number) else { return };
+        let Some((run, order, pts)) = s.pending.remove(&number) else { return };
         match picture {
             Some(p) if status == 0 => {
-                s.pictures.push(run, pts, p);
+                s.pictures.push(run, order, (pts, p));
                 s.failures = 0;
                 s.decoded = true;
             }
@@ -327,7 +327,7 @@ impl VideoToolboxDecoder {
         let Some(session) = &self.session else { return INVALID_SESSION };
         let number = self.next;
         self.next += 1;
-        self.shared.lock().pending.insert(number, (self.run, pts));
+        self.shared.lock().pending.insert(number, (self.run, parts.order, pts));
         let status = session.decode(&parts.units, number);
         if status != 0 {
             // if the callback has not told already
@@ -351,7 +351,7 @@ impl VideoToolboxDecoder {
             if s.failures > if s.decoded { MAX_FAILURES } else { MAX_FIRST_FAILURES } {
                 return Err(Error::invalid_input(format!("VideoToolbox could not decode (error {})", s.last_error)));
             }
-            let coming = s.pending.values().min().copied();
+            let coming = s.pending.values().map(|p| (p.0, p.1)).min();
             ready.extend(std::iter::from_fn(|| s.pictures.pop(depth, coming)));
         }
         ready.into_iter().map(|(pts, p)| copy_out(&p, self.bits > 8, pts, self.spare.pop().unwrap_or_default()).map(Frame::Video)).collect()
@@ -425,7 +425,7 @@ impl Decoder for VideoToolboxDecoder {
         }
         let depth = self.sets.depth().max(before);
         if parts.key {
-            self.skip_leading = self.needs_key;
+            self.skip_leading = self.needs_key || parts.restart;
         }
         if parts.units.is_empty() || self.needs_key && !parts.key || self.skip_leading && parts.leading {
             return self.collect(IN_FLIGHT, depth);
@@ -448,7 +448,14 @@ impl Decoder for VideoToolboxDecoder {
             s.wait();
         }
         self.needs_key = true;
-        self.collect(0, 0)
+        self.sets.restart();
+        let out = self.collect(0, 0)?;
+        let s = self.shared.lock();
+        if !s.decoded && s.failures > 0 {
+            return Err(Error::invalid_input(format!("VideoToolbox could not decode (error {})", s.last_error)));
+        }
+        drop(s);
+        Ok(out)
     }
 
     fn reset(&mut self) -> bool {
@@ -459,6 +466,7 @@ impl Decoder for VideoToolboxDecoder {
         s.pending.clear();
         s.pictures.clear();
         s.failures = 0;
+        self.sets.restart();
         self.needs_key = true;
         true
     }
