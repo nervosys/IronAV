@@ -10,6 +10,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant (unmaintained), accessibility over D-Bus in eframe on Linux" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names (unmaintained), accessibility over D-Bus in eframe on Linux" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive (unmaintained), accessibility over D-Bus in eframe on Linux" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 (a peer on the bus can cut the program off from it), accessibility over D-Bus in eframe on Linux; fixed in zbus 6.9, which accesskit_unix does not accept yet: remove once it does" },
 ]
 
 [licenses]
