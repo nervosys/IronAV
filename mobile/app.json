@@ -13,6 +13,33 @@
       "infoPlist": {
         "UIBackgroundModes": [
           "audio"
+        ],
+        "LSSupportsOpeningDocumentsInPlace": false,
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Video or audio",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.audiovisual-content",
+              "org.matroska.mkv"
+            ]
+          }
+        ],
+        "UTImportedTypeDeclarations": [
+          {
+            "UTTypeIdentifier": "org.matroska.mkv",
+            "UTTypeDescription": "Matroska video",
+            "UTTypeConformsTo": [
+              "public.movie"
+            ],
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "mkv",
+                "webm"
+              ]
+            }
+          }
         ]
       }
     },

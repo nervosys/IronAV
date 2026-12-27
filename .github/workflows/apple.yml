@@ -1,6 +1,6 @@
 name: apple
 
-# What only a Mac can check: VideoToolbox against IronAV's own decoders, and that the iOS app builds.
+# What only a Mac can check: VideoToolbox against IronAV's own decoders, and that the iOS app builds and plays a file.
 on:
   push:
     branches: [master]
@@ -43,7 +43,10 @@ jobs:
       - run: cargo test -p ironav-engine --test videotoolbox --locked -- --nocapture
 
   ios:
-    name: iOS app (simulator build)
+    name: iOS app (simulator)
+    # one after the other: free Macs are scarce, and a job that finds none within 15 minutes fails
+    needs: videotoolbox
+    if: ${{ !cancelled() }}
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -62,6 +65,16 @@ jobs:
       - name: App
         working-directory: mobile/ios
         run: >
-          xcodebuild -workspace IronAV.xcworkspace -scheme IronAV -configuration Debug
+          xcodebuild -workspace IronAV.xcworkspace -scheme IronAV -configuration Release
           -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet build
+      - name: Play a file
+        run: |
+          brew install --quiet ffmpeg
+          bash mobile/scripts/play-ios.sh mobile/ios/build/Build/Products/Release-iphonesimulator/IronAV.app "$RUNNER_TEMP/play"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ios-play
+          path: ${{ runner.temp }}/play
+          if-no-files-found: ignore

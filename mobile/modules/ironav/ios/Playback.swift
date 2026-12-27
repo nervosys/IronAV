@@ -13,6 +13,7 @@ final class Playback {
   private var timer: Timer?
   private var title = ""
   private var interrupted = false
+  private var decoder: String?
   private(set) var status: [String: Any]?
 
   var onStatus: ((String) -> Void)?
@@ -84,6 +85,12 @@ final class Playback {
     let json = answer.map { String(cString: $0) } ?? "null"
     ironav_string_free(answer)
     status = (try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)) as? [String: Any]
+    let using = (status?["video"] as? [String: Any])?["decoder"] as? String
+    if using != decoder {
+      decoder = using
+      // Told apart from the rest of the system's log by its beginning.
+      NSLog("IronAV: video decoder %@", using ?? "none")
+    }
     onStatus?(json)
     NotificationCenter.default.post(name: changed, object: nil)
     let state = status?["state"] as? String
