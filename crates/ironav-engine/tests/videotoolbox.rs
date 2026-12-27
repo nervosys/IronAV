@@ -1,0 +1,83 @@
+//! VideoToolbox against IronAV's own decoder on the repository's clips. Decoding H.264 and HEVC is exact, so every
+//! picture must be the same, with the same time and in the same order.
+#![cfg(target_os = "macos")]
+
+use ironav_core::{CodecId, Decoder, Frame, MediaType, Packet, PixelFormat, StreamInfo, StreamParams, VideoFrame};
+use ironav_hwaccel::{new_video_decoder, Backend};
+use std::path::{Path, PathBuf};
+
+fn pictures(frames: Vec<Frame>, out: &mut Vec<VideoFrame>) {
+    out.extend(frames.into_iter().filter_map(|f| if let Frame::Video(v) = f { Some(v) } else { None }));
+}
+
+fn read(path: &Path) -> (StreamInfo, Vec<Packet>) {
+    let mut demux = ironav_formats::open_demuxer(path).unwrap();
+    let s = demux.streams().iter().find(|s| s.codec.media_type() == MediaType::Video).unwrap().clone();
+    let packets = std::iter::from_fn(|| demux.read_packet().unwrap()).filter(|p| p.stream == s.index).collect();
+    (s, packets)
+}
+
+fn decode(dec: &mut dyn Decoder, packets: &[Packet]) -> ironav_core::Result<Vec<VideoFrame>> {
+    let mut out = Vec::new();
+    for p in packets {
+        pictures(dec.decode(p)?, &mut out);
+    }
+    pictures(dec.flush()?, &mut out);
+    Ok(out)
+}
+
+/// What differs first, if anything.
+fn difference(got: &[VideoFrame], expected: &[VideoFrame]) -> Option<String> {
+    let times = |v: &[VideoFrame]| v.iter().map(|f| f.pts).collect::<Vec<_>>();
+    if times(got) != times(expected) {
+        return Some(format!("times {:?} instead of {:?}", times(got), times(expected)));
+    }
+    got.iter().zip(expected).enumerate().find_map(|(i, (g, e))| {
+        if (g.width, g.height, g.pix_fmt) != (e.width, e.height, e.pix_fmt) {
+            return Some(format!("picture {i} is {}x{} {:?} instead of {}x{} {:?}", g.width, g.height, g.pix_fmt, e.width, e.height, e.pix_fmt));
+        }
+        let plane = g.planes.iter().zip(&e.planes).position(|(g, e)| g != e)?;
+        let at = g.planes[plane].iter().zip(&e.planes[plane]).position(|(g, e)| g != e);
+        Some(format!("picture {i} differs in plane {plane} from byte {at:?}"))
+    })
+}
+
+#[test]
+fn videotoolbox_decodes_as_ironav_does() {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let (mut same, mut refused, mut wrong) = ([0, 0], Vec::new(), Vec::new());
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.starts_with("h264_") || name.starts_with("hevc_")) || !(name.ends_with(".mp4") || name.ends_with(".mkv")) {
+            continue;
+        }
+        let (s, packets) = read(&path);
+        let StreamParams::Video { pix_fmt, .. } = s.params else { unreachable!() };
+        if !(pix_fmt == PixelFormat::Yuv420p || s.codec == CodecId::Hevc && pix_fmt == PixelFormat::Yuv420p10) {
+            assert!(new_video_decoder(Backend::VideoToolbox, s.codec, &s.params, &s.extradata).is_err(), "{name} should be refused");
+            continue;
+        }
+        let expected = decode(&mut *ironav_codec::new_decoder_for(&s).unwrap(), &packets).unwrap();
+        let mut hw = new_video_decoder(Backend::VideoToolbox, s.codec, &s.params, &s.extradata).unwrap();
+        match decode(&mut *hw, &packets) {
+            // the player goes on in software then
+            Err(e) => refused.push(format!("{name}: {}", e.message)),
+            Ok(got) => match difference(&got, &expected) {
+                Some(d) => wrong.push(format!("{name}: {d}")),
+                None => {
+                    // and again after a seek to the start
+                    assert!(hw.reset());
+                    let again = decode(&mut *hw, &packets).unwrap();
+                    match difference(&again, &expected) {
+                        Some(d) => wrong.push(format!("{name}, after a reset: {d}")),
+                        None => same[usize::from(s.codec == CodecId::Hevc)] += 1,
+                    }
+                }
+            },
+        }
+    }
+    println!("the same: {} H.264, {} HEVC\nrefused: {refused:#?}\nwrong: {wrong:#?}", same[0], same[1]);
+    assert!(wrong.is_empty(), "{} clips decode wrongly", wrong.len());
+    assert!(same[0] >= 10 && same[1] >= 3, "too few clips were decoded: {same:?}");
+}
