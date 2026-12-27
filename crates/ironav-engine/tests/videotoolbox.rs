@@ -42,6 +42,18 @@ fn nearly_same(got: &[VideoFrame], expected: &[VideoFrame]) -> bool {
         })
 }
 
+/// Of each plane that differs: the picture, the plane, how many samples are wrong, and by how much at most and in all.
+fn differences(got: &[VideoFrame], expected: &[VideoFrame]) -> Vec<String> {
+    let planes = got.iter().zip(expected).enumerate().flat_map(|(i, (g, e))| g.planes.iter().zip(&e.planes).enumerate().map(move |(p, x)| (i, p, x)));
+    planes
+        .filter(|(.., (g, e))| g != e)
+        .map(|(i, p, (g, e))| {
+            let off: Vec<u32> = g.iter().zip(e).map(|(g, e)| g.abs_diff(*e).into()).filter(|d| *d > 0).collect();
+            format!("picture {i}, plane {p}: {} of {} samples, at most {}, {} in all", off.len(), g.len(), off.iter().max().unwrap_or(&0), off.iter().sum::<u32>())
+        })
+        .collect()
+}
+
 /// What differs first, if anything.
 fn difference(got: &[VideoFrame], expected: &[VideoFrame]) -> Option<String> {
     let times = |v: &[VideoFrame]| v.iter().map(|f| f.pts).collect::<Vec<_>>();
@@ -79,10 +91,14 @@ fn videotoolbox_decodes_as_ironav_does() {
         }
         let expected = decode(&mut *ironav_codec::new_decoder_for(&s).unwrap(), &packets).unwrap();
         let mut hw = new_video_decoder(Backend::VideoToolbox, s.codec, &s.params, &s.extradata).unwrap();
-        match decode(&mut *hw, &packets) {
+        let got = decode(&mut *hw, &packets);
+        if let Some(got) = got.as_ref().ok().filter(|_| name == "h264_mbaff_b_cabac.mp4") {
+            println!("{name}: {:#?}", differences(got, &expected));
+        }
+        match got {
             // the player goes on in software then
             Err(e) => refused.push(format!("{name}: {}", e.message)),
-            Ok(got) if name == "h264_mbaff_b_cabac.mp4" && nearly_same(&got, &expected) => println!("{name}: {:?}", difference(&got, &expected)),
+            Ok(got) if name == "h264_mbaff_b_cabac.mp4" && nearly_same(&got, &expected) => {}
             Ok(got) => match difference(&got, &expected) {
                 Some(d) => wrong.push(format!("{name}: {d}")),
                 None => {
