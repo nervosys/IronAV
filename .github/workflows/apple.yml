@@ -43,7 +43,7 @@ jobs:
         with:
           persist-credentials: false
       - name: HEVC and AV1 on ARM
-        run: cargo test -p ironav-codec --no-default-features --features hevc,av1 --lib --release --locked -- hevc:: av1::
+        run: cargo test -p ironav-codec --no-default-features --features hevc,av1 --lib --release --locked -- hevc av1
       - run: cargo test -p ironav-hwaccel --locked
       - run: cargo test -p ironav-engine --test videotoolbox --locked -- --nocapture
 

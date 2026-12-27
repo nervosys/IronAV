@@ -2066,10 +2066,11 @@ unsafe fn av1_vert_block_avx2(tmp: &[i16], out: &mut [i32], w: usize, h: usize, 
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod simd_tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn av1_subpel_avx2_matches_scalar() {
         if !std::arch::is_x86_feature_detected!("avx2") {
