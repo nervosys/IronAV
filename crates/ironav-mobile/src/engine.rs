@@ -328,6 +328,7 @@ impl Stage {
                 self.seen_window = true;
                 self.size = (width, height);
                 self.enter();
+                self.prepare();
             }
             Msg::Resize { width, height } => {
                 self.size = (width, height);
@@ -418,6 +419,16 @@ impl Stage {
         match Screen::open(&mut self.gpu, window, self.size.0, self.size.1) {
             Ok(s) => self.screen = Some(s),
             Err(e) => self.fail(e),
+        }
+    }
+
+    /// Compiling the shaders can take long the first time, and a file's sound would not wait for it. So it is done before
+    /// there is a file, unless the system's decoders draw on the window themselves.
+    fn prepare(&mut self) {
+        let Some(window) = self.window.clone().filter(|w| self.gpu.is_none() && w.decoder().is_none()) else { return };
+        if let Err(e) = Screen::open(&mut self.gpu, window, self.size.0, self.size.1) {
+            // It is tried again, and told, when there is something to show.
+            log::warn!("cannot prepare the GPU: {e}");
         }
     }
 
@@ -531,6 +542,26 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10, "never started over; reached {high}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A window that counts how often it is asked for a surface.
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl Window for Counting {
+        fn surface(&self, _: &wgpu::Instance) -> std::result::Result<wgpu::Surface<'static>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("not a real window".into())
+        }
+    }
+
+    #[test]
+    fn the_gpu_is_prepared_before_there_is_a_file() {
+        let e = Engine::new().unwrap();
+        let w = Arc::new(Counting(Default::default()));
+        e.attach(w.clone(), 100, 100);
+        e.detach();
+        assert!(w.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert!(json(e.status()).is_null(), "no error is shown for it");
     }
 
     /// A window whose decoder accepts the file and then fails, as some phones' do.
