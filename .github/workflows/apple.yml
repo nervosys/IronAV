@@ -1,0 +1,67 @@
+name: apple
+
+# What only a Mac can check: VideoToolbox against IronAV's own decoders, and that the iOS app builds.
+on:
+  push:
+    branches: [master]
+    paths: &paths
+      - .github/workflows/apple.yml
+      - Cargo.lock
+      - crates/ironav-core/**
+      - crates/ironav-codec/src/lib.rs
+      - crates/ironav-hwaccel/**
+      - crates/ironav-mobile/**
+      - crates/ironav-player/**
+      - crates/ironav-engine/tests/videotoolbox.rs
+      - mobile/**
+  pull_request:
+    paths: *paths
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  IRONAV_TELEMETRY: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  videotoolbox:
+    name: VideoToolbox (macOS)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test -p ironav-hwaccel --locked
+      - run: cargo test -p ironav-engine --test videotoolbox --locked -- --nocapture
+
+  ios:
+    name: iOS app (simulator build)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Rust library
+        run: node mobile/scripts/rust.mjs ios --debug
+      - name: Packages
+        working-directory: mobile
+        run: npm ci
+      - name: Xcode project
+        working-directory: mobile
+        run: npx expo prebuild --platform ios
+      - name: App
+        working-directory: mobile/ios
+        run: >
+          xcodebuild -workspace IronAV.xcworkspace -scheme IronAV -configuration Debug
+          -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet build

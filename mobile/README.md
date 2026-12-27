@@ -36,7 +36,7 @@ npm run rust:ios
 npx expo run:ios
 ```
 
-H.264 (8 bits) and HEVC (8 and 10 bits) are decoded by VideoToolbox, and everything else in software, so large VP9 and AV1 videos will be slow. The iOS app has not been built or run on a device yet. There is no picture-in-picture and no media library there: open files with the picker.
+H.264 (8 bits) and HEVC (8 and 10 bits) are decoded by VideoToolbox, and everything else in software, so large VP9 and AV1 videos will be slow. CI builds the iOS app for the simulator; it has not been run on a device yet. There is no picture-in-picture and no media library there: open files with the picker.
 
 ## Tests
 
