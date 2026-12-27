@@ -655,6 +655,41 @@ fn luma_segment<const VERTICAL: bool>(p: &mut [u16], pos: usize, width: usize, b
     }
 }
 
+/// `luma_segment`, by NEON where the samples fit its 16-bit lanes.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn luma_segment_dispatch<const VERTICAL: bool>(p: &mut [u16], pos: usize, width: usize, bs: u8, qpl: i32, beta_off: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
+    #[cfg(target_arch = "aarch64")]
+    if bd <= 10 {
+        return luma_segment_neon::<VERTICAL, u16>(p, pos, width, bs, qpl, beta_off, tc_off, bd, no_p, no_q);
+    }
+    luma_segment::<VERTICAL>(p, pos, width, bs, qpl, beta_off, tc_off, bd, no_p, no_q);
+}
+
+/// `luma_segment_u8`, by NEON where there is one.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn luma_segment_u8_dispatch<const VERTICAL: bool>(p: &mut [u8], pos: usize, width: usize, bs: u8, qpl: i32, beta_off: i32, tc_off: i32, no_p: bool, no_q: bool) {
+    #[cfg(target_arch = "aarch64")]
+    luma_segment_neon::<VERTICAL, u8>(p, pos, width, bs, qpl, beta_off, tc_off, 8, no_p, no_q);
+    #[cfg(not(target_arch = "aarch64"))]
+    luma_segment_u8::<VERTICAL>(p, pos, width, bs, qpl, beta_off, tc_off, no_p, no_q);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn luma_segment_neon<const VERTICAL: bool, P: super::neon::Pixel>(p: &mut [P], pos: usize, width: usize, bs: u8, qpl: i32, beta_off: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
+    let q = (qpl + (beta_off << 1)).clamp(0, 51);
+    let beta = (BETA_TABLE[q as usize] as i32) << (bd - 8);
+    let q = (qpl + 2 * (bs as i32 - 1) + (tc_off << 1)).clamp(0, 53);
+    let tc = (TC_TABLE[q as usize] as i32) << (bd - 8);
+    if beta != 0 && tc != 0 {
+        super::neon::luma_edge::<VERTICAL, P>(p, pos, width, beta, tc, (1 << bd) - 1, no_p, no_q);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chroma_segment(p: &mut [u16], pos: usize, across: isize, along: isize, lines: isize, qpc: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
     let q = (qpc + 2 + (tc_off << 1)).clamp(0, 53);
@@ -1044,7 +1079,7 @@ impl Deblock<'_> {
                     luma_segment_u8::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, no_p, no_q);
                 }
                 #[cfg(not(target_arch = "x86_64"))]
-                luma_segment_u8::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, no_p, no_q);
+                luma_segment_u8_dispatch::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, no_p, no_q);
                 if bs == 2 && chroma {
                     let on_chroma_grid = if VERTICAL { x % (8 << sx) == 0 } else { y % (8 << sy) == 0 };
                     if on_chroma_grid {
@@ -1150,7 +1185,7 @@ impl Deblock<'_> {
                     luma_segment::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
                 }
                 #[cfg(not(target_arch = "x86_64"))]
-                luma_segment::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
+                luma_segment_dispatch::<VERTICAL>(planes[0], (y - row0) * width + x, width, bs, qpl, sq.beta_offset_div2, sq.tc_offset_div2, bd_y, no_p, no_q);
                 if bs == 2 && chroma {
                     // chroma edges lie on an 8-sample chroma grid; this luma segment covers 4 luma lines of it
                     let on_chroma_grid = if VERTICAL { x % (8 << sx) == 0 } else { y % (8 << sy) == 0 };
@@ -2117,6 +2152,10 @@ fn band_row_in_place(dst: &mut [u16], offs: [i32; 4], band_pos: i32, shift: u32,
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if maxv <= 4095 {
+        return super::neon::band_row_in_place(dst, offs, band_pos, shift, maxv);
+    }
     sao_band_row_in_place(dst, offs, band_pos, shift, maxv);
 }
 
@@ -2129,6 +2168,10 @@ fn band_row(dst: &mut [u16], cur: &[u16], offs: [i32; 4], band_pos: i32, shift: 
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if maxv <= 4095 {
+        return super::neon::band_row(dst, cur, offs, band_pos, shift, maxv);
+    }
     sao_band_row(dst, cur, offs, band_pos, shift, maxv);
 }
 
@@ -2141,6 +2184,10 @@ fn edge_row(dst: &mut [u16], cur: &[u16], a: &[u16], b: &[u16], offs: [i32; 4], 
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if maxv <= 4095 {
+        return super::neon::edge_row(dst, cur, a, b, offs, maxv);
+    }
     sao_edge_row(dst, cur, a, b, offs, maxv);
 }
 
@@ -2182,6 +2229,9 @@ fn band_row_in_place_u8(dst: &mut [u8], offs: [i32; 4], band_pos: i32, avx2: boo
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    super::neon::band_row_in_place(dst, offs, band_pos, 3, 255);
+    #[cfg(not(target_arch = "aarch64"))]
     sao_band_row_in_place_u8(dst, offs, band_pos);
 }
 
@@ -2193,6 +2243,9 @@ fn band_row_u8(dst: &mut [u8], cur: &[u8], offs: [i32; 4], band_pos: i32, avx2: 
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    super::neon::band_row(dst, cur, offs, band_pos, 3, 255);
+    #[cfg(not(target_arch = "aarch64"))]
     sao_band_row_u8(dst, cur, offs, band_pos);
 }
 
@@ -2204,6 +2257,9 @@ fn edge_row_u8(dst: &mut [u8], cur: &[u8], a: &[u8], b: &[u8], offs: [i32; 4], a
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    super::neon::edge_row(dst, cur, a, b, offs, 255);
+    #[cfg(not(target_arch = "aarch64"))]
     sao_edge_row_u8(dst, cur, a, b, offs);
 }
 
@@ -2531,9 +2587,15 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
+    #[cfg_attr(target_arch = "aarch64", allow(unused_unsafe))]
     fn luma_deblock_simd_matches_scalar() {
+        #[cfg(target_arch = "aarch64")]
+        use {super::luma_segment_dispatch as simd, super::luma_segment_u8_dispatch as simd_u8};
+        #[cfg(target_arch = "x86_64")]
+        use {x86::luma_segment_simd as simd, x86::luma_segment_simd_u8 as simd_u8};
+        #[cfg(target_arch = "x86_64")]
         if !is_x86_feature_detected!("avx2") {
             return;
         }
@@ -2568,7 +2630,7 @@ mod tests {
                 let mut p_simd = plane.clone();
                 let pos_v = 4 * stride + 6;
                 luma_segment::<true>(&mut p_scalar, pos_v, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q);
-                unsafe { x86::luma_segment_simd::<true>(&mut p_simd, pos_v, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q) };
+                unsafe { simd::<true>(&mut p_simd, pos_v, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q) };
                 assert_eq!(p_simd, p_scalar, "vertical bd={bd} trial={trial}");
 
                 // Horizontal edge
@@ -2576,7 +2638,7 @@ mod tests {
                 let mut p_simd = plane.clone();
                 let pos_h = 6 * stride + 4;
                 luma_segment::<false>(&mut p_scalar, pos_h, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q);
-                unsafe { x86::luma_segment_simd::<false>(&mut p_simd, pos_h, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q) };
+                unsafe { simd::<false>(&mut p_simd, pos_h, stride, bs, qpl, beta_off, tc_off, bd, no_p, no_q) };
                 assert_eq!(p_simd, p_scalar, "horizontal bd={bd} trial={trial}");
 
                 if bd == 8 {
@@ -2584,13 +2646,13 @@ mod tests {
                     let mut p8_sc = plane8.clone();
                     let mut p8_si = plane8.clone();
                     luma_segment_u8::<true>(&mut p8_sc, pos_v, stride, bs, qpl, beta_off, tc_off, no_p, no_q);
-                    unsafe { x86::luma_segment_simd_u8::<true>(&mut p8_si, pos_v, stride, bs, qpl, beta_off, tc_off, no_p, no_q) };
+                    unsafe { simd_u8::<true>(&mut p8_si, pos_v, stride, bs, qpl, beta_off, tc_off, no_p, no_q) };
                     assert_eq!(p8_si, p8_sc, "vertical u8 trial={trial}");
 
                     let mut p8_sc = plane8.clone();
                     let mut p8_si = plane8;
                     luma_segment_u8::<false>(&mut p8_sc, pos_h, stride, bs, qpl, beta_off, tc_off, no_p, no_q);
-                    unsafe { x86::luma_segment_simd_u8::<false>(&mut p8_si, pos_h, stride, bs, qpl, beta_off, tc_off, no_p, no_q) };
+                    unsafe { simd_u8::<false>(&mut p8_si, pos_h, stride, bs, qpl, beta_off, tc_off, no_p, no_q) };
                     assert_eq!(p8_si, p8_sc, "horizontal u8 trial={trial}");
                 }
             }

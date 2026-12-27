@@ -1096,6 +1096,9 @@ fn finish_with(dst: &mut [u16], f: &Finish, p0: &[i16], p1: &[i16], has_avx2: bo
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
+    #[cfg(target_arch = "aarch64")]
+    return finish_neon(dst, f, p0, p1);
+    #[cfg(not(target_arch = "aarch64"))]
     finish_impl(dst, f, p0, p1)
 }
 
@@ -1107,7 +1110,25 @@ fn finish_u8(dst: &mut [u8], f: &Finish, p0: &[i16], p1: &[i16], has_avx2: bool)
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
+    #[cfg(target_arch = "aarch64")]
+    return finish_neon(dst, f, p0, p1);
+    #[cfg(not(target_arch = "aarch64"))]
     finish_u8_impl(dst, f, p0, p1)
+}
+
+/// `finish_impl` and `finish_u8_impl` in NEON.
+#[cfg(target_arch = "aarch64")]
+fn finish_neon<P: super::neon::Pixel>(dst: &mut [P], f: &Finish, p0: &[i16], p1: &[i16]) {
+    use super::neon::Weight;
+    let one = if f.l0 == 0 { p0 } else { p1 };
+    let ((w0, o0), (w1, o1)) = (f.p[0], f.p[1]);
+    let (how, shift) = match (f.bi, f.wt) {
+        (false, false) => (Weight::One(one), 14 - f.bd as i32),
+        (true, false) => (Weight::Two(p0, p1), 15 - f.bd as i32),
+        (false, true) => (Weight::OneWeighted(one, w0, o0), f.log2wd.max(0)),
+        (true, true) => (Weight::TwoWeighted(p0, p1, [w0, w1], (o0 + o1 + 1) << f.log2wd), f.log2wd + 1),
+    };
+    super::neon::finish(dst, f.stride, f.bw, f.bh, shift, f.maxv, how);
 }
 
 /// Explicit AVX2 `finish` with `bi`/`wt` hoisted outside the row loop.
@@ -1680,26 +1701,40 @@ fn filter_v<const T: usize, S: Copy + Into<i32>>(s: &[S], ss: usize, c: &[i8; T]
     }
 }
 
-/// The horizontal filter, by AVX2 where `SIMD` says the caller runs with it.
+/// The horizontal filter, by AVX2 or NEON where `SIMD` says so.
 #[inline(always)]
 fn h_pass<const T: usize, const SIMD: bool>(s: &[u16], ss: usize, c: &[i8; T], bw: usize, rows: usize, shift: i32, out: &mut [i16]) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SIMD is only set by the AVX2 entry points, which run after detecting AVX2
     let xs = if SIMD { unsafe { x86::filter_h::<T>(s, ss, c, bw, rows, shift, out) } } else { 0 };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let xs = if SIMD { super::neon::filter(s, ss, 1, c, bw, rows, shift, out) } else { 0 };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let xs = 0;
     if xs < bw {
         filter_h::<T>(s, ss, c, bw, rows, shift, out, xs);
     }
 }
 
-/// The vertical filter, by AVX2 where `SIMD` says the caller runs with it.
+/// The sample types the vertical filter reads.
+#[cfg(target_arch = "aarch64")]
+trait Taps: Into<i32> + super::neon::Sample {}
+#[cfg(target_arch = "aarch64")]
+impl<S: Into<i32> + super::neon::Sample> Taps for S {}
+#[cfg(not(target_arch = "aarch64"))]
+trait Taps: Into<i32> + Copy {}
+#[cfg(not(target_arch = "aarch64"))]
+impl<S: Into<i32> + Copy> Taps for S {}
+
+/// The vertical filter, by AVX2 or NEON where `SIMD` says so.
 #[inline(always)]
-fn v_pass<const T: usize, const SIMD: bool, S: Copy + Into<i32>>(s: &[S], ss: usize, c: &[i8; T], bw: usize, bh: usize, shift: i32, out: &mut [i16]) {
+fn v_pass<const T: usize, const SIMD: bool, S: Taps>(s: &[S], ss: usize, c: &[i8; T], bw: usize, bh: usize, shift: i32, out: &mut [i16]) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SIMD is only set by the AVX2 entry points, which run after detecting AVX2
     let xs = if SIMD { unsafe { x86::filter_v::<T, S>(s, ss, c, bw, bh, shift, out) } } else { 0 };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let xs = if SIMD { super::neon::filter(s, ss, ss, c, bw, bh, shift, out) } else { 0 };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let xs = 0;
     if xs < bw {
         filter_v::<T, S>(s, ss, c, bw, bh, shift, out, xs);
@@ -1771,7 +1806,7 @@ macro_rules! interpolate_fn {
             }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = has_avx2;
-            interpolate_impl::<$t, false>(src, pw, ph, ix, iy, cx, cy, bw, bh, bd, out, pad, tmp)
+            interpolate_impl::<$t, { cfg!(target_arch = "aarch64") }>(src, pw, ph, ix, iy, cx, cy, bw, bh, bd, out, pad, tmp)
         }
 
         /// SAFETY: callers check that AVX2 is available.
@@ -1843,7 +1878,9 @@ fn interpolate_put_u16_impl<const T: usize, const SIMD: bool>(
             // Exact bit-exact identity for bd in 8..=12: ((sum >> (bd-8)) + (1 << (13-bd))) >> (14-bd) == (sum + 32) >> 6.
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_h_put_u16::<T>(s, ss, cx, bw, bh, maxv, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter_put(s, ss, 1, cx, bw, bh, 6, maxv, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -1862,7 +1899,9 @@ fn interpolate_put_u16_impl<const T: usize, const SIMD: bool>(
         (None, Some(cy)) => {
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_v_put_u16::<T, u16>(s, ss, cy, bw, bh, 32, 6, maxv, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter_put(s, ss, ss, cy, bw, bh, 6, maxv, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -1883,7 +1922,9 @@ fn interpolate_put_u16_impl<const T: usize, const SIMD: bool>(
             let rnd = 1i32 << (sh - 1);
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_v_put_u16::<T, i16>(tmp, bw, cy, bw, bh, rnd, sh, maxv, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter_put(tmp, bw, bw, cy, bw, bh, sh, maxv, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -1911,7 +1952,7 @@ macro_rules! interpolate_put_u16_fn {
             }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = has_avx2;
-            interpolate_put_u16_impl::<$t, false>(src, pw, ph, ix, iy, cx, cy, bw, bh, bd, dst, dst_stride, pad, tmp)
+            interpolate_put_u16_impl::<$t, { cfg!(target_arch = "aarch64") }>(src, pw, ph, ix, iy, cx, cy, bw, bh, bd, dst, dst_stride, pad, tmp)
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -1997,7 +2038,9 @@ fn interpolate_u8_impl<const T: usize, const SIMD: bool>(
         (Some(cx), None) => {
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_h_u8_to_i16::<T>(s, ss, cx, bw, bh, out) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter(s, ss, 1, cx, bw, bh, 0, out) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -2016,7 +2059,9 @@ fn interpolate_u8_impl<const T: usize, const SIMD: bool>(
         (None, Some(cy)) => {
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_v_u8_to_i16::<T>(s, ss, cy, bw, bh, out) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter(s, ss, ss, cy, bw, bh, 0, out) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -2034,7 +2079,9 @@ fn interpolate_u8_impl<const T: usize, const SIMD: bool>(
         (Some(cx), Some(cy)) => {
             #[cfg(target_arch = "x86_64")]
             let xs_h = if SIMD { unsafe { x86::filter_h_u8_to_i16::<T>(s, ss, cx, bw, phgt, tmp) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs_h = if SIMD { super::neon::filter(s, ss, 1, cx, bw, phgt, 0, tmp) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs_h = 0;
             if xs_h < bw {
                 for y in 0..phgt {
@@ -2086,7 +2133,9 @@ fn interpolate_u8_put_impl<const T: usize, const SIMD: bool>(
         (Some(cx), None) => {
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_h_u8_put::<T>(s, ss, cx, bw, bh, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter_put(s, ss, 1, cx, bw, bh, 6, 255, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -2105,7 +2154,9 @@ fn interpolate_u8_put_impl<const T: usize, const SIMD: bool>(
         (None, Some(cy)) => {
             #[cfg(target_arch = "x86_64")]
             let xs = if SIMD { unsafe { x86::filter_v_u8_put::<T>(s, ss, cy, bw, bh, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs = if SIMD { super::neon::filter_put(s, ss, ss, cy, bw, bh, 6, 255, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs = 0;
             if xs < bw {
                 for y in 0..bh {
@@ -2123,7 +2174,9 @@ fn interpolate_u8_put_impl<const T: usize, const SIMD: bool>(
         (Some(cx), Some(cy)) => {
             #[cfg(target_arch = "x86_64")]
             let xs_h = if SIMD { unsafe { x86::filter_h_u8_to_i16::<T>(s, ss, cx, bw, phgt, tmp) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs_h = if SIMD { super::neon::filter(s, ss, 1, cx, bw, phgt, 0, tmp) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs_h = 0;
             if xs_h < bw {
                 for y in 0..phgt {
@@ -2140,7 +2193,9 @@ fn interpolate_u8_put_impl<const T: usize, const SIMD: bool>(
             }
             #[cfg(target_arch = "x86_64")]
             let xs_v = if SIMD { unsafe { x86::filter_v_i16_put_u8::<T>(tmp, bw, cy, bw, bh, dst, dst_stride) } } else { 0 };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let xs_v = if SIMD { super::neon::filter_put(tmp, bw, bw, cy, bw, bh, 12, 255, dst, dst_stride) } else { 0 };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let xs_v = 0;
             if xs_v < bw {
                 for y in 0..bh {
@@ -2168,7 +2223,7 @@ macro_rules! interpolate_u8_fn {
             }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = has_avx2;
-            interpolate_u8_impl::<$t, false>(src, pw, ph, ix, iy, cx, cy, bw, bh, out, pad8, tmp)
+            interpolate_u8_impl::<$t, { cfg!(target_arch = "aarch64") }>(src, pw, ph, ix, iy, cx, cy, bw, bh, out, pad8, tmp)
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -2186,7 +2241,7 @@ macro_rules! interpolate_u8_fn {
             }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = has_avx2;
-            interpolate_u8_put_impl::<$t, false>(src, pw, ph, ix, iy, cx, cy, bw, bh, dst, dst_stride, pad8, tmp)
+            interpolate_u8_put_impl::<$t, { cfg!(target_arch = "aarch64") }>(src, pw, ph, ix, iy, cx, cy, bw, bh, dst, dst_stride, pad8, tmp)
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -4170,6 +4225,42 @@ mod tests {
                             assert_eq!(put8c[y * stride + x] as u16, ref_c[y * stride + x], "chroma u8 put {bw}x{bh} frac {ex},{ey} ({x},{y})");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The dispatching weighting of 14-bit samples against the portable code, over the range the filters
+    /// make: two passes whose positive taps add up to at most 88 stay below 31000 at every bit depth.
+    #[test]
+    fn finish_matches_the_scalar_code() {
+        let mut seed = 4242u32;
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        for bd in [8u32, 10, 12] {
+            for case in 0..800 {
+                let bw = [2usize, 4, 6, 8, 12, 16, 24, 32, 48, 64][rng(&mut seed) as usize % 10];
+                let bh = [2usize, 4, 8, 16][rng(&mut seed) as usize % 4];
+                let mut samples = || -> Vec<i16> {
+                    (0..bw * bh).map(|_| ((rng(&mut seed) % 47000) as i32 - 16000) as i16).collect()
+                };
+                let (p0, p1) = (samples(), samples());
+                let log2wd = 14 - bd as i32 + (rng(&mut seed) % 8) as i32;
+                let mut weight = || ((rng(&mut seed) % 256) as i32 - 128, ((rng(&mut seed) % 256) as i32 - 128) << (bd - 8));
+                let p = [weight(), weight()];
+                let stride = bw + 5;
+                let f = Finish { bw, bh, stride, maxv: (1 << bd) - 1, bd, bi: case % 2 == 0, wt: case % 4 < 2, log2wd, p, l0: case % 3 % 2 };
+                let mut want = vec![7u16; stride * bh];
+                let mut got = want.clone();
+                finish_impl(&mut want, &f, &p0, &p1);
+                finish_with(&mut got, &f, &p0, &p1, has_avx2);
+                assert_eq!(got, want, "{bw}x{bh}, {bd} bits, bi {}, weighted {}", f.bi, f.wt);
+                if bd == 8 {
+                    let mut got = vec![7u8; stride * bh];
+                    finish_u8(&mut got, &f, &p0, &p1, has_avx2);
+                    assert!(got.iter().zip(&want).all(|(&a, &b)| a as u16 == b), "8-bit plane {bw}x{bh}, bi {}, weighted {}", f.bi, f.wt);
                 }
             }
         }

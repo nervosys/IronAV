@@ -1421,6 +1421,10 @@ fn add_dc_block_with(dst: &mut [u16], stride: usize, n: usize, dc: i32, maxv: i3
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if maxv <= 4095 {
+        return super::neon::add_dc(dst, stride, n, dc, maxv);
+    }
     add_dc_block_scalar(dst, stride, n, dc, maxv);
 }
 
@@ -1444,6 +1448,9 @@ fn add_dc_block_u8(dst: &mut [u8], stride: usize, n: usize, dc: i32, has_avx2: b
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
+    #[cfg(target_arch = "aarch64")]
+    super::neon::add_dc(dst, stride, n, dc, 255);
+    #[cfg(not(target_arch = "aarch64"))]
     for yy in 0..n {
         for d in &mut dst[yy * stride..yy * stride + n] {
             *d = (*d as i32 + dc).clamp(0, 255) as u8;

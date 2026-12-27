@@ -1,6 +1,7 @@
 name: apple
 
-# What only a Mac can check: VideoToolbox against IronAV's own decoders, and that the iOS app builds and plays a file.
+# What only a Mac can check: the ARM code of the decoders, VideoToolbox against IronAV's own decoders, and that the
+# iOS app builds and plays a file.
 on:
   push:
     branches: [master]
@@ -9,6 +10,7 @@ on:
       - Cargo.lock
       - crates/ironav-core/**
       - crates/ironav-codec/src/lib.rs
+      - crates/ironav-codec/src/hevc/**
       - crates/ironav-hwaccel/**
       - crates/ironav-mobile/**
       - crates/ironav-player/**
@@ -39,6 +41,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: HEVC on ARM
+        run: cargo test -p ironav-codec --no-default-features --features hevc --lib --release --locked hevc
       - run: cargo test -p ironav-hwaccel --locked
       - run: cargo test -p ironav-engine --test videotoolbox --locked -- --nocapture
 

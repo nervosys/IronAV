@@ -136,6 +136,17 @@ pub fn inverse_add_i16_with(c: &[i16], log2: u32, dst_tx: bool, bd: u32, max_x: 
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if bd <= 12 {
+        use super::neon;
+        return match (log2, dst_tx) {
+            (2, true) => neon::inverse4_add::<true, u16>(c, shift, max_x, max_y, dst, stride, maxv),
+            (2, false) => neon::inverse4_add::<false, u16>(c, shift, max_x, max_y, dst, stride, maxv),
+            (3, _) => neon::inverse_add::<8, u16>(c, shift, max_x, max_y, dst, stride, maxv),
+            (4, _) => neon::inverse_add::<16, u16>(c, shift, max_x, max_y, dst, stride, maxv),
+            _ => neon::inverse_add::<32, u16>(c, shift, max_x, max_y, dst, stride, maxv),
+        };
+    }
     let mut tmp = [0i32; 32 * 32];
     for y in 0..=max_y {
         for x in 0..=max_x {
@@ -155,7 +166,6 @@ pub fn inverse_add_i16_with(c: &[i16], log2: u32, dst_tx: bool, bd: u32, max_x: 
 #[allow(clippy::too_many_arguments)]
 pub fn inverse_add_i16_u8(c: &[i16], log2: u32, dst_tx: bool, max_x: usize, max_y: usize, dst: &mut [u8], stride: usize, has_avx2: bool) {
     let shift = 12u32; // 20 - 8
-    let n = 1usize << log2;
     #[cfg(target_arch = "x86_64")]
     if has_avx2 {
         // SAFETY: caller verified AVX2.
@@ -186,17 +196,32 @@ pub fn inverse_add_i16_u8(c: &[i16], log2: u32, dst_tx: bool, max_x: usize, max_
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = has_avx2;
-    let mut tmp = [0i32; 32 * 32];
-    for y in 0..=max_y {
-        for x in 0..=max_x {
-            tmp[y * n + x] = c[y * n + x] as i32;
-        }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use super::neon;
+        return match (log2, dst_tx) {
+            (2, true) => neon::inverse4_add::<true, u8>(c, shift, max_x, max_y, dst, stride, 255),
+            (2, false) => neon::inverse4_add::<false, u8>(c, shift, max_x, max_y, dst, stride, 255),
+            (3, _) => neon::inverse_add::<8, u8>(c, shift, max_x, max_y, dst, stride, 255),
+            (4, _) => neon::inverse_add::<16, u8>(c, shift, max_x, max_y, dst, stride, 255),
+            _ => neon::inverse_add::<32, u8>(c, shift, max_x, max_y, dst, stride, 255),
+        };
     }
-    inverse(&mut tmp[..n * n], log2, dst_tx, 8, max_x, max_y);
-    for yy in 0..n {
-        let row = &mut dst[yy * stride..yy * stride + n];
-        for (d, &r) in row.iter_mut().zip(&tmp[yy * n..yy * n + n]) {
-            *d = (*d as i32 + r).clamp(0, 255) as u8;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = 1usize << log2;
+        let mut tmp = [0i32; 32 * 32];
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                tmp[y * n + x] = c[y * n + x] as i32;
+            }
+        }
+        inverse(&mut tmp[..n * n], log2, dst_tx, 8, max_x, max_y);
+        for yy in 0..n {
+            let row = &mut dst[yy * stride..yy * stride + n];
+            for (d, &r) in row.iter_mut().zip(&tmp[yy * n..yy * n + n]) {
+                *d = (*d as i32 + r).clamp(0, 255) as u8;
+            }
         }
     }
 }
