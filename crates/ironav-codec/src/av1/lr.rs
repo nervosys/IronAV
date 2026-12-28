@@ -489,6 +489,13 @@ fn wiener(win: &[u16], mid: &mut Vec<i16>, r: Rect, coef: &[[i32; 3]; 2], bd: u3
         unsafe { wiener_avx2(win, &mut mid[..need], r, &vf, &hf, round_h, round_v, offset, limit, maxv, out) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if r.w >= 8 && r.h > 0 {
+        let first = |f: &[i32; 7]| [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
+        let at = (r.y0 - out.row0) * out.stride + r.x0;
+        super::neon::wiener(win, mid, (r.w, r.h), first(&vf), first(&hf), bd, &mut out.data[at..], out.stride);
+        return;
+    }
 
     let ww = r.w + 6;
     // Horizontal pass over every window row: row j is the sample row y0 + j - 3.
@@ -1414,6 +1421,13 @@ fn wiener_u8(win: &[u8], mid: &mut Vec<i16>, r: Rect, coef: &[[i32; 3]; 2], out:
         unsafe { wiener_u8_avx2(win, &mut mid[..need], r, &vf, &hf, out, ostride, out_row0) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if r.w >= 8 && r.h > 0 {
+        let first = |f: &[i32; 7]| [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
+        let at = (r.y0 - out_row0) * ostride + r.x0;
+        super::neon::wiener(win, mid, (r.w, r.h), first(&vf), first(&hf), 8, &mut out[at..], ostride);
+        return;
+    }
 
     let ww = r.w + 6;
     for j in 0..r.h + 6 {
@@ -2011,6 +2025,57 @@ pub(crate) fn lr_stripe_u8_inplace(
         }
         sc.stripe_out_u8 = stripe_out;
     });
+}
+
+/// The Wiener filter as the decoder calls it, against the sums written out.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiener_matches_the_written_out_sums() {
+        let mut state = 0xBEEF_1234u32;
+        let mut next = |n: u32| -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % n
+        };
+        let ranges = [(-5i32, 10i32), (-23, 8), (-17, 46)];
+        for round in 0..240 {
+            let bd = [8u32, 10, 12][round % 3];
+            let (w, h) = (1 + next(40) as usize, 1 + next(20) as usize);
+            let max = (1i32 << bd) - 1;
+            // Random samples, then only the extremes, with taps at the ends of their ranges.
+            let hard = round / 3 % 2 == 1;
+            let mut tap = |(lo, hi): (i32, i32)| if hard { [lo, hi][next(2) as usize] } else { lo + next((hi - lo + 1) as u32) as i32 };
+            let coef: [[i32; 3]; 2] = std::array::from_fn(|_| ranges.map(&mut tap));
+            let win: Vec<u16> = (0..(w + 6) * (h + 6)).map(|_| if hard { next(2) as i32 * max } else { next(1 << bd) as i32 } as u16).collect();
+            let taps = |c: &[i32; 3]| [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2]), c[2], c[1], c[0]];
+            let (vf, hf) = (taps(&coef[0]), taps(&coef[1]));
+            let (round_h, round_v) = if bd == 12 { (5, 9) } else { (3, 11) };
+            let (offset, limit) = (1i32 << (bd + 6 - round_h), (1i32 << (bd + 8 - round_h)) - 1);
+            let mid: Vec<i32> = (0..w * (h + 6))
+                .map(|i| {
+                    let acc: i32 = (0..7).map(|t| hf[t] * win[i / w * (w + 6) + i % w + t] as i32).sum();
+                    ((acc + (1 << (round_h - 1))) >> round_h).clamp(-offset, limit - offset)
+                })
+                .collect();
+            let (r, stride) = (Rect { x0: 5, y0: 7, w, h }, 48usize);
+            let mut want = vec![0u16; stride * 32];
+            for i in 0..w * h {
+                let acc: i32 = (0..7).map(|t| vf[t] * mid[i + t * w]).sum();
+                want[(4 + i / w) * stride + 5 + i % w] = ((acc + (1 << (round_v - 1))) >> round_v).clamp(0, max) as u16;
+            }
+            let mut got = vec![0u16; stride * 32];
+            wiener(&win, &mut Vec::new(), r, &coef, bd, &mut Band { data: &mut got, stride, row0: 3 });
+            assert_eq!(got, want, "bd={bd} w={w} h={h} coef={coef:?}");
+            if bd == 8 {
+                let narrow = |v: &[u16]| -> Vec<u8> { v.iter().map(|&x| x as u8).collect() };
+                let mut got = vec![0u8; stride * 32];
+                wiener_u8(&narrow(&win), &mut Vec::new(), r, &coef, &mut got, stride, 3);
+                assert_eq!(got, narrow(&want), "u8 w={w} h={h} coef={coef:?}");
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
