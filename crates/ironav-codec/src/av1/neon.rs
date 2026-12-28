@@ -774,3 +774,105 @@ unsafe fn deblock_samples(s: &mut [int16x4_t; 16], size: usize, chroma: bool, li
     }
     radius
 }
+
+/// Samples the Wiener filter loads and stores eight at a time.
+pub(super) trait Sample8: Copy {
+    /// # Safety
+    /// Eight samples must be readable at `p`.
+    unsafe fn load8(p: *const Self) -> int16x8_t;
+    /// Stores `v`, limited to `0..=max`.
+    ///
+    /// # Safety
+    /// Eight samples must be writable at `p`.
+    unsafe fn store8(p: *mut Self, v: int16x8_t, max: i16);
+}
+
+impl Sample8 for u16 {
+    #[inline(always)]
+    unsafe fn load8(p: *const u16) -> int16x8_t {
+        vld1q_s16(p.cast())
+    }
+    #[inline(always)]
+    unsafe fn store8(p: *mut u16, v: int16x8_t, max: i16) {
+        vst1q_s16(p.cast(), vminq_s16(vmaxq_s16(v, vdupq_n_s16(0)), vdupq_n_s16(max)));
+    }
+}
+
+impl Sample8 for u8 {
+    #[inline(always)]
+    unsafe fn load8(p: *const u8) -> int16x8_t {
+        load_u8(p, 8)
+    }
+    #[inline(always)]
+    unsafe fn store8(p: *mut u8, v: int16x8_t, _max: i16) {
+        vst1_u8(p, vqmovun_s16(v));
+    }
+}
+
+/// Where each step of eight columns starts; the last may overlap the one before it.
+#[inline(always)]
+fn eights(w: usize) -> impl Iterator<Item = usize> {
+    (0..w).step_by(8).map(move |c| c.min(w - 8))
+}
+
+/// The Wiener filter for a rectangle of `w` (at least 8) by `h` samples of `bd` bits. `win` is the
+/// rectangle with 3 more samples on each side, `mid` has room for `h + 6` rows of `w`. `vf` and
+/// `hf` are the first four of the seven taps, which are symmetric.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wiener<T: Sample8>(win: &[T], mid: &mut [i16], (w, h): (usize, usize), vf: [i16; 4], hf: [i16; 4], bd: u32, dst: &mut [T], stride: usize) {
+    let ww = w + 6;
+    assert!(w >= 8 && h > 0 && win.len() >= ww * (h + 6) && mid.len() >= w * (h + 6) && dst.len() >= (h - 1) * stride + w);
+    let (round_h, round_v) = if bd == 12 { (5, 9) } else { (3, 11) };
+    let offset = 1i32 << (bd + 6 - round_h);
+    let limit = (1i32 << (bd + 8 - round_h)) - 1;
+    // SAFETY: NEON is always there, and the rows and columns are inside the slices (asserted above).
+    unsafe {
+        let (hf, vf) = (vld1_s16(hf.as_ptr()), vld1_s16(vf.as_ptr()));
+        let (lo_h, hi_h) = (vdupq_n_s16(-offset as i16), vdupq_n_s16((limit - offset) as i16));
+        let (sh, sv) = (vdupq_n_s32(-(round_h as i32)), vdupq_n_s32(-round_v));
+        for j in 0..h + 6 {
+            for c in eights(w) {
+                let p = win.as_ptr().add(j * ww + c);
+                let s = |k: usize| T::load8(p.add(k));
+                // Sums of two samples fit, for 12 bits too.
+                let (a, b, d, e) = (vaddq_s16(s(0), s(6)), vaddq_s16(s(1), s(5)), vaddq_s16(s(2), s(4)), s(3));
+                let mut lo = vmull_lane_s16::<0>(vget_low_s16(a), hf);
+                let mut hi = vmull_high_lane_s16::<0>(a, hf);
+                lo = vmlal_lane_s16::<1>(lo, vget_low_s16(b), hf);
+                hi = vmlal_high_lane_s16::<1>(hi, b, hf);
+                lo = vmlal_lane_s16::<2>(lo, vget_low_s16(d), hf);
+                hi = vmlal_high_lane_s16::<2>(hi, d, hf);
+                lo = vmlal_lane_s16::<3>(lo, vget_low_s16(e), hf);
+                hi = vmlal_high_lane_s16::<3>(hi, e, hf);
+                let v = vcombine_s16(vqmovn_s32(vrshlq_s32(lo, sh)), vqmovn_s32(vrshlq_s32(hi, sh)));
+                vst1q_s16(mid.as_mut_ptr().add(j * w + c), vminq_s16(vmaxq_s16(v, lo_h), hi_h));
+            }
+        }
+        let max = ((1i32 << bd) - 1) as i16;
+        for c in eights(w) {
+            let row = |j: usize| vld1q_s16(mid.as_ptr().add(j * w + c));
+            let mut r = [row(0), row(1), row(2), row(3), row(4), row(5)];
+            for j in 0..h {
+                let r6 = row(j + 6);
+                // The outer two of a pair may not fit 16 bits together.
+                let mut lo = vmull_lane_s16::<3>(vget_low_s16(r[3]), vf);
+                let mut hi = vmull_high_lane_s16::<3>(r[3], vf);
+                for v in [r[0], r6] {
+                    lo = vmlal_lane_s16::<0>(lo, vget_low_s16(v), vf);
+                    hi = vmlal_high_lane_s16::<0>(hi, v, vf);
+                }
+                for v in [r[1], r[5]] {
+                    lo = vmlal_lane_s16::<1>(lo, vget_low_s16(v), vf);
+                    hi = vmlal_high_lane_s16::<1>(hi, v, vf);
+                }
+                for v in [r[2], r[4]] {
+                    lo = vmlal_lane_s16::<2>(lo, vget_low_s16(v), vf);
+                    hi = vmlal_high_lane_s16::<2>(hi, v, vf);
+                }
+                let v = vcombine_s16(vqmovn_s32(vrshlq_s32(lo, sv)), vqmovn_s32(vrshlq_s32(hi, sv)));
+                T::store8(dst.as_mut_ptr().add(j * stride + c), v, max);
+                r = [r[1], r[2], r[3], r[4], r[5], r6];
+            }
+        }
+    }
+}
