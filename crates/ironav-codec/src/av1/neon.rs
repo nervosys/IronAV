@@ -775,7 +775,7 @@ unsafe fn deblock_samples(s: &mut [int16x4_t; 16], size: usize, chroma: bool, li
     radius
 }
 
-/// Samples the Wiener filter loads and stores eight at a time.
+/// Samples the restoration filters load and store eight at a time.
 pub(super) trait Sample8: Copy {
     /// # Safety
     /// Eight samples must be readable at `p`.
@@ -806,6 +806,19 @@ impl Sample8 for u8 {
     #[inline(always)]
     unsafe fn store8(p: *mut u8, v: int16x8_t, _max: i16) {
         vst1_u8(p, vqmovun_s16(v));
+    }
+}
+
+impl Sample8 for i32 {
+    #[inline(always)]
+    unsafe fn load8(p: *const i32) -> int16x8_t {
+        vcombine_s16(vmovn_s32(vld1q_s32(p)), vmovn_s32(vld1q_s32(p.add(4))))
+    }
+    #[inline(always)]
+    unsafe fn store8(p: *mut i32, v: int16x8_t, max: i16) {
+        let v = vminq_s16(vmaxq_s16(v, vdupq_n_s16(0)), vdupq_n_s16(max));
+        vst1q_s32(p, vmovl_s16(vget_low_s16(v)));
+        vst1q_s32(p.add(4), vmovl_high_s16(v));
     }
 }
 
@@ -872,6 +885,149 @@ pub(super) fn wiener<T: Sample8>(win: &[T], mid: &mut [i16], (w, h): (usize, usi
                 let v = vcombine_s16(vqmovn_s32(vrshlq_s32(lo, sv)), vqmovn_s32(vrshlq_s32(hi, sv)));
                 T::store8(dst.as_mut_ptr().add(j * stride + c), v, max);
                 r = [r[1], r[2], r[3], r[4], r[5], r6];
+            }
+        }
+    }
+}
+
+/// The box sums of the self-guided filter with radius `RAD` (1 or 2), `D` = 2 * `RAD` + 1, for a
+/// rectangle of `w` (at least 8) by `h` samples of `bd` bits: `a` and `b` get `h + 2` rows of
+/// `w + 2`. `win` is the rectangle with 3 more samples on each side, `s` the filter's epsilon and
+/// `x_by_x` the spec's table. Radius 2 needs every other row only, from row `first`.
+/// `cols` is scratch space.
+///
+/// Everything fits 32 bits up to 12-bit samples: the largest value, 255 * 25 * 4095 * 164, is
+/// just below 2^32.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn box_ab<const RAD: usize, const D: usize, S: Sample8>(
+    win: &[S],
+    (w, h): (usize, usize),
+    s: u32,
+    bd: u32,
+    first: usize,
+    x_by_x: &[i32; 256],
+    cols: (&mut Vec<u32>, &mut Vec<u32>),
+    a: &mut Vec<i32>,
+    b: &mut Vec<i32>,
+) {
+    const { assert!(D == 2 * RAD + 1 && (RAD == 1 || RAD == 2)) };
+    let (ww, aw, ah) = (w + 6, w + 2, h + 2);
+    assert!(w >= 8 && win.len() >= ww * (h + 6));
+    let (sums, squares) = cols;
+    sums.resize(ww, 0);
+    squares.resize(ww, 0);
+    a.resize(aw * ah, 0);
+    b.resize(aw * ah, 0);
+    // SAFETY: NEON is always there; rows reach `ah - 1 + 2 + RAD` = `h + 5` at most and columns
+    // `aw - 1 + 2 + RAD` = `w + 5`, inside the buffers sized or checked above.
+    unsafe {
+        let n = vdupq_n_u32((D * D) as u32);
+        let one_over_n = vdupq_n_u32(if RAD == 1 { 455 } else { 164 });
+        let (sh, sh2) = (vdupq_n_s32(8 - bd as i32), vdupq_n_s32(2 * (8 - bd as i32)));
+        let s = vdup_n_u32(s);
+        let (sp, qp) = (sums.as_mut_ptr(), squares.as_mut_ptr());
+        let across = |p: *const u32| {
+            let mut v = vld1q_u32(p);
+            for k in 1..D {
+                v = vaddq_u32(v, vld1q_u32(p.add(k)));
+            }
+            v
+        };
+        for i in (first..ah).step_by(RAD) {
+            // The sums of each column's `D` samples and of their squares.
+            for c in eights(ww) {
+                let mut sum = vdupq_n_u16(0);
+                let (mut lo, mut hi) = (vdupq_n_u32(0), vdupq_n_u32(0));
+                for k in 0..D {
+                    let v = vreinterpretq_u16_s16(S::load8(win.as_ptr().add((i + 2 - RAD + k) * ww + c)));
+                    sum = vaddq_u16(sum, v);
+                    lo = vmlal_u16(lo, vget_low_u16(v), vget_low_u16(v));
+                    hi = vmlal_high_u16(hi, v, v);
+                }
+                vst1q_u32(sp.add(c), vmovl_u16(vget_low_u16(sum)));
+                vst1q_u32(sp.add(c + 4), vmovl_high_u16(sum));
+                vst1q_u32(qp.add(c), lo);
+                vst1q_u32(qp.add(c + 4), hi);
+            }
+            for j in (0..aw).step_by(4).map(|j| j.min(aw - 4)) {
+                let sum = across(sp.add(j + 2 - RAD));
+                let square = across(qp.add(j + 2 - RAD));
+                let (rs, rq) = (vrshlq_u32(sum, sh), vrshlq_u32(square, sh2));
+                let p = vqsubq_u32(vmulq_u32(rq, n), vmulq_u32(rs, rs));
+                let z = vcombine_u32(vrshrn_n_u64::<20>(vmull_u32(vget_low_u32(p), s)), vrshrn_n_u64::<20>(vmull_u32(vget_high_u32(p), s)));
+                let z = vminq_u32(z, vdupq_n_u32(255));
+                let at = |z: u32| x_by_x[(z & 255) as usize];
+                let av = [at(vgetq_lane_u32::<0>(z)), at(vgetq_lane_u32::<1>(z)), at(vgetq_lane_u32::<2>(z)), at(vgetq_lane_u32::<3>(z))];
+                let av = vld1q_s32(av.as_ptr());
+                let rest = vreinterpretq_u32_s32(vsubq_s32(vdupq_n_s32(256), av));
+                let bv = vrshrq_n_u32::<12>(vmulq_u32(vmulq_u32(rest, sum), one_over_n));
+                vst1q_s32(a.as_mut_ptr().add(i * aw + j), av);
+                vst1q_s32(b.as_mut_ptr().add(i * aw + j), vreinterpretq_s32_u32(bv));
+            }
+        }
+    }
+}
+
+/// The self-guided filter's output from the box sums `ab2` (radius 2, used if `R2`) and `ab1`
+/// (radius 1, used if `R1`), weighted by `xq`, for a rectangle of `w` (at least 8) by `h`.
+/// `odd` tells whether the first row's number in the frame is odd.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn self_guided_combine<const R2: bool, const R1: bool, S: Sample8, T: Sample8>(
+    win: &[S],
+    (w, h): (usize, usize),
+    ab2: (&[i32], &[i32]),
+    ab1: (&[i32], &[i32]),
+    xq: (i32, i32),
+    odd: bool,
+    bd: u32,
+    dst: &mut [T],
+    stride: usize,
+) {
+    let (ww, aw) = (w + 6, w + 2);
+    let n = aw * (h + 2);
+    assert!(w >= 8 && h > 0 && win.len() >= ww * (h + 6) && dst.len() >= (h - 1) * stride + w);
+    assert!(!R2 || (ab2.0.len() >= n && ab2.1.len() >= n));
+    assert!(!R1 || (ab1.0.len() >= n && ab1.1.len() >= n));
+    let max = ((1i32 << bd) - 1) as i16;
+    // SAFETY: NEON is always there, and the rows and columns are inside the slices (asserted above).
+    unsafe {
+        // The sum of a value and its neighbours to the left and right.
+        let three = |p: *const i32| vaddq_s32(vaddq_s32(vld1q_s32(p), vld1q_s32(p.add(2))), vld1q_s32(p.add(1)));
+        // Rows between two of radius 2: 5 * (corners) + 6 * (above and below).
+        let between = |p: *const i32| {
+            let dn = p.add(2 * aw);
+            vmlaq_n_s32(vaddq_s32(vld1q_s32(p.add(1)), vld1q_s32(dn.add(1))), vaddq_s32(three(p), three(dn)), 5)
+        };
+        // Rows of radius 2: 5 * (left and right) + 6 * centre.
+        let on = |p: *const i32| vmlaq_n_s32(vld1q_s32(p.add(aw + 1)), three(p.add(aw)), 5);
+        // Radius 1: 3 * (corners) + 4 * (the other five).
+        let all = |p: *const i32| {
+            let dn = p.add(2 * aw);
+            let corners = vaddq_s32(vaddq_s32(vld1q_s32(p), vld1q_s32(p.add(2))), vaddq_s32(vld1q_s32(dn), vld1q_s32(dn.add(2))));
+            vsubq_s32(vshlq_n_s32::<2>(vaddq_s32(vaddq_s32(three(p), three(dn)), three(p.add(aw)))), corners)
+        };
+        for j in 0..h {
+            let on_row = (j % 2 == 1) != odd;
+            for c in eights(w) {
+                let px = S::load8(win.as_ptr().add((j + 3) * ww + 3 + c));
+                let four = |p: int32x4_t, c: usize| {
+                    let i = j * aw + c;
+                    let ur = vshlq_n_s32::<4>(p);
+                    let mut v = vshlq_n_s32::<11>(p);
+                    if R2 {
+                        let (a, b) = (ab2.0.as_ptr().add(i), ab2.1.as_ptr().add(i));
+                        let f = if on_row { vrshrq_n_s32::<8>(vmlaq_s32(on(b), on(a), p)) } else { vrshrq_n_s32::<9>(vmlaq_s32(between(b), between(a), p)) };
+                        v = vmlaq_n_s32(v, vsubq_s32(f, ur), xq.0);
+                    }
+                    if R1 {
+                        let (a, b) = (ab1.0.as_ptr().add(i), ab1.1.as_ptr().add(i));
+                        let f = vrshrq_n_s32::<9>(vmlaq_s32(all(b), all(a), p));
+                        v = vmlaq_n_s32(v, vsubq_s32(f, ur), xq.1);
+                    }
+                    vqrshrn_n_s32::<11>(v)
+                };
+                let v = vcombine_s16(four(vmovl_s16(vget_low_s16(px)), c), four(vmovl_high_s16(px), c + 4));
+                T::store8(dst.as_mut_ptr().add(j * stride + c), v, max);
             }
         }
     }
