@@ -999,6 +999,38 @@ unsafe fn self_guided_combine_avx2(
     }
 }
 
+/// The self-guided filter with NEON, for rectangles at least 8 samples wide. `win` is the
+/// rectangle with 3 more samples on each side; `dst` starts at its first sample.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn self_guided_neon<S: super::neon::Sample8, T: super::neon::Sample8>(
+    win: &[S],
+    [sum, ssq]: [&mut Vec<u32>; 2],
+    [a1, b1, a2, b2]: [&mut Vec<i32>; 4],
+    r: Rect,
+    set: [u32; 4],
+    xq: (i32, i32),
+    bd: u32,
+    dst: &mut [T],
+    stride: usize,
+) {
+    use super::neon::{box_ab, self_guided_combine};
+    let (size, odd) = ((r.w, r.h), !r.y0.is_multiple_of(2));
+    if set[2] != 0 {
+        box_ab::<1, 3, S>(win, size, set[3], bd, 0, &SGR_X_BY_X_I32, (&mut *sum, &mut *ssq), a1, b1);
+    }
+    if set[0] != 0 {
+        // Box row `i` is frame row `y0 + i - 1`; only the odd frame rows are used.
+        box_ab::<2, 5, S>(win, size, set[1], bd, odd as usize, &SGR_X_BY_X_I32, (sum, ssq), a2, b2);
+    }
+    let combine = match (set[0] != 0, set[2] != 0) {
+        (true, true) => self_guided_combine::<true, true, S, T>,
+        (true, false) => self_guided_combine::<true, false, S, T>,
+        _ => self_guided_combine::<false, true, S, T>,
+    };
+    combine(win, size, (a2, b2), (a1, b1), xq, odd, bd, dst, stride);
+}
+
 /// The self-guided filter (spec 7.17.3) of one rectangle, with the weights of its unit.
 fn self_guided(sc: &mut LrScratch, r: Rect, u: &Unit, bd: u32, out: &mut Band) {
     let set = SGR_PARAMS[u.set];
@@ -1024,6 +1056,13 @@ fn self_guided(sc: &mut LrScratch, r: Rect, u: &Unit, bd: u32, out: &mut Band) {
             }
             self_guided_combine_avx2(&sc.win, &sc.a1_32, &sc.b1_32, &sc.a2_32, &sc.b2_32, r, r0, r1, xq0 as i32, xq1 as i32, (1i32 << bd) - 1, out);
         }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if r.w >= 8 {
+        let LrScratch { win, sum32, ssq32, a1_32, b1_32, a2_32, b2_32, .. } = sc;
+        let dst = &mut out.data[(r.y0 - out.row0) * out.stride + r.x0..];
+        self_guided_neon(win, [sum32, ssq32], [a1_32, b1_32, a2_32, b2_32], r, set, (xq0 as i32, xq1 as i32), bd, dst, out.stride);
         return;
     }
     let aw = r.w + 2;
@@ -1882,6 +1921,13 @@ fn self_guided_u8(sc: &mut LrScratch, r: Rect, u: &Unit, out: &mut [u8], ostride
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if r.w >= 8 {
+        let LrScratch { win_u8, sum32, ssq32, a1_32, b1_32, a2_32, b2_32, .. } = sc;
+        let dst = &mut out[(r.y0 - out_row0) * ostride + r.x0..];
+        self_guided_neon(win_u8, [sum32, ssq32], [a1_32, b1_32, a2_32, b2_32], r, set, (xq0, xq1), 8, dst, ostride);
+        return;
+    }
     // Scalar fallback.
     let ww = r.w + 6;
     sc.win.resize(sc.win_u8.len(), 0);
@@ -2078,10 +2124,11 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod simd_tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn wiener_avx2_matches_scalar() {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -2140,23 +2187,22 @@ mod simd_tests {
     }
 
     #[test]
-    fn self_guided_avx2_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
+    fn self_guided_matches_scalar() {
         let mut state = 0xCAFE_BABEu32;
         let mut next = |mask: u32| -> i32 {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((state >> 16) & mask) as i32
         };
-        for &bd in &[8u32, 10] {
+        // Random samples, then only the smallest and largest, with weights at the ends of their ranges.
+        let xqds = [[-32, 47], [SGRPROJ_XQD_MIN[0], SGRPROJ_XQD_MAX[1]], [SGRPROJ_XQD_MAX[0], SGRPROJ_XQD_MIN[1]], SGRPROJ_XQD_MIN, SGRPROJ_XQD_MAX];
+        for (round, &bd) in [8u32, 10, 12].iter().cycle().take(15).enumerate() {
             let mask = (1u32 << bd) - 1;
             for set in 0..16 {
-                for &(w, h, y0) in &[(13usize, 9usize, 0usize), (16, 12, 1), (25, 17, 2)] {
+                for &(w, h, y0) in &[(13usize, 9usize, 0usize), (16, 12, 1), (25, 17, 2), (8, 1, 1), (9, 2, 0), (5, 6, 1)] {
                     let r = Rect { x0: 4, y0, w, h };
                     let ww = w + 6;
-                    let win: Vec<i32> = (0..ww * (h + 6)).map(|_| next(mask)).collect();
-                    let u = Unit { typ: RESTORE_SGRPROJ, wiener: [[0; 3]; 2], set, xqd: [-32, 47] };
+                    let win: Vec<i32> = (0..ww * (h + 6)).map(|_| if round % 2 == 0 { next(mask) } else { next(1) * mask as i32 }).collect();
+                    let u = Unit { typ: RESTORE_SGRPROJ, wiener: [[0; 3]; 2], set, xqd: xqds[round / 3] };
                     let stride = 40usize;
                     let mut a = vec![0u16; stride * (y0 + h + 4)];
                     let mut b = vec![0u16; stride * (y0 + h + 4)];
