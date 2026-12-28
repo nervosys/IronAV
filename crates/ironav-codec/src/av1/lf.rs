@@ -44,8 +44,9 @@ pub fn deblock(f: &mut FrameDec, threads: usize) {
         }
         #[cfg(target_arch = "x86_64")]
         let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+        // On AArch64 this stands for NEON, which is always there.
         #[cfg(not(target_arch = "x86_64"))]
-        let has_sse41 = false;
+        let has_sse41 = cfg!(target_arch = "aarch64");
 
         for_each_par(jobs, threads, |(p, mi0, mut band)| {
             let (sx, sy) = geo(p);
@@ -102,8 +103,9 @@ pub(crate) fn deblock_band_u8(
     let on = |p: usize| p == 0 || f.h.lf_level[p + 1] != 0;
     #[cfg(target_arch = "x86_64")]
     let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+    // On AArch64 this stands for NEON, which is always there.
     #[cfg(not(target_arch = "x86_64"))]
-    let has_sse41 = false;
+    let has_sse41 = cfg!(target_arch = "aarch64");
 
     for p in 0..f.num_planes {
         if !on(p) {
@@ -171,6 +173,21 @@ fn edge_raw_u8(
             return step;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_sse41 {
+        let n: usize = if size == 4 { 2 } else if plane > 0 { 3 } else if size == 8 { 4 } else { 7 };
+        let base = (yp - row0) * stride + xp;
+        if pass == 1 && base >= n * stride && base + (n - 1) * stride + 3 < len {
+            // SAFETY: the `n` rows on both sides of the edge are inside `[0, len)`.
+            unsafe { super::neon::deblock4::<false, _>(ptr.add(base), stride, size, plane > 0, lim, 8) };
+            return step;
+        }
+        if pass == 0 && xp >= n && xp + n <= stride && base + 3 * stride + n <= len {
+            // SAFETY: the `n` columns on both sides of the edge are in bounds in all four rows.
+            unsafe { super::neon::deblock4::<true, _>(ptr.add(base), stride, size, plane > 0, lim, 8) };
+            return step;
+        }
+    }
     let _ = has_sse41;
 
     for i in 0..4 {
@@ -224,6 +241,21 @@ fn edge_raw(
         } else if xp >= n && xp + n <= stride && (yp - row0 + 3) * stride + xp + n <= len {
             // SAFETY: SSE4.1 checked once per frame; all 4 rows x `2*n` columns around `xp` are in-bounds within this band.
             unsafe { filter4_vert_sse41(ptr, (yp - row0) * stride + xp, stride, n, size, plane > 0, lim, bd) };
+            return step;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if bd <= 10 && has_sse41 {
+        let n: usize = if size == 4 { 2 } else if plane > 0 { 3 } else if size == 8 { 4 } else { 7 };
+        let base = (yp - row0) * stride + xp;
+        if pass == 1 && base >= n * stride && base + (n - 1) * stride + 3 < len {
+            // SAFETY: the `n` rows on both sides of the edge are inside `[0, len)`.
+            unsafe { super::neon::deblock4::<false, _>(ptr.add(base), stride, size, plane > 0, lim, bd) };
+            return step;
+        }
+        if pass == 0 && xp >= n && xp + n <= stride && base + 3 * stride + n <= len {
+            // SAFETY: the `n` columns on both sides of the edge are in bounds in all four rows.
+            unsafe { super::neon::deblock4::<true, _>(ptr.add(base), stride, size, plane > 0, lim, bd) };
             return step;
         }
     }
@@ -1103,12 +1135,36 @@ mod tests {
                             };
                         }
                         let mut b = a.clone();
+                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                         let mut c = a.clone();
+                        #[cfg(target_arch = "aarch64")]
+                        let orig = a.clone();
                         for i in 0..4 {
                             ref_filter(&mut a, stride, 8 + i, 12, false, size, chroma, lim, bd);
                             filter_raw(b.as_mut_ptr(), b.len(), stride, 0, 8 + i, 12, false, size, chroma, lim, bd);
                         }
                         assert_eq!(a, b, "sliding mismatch bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                        #[cfg(target_arch = "aarch64")]
+                        if bd <= 10 {
+                            use super::super::neon::deblock4;
+                            unsafe { deblock4::<false, _>(c.as_mut_ptr().add(12 * stride + 8), stride, size, chroma, lim, bd) };
+                            assert_eq!(a, c, "neon horiz bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            // The same picture turned over, for the vertical edge.
+                            let turn = |v: &[u16]| -> Vec<u16> { (0..stride * 24).map(|i| v[i % stride * stride + i / stride]).collect() };
+                            let mut v = turn(&orig);
+                            unsafe { deblock4::<true, _>(v.as_mut_ptr().add(8 * stride + 12), stride, size, chroma, lim, bd) };
+                            assert_eq!(turn(&a), v, "neon vert bd={bd} size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            if bd == 8 {
+                                let narrow = |v: &[u16]| -> Vec<u8> { v.iter().map(|&x| x as u8).collect() };
+                                let (mut h8, mut v8) = (narrow(&orig), narrow(&turn(&orig)));
+                                unsafe {
+                                    deblock4::<false, _>(h8.as_mut_ptr().add(12 * stride + 8), stride, size, chroma, lim, 8);
+                                    deblock4::<true, _>(v8.as_mut_ptr().add(8 * stride + 12), stride, size, chroma, lim, 8);
+                                }
+                                assert_eq!(narrow(&a), h8, "neon u8 horiz size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                                assert_eq!(narrow(&turn(&a)), v8, "neon u8 vert size={size} chroma={chroma} lvl={lvl} trial={trial}");
+                            }
+                        }
                         #[cfg(target_arch = "x86_64")]
                         if bd <= 10 && std::arch::is_x86_feature_detected!("sse4.1") {
                             unsafe { filter4_horiz_sse41(c.as_mut_ptr(), 12 * stride + 8, stride, size, chroma, lim, bd) };

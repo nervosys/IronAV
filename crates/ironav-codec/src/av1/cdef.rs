@@ -575,6 +575,46 @@ fn filter(src: &Plane, dst: &mut Band, geo: (usize, usize, usize, usize, u32), r
     let _ = (has_avx2, has_sse41);
 
     let (mr, mc) = (mi_rows as isize, mi_cols as isize);
+    #[cfg(target_arch = "aarch64")]
+    if has_avx2 {
+        let at = (y0 - dst.row0) * dst.stride + x0;
+        assert!(at + (h - 1) * dst.stride + w <= dst.data.len(), "CDEF block outside its picture");
+        let (strengths, dstride) = (((pri, pri_adj), (sec, sec_adj)), dst.stride);
+        if x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
+            assert!((y0 + h + 1) * src.stride + x0 + w + 2 <= src.data.len(), "CDEF block outside its picture");
+            // SAFETY: the block and the two samples around it are in bounds (checked above).
+            unsafe {
+                let s = src.data.as_ptr().add(y0 * src.stride + x0);
+                filter_neon::<false>(s, src.stride, std::ptr::null(), dst.data.as_mut_ptr().add(at), dstride, (w, h), strengths.0, strengths.1, pt, dir);
+            }
+            return;
+        }
+        // At the picture's edge: a copy of the block's window, and which samples are inside.
+        const WS: usize = 16;
+        let (mut win, mut avail) = ([0u16; 12 * WS], [0u16; 12 * WS]);
+        for i in 0..h + 4 {
+            let yy = (y0 + i) as isize - 2;
+            let cr = (yy << sy) >> 2;
+            if cr < 0 || cr >= mr {
+                continue;
+            }
+            for j in 0..w + 4 {
+                let xx = (x0 + j) as isize - 2;
+                let cc = (xx << sx) >> 2;
+                if cc >= 0 && cc < mc {
+                    win[i * WS + j] = src.at(xx as usize, yy as usize) as u16;
+                    avail[i * WS + j] = 0xFFFF;
+                }
+            }
+        }
+        // SAFETY: the kernel reads rows `0..h + 4` and columns `0..w + 4` of the 12-row windows,
+        // and the block lies in `dst` (asserted above).
+        unsafe {
+            let (s, a) = (win.as_ptr().add(2 * WS + 2), avail.as_ptr().add(2 * WS + 2));
+            filter_neon::<true>(s, WS, a, dst.data.as_mut_ptr().add(at), dstride, (w, h), strengths.0, strengths.1, pt, dir);
+        }
+        return;
+    }
     // The block with a margin of 2 samples, the reach of the taps. A sample outside the frame's
     // mode-info grid is unavailable and is left out of the sums and of the clamp.
     let mut win = [[0i32; 12]; 12];
@@ -662,8 +702,9 @@ pub(crate) fn cdef_with_pre(f: &mut FrameDec, pre: Option<&[Plane; 3]>, threads:
         }
         #[cfg(target_arch = "x86_64")]
         let simd = (std::arch::is_x86_feature_detected!("avx2"), std::arch::is_x86_feature_detected!("sse4.1"));
+        // On AArch64 the first stands for NEON, which is always there.
         #[cfg(not(target_arch = "x86_64"))]
-        let simd = (false, false);
+        let simd = (cfg!(target_arch = "aarch64"), false);
 
         for_each_par(jobs, threads, |(k, mut outs)| {
             let h = &f.h;
@@ -692,8 +733,12 @@ pub(crate) fn cdef_with_pre(f: &mut FrameDec, pre: Option<&[Plane; 3]>, threads:
                         } else {
                             direction(&src[0], bd, r, c)
                         }
+                        #[cfg(target_arch = "aarch64")]
+                        let found = direction_neon(&src[0], bd, r, c);
+                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                        let found = direction(&src[0], bd, r, c);
                         #[cfg(not(target_arch = "x86_64"))]
-                        direction(&src[0], bd, r, c)
+                        found
                     } else {
                         (0, 0)
                     };
@@ -785,7 +830,20 @@ fn direction_u8_neon(src: &[u8], stride: usize, x0: usize, src_y0: usize) -> (us
     let at = src_y0 * stride + x0;
     assert!(at + 7 * stride + 8 <= src.len(), "CDEF direction block outside luma input");
     // SAFETY: the 8x8 block is in bounds (asserted above).
-    let cost = unsafe { super::neon::cdef_costs(src.as_ptr().add(at), stride) };
+    best_direction(unsafe { super::neon::cdef_costs(src.as_ptr().add(at), stride) })
+}
+
+/// As `direction`, with NEON.
+#[cfg(target_arch = "aarch64")]
+fn direction_neon(p: &Plane, bd: u32, r: usize, c: usize) -> (usize, i32) {
+    let at = r * 4 * p.stride + c * 4;
+    assert!(at + 7 * p.stride + 8 <= p.data.len(), "CDEF direction block outside luma input");
+    // SAFETY: the 8x8 block is in bounds (asserted above).
+    best_direction(unsafe { super::neon::cdef_costs_u16(p.data.as_ptr().add(at), p.stride, bd) })
+}
+
+#[cfg(target_arch = "aarch64")]
+fn best_direction(cost: [i64; 8]) -> (usize, i32) {
     let (mut best, mut dir) = (0i64, 0usize);
     for (i, &c) in cost.iter().enumerate() {
         if c > best {
@@ -1669,6 +1727,17 @@ fn filter_uv_u8_avx512(
     true
 }
 
+/// The offsets of the taps along direction `dir`, in the order the NEON kernels take them.
+#[cfg(target_arch = "aarch64")]
+fn tap_offsets(dir: usize, sstride: usize) -> [isize; 12] {
+    let off = |d: usize, k: usize| {
+        let [y, x] = DIRS[d & 7][k];
+        y as isize * sstride as isize + x as isize
+    };
+    let (p, a, b) = ([off(dir, 0), off(dir, 1)], [off(dir + 6, 0), off(dir + 6, 1)], [off(dir + 2, 0), off(dir + 2, 1)]);
+    [p[0], -p[0], p[1], -p[1], a[0], -a[0], b[0], -b[0], a[1], -a[1], b[1], -b[1]]
+}
+
 /// Runs the NEON kernel for a block of `w` by `h` pixels (8x8, 8x4, 4x8 or 4x4).
 ///
 /// # Safety
@@ -1688,16 +1757,38 @@ unsafe fn filter_u8_neon<const MASKED: bool>(
     pt: [i32; 2],
     dir: usize,
 ) {
-    let off = |d: usize, k: usize| {
-        let [y, x] = DIRS[d & 7][k];
-        y as isize * sstride as isize + x as isize
-    };
-    let (p, a, b) = ([off(dir, 0), off(dir, 1)], [off(dir + 6, 0), off(dir + 6, 1)], [off(dir + 2, 0), off(dir + 2, 1)]);
-    let offs = [p[0], -p[0], p[1], -p[1], a[0], -a[0], b[0], -b[0], a[1], -a[1], b[1], -b[1]];
+    let offs = tap_offsets(dir, sstride);
     if w == 8 {
         super::neon::cdef_block::<8, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
     } else {
         super::neon::cdef_block::<4, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
+    }
+}
+
+/// As `filter_u8_neon`, for more than 8 bits, for a block of `w` by `h` pixels (8x8, 8x4, 4x8 or 4x4).
+///
+/// # Safety
+/// The block at `src` and the two pixels on every side of it must be readable, in `avail` too
+/// with `MASKED`, and the block at `dst` writable.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter_neon<const MASKED: bool>(
+    src: *const u16,
+    sstride: usize,
+    avail: *const u16,
+    dst: *mut u16,
+    dstride: usize,
+    (w, h): (usize, usize),
+    pri: (i32, i32),
+    sec: (i32, i32),
+    pt: [i32; 2],
+    dir: usize,
+) {
+    let offs = tap_offsets(dir, sstride);
+    if w == 8 {
+        super::neon::cdef_block_u16::<8, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
+    } else {
+        super::neon::cdef_block_u16::<4, MASKED>(src, sstride, avail, dst, dstride, h, pri, sec, pt, &offs);
     }
 }
 
@@ -2043,6 +2134,43 @@ mod simd_tests {
                 })
                 .collect();
             assert_eq!(direction_u8_neon(&src, stride, 8, 4), direction_u8(&src, stride, 8, 4), "round={round}");
+            for bd in [10, 12] {
+                let wide = Plane { data: src.iter().enumerate().map(|(i, &v)| ((v as u16) << (bd - 8)) | (i % 4) as u16).collect(), stride };
+                assert_eq!(direction_neon(&wide, bd, 1, 2), direction(&wide, bd, 1, 2), "round={round} bd={bd}");
+            }
+        }
+    }
+
+    /// Blocks at every edge of a small picture and inside it, in 10 and 12 bits.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn cdef_u16_blocks_match_scalar() {
+        let mut state = 0x0DD0_F00Du32;
+        let mut next = |m: u32| -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % m
+        };
+        let (mi_rows, mi_cols) = (6usize, 8usize);
+        for (sx, sy) in [(0usize, 0usize), (1, 1), (0, 1), (1, 0)] {
+            let (pw, ph) = ((mi_cols * 4) >> sx, (mi_rows * 4) >> sy);
+            for round in 0..80 {
+                let bd = [10, 12][round / 2 % 2];
+                let smooth = round % 2 == 0;
+                let data = (0..pw * ph).map(|i| if smooth { (400 + (i % 7) as u32 * 4 + next(24)) as u16 } else { next(1 << bd) as u16 }).collect();
+                let src = Plane { data, stride: pw };
+                let (pri, sec) = ((next(16) as i32) << (bd - 8), [0, 1, 2, 4][next(4) as usize] << (bd - 8));
+                let str_ = (pri, sec, 3 + next(4) as i32 + bd as i32 - 8, next(8) as usize);
+                let (mut a, mut b) = (vec![0u16; pw * ph], vec![0u16; pw * ph]);
+                for (out, simd) in [(&mut a, true), (&mut b, false)] {
+                    let mut band = Band { data: out, stride: pw, row0: 0 };
+                    for r in (0..mi_rows).step_by(2) {
+                        for c in (0..mi_cols).step_by(2) {
+                            filter(&src, &mut band, (sx, sy, mi_rows, mi_cols, bd), r, c, str_, (simd, false));
+                        }
+                    }
+                }
+                assert_eq!(a, b, "sx={sx} sy={sy} round={round} bd={bd} strengths={str_:?}");
+            }
         }
     }
 
