@@ -21,6 +21,8 @@ mod idct;
 mod inter;
 mod intra;
 mod mb;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub(crate) mod ps;
 mod shared;
 pub(crate) mod tables;

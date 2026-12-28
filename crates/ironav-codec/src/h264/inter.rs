@@ -1018,6 +1018,11 @@ fn luma_mc_impl<const AVX2: bool>(refp: &[u16], stride: usize, pw: usize, ph: us
         }
         (&win[..], ww, 0)
     };
+    #[cfg(target_arch = "aarch64")]
+    if matches!(w, 4 | 8 | 16) && maxv <= 1023 {
+        super::neon::luma::<u16, false>(src, st, base, fx, fy, w, h, out, os, maxv);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if AVX2 && w <= 16 && h <= 16 {
         if maxv == 255 {
@@ -1190,6 +1195,11 @@ fn bilinear_fast<const AVX2: bool>(out: &mut [u16], os: usize, w: usize, h: usiz
             unsafe { avx2::bilinear(out, os, w, h, fx, fy, src, st, base) };
             return;
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(w, 2 | 4 | 8 | 16) {
+        super::neon::chroma::<u16, false>(src, st, base, (fx, fy), w, h, out, os);
+        return;
     }
     bilinear(out, os, w, h, fx, fy, src, st, base)
 }
@@ -1463,7 +1473,9 @@ fn avg_row_u8(dst: &mut [u8], src: &[u8]) {
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    super::neon::average_row(dst, src);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = ((*d as u16 + s as u16 + 1) >> 1) as u8;
     }
@@ -1556,6 +1568,11 @@ fn luma_mc_u8_impl<const AVG: bool, const AVX2: bool>(refp: &[u8], stride: usize
         }
         (&win[..], ww, 0)
     };
+    #[cfg(target_arch = "aarch64")]
+    if matches!(w, 4 | 8 | 16) {
+        super::neon::luma::<u8, AVG>(src, st, base, fx, fy, w, h, out, os, 255);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if AVX2 && w <= 16 && h <= 16 {
         if w <= 8 && base + (wh - 1) * st + 13 <= src.len() {
@@ -1693,6 +1710,11 @@ fn bilinear_u8_fast<const AVG: bool, const AVX2: bool>(out: &mut [u8], os: usize
             unsafe { avx2::bilinear_u8::<AVG>(out, os, w, h, fx, fy, src, st, base) };
             return;
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(w, 2 | 4 | 8 | 16) {
+        super::neon::chroma::<u8, AVG>(src, st, base, (fx, fy), w, h, out, os);
+        return;
     }
     let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
     for r in 0..h {

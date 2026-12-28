@@ -10,6 +10,7 @@ on:
       - Cargo.lock
       - crates/ironav-core/**
       - crates/ironav-codec/src/lib.rs
+      - crates/ironav-codec/src/h264/**
       - crates/ironav-codec/src/hevc/**
       - crates/ironav-codec/src/av1/**
       - crates/ironav-hwaccel/**
@@ -42,8 +43,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: HEVC and AV1 on ARM
-        run: cargo test -p ironav-codec --no-default-features --features hevc,av1 --lib --release --locked -- hevc av1
+      - name: H.264, HEVC and AV1 on ARM
+        run: cargo test -p ironav-codec --no-default-features --features h264,hevc,av1 --lib --release --locked -- h264 hevc av1
       - run: cargo test -p ironav-hwaccel --locked
       - run: cargo test -p ironav-engine --test videotoolbox --locked -- --nocapture
 

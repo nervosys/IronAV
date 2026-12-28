@@ -754,6 +754,17 @@ fn filter_edge<P: Px + ?Sized>(pl: &mut P, pos: usize, xs: usize, ys: usize, per
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if !(keep.0 || keep.1) && bd <= 10 {
+        if let Some(buf) = pl.slice_u8_mut() {
+            super::neon::filter_edge(buf, pos, xs, ys, per_bs, bs, alpha, beta, index_a, chroma, bd);
+            return;
+        }
+        if let Some(buf) = pl.slice_mut() {
+            super::neon::filter_edge(buf, pos, xs, ys, per_bs, bs, alpha, beta, index_a, chroma, bd);
+            return;
+        }
+    }
     let _ = has_avx2;
     let n = if chroma { 1 } else { 3 };
     // I_PCM and lossless samples are put back after filtering; only then are they read out
@@ -1530,7 +1541,7 @@ fn deblock_mbaff(pic: &mut Picture, bd: u32, pairs: std::ops::Range<usize>) {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod simd_tests {
     use super::*;
 
