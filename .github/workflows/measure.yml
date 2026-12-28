@@ -1,0 +1,34 @@
+name: measure
+# Throwaway, not for merging. AV1 speed on an ARM Mac before 104, with 104 and with 105, timed over the whole run.
+on:
+  push:
+    branches: [measure/av1-threads]
+permissions:
+  contents: read
+jobs:
+  av1:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      IRONAV_TELEMETRY: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: new }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: base, ref: dfbfdc5c6524863c721d51ee55b1b97943533e03 }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: prev, ref: 00de91bbcd9a66aec6bc4287983d67eab793a9e8 }
+      - run: brew install --quiet ffmpeg
+      - name: Build
+        run: |
+          for t in base prev; do cp new/crates/ironav-codec/examples/zz_av1.rs $t/crates/ironav-codec/examples/; done
+          for t in base prev new; do (cd $t && cargo build -p ironav-codec --no-default-features --features av1 --example zz_av1 --release --locked && cp target/release/examples/zz_av1 ../$t.bin); done
+      - name: Clips
+        run: |
+          enc() { ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 48 -vf "noise=alls=6:allf=t,format=$2" -c:v libsvtav1 -preset 8 -crf 35 $1.ivf; }
+          enc main yuv420p; enc main10 yuv420p10le; ls -l *.ivf
+      - name: Compare
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          for r in $(seq 1 9); do for t in base prev new; do for n in 1 3; do ./$t.bin $n 2 main.ivf main10.ivf | sed "s/^/$t threads=$n /"; done; done
+            for c in main main10; do for n in 1 3; do echo "ffmpeg threads=$n $c $(ffmpeg -hide_banner -benchmark -c:v libdav1d -threads $n -i $c.ivf -f null - 2>&1 | grep rtime)"; done; done; done
